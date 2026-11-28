@@ -1657,6 +1657,44 @@ mod tests {
     }
 
     #[test]
+    fn composer_line_with_caret_follows_the_cursor() {
+        let mut composer = Composer::default();
+        composer.insert("https://example.com/v1");
+        // 光标默认在末尾：块光标贴在最后一行尾部，与旧行为一致。
+        assert_eq!(composer.line_with_caret(40), "https://example.com/v1▌");
+
+        // 左移 3 格后插入点落在结尾三字符之前，界面必须在这儿显示光标。
+        for _ in 0..3 {
+            composer.move_left();
+        }
+        assert_eq!(composer.line_with_caret(40), "https://example.com▌/v1");
+    }
+
+    #[test]
+    fn composer_line_with_caret_stays_on_the_cursor_row() {
+        let mut composer = Composer::default();
+        // 宽度 5 时折成三行；把光标移进中间一行，显示的就该是中间那行。
+        composer.insert("aaaaabbbbbccccc");
+        assert_eq!(composer.wrapped_lines(5), vec!["aaaaa", "bbbbb", "ccccc"]);
+        for _ in 0..7 {
+            composer.move_left();
+        }
+        assert_eq!(composer.cursor_position(5), (1, 3));
+        assert_eq!(composer.line_with_caret(5), "bbb▌bb");
+    }
+
+    #[test]
+    fn composer_text_with_caret_marks_the_insertion_point() {
+        let mut composer = Composer::default();
+        composer.insert("abc");
+        assert_eq!(composer.text_with_caret(), "abc▌");
+        composer.move_home();
+        assert_eq!(composer.text_with_caret(), "▌abc");
+        composer.move_right();
+        assert_eq!(composer.text_with_caret(), "a▌bc");
+    }
+
+    #[test]
     fn composer_scrolls_to_cursor_after_five_lines() {
         let mut composer = Composer::default();
         for index in 1..=7 {

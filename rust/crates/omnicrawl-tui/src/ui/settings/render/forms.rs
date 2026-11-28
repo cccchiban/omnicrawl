@@ -93,11 +93,12 @@ pub(super) fn render_channel_form(
         let marker = if is_current { "›" } else { " " };
         let editing = is_current && form.input.is_some();
         let value = match (editing, form.dropdown) {
-            // 输入态显示编辑缓冲的最后一行（光标在末尾，长值也能看到正在打的字）。
+            // 输入态显示光标所在那一行：块光标插在真实光标列上，长 URL 中间插入也能看见。
             (true, _) => form
                 .input
-                .and_then(|composer| composer.wrapped_lines(area.width.saturating_sub(20)).pop())
-                .map(|text| format!("{text}▌"))
+                .map(|composer| {
+                    composer.line_with_caret(area.width.saturating_sub(20))
+                })
                 .unwrap_or_default(),
             (false, Some(dropdown)) if dropdown.field == field => {
                 format!("{} ▼（↑↓ 选择）", channel_field_value(form.row, field))
@@ -208,8 +209,7 @@ pub(super) fn render_decision_form(
         let value = match (editing, form.dropdown) {
             (true, _) => form
                 .input
-                .and_then(|composer| composer.wrapped_lines(area.width.saturating_sub(20)).pop())
-                .map(|text| format!("{text}▌"))
+                .map(|composer| composer.line_with_caret(area.width.saturating_sub(20)))
                 .unwrap_or_default(),
             (false, Some(dropdown)) if dropdown.field == field => {
                 format!("{} ▼（↑↓ 选择）", decision_field_value(form.row, field))

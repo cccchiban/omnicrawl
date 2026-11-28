@@ -348,10 +348,10 @@ impl TtsState {
     }
 
     pub(crate) fn row_text(&self, row: usize) -> String {
-        // 输入态：该行显示缓冲文本与光标。
+        // 输入态：该行显示缓冲文本与光标（光标在真实插入点，不总在末尾）。
         if let Some((input_row, composer)) = &self.input {
             if *input_row == row {
-                return format!("{}▌", composer.text());
+                return composer.text_with_caret();
             }
         }
         let channel = self.channel();

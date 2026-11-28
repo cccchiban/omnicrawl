@@ -168,6 +168,28 @@ fn document_placeholder(sequence: usize, extension: &str) -> String {
     format!("[ #{sequence} .{extension} ]")
 }
 
+/// 在一行文本的指定显示列处插入块光标。
+///
+/// `column` 按显示宽度算（与折行同一口径）：把字符逐个累加到不小于该列为止，
+/// 那个字符之前就是插入点。列超出该行长度时落到行尾。
+fn caret_at(line: &str, column: usize) -> String {
+    let at = line
+        .char_indices()
+        .scan(0usize, |used, (index, ch)| {
+            let start = *used;
+            *used += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            Some((index, start))
+        })
+        .find(|(_, start)| *start >= column)
+        .map(|(index, _)| index)
+        .unwrap_or(line.len());
+    let mut text = String::with_capacity(line.len() + 3);
+    text.push_str(&line[..at]);
+    text.push('▌');
+    text.push_str(&line[at..]);
+    text
+}
+
 impl Composer {
     pub fn is_empty(&self) -> bool {
         self.text.trim().is_empty()
@@ -784,6 +806,31 @@ impl Composer {
     pub fn visible_lines(&self, width: u16) -> (Vec<String>, Option<usize>) {
         let (lines, cursor, _, _) = self.visible_window(width);
         (lines, cursor)
+    }
+
+    /// 单行显示用：把 `▌` 插在**真实光标位置**上，而不是永远贴在末尾。
+    ///
+    /// 设置页的字段行只有一格宽、又要一次显示全值，所以取光标所在那个折行行
+    /// （`width` 与渲染处的宽度一致时才与屏幕上的折行对齐），把块光标插进该行的
+    /// 光标列。光标在行尾时结果与直接拼接相同；光标在中间时用户才能看出插入点。
+    pub fn line_with_caret(&self, width: u16) -> String {
+        let width = width.max(1);
+        let lines = self.wrapped_lines(width);
+        let (row, column) = self.cursor_position(width);
+        let line = lines.get(row).map(String::as_str).unwrap_or("");
+        caret_at(line, column)
+    }
+
+    /// 单行不折行的显示用：把 `▌` 插在光标所在的字符位置。
+    ///
+    /// 行本身由渲染层截断（`fit`）时用这个：折行会只露出一段，反而看不到正在改的地方。
+    pub fn text_with_caret(&self) -> String {
+        let chars: Vec<char> = self.text.chars().collect();
+        let at = self.cursor.min(chars.len());
+        let mut text: String = chars[..at].iter().collect();
+        text.push('▌');
+        text.extend(chars[at..].iter());
+        text
     }
 
     /// 滚轮翻看：把可见窗口按 `delta` 行上下移动（负为向上）；返回是否由输入框消费。

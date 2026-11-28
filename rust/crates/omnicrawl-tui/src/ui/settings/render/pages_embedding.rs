@@ -189,8 +189,7 @@ pub(super) fn render_embedding_form(
         let editing = is_current && form.input.is_some();
         let value = if editing {
             form.input
-                .and_then(|composer| composer.wrapped_lines(area.width.saturating_sub(20)).pop())
-                .map(|text| format!("{text}▌"))
+                .map(|composer| composer.line_with_caret(area.width.saturating_sub(20)))
                 .unwrap_or_default()
         } else {
             embedding_field_value(form.row, field)
