@@ -572,6 +572,8 @@ impl MemoryStore {
             let _ = self.remove_superseded_entries(&superseded_ids)?;
         }
 
+        // 内容变了就抬一次做梦水位：整理时机由状态层判定，这里只报事实。
+        crate::memory_dream::record_memory_change(&self.root);
         self.clean_expired_memories()?;
         Ok(records)
     }
@@ -601,6 +603,7 @@ impl MemoryStore {
         }
         self.save_entries(&mut entries)?;
         self.clean_empty_directories();
+        crate::memory_dream::record_memory_change(&self.root);
         Ok(removed)
     }
 
@@ -871,6 +874,7 @@ impl MemoryStore {
         if !deleted_paths.is_empty() {
             self.save_entries(&mut kept)?;
             self.clean_empty_directories();
+            crate::memory_dream::record_memory_change(&self.root);
         }
         Ok(deleted_paths)
     }
@@ -896,6 +900,9 @@ impl MemoryStore {
         }
         self.save_entries(&mut Vec::new())?;
         self.clean_empty_directories();
+        // 清空之后没有内容可整理：把水位一并归零，免得一次「消除所有记忆」还留下
+        // 一个待整理标记、随后为一片空白做一次梦。
+        let _ = crate::memory_dream::save_state(&self.root, &crate::memory_dream::DreamState::default());
         Ok(removed)
     }
 

@@ -1,6 +1,6 @@
 //! 记忆功能配置（`config.toml` 的 `[memory]` 段）。
 //!
-//! 目前只有一项：记忆遗忘时间。`enabled` 仍由功能开关那条既有链路读写
+//! 两项：遗忘时间，以及「做梦」（记忆的后台整理）。`enabled` 仍由功能开关那条既有链路读写
 //! （`core::settings::save_feature_enabled`），这里不重复实现，避免两处都能改同一个键。
 
 use std::path::{Path, PathBuf};
@@ -46,12 +46,20 @@ pub fn normalize_forget_after_days(days: i64) -> i64 {
 pub struct MemoryConfig {
     /// 多久没被召回就遗忘（天）。
     pub forget_after_days: i64,
+    /// 是否允许后台自动整理记忆（「做梦」）。
+    pub dream: bool,
 }
+
+/// 做梦默认开启：它是记忆系统的一部分，关掉才有必要显式配置。
+///
+/// 开启不等于会跑：整理还要求「记忆有变更」「工作台已关闭」「托盘在运行」三条同时成立。
+pub const DEFAULT_MEMORY_DREAM: bool = true;
 
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             forget_after_days: DEFAULT_FORGET_AFTER_DAYS,
+            dream: DEFAULT_MEMORY_DREAM,
         }
     }
 }
@@ -95,8 +103,15 @@ pub fn load_memory_config(
             ))
         }
     };
+    // 做梦开关类型不对时按默认值处理：一个布尔值写坏不该让整个记忆功能起不来。
+    let dream = match section.get("dream") {
+        None => DEFAULT_MEMORY_DREAM,
+        Some(Value::Boolean(flag)) => *flag,
+        Some(_) => DEFAULT_MEMORY_DREAM,
+    };
     MemoryConfig {
         forget_after_days: days,
+        dream,
     }
     .validate()
 }
@@ -109,6 +124,7 @@ pub fn save_forget_after_days(
 ) -> Result<PathBuf, ConfigError> {
     let config = MemoryConfig {
         forget_after_days: days,
+        dream: DEFAULT_MEMORY_DREAM,
     }
     .validate()?;
     let mut data = load_config_data(env, config_path)?;
@@ -117,6 +133,21 @@ pub fn save_forget_after_days(
         "forget_after_days".to_string(),
         Value::Integer(config.forget_after_days),
     );
+    data.insert("memory".to_string(), Value::Table(section));
+    save_config_data(env, &data, config_path)
+}
+
+/// 写入做梦开关，返回落盘路径。
+///
+/// 只碰目标键：其余键（含遗忘时间与手写的其它项）原样保留。
+pub fn save_memory_dream(
+    env: &ConfigEnvironment,
+    enabled: bool,
+    config_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    let mut data = load_config_data(env, config_path)?;
+    let mut section = get_section(&data, "memory")?;
+    section.insert("dream".to_string(), Value::Boolean(enabled));
     data.insert("memory".to_string(), Value::Table(section));
     save_config_data(env, &data, config_path)
 }
@@ -144,19 +175,23 @@ mod tests {
     }
 
     #[test]
-    fn the_default_is_a_year() {
-        assert_eq!(MemoryConfig::default().forget_after_days, 365);
+    fn the_default_is_a_year_and_dreams_are_on() {
+        let config = MemoryConfig::default();
+        assert_eq!(config.forget_after_days, 365);
+        assert!(config.dream, "做梦是记忆功能的一部分，缺省开启");
     }
 
     #[test]
     fn a_non_positive_window_is_rejected() {
         assert!(MemoryConfig {
-            forget_after_days: 0
+            forget_after_days: 0,
+            dream: DEFAULT_MEMORY_DREAM,
         }
         .validate()
         .is_err());
         assert!(MemoryConfig {
-            forget_after_days: -3
+            forget_after_days: -3,
+            dream: DEFAULT_MEMORY_DREAM,
         }
         .validate()
         .is_err());
@@ -166,6 +201,7 @@ mod tests {
     fn recalled_entries_live_longer() {
         let config = MemoryConfig {
             forget_after_days: 10,
+            dream: DEFAULT_MEMORY_DREAM,
         };
         // 十天没动过就过期。
         assert!(config.is_expired(10.0, 0));

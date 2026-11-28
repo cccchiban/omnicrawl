@@ -21,6 +21,7 @@ pub mod paths;
 pub mod process_control;
 pub mod slug;
 pub mod temp;
+pub mod workspace_marker;
 
 pub use agent_isolation::{
     apply_isolation_changes, cleanup_eligible, cleanup_isolation_session, count_changed,
@@ -54,4 +55,8 @@ pub use temp::{
     AgentTempWorkspaceError, NowFactory, TempCore, DEFAULT_AGENT_TEMP_CLEANUP_INTERVAL_HOURS,
     DEFAULT_AGENT_TEMP_DIRECTORY, DEFAULT_AGENT_TEMP_SUBDIRECTORIES, LAST_CLEANUP_FILENAME,
     PRESERVED_ROOT_NAMES,
+};
+pub use workspace_marker::{
+    clear_workspace_running, live_workspace_pid, mark_workspace_running, marker_path,
+    workspace_running, WORKSPACE_MARKER_FILENAME,
 };

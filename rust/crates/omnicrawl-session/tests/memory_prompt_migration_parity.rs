@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use omnicrawl_session::memory_dream::DREAM_STATE_FILENAME;
 use omnicrawl_session::{migrate_legacy_memory, MemoryStore};
 use serde_json::{json, Value};
 
@@ -95,6 +96,10 @@ fn snapshot_paths(root: &Path) -> BTreeMap<String, String> {
 
 fn collect(root: &Path, directory: &Path, files: &mut BTreeMap<String, String>) {
     for entry in std::fs::read_dir(directory).expect("读取目录").flatten() {
+        // 做梦水位是 Rust 侧独有的调度状态，Python 没有对映文件，不参与跨语言比对。
+        if entry.file_name().to_string_lossy() == DREAM_STATE_FILENAME {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
             collect(root, &path, files);

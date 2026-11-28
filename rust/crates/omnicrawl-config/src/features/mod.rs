@@ -6,6 +6,8 @@
 pub mod advisor;
 pub mod agent_workspace;
 pub mod approval;
+// 后台活跃（`[background]`）：常驻后台与开机自启动两个开关（Rust 侧新增，Python 无对映）。
+pub mod background;
 pub mod context_compaction;
 // Rust 侧新增：Computer Use 桌面操作的开关与预算（Python 无对映）。
 pub mod computer_use;
