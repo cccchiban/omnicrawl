@@ -128,6 +128,9 @@ TUI 与本地 API 共用这一层——界面状态留在 TUI，HTTP/SSE 留在 
 | deepseek | `POST /v1/tools/fetch` | `Authorization: Bearer` | `content` |
 
 - **凭据复用 `[web_search]` 段**：两边打的是同一批服务，Key 不填两遍，抓取页也不单独存凭据。
+- **DeepSeek 的抓取地址跟随 `deepseek_search_url`**：填了网关就打到网关（路径补成 `/v1/tools/fetch`，
+  带路由的地址原样使用），留空才用官方地址。同一把 Key 只在同一个主机上有效，抓取写死官方时网关的
+  Key 会被发到 `api.deepseek.com`，回 401。
 - **`balanced` 在多家之间轮转**：额度各家分别计费，摊开之后单一渠道消耗慢得多。有凭据的引擎才参与，
   AnySearch 无 Key 也参与（匿名额度）。轮转游标是进程内原子计数，不落盘。
 - **两处「回包里也有失败」必须照做**：Tavily 单网址失败进 `failed_results`、TinyFish 进 `errors[]`，

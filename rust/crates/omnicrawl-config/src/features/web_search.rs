@@ -34,6 +34,8 @@ pub const WEB_SEARCH_ENGINES: [&str; 13] = [
 
 /// DeepSeek 搜索接口的默认地址（`POST /v1/tools/search`）。
 pub const DEFAULT_DEEPSEEK_SEARCH_URL: &str = "https://api.deepseek.com/v1/tools/search";
+/// DeepSeek 抓取接口的默认地址（`POST /v1/tools/fetch`）。
+pub const DEFAULT_DEEPSEEK_FETCH_URL: &str = "https://api.deepseek.com/v1/tools/fetch";
 /// Grok 搜索接口的默认地址（Responses API + `web_search` 服务端工具）。
 pub const DEFAULT_GROK_SEARCH_URL: &str = "https://api.x.ai/v1/responses";
 /// Grok 搜索默认模型。
@@ -168,6 +170,14 @@ impl WebSearchConfiguration {
     /// DeepSeek 引擎实际使用的接口地址：配了就用配的，否则用内置默认值。
     pub fn deepseek_endpoint(&self) -> String {
         complete_search_endpoint(&self.deepseek_search_url, DEFAULT_DEEPSEEK_SEARCH_URL)
+    }
+
+    /// DeepSeek 抓取接口地址：与搜索共用同一份自定义地址，路径换成 `/v1/tools/fetch`。
+    ///
+    /// 同一把 Key 只在同一个主机上有效，抓取若固定走官方地址，网关的 Key 必然 401。
+    /// 已带路由的自定义地址原样使用；只写到主机名的补上抓取路径。
+    pub fn deepseek_fetch_endpoint(&self) -> String {
+        complete_search_endpoint(&self.deepseek_search_url, DEFAULT_DEEPSEEK_FETCH_URL)
     }
 
     /// Grok 引擎实际使用的接口地址：配了就用配的，否则用内置默认值。

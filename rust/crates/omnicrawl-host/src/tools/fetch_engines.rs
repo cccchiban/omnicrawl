@@ -64,6 +64,8 @@ pub struct RemoteRequest<'a> {
     pub engine: &'a str,
     pub url: &'a str,
     pub api_key: &'a str,
+    /// 该引擎的抓取接口地址；空串用内置默认值。目前只有 DeepSeek 会填。
+    pub endpoint: &'a str,
     /// 传输层：与本地抓取同一份，出网特征一致。
     pub transport: &'a dyn WebTransport,
     /// 代理决定：`None` 直连，`Some` 用显式地址。
@@ -143,7 +145,7 @@ fn prepare_keenable(request: &RemoteRequest<'_>) -> WebRequest {
 
 /// 一个引擎的请求三件套：地址、请求头与 JSON 请求体。
 struct Prepared {
-    endpoint: &'static str,
+    endpoint: String,
     headers: Vec<(String, String)>,
     payload: Value,
 }
@@ -197,10 +199,22 @@ fn prepare(request: &RemoteRequest<'_>) -> Prepared {
         }
     };
     Prepared {
-        endpoint: endpoint_of(request.engine),
+        endpoint: resolve_endpoint(request),
         headers,
         payload,
     }
+}
+
+/// 本次请求实际投递的地址：调用方给了就用，否则用内置默认值。
+///
+/// 只有 DeepSeek 会在 `[web_search]` 里配置地址（第三方网关与官方同一套契约），
+/// 抓取与搜索必须打同一个主机——否则网关的 Key 会被发到官方接口，必然是 401。
+fn resolve_endpoint(request: &RemoteRequest<'_>) -> String {
+    let configured = request.endpoint.trim();
+    if !configured.is_empty() {
+        return configured.to_string();
+    }
+    endpoint_of(request.engine).to_string()
 }
 
 fn endpoint_of(engine: &str) -> &'static str {
@@ -536,6 +550,8 @@ pub struct RemoteFetchOptions {
     pub engine: String,
     /// 各引擎的凭据，键与 `[web_search]` 段里的字段名一致。
     pub api_keys: Vec<(String, String)>,
+    /// 各引擎的自定义抓取接口地址；空串用内置默认值，目前只有 DeepSeek 会有。
+    pub endpoints: Vec<(String, String)>,
     /// 远程失败时是否回落到本地抓取。
     pub fallback_local: bool,
 }
@@ -552,6 +568,15 @@ impl RemoteFetchOptions {
             .iter()
             .find(|(name, _)| name == engine)
             .map(|(_, key)| key.as_str())
+            .unwrap_or("")
+    }
+
+    /// 指定引擎的自定义接口地址；未配置时为空串（由适配层回落到内置默认值）。
+    pub fn endpoint_for(&self, engine: &str) -> &str {
+        self.endpoints
+            .iter()
+            .find(|(name, _)| name == engine)
+            .map(|(_, endpoint)| endpoint.as_str())
             .unwrap_or("")
     }
 
@@ -585,6 +610,7 @@ pub fn remote_fetch_options_from_config(
         return RemoteFetchOptions {
             engine: configuration.engine,
             api_keys: Vec::new(),
+            endpoints: Vec::new(),
             fallback_local: configuration.fallback_local,
         };
     };
@@ -592,9 +618,14 @@ pub fn remote_fetch_options_from_config(
         .iter()
         .map(|engine| ((*engine).to_string(), search.api_key_for(engine).to_string()))
         .collect();
+    let endpoints = vec![(
+        "deepseek".to_string(),
+        search.deepseek_fetch_endpoint(),
+    )];
     RemoteFetchOptions {
         engine: configuration.engine,
         api_keys,
+        endpoints,
         fallback_local: configuration.fallback_local,
     }
 }
@@ -678,11 +709,17 @@ fn run(
         )));
     }
 
-    let endpoint = endpoint_of(&engine);
+    let configured = options.endpoint_for(&engine);
+    let endpoint = if configured.is_empty() {
+        endpoint_of(&engine)
+    } else {
+        configured
+    };
     fetch_remote(&RemoteRequest {
         engine: &engine,
         url: plan.url,
         api_key,
+        endpoint,
         transport,
         proxy: resolve_proxy(endpoint, plan.proxy.as_deref()),
         insecure: plan.insecure,
@@ -745,6 +782,7 @@ mod tests {
             engine,
             url: "https://example.com/article",
             api_key: "test-key",
+            endpoint: "",
             transport,
             proxy: Some(String::new()),
             insecure: false,
@@ -788,6 +826,27 @@ mod tests {
                 "{engine} 的请求体应带上目标地址：{body}"
             );
         }
+    }
+
+    /// 自定义接入地址要真的投递到那个主机：网关的 Key 发到官方接口必然是 401。
+    #[test]
+    fn deepseek_fetch_honours_a_configured_endpoint() {
+        let transport = StubTransport::new(200, &json!({"content": "探针正文"}).to_string());
+        let mut custom = request("deepseek", &transport);
+        custom.endpoint = "https://gw.example/v1/tools/fetch";
+        custom.api_key = "gw-key";
+        fetch_remote(&custom).expect("应当解析出正文");
+        let sent = transport.sent();
+        let sent = sent.first().expect("应当发过一次请求");
+        assert_eq!(sent.url, "https://gw.example/v1/tools/fetch");
+        assert!(
+            sent.headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value == "Bearer gw-key"),
+            "鉴权头：{:?}",
+            sent.headers
+        );
+        assert!(body_of(sent).to_string().contains("example.com"));
     }
 
     /// Tavily 与 TinyFish 的单条失败仍在 200 里，必须读出来而不是当成功。

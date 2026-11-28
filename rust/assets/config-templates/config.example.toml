@@ -82,6 +82,8 @@ tinyfish_api_key = ""
 github_token = ""
 # DeepSeek 搜索：留空则用 https://api.deepseek.com/v1/tools/search。
 # 填第三方网关时只写到域名即可，路径会自动补成 /v1/tools/search。
+# 抓取接口（[fetcher] engine = "deepseek"）也跟随这个地址，路径换成 /v1/tools/fetch：
+# 同一把 Key 只在同一个主机上有效，抓取固定打官方地址时网关的 Key 必然 401。
 deepseek_search_url = ""
 deepseek_api_key = ""
 # Grok 搜索：留空则用 https://api.x.ai/v1/responses；模型留空则用 grok-4.7。
@@ -290,6 +292,9 @@ session_release_seconds = 1800
 
 [memory]
 enabled = true
+# 后台自动整理记忆（做梦）：记忆变更后的 24 小时内、工作台关闭而托盘仍在运行时，
+# 静默跑一次整理回合（去重、收敛、清理、总结）。默认开启；不存在任何窗口。
+dream = true
 
 # 向量模型的两个阶段开关（渠道与密钥在 embedding_models.toml，用设置面板「向量模型」页编辑）。
 # 嵌入模型负责粗筛召回，重排序模型负责对候选精排；两个开关互相独立，都可单独关闭。
@@ -299,6 +304,15 @@ enabled = false
 
 [memory_rerank]
 enabled = false
+
+# 后台活跃（Rust 侧新增，Python 无对映；开关在设置面板「后台活跃」页）。
+# resident：常驻后台。开启后关闭终端工作台，托盘进程仍在后台运行，任务栏留一个图标，
+#           右键菜单里的「退出 OmniCrawl」才结束它。
+# autostart：开机自启动。登录时静默拉起同一个托盘进程（用户级 Run 项，不需要管理员权限），
+#            没有窗口、不弹终端。两项都默认关闭。
+# [background]
+# resident = false
+# autostart = false
 
 # Skill 额外路径：目录或 .md 文件，相对路径按工作区解析。
 # 与内置作用域一起参与发现，扫描顺序排在最后；同名 Skill 由先扫描到的作用域胜出。

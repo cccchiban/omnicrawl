@@ -201,6 +201,37 @@ fn bare_host_endpoints_gain_the_default_path() {
     assert_eq!(config.grok_endpoint(), "https://gw.example/v1/responses");
 }
 
+/// 抓取与搜索共用同一份自定义地址：网关的 Key 发到官方抓取接口必然是 401。
+#[test]
+fn deepseek_fetch_endpoint_follows_the_configured_gateway() {
+    use omnicrawl_config::features::web_search::DEFAULT_DEEPSEEK_FETCH_URL;
+
+    let bare = WebSearchConfiguration::default();
+    assert_eq!(bare.deepseek_fetch_endpoint(), DEFAULT_DEEPSEEK_FETCH_URL);
+    assert_eq!(
+        bare.deepseek_fetch_endpoint(),
+        "https://api.deepseek.com/v1/tools/fetch"
+    );
+
+    let host_only = WebSearchConfiguration {
+        deepseek_search_url: "https://gw.example".to_string(),
+        ..WebSearchConfiguration::default()
+    }
+    .normalize()
+    .expect("裸域名应当通过校验");
+    assert_eq!(host_only.deepseek_fetch_endpoint(), "https://gw.example/v1/tools/fetch");
+    assert_eq!(host_only.deepseek_endpoint(), "https://gw.example/v1/tools/search");
+
+    // 已带路由的网关地址原样使用：对方的抓取路径不一定叫 /v1/tools/fetch。
+    let routed = WebSearchConfiguration {
+        deepseek_search_url: "https://gw.example/openai/deploy/x".to_string(),
+        ..WebSearchConfiguration::default()
+    }
+    .normalize()
+    .expect("自定义路由应当通过校验");
+    assert_eq!(routed.deepseek_fetch_endpoint(), "https://gw.example/openai/deploy/x");
+}
+
 /// 末尾斜杠、端口、查询串与已带路由的写法都要各归各位。
 #[test]
 fn endpoint_completion_only_applies_to_host_only_urls() {

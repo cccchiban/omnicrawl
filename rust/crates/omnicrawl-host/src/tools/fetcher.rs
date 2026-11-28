@@ -1347,6 +1347,7 @@ g()
         RemoteFetchOptions {
             engine: engine.to_string(),
             api_keys: vec![(engine.to_string(), key.to_string())],
+            endpoints: Vec::new(),
             fallback_local: fallback,
         }
     }
@@ -1582,6 +1583,7 @@ g()
                 ("tavily".to_string(), "tvly-key".to_string()),
                 ("exa".to_string(), String::new()),
             ],
+            endpoints: Vec::new(),
             fallback_local: true,
         };
         let candidates = options.balanced_candidates();
@@ -1596,6 +1598,7 @@ g()
         let options = RemoteFetchOptions {
             engine: "balanced".to_string(),
             api_keys: Vec::new(),
+            endpoints: Vec::new(),
             fallback_local: false,
         };
         let candidates = options.balanced_candidates();
