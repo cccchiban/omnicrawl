@@ -14,6 +14,7 @@
 //   payload/omnicrawl-mcp-server[.exe]
 //   payload/omnicrawl-brush[.exe]    沙盒内的 bash 执行体（纯 Rust 的 bash 兼容 shell；
 //                                    沙盒里的 `bash` 工具按「主程序同目录」找它）
+//   payload/omnicrawl-tray[.exe]     常驻后台的托盘进程（任务栏图标 + 开机自启动登记）
 //   payload/rust/assets/templates/          提示词与模式模板（源在 rust/assets/templates；缺失时用内嵌副本）
 //   payload/rust/assets/config-templates/   首次配置的三份 TOML 模板（源在 rust/assets/config-templates）
 //
@@ -78,7 +79,7 @@ const zigbuild = process.argv.includes('--zigbuild')
 const skipBuild = process.argv.includes('--skip-build')
 
 /** 载荷里必须存在的可执行文件（平台后缀按目标平台给）。 */
-const HOST_FILES = ['omnicrawl-host', 'omnicrawl', 'omnicrawl-tui', 'omnicrawl-api', 'omnicrawl-decision', 'omnicrawl-fetch', 'omnicrawl-trigger', 'omnicrawl-mcp-server', 'omnicrawl-brush']
+const HOST_FILES = ['omnicrawl-host', 'omnicrawl', 'omnicrawl-tui', 'omnicrawl-api', 'omnicrawl-decision', 'omnicrawl-fetch', 'omnicrawl-trigger', 'omnicrawl-mcp-server', 'omnicrawl-brush', 'omnicrawl-tray', 'omnicrawl-dream']
 
 /** 逐文件递归复制：Node 22.22 的目录级 cpSync 在本机会静默崩掉整个进程。 */
 function copyTree(source, destination) {
@@ -124,6 +125,8 @@ function buildRust() {
     'omnicrawl-trigger',
     'omnicrawl-mcp',
     'omnicrawl-brush',
+    'omnicrawl-tray',
+    'omnicrawl-dream',
   ]
   const cargoArgs = [zigbuild ? 'zigbuild' : 'build', '--release']
   for (const name of packages) cargoArgs.push('-p', name)

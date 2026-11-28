@@ -41,6 +41,8 @@ const HOST_EXECUTABLES = [
   'omnicrawl-trigger',
   'omnicrawl-mcp-server',
   'omnicrawl-brush',
+  'omnicrawl-tray',
+  'omnicrawl-dream',
 ]
 
 const TARGETS = [
@@ -178,7 +180,7 @@ function stagePlatform(target, source, version, host) {
     // `omnicrawl` 变成直连内核（只打印 `omnicrawl 0.4.2`）。改名 omnicrawl-kernel 后
     // `.bin/omnicrawl` 只归启动器，内核仍有一个显式入口（协议调试可直接用 `omnicrawl kernel`）。
     //
-    // 宿主的 6 个可执行文件同样必须列进 bin，否则 `npm pack` 会把它们写成 0644，
+    // 宿主的每个可执行文件同样必须列进 bin，否则 `npm pack` 会把它们写成 0644，
     // 而宿主是直接用 Command::new 拉起同目录的 tui/api/内核，不看 .bin——安装后必然
     // Permission denied。列进 bin 才能让 npm 在安装时补上可执行位（已在开发板实测）。
     // 载荷里的 `omnicrawl` 是内核副本，与启动器撞名，故另取 omnicrawl-host-kernel。

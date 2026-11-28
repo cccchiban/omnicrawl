@@ -30,6 +30,8 @@ const HOST_EXECUTABLES = [
   'omnicrawl-trigger',
   'omnicrawl-mcp-server',
   'omnicrawl-brush',
+  'omnicrawl-tray',
+  'omnicrawl-dream',
 ]
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
