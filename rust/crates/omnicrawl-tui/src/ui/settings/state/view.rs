@@ -132,8 +132,7 @@ impl SettingsState {
                     editor
                         .input
                         .as_ref()
-                        .and_then(|composer| composer.wrapped_lines(FORM_INPUT_WIDTH).pop())
-                        .map(|text| format!("{text}▌"))
+                        .map(|composer| composer.line_with_caret(FORM_INPUT_WIDTH))
                         .unwrap_or_default()
                 } else {
                     values[index].clone()
@@ -203,11 +202,7 @@ impl SettingsState {
     ) -> String {
         if index == form.focused() {
             if let Some(composer) = form.input() {
-                return composer
-                    .wrapped_lines(FORM_INPUT_WIDTH)
-                    .pop()
-                    .map(|text| format!("{text}▌"))
-                    .unwrap_or_default();
+                return composer.line_with_caret(FORM_INPUT_WIDTH);
             }
         }
         let raw = form.value(index).map(|value| value.text()).unwrap_or("");
@@ -289,6 +284,7 @@ impl SettingsState {
             Pane::Sessions => &self.sessions.status,
             Pane::Memory => &self.memory.status,
             Pane::Knowledge => &self.knowledge.status,
+            Pane::Background => &self.background.status,
             Pane::Pending => "",
         }
     }
@@ -344,6 +340,7 @@ impl SettingsState {
             Pane::Sessions => SESSIONS_HINT,
             Pane::Memory => MEMORY_HINT,
             Pane::Knowledge => KNOWLEDGE_HINT,
+            Pane::Background => BACKGROUND_HINT,
             Pane::Pending => "",
         }
     }
@@ -411,12 +408,20 @@ impl SettingsState {
 
     /// 宿主回填：记忆开关的最新值（写盘成功后调用）。
     pub fn set_memory_enabled(&mut self, enabled: bool) {
-        self.memory.sync(enabled, self.memory.forget_after_days());
+        let (days, dream) = (self.memory.forget_after_days(), self.memory.dream());
+        self.memory.sync(enabled, days, dream);
     }
 
     /// 宿主回填：遗忘时间的最新值（写盘成功后调用）。
     pub fn set_memory_forget_after(&mut self, days: i64) {
-        self.memory.sync(self.memory.enabled(), days);
+        let (enabled, dream) = (self.memory.enabled(), self.memory.dream());
+        self.memory.sync(enabled, days, dream);
+    }
+
+    /// 宿主回填：做梦开关的最新值（写盘成功后调用）。
+    pub fn set_memory_dream(&mut self, enabled: bool) {
+        let (parent, days) = (self.memory.enabled(), self.memory.forget_after_days());
+        self.memory.sync(parent, days, enabled);
     }
 
     /// 知识库页当前选中的行（渲染与宿主回填用）。
@@ -437,6 +442,31 @@ impl SettingsState {
     /// 宿主回填：知识库开关的最新值（写盘成功后调用）。
     pub fn set_knowledge_enabled(&mut self, enabled: bool) {
         self.knowledge.sync(enabled);
+    }
+
+    /// 后台活跃页当前选中的行（渲染与宿主回填用）。
+    pub fn background_selected(&self) -> usize {
+        self.background.selected()
+    }
+
+    /// 后台活跃页某一行的展示值。
+    pub fn background_row_value(&self, row: BackgroundRow) -> String {
+        self.background.row_value(row)
+    }
+
+    /// 宿主回填：后台活跃的两个开关与托盘进程现状（写盘与起停之后调用）。
+    pub fn set_background(&mut self, values: BackgroundValues) {
+        self.background.sync(
+            values.resident,
+            values.autostart,
+            values.running,
+            values.supported,
+        );
+    }
+
+    /// 直接写后台活跃页的状态行（宿主回填现状时用，不带「失败」语义）。
+    pub fn set_background_status(&mut self, message: String) {
+        self.background.status = message;
     }
 
     /// 当前列表（宿主注入、渲染读取）。
