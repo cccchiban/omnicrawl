@@ -1,0 +1,30 @@
+[package]
+name = "omnicrawl-dream"
+description = "记忆做梦：工作台关闭后由后台静默发起的记忆整理回合（去重、收敛、清理、总结）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "omnicrawl_dream"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omnicrawl-dream"
+path = "src/main.rs"
+
+[dependencies]
+# 整理回合就是一次普通的 Agent 回合：同一个内核子进程、同一张工具表、同一份提示词装配。
+omnicrawl-api = { path = "../omnicrawl-api" }
+omnicrawl-config = { path = "../omnicrawl-config" }
+omnicrawl-controllers = { path = "../omnicrawl-controllers" }
+omnicrawl-host = { path = "../omnicrawl-host" }
+# 记忆根解析与做梦状态；整理管线的总步数上限也来自这里。
+omnicrawl-session = { path = "../omnicrawl-session" }
+# 工作台运行标记：托盘据此判断「终端是不是还开着」。
+omnicrawl-workspace = { path = "../omnicrawl-workspace" }
+# 状态文件与时间戳都用同一份时间库，与会话侧口径一致。
+chrono = { workspace = true }
+serde_json = { workspace = true }

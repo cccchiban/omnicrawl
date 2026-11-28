@@ -1987,6 +1987,12 @@
               "mimeType": "text/markdown"
             },
             {
+              "uri": "omnicrawl://docs/background_activity.md",
+              "name": "omnicrawl/docs/background_activity.md",
+              "description": "随 OmniCrawl 安装包提供的只读技术文档。",
+              "mimeType": "text/markdown"
+            },
+            {
               "uri": "omnicrawl://docs/decision_api.md",
               "name": "omnicrawl/docs/decision_api.md",
               "description": "随 OmniCrawl 安装包提供的只读技术文档。",
@@ -4843,6 +4849,7 @@
       "advisor_design.md",
       "agent_gateway_desensitization_design.md",
       "API.md",
+      "background_activity.md",
       "decision_api.md",
       "fetch_api.md",
       "FSAPP.md",
@@ -4866,7 +4873,7 @@
       "fetch_api.md": "5e6bdf8433d8db01c92b770c527b0fe55e17f106a56c1d13376ab35a14ecef77",
       "FSAPP.md": "938953caee947fb240ed82926f44dca42ab957417e578ea8a834ff393857ad2c",
       "MCP_USAGE.md": "a31116cf82b8d0325ae4de7cd44ffc8d25ab858743ae4d3b076855492f4534c5",
-      "memory_system_design.md": "652da741419b4237428620fb286ee8775c3cb019ee2d4ca920e3d0eb5ebc5160",
+      "memory_system_design.md": "61cd754d15e105436acf649b916c1ab099d05727e01c26948dd7134315331ac2",
       "QQBOT.md": "a4b4f4b7e3719fd27baed500786dd25b5d7bb82a9e6d31ba9148315bd9b4d5dc",
       "session_design.md": "0878bc33c537839690a15562956b69b5928f39329e33b55c7eae2f7754c9c4a9",
       "SKILL_INSTALLATION.md": "a739ee54b5d0e523bddaa97f21ed872712d0d87576f0b77aa5448a31d97cbc77",
@@ -4875,7 +4882,8 @@
       "TOOL_CALLING.md": "fe807441ab5a12340728df5a372ffcc7effe7277dcce7274bd12be030e62e455",
       "tool_output_compression_design.md": "efab3834a58df6c5aebd0e572b0e17b2a66b3220a887c50cf14ceec46f337af6",
       "TTS.md": "a1f1e10bfef359f2341f49fa844f15b67f5d12170500f3ab9f1f62a70a8955df",
-      "trigger_api.md": "61edf10ee26a7fdfc491305ccc4f8da12a7d801bfc26397c0817549117c183f0"
+      "trigger_api.md": "61edf10ee26a7fdfc491305ccc4f8da12a7d801bfc26397c0817549117c183f0",
+      "background_activity.md": "a2996b743e23dff27aa2a843ac8fe6d93e80644bba8c10cfa0bd35d914549022"
     }
   }
 }

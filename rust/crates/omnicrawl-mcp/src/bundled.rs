@@ -40,7 +40,7 @@ struct BundledDoc {
 }
 
 /// 文档表按文件名小写序排列，与 Python 侧 `sorted(names, key=str.lower)` 一致。
-const BUNDLED_DOCS: [BundledDoc; 17] = [
+const BUNDLED_DOCS: [BundledDoc; 18] = [
     BundledDoc {
         name: "advisor_design.md",
         text: include_str!("../../../../rust/assets/docs/advisor_design.md"),
@@ -52,6 +52,10 @@ const BUNDLED_DOCS: [BundledDoc; 17] = [
     BundledDoc {
         name: "API.md",
         text: include_str!("../../../../rust/assets/docs/API.md"),
+    },
+    BundledDoc {
+        name: "background_activity.md",
+        text: include_str!("../../../../rust/assets/docs/background_activity.md"),
     },
     BundledDoc {
         name: "decision_api.md",
@@ -170,7 +174,7 @@ mod tests {
         sorted.sort();
         let actual: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
         assert_eq!(actual, sorted);
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 18);
     }
 
     #[test]

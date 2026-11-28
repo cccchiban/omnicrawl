@@ -4656,6 +4656,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnicrawl-dream"
+version = "0.5.1"
+dependencies = [
+ "chrono",
+ "omnicrawl-api",
+ "omnicrawl-config",
+ "omnicrawl-controllers",
+ "omnicrawl-host",
+ "omnicrawl-session",
+ "omnicrawl-workspace",
+ "serde_json",
+]
+
+[[package]]
 name = "omnicrawl-entry"
 version = "0.5.1"
 dependencies = [
@@ -4809,6 +4823,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnicrawl-tray"
+version = "0.5.1"
+dependencies = [
+ "omnicrawl-config",
+ "omnicrawl-workspace",
+]
+
+[[package]]
 name = "omnicrawl-trigger"
 version = "0.5.1"
 dependencies = [
@@ -4859,6 +4881,7 @@ dependencies = [
  "omnicrawl-onejev",
  "omnicrawl-protocol",
  "omnicrawl-session",
+ "omnicrawl-tray",
  "omnicrawl-tts",
  "omnicrawl-update",
  "omnicrawl-version",

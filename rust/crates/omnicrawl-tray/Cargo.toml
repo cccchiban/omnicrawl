@@ -1,0 +1,21 @@
+[package]
+name = "omnicrawl-tray"
+description = "OmniCrawl 后台常驻：任务栏图标、右键退出与开机自启动登记"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "omnicrawl_tray"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omnicrawl-tray"
+path = "src/main.rs"
+
+[dependencies]
+omnicrawl-config = { path = "../omnicrawl-config" }
+# PID 存活探测复用工作区层的跨平台实现，不在这里再写一份。
+omnicrawl-workspace = { path = "../omnicrawl-workspace" }

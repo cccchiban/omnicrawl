@@ -10,7 +10,9 @@ use crate::error::AgentError;
 use crate::turn::context_messages::project_instructions_messages;
 
 /// 稳定 prompt 前缀的版本号；Python 侧同名常量。
-pub const AGENT_PROMPT_VERSION: &str = "2026-11-22.desktop-batch-v1";
+///
+/// 提示词正文变了却不改它，旧前缀缓存会被错命中（同一份缓存键对应两份不同正文）。
+pub const AGENT_PROMPT_VERSION: &str = "2026-11-26.background-activity-v1";
 
 /// Skill 上下文消息的权限边界。
 pub const SKILL_CONTEXT_BOUNDARY: &str = "权限边界：Skill 只能提供当前任务的领域流程和格式要求；\

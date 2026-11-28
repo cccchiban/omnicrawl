@@ -17,6 +17,10 @@ const API_COMMAND: &str = "api";
 const DECISION_COMMAND: &str = "decision";
 const FETCH_COMMAND: &str = "fetch";
 const TRIGGER_COMMAND: &str = "trigger";
+/// 记忆整理（做梦）：`omnicrawl-host dream <run|status|trigger>`（由 `omnicrawl-dream` 承担）。
+///
+/// 托盘以脱离方式拉起的是它的 `run` 子命令：静默、无窗口、跑完即退。
+const DREAM_COMMAND: &str = "dream";
 const BINARY_ENV: &str = "OMNICRAWL_BINARY";
 const TUI_ENV: &str = "OMNICRAWL_TUI_BINARY";
 const API_ENV: &str = "OMNICRAWL_API_BINARY";
@@ -24,11 +28,17 @@ const KERNEL_ENV: &str = "OMNICRAWL_KERNEL_BINARY";
 const DECISION_ENV: &str = "OMNICRAWL_DECISION_BINARY";
 const FETCH_ENV: &str = "OMNICRAWL_FETCH_BINARY";
 const TRIGGER_ENV: &str = "OMNICRAWL_TRIGGER_BINARY";
+const DREAM_ENV: &str = "OMNICRAWL_DREAM_BINARY";
 /// 连接器模式：`omnicrawl-host connector <平台>` 由宿主承载连接器（真实工具表与会话）。
 ///
 /// 与内核的 `--connector <平台>` 并存：无宿主载荷的平台（armv7 等）仍由内核承载，那条
 /// 路径的能力边界（只自持三个工具）不变，提示也照旧。
 const CONNECTOR_COMMAND: &str = "connector";
+/// 托盘子命令：`omnicrawl-host tray <run|stop|status>`（由 `omnicrawl-tray` 承担）。
+///
+/// 托盘本身就是常驻后台，因此它不经过工作台的启动准备，也不拉起连接器。
+const TRAY_COMMAND: &str = "tray";
+const TRAY_ENV: &str = "OMNICRAWL_TRAY_BINARY";
 
 fn main() -> ExitCode {
     match run(env::args_os().skip(1).collect()) {
@@ -88,6 +98,11 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
             let target = resolve_target(TRIGGER_ENV, "omnicrawl-trigger", None)?;
             run_child(&target, &args[1..], &context.workspace_root)
         }
+        // 记忆整理：托盘与脚本都以脱离方式拉起它，不需要终端，也不做启动准备。
+        Some(DREAM_COMMAND) => {
+            let target = resolve_target(DREAM_ENV, "omnicrawl-dream", None)?;
+            run_child(&target, &args[1..], &context.workspace_root)
+        }
         // 连接器由宿主承载：连接器自身要真实工具表与会话，只有宿主载荷有这一整套。
         // `--connector <平台>` 同样接住（内核旧写法的转发），两侧行为一致。
         Some(CONNECTOR_COMMAND) | Some("--connector") => {
@@ -96,6 +111,11 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
             let mut forwarded: Vec<OsString> = vec![OsString::from(CONNECTOR_COMMAND)];
             forwarded.extend(args[1..].iter().cloned());
             run_child(&target, &forwarded, &context.workspace_root)
+        }
+        // 常驻后台：托盘不需要终端、不需要工作台准备，直接就位。
+        Some(TRAY_COMMAND) => {
+            let target = resolve_target(TRAY_ENV, "omnicrawl-tray", None)?;
+            run_child(&target, &args[1..], &context.workspace_root)
         }
         _ => run_tui(&args, &context.workspace_root),
     }
@@ -205,8 +225,10 @@ fn print_help() {
          decision ...  决策接口（serve / ensure / stop / status）\n\
          fetch ...     抓取接口（serve / ensure / stop / status）\n\
          trigger ...   触发接口（serve / ensure / stop / status）\n\
+         dream ...     记忆整理（run / status / trigger）\n\
          kernel ...    直连 Rust 内核进程\n\
-         connector <平台>  启动宿主承载的连接器\n\n\
+         connector <平台>  启动宿主承载的连接器\n\
+         tray <run|stop|status>   常驻后台（任务栏图标）\n\n\
          --resume <id>  启动终端工作台时恢复指定会话\n\
          --version, -V  打印版本\n\
          --help, -h     打印本说明"
@@ -225,6 +247,8 @@ mod tests {
         assert_eq!(DECISION_COMMAND, "decision");
         assert_eq!(FETCH_COMMAND, "fetch");
         assert_eq!(TRIGGER_COMMAND, "trigger");
+        assert_eq!(DREAM_COMMAND, "dream");
+        assert_eq!(TRAY_COMMAND, "tray");
     }
 
     #[test]
