@@ -2518,7 +2518,7 @@ fn handshake_falls_back_to_the_template_without_an_explicit_prompt() {
     let identity = &model["prompt_cache_identity"];
     assert_eq!(
         identity["agent_prompt_version"],
-        json!("2026-11-22.desktop-batch-v1")
+        json!("2026-11-26.background-activity-v1")
     );
     assert!(
         identity["system_prompt_hash"]
