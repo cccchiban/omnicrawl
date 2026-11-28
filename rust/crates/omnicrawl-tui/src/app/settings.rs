@@ -77,6 +77,12 @@ impl App {
             SettingsChange::MemoryForgetAfter { days } => {
                 self.apply_memory_forget_after(*days)?
             }
+            SettingsChange::MemoryDream { enabled } => {
+                self.apply_memory_dream(*enabled)?
+            }
+            SettingsChange::Background { key, enabled } => {
+                self.apply_background(key, *enabled)?
+            }
             SettingsChange::Form { kind, values } => self.apply_form(*kind, values)?,
             SettingsChange::Subagent(subagent) => self.apply_subagent(subagent)?,
             SettingsChange::Mcp(change) => self.apply_mcp(change)?,

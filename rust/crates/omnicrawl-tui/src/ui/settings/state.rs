@@ -65,6 +65,13 @@ mod knowledge_page;
 
 pub use knowledge::{KnowledgeRow, KnowledgeState};
 
+// 后台活跃页（`[background]`）：常驻后台与开机自启动两个开关。
+mod background;
+
+mod background_page;
+
+pub use background::{BackgroundRow, BackgroundState};
+
 pub use memory::{MemoryRow, MemoryState};
 
 pub use decision_page::{
@@ -192,6 +199,8 @@ pub enum Pane {
     Memory,
     /// 知识库页：开关，以及清除知识库与打开知识库目录两个操作。
     Knowledge,
+    /// 后台活跃页：常驻后台与开机自启动两个开关。
+    Background,
     /// 未知一级项（一级表与面板表不同步时的兜底）。
     Pending,
 }
@@ -219,6 +228,7 @@ impl Pane {
             "suggestion" => Self::Suggestion,
             "memory" => Self::Memory,
             "knowledge" => Self::Knowledge,
+            "background" => Self::Background,
             "tts" => Self::Tts,
             "sessions" => Self::Sessions,
             _ => Self::Pending,
@@ -570,6 +580,8 @@ pub struct SettingsValues {
     pub knowledge_enabled: bool,
     /// 记忆遗忘时间（天，`[memory] forget_after_days`）。
     pub memory_forget_after_days: i64,
+    /// 记忆后台整理开关（`[memory] dream`）。
+    pub memory_dream: bool,
     pub tools: Vec<ToolSwitchRow>,
     /// 工具调用审查模式（`manual` / `review` / `auto`），取自 `[approval] mode`。
     pub approval_mode: String,
@@ -589,6 +601,21 @@ pub struct SettingsValues {
     pub form_values: Vec<(FormKind, Vec<FieldValue>)>,
     /// TTS 页的初始值（通用键 + 两条通道的配置）。
     pub tts: TtsValues,
+    /// 后台活跃页的初始值：两个开关的配置值与托盘进程的现状。
+    pub background: BackgroundValues,
+}
+
+/// 后台活跃页的初始值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BackgroundValues {
+    /// `[background] resident`。
+    pub resident: bool,
+    /// 登记表里是否已有自启动项（以登记表为准，不以配置为准）。
+    pub autostart: bool,
+    /// 托盘进程当前是否在跑。
+    pub running: bool,
+    /// 当前平台是否支持这两项。
+    pub supported: bool,
 }
 
 impl SettingsValues {
@@ -636,6 +663,7 @@ impl SettingsValues {
                 omnicrawl_config::features::knowledge::DEFAULT_KNOWLEDGE_ENABLED,
             memory_forget_after_days:
                 omnicrawl_config::features::memory::DEFAULT_FORGET_AFTER_DAYS,
+            memory_dream: omnicrawl_config::features::memory::DEFAULT_MEMORY_DREAM,
             tools,
             approval_mode: APPROVAL_MODE_REVIEW.to_string(),
             web_search: WebSearchRow::default(),
@@ -647,6 +675,7 @@ impl SettingsValues {
             vision_native: None,
             form_values: Vec::new(),
             tts: TtsValues::default(),
+            background: BackgroundValues::default(),
         }
     }
 
@@ -787,9 +816,21 @@ impl SettingsValues {
         self
     }
 
+    /// 记忆页的做梦开关初值（`[memory] dream`）。
+    pub fn with_memory_dream(mut self, enabled: bool) -> Self {
+        self.memory_dream = enabled;
+        self
+    }
+
     /// TTS 页的初值（通用键 + 两条通道的配置）。
     pub fn with_tts(mut self, values: TtsValues) -> Self {
         self.tts = values;
+        self
+    }
+
+    /// 后台活跃页的初值（两个开关的配置与托盘进程现状）。
+    pub fn with_background(mut self, values: BackgroundValues) -> Self {
+        self.background = values;
         self
     }
 
@@ -900,6 +941,10 @@ pub enum SettingsChange {
     Feature { key: String, enabled: bool },
     /// 记忆遗忘时间（`[memory] forget_after_days`，单位天）。
     MemoryForgetAfter { days: i64 },
+    /// 记忆后台整理（`[memory] dream`）。
+    MemoryDream { enabled: bool },
+    /// 后台活跃的一个开关（`[background] resident` / `autostart`）。
+    Background { key: String, enabled: bool },
     /// 保存整份渠道配置（渠道列表 + 默认渠道 key）。
     Channels {
         rows: Vec<ChannelRow>,
@@ -997,6 +1042,8 @@ const EMBEDDING_FORM_HINT: &str = "↑↓/Tab 换字段  Enter 编辑  Ctrl+S �
 const SESSIONS_HINT: &str = "↑↓ 选择  D 删除（连按两次确认）  R 刷新  Esc 返回";
 const MEMORY_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换  D 清空  O 打开目录  Esc 返回";
 const KNOWLEDGE_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换  D 清除  O 打开目录  Esc 返回";
+/// 后台活跃页：两个开关选中即生效（拉起/停止托盘进程、登记/撤销自启动项）。
+const BACKGROUND_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换  Esc 返回";
 /// 沙盒页：列表字段用逗号分隔；保存后当场重建工具表。
 const SANDBOX_HINT: &str = "↑↓/Tab 换字段  Enter 编辑或展开候选  Ctrl+S 保存  Esc 返回（列表用逗号分隔；保存后本会话即刻生效）";
 
@@ -1157,6 +1204,8 @@ pub struct SettingsState {
     memory: MemoryState,
     /// 知识库页：开关与两个操作行。
     knowledge: KnowledgeState,
+    /// 后台活跃页：常驻后台与开机自启动两个开关。
+    background: BackgroundState,
     /// 本次渲染记录下来的可点区域：渲染只拿 `&self`，所以用 `RefCell`。
     hits: RefCell<Vec<HitRegion>>,
     /// 提问建议页详情正文上一次折行的总行数（渲染层写，滚轮/按键读）。
@@ -1269,13 +1318,27 @@ impl SettingsState {
             sessions: SessionsState::default(),
             memory: {
                 let mut memory = MemoryState::default();
-                memory.sync(values.memory_enabled, values.memory_forget_after_days);
+                memory.sync(
+                    values.memory_enabled,
+                    values.memory_forget_after_days,
+                    values.memory_dream,
+                );
                 memory
             },
             knowledge: {
                 let mut knowledge = KnowledgeState::default();
                 knowledge.sync(values.knowledge_enabled);
                 knowledge
+            },
+            background: {
+                let mut background = BackgroundState::default();
+                background.sync(
+                    values.background.resident,
+                    values.background.autostart,
+                    values.background.running,
+                    values.background.supported,
+                );
+                background
             },
             hits: RefCell::new(Vec::new()),
             suggestion_detail_total: std::cell::Cell::new(0),

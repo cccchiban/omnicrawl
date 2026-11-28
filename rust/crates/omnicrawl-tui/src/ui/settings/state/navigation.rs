@@ -167,6 +167,15 @@ impl SettingsState {
                 }
                 already
             }
+            Pane::Background => {
+                let target = index.min(BackgroundRow::ORDER.len() - 1);
+                let already = self.background.selected() == target;
+                if !already {
+                    let delta = target as isize - self.background.selected() as isize;
+                    self.background.move_selection(delta);
+                }
+                already
+            }
             Pane::Pending => false,
         }
     }

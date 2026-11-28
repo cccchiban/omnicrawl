@@ -169,7 +169,8 @@ use crate::ui::fullscreen::input::menu::{MenuAction, MenuKey};
 use crate::ui::fullscreen::input::sessions_menu::SessionMenuItem;
 use crate::ui::queue::{self, QueueHit};
 use crate::ui::settings::{
-    nearest_compaction_percent, reasoning_label, split_token, subagent_switch_value, ChannelRow,
+    nearest_compaction_percent, reasoning_label, split_token, subagent_switch_value, BackgroundValues,
+    ChannelRow,
     DecisionLocalChange,
     DecisionLocalValues, DecisionRow, DecisionSwitchRow, EmbeddingRow, FetcherRow, FieldValue,
     FormKind,
@@ -217,6 +218,9 @@ mod net_approval;
 mod settings;
 
 mod lifecycle;
+
+// 后台活跃（`[background]`）：托盘进程与开机自启动的宿主侧接线。
+mod background;
 
 use support::*;
 // 二进制入口与测试都按 `omnicrawl_tui::app::<name>` 取用这几个自由函数。

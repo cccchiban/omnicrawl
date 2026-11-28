@@ -1,9 +1,9 @@
-//! 记忆功能页：开关、遗忘时间，以及「消除所有记忆」「打开记忆文件夹」两个操作。
+//! 记忆功能页：开关、遗忘时间、做梦开关，以及「消除所有记忆」「打开记忆文件夹」两个操作。
 //!
 //! 这一页混了三类东西，因此不是单纯的 `Choice` 页：
 //!
-//! - **开关**（`[memory] enabled`）与**遗忘时间**（`[memory] forget_after_days`）是配置项，
-//!   选中即写盘，与其余设置页一致；
+//! - **开关**（`[memory] enabled`）、**遗忘时间**（`[memory] forget_after_days`）与
+//!   **做梦**（`[memory] dream`）是配置项，选中即写盘，与其余设置页一致；
 //! - **两个操作**不改配置：清空记忆动的是三类作用域的存储，打开文件夹动的是本机文件管理器。
 //!   两者都由宿主执行（界面层不碰文件系统，也不碰记忆存储），事件走
 //!   [`SettingsEvent::ClearAllMemories`] 与 [`SettingsEvent::OpenMemoryFolder`]。
@@ -18,6 +18,8 @@ pub enum MemoryRow {
     Enabled,
     /// 遗忘时间。
     ForgetAfter,
+    /// 后台整理（做梦）开关。
+    Dream,
     /// 消除所有记忆。
     ClearAll,
     /// 打开记忆文件夹。
@@ -26,9 +28,10 @@ pub enum MemoryRow {
 
 impl MemoryRow {
     /// 行序。
-    pub const ORDER: [MemoryRow; 4] = [
+    pub const ORDER: [MemoryRow; 5] = [
         MemoryRow::Enabled,
         MemoryRow::ForgetAfter,
+        MemoryRow::Dream,
         MemoryRow::ClearAll,
         MemoryRow::OpenFolder,
     ];
@@ -37,6 +40,7 @@ impl MemoryRow {
         match self {
             Self::Enabled => "记忆功能",
             Self::ForgetAfter => "记忆遗忘时间",
+            Self::Dream => "自动整理记忆",
             Self::ClearAll => "消除所有记忆",
             Self::OpenFolder => "打开记忆文件夹",
         }
@@ -44,7 +48,7 @@ impl MemoryRow {
 
     /// 是否为配置项（可以左右换档）；操作行只能按 Enter 触发。
     pub fn is_setting(self) -> bool {
-        matches!(self, Self::Enabled | Self::ForgetAfter)
+        matches!(self, Self::Enabled | Self::ForgetAfter | Self::Dream)
     }
 
     pub fn from_index(index: usize) -> MemoryRow {
@@ -58,6 +62,8 @@ pub struct MemoryState {
     pub(crate) enabled: bool,
     /// 遗忘时间（天）。
     pub(crate) forget_after_days: i64,
+    /// 后台整理（做梦）是否开启。
+    pub(crate) dream: bool,
     /// 当前选中的行。
     pub(crate) selected: usize,
     /// 是否处于「消除所有记忆」的待确认态。
@@ -76,6 +82,11 @@ impl MemoryState {
         self.forget_after_days
     }
 
+    /// 后台整理（做梦）是否开启。
+    pub fn dream(&self) -> bool {
+        self.dream
+    }
+
     pub fn selected(&self) -> usize {
         self.selected
     }
@@ -90,9 +101,10 @@ impl MemoryState {
     }
 
     /// 从配置回填（打开页面时调用）。
-    pub fn sync(&mut self, enabled: bool, forget_after_days: i64) {
+    pub fn sync(&mut self, enabled: bool, forget_after_days: i64, dream: bool) {
         self.enabled = enabled;
         self.forget_after_days = forget_after_days;
+        self.dream = dream;
         self.confirming_clear = false;
     }
 
@@ -129,6 +141,15 @@ impl MemoryState {
             MemoryRow::ForgetAfter => {
                 omnicrawl_config::features::memory::forget_after_label(self.forget_after_days)
             }
+            MemoryRow::Dream => {
+                if !self.enabled {
+                    "记忆已关闭".to_string()
+                } else if self.dream {
+                    "已开启".to_string()
+                } else {
+                    "已关闭".to_string()
+                }
+            }
             MemoryRow::ClearAll => {
                 if self.confirming_clear {
                     "再按 Enter 确认".to_string()
@@ -146,18 +167,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_page_lists_four_rows_in_order() {
+    fn the_page_lists_five_rows_in_order() {
         let labels: Vec<&str> = MemoryRow::ORDER.iter().map(|row| row.label()).collect();
         assert_eq!(
             labels,
-            vec!["记忆功能", "记忆遗忘时间", "消除所有记忆", "打开记忆文件夹"]
+            vec![
+                "记忆功能",
+                "记忆遗忘时间",
+                "自动整理记忆",
+                "消除所有记忆",
+                "打开记忆文件夹"
+            ]
         );
     }
 
     #[test]
-    fn only_the_first_two_rows_are_settings() {
+    fn the_three_config_rows_are_settings() {
         assert!(MemoryRow::Enabled.is_setting());
         assert!(MemoryRow::ForgetAfter.is_setting());
+        assert!(MemoryRow::Dream.is_setting());
         assert!(!MemoryRow::ClearAll.is_setting());
         assert!(!MemoryRow::OpenFolder.is_setting());
     }
@@ -176,7 +204,7 @@ mod tests {
     #[test]
     fn forget_after_cycles_through_every_choice() {
         let mut state = MemoryState::default();
-        state.sync(true, 1);
+        state.sync(true, 1, true);
         assert_eq!(state.cycle_forget_after(1), 10);
         assert_eq!(state.cycle_forget_after(1), 30);
         assert_eq!(state.cycle_forget_after(1), 365);
@@ -207,9 +235,21 @@ mod tests {
     #[test]
     fn the_forget_row_shows_a_human_label() {
         let mut state = MemoryState::default();
-        state.sync(true, 30);
+        state.sync(true, 30, true);
         assert_eq!(state.row_value(MemoryRow::ForgetAfter), "一月");
-        state.sync(true, 1);
+        state.sync(true, 1, true);
         assert_eq!(state.row_value(MemoryRow::ForgetAfter), "一天");
+    }
+
+    #[test]
+    fn the_dream_row_reports_the_switch_and_the_parent_one() {
+        let mut state = MemoryState::default();
+        state.sync(true, 365, true);
+        assert_eq!(state.row_value(MemoryRow::Dream), "已开启");
+        state.sync(true, 365, false);
+        assert_eq!(state.row_value(MemoryRow::Dream), "已关闭");
+        // 记忆整组关掉时，做梦开关没有意义：如实说明是父开关关了，而不是装作它自己关着。
+        state.sync(false, 365, true);
+        assert_eq!(state.row_value(MemoryRow::Dream), "记忆已关闭");
     }
 }

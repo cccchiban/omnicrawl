@@ -257,6 +257,9 @@ fn list_navigation_wraps_and_switches_panes() {
     assert_eq!(state.selected_key(), "decision_models");
     assert_eq!(state.pane(), Pane::DecisionModels);
     state.handle_key(KeyCode::Up);
+    assert_eq!(state.selected_key(), "background");
+    assert_eq!(state.pane(), Pane::Background);
+    state.handle_key(KeyCode::Up);
     assert_eq!(state.selected_key(), "model_management");
     assert_eq!(state.pane(), Pane::ModelManagement);
 
@@ -659,7 +662,7 @@ fn memory_forget_row_steps_past_one_year_with_arrow_keys() {
 fn memory_operation_rows_still_leave_the_page_on_left() {
     let mut state = page_state();
     state.select_key("memory");
-    for _ in 0..2 {
+    for _ in 0..3 {
         state.handle_key(KeyCode::Down); // 走到「消除所有记忆」
     }
     assert_eq!(state.memory_row_value(MemoryRow::ClearAll), "不可撤销");
@@ -674,7 +677,7 @@ fn memory_operation_rows_still_leave_the_page_on_left() {
 fn memory_left_key_disarms_a_pending_clear() {
     let mut state = page_state();
     state.select_key("memory");
-    for _ in 0..2 {
+    for _ in 0..3 {
         state.handle_key(KeyCode::Down);
     }
     state.handle_key(KeyCode::Char('d'));
@@ -739,6 +742,32 @@ fn memory_page_toggle_emits_feature_change() {
         }))
     );
     assert_eq!(state.memory_row_value(MemoryRow::Enabled), "已关闭");
+}
+
+#[test]
+fn memory_dream_row_emits_a_memory_change() {
+    let mut state = page_state();
+    state.select_key("memory");
+    for _ in 0..2 {
+        state.handle_key(KeyCode::Down); // 走到「自动整理记忆」
+    }
+    assert_eq!(state.memory_row_value(MemoryRow::Dream), "已开启");
+
+    // `→` 与 `Enter` 都翻面并交给宿主写盘，界面值随事件一同更新。
+    assert_eq!(
+        state.handle_key(KeyCode::Right),
+        Some(SettingsEvent::Apply(SettingsChange::MemoryDream {
+            enabled: false,
+        }))
+    );
+    assert_eq!(state.memory_row_value(MemoryRow::Dream), "已关闭");
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(SettingsEvent::Apply(SettingsChange::MemoryDream {
+            enabled: true,
+        }))
+    );
+    assert_eq!(state.memory_row_value(MemoryRow::Dream), "已开启");
 }
 
 #[test]
@@ -921,6 +950,64 @@ fn channel_new_draft_kept_out_of_list_and_discarded_on_escape() {
     );
 }
 
+/// 生产形态的渠道页：模板就是默认渠道（`default_channel` 的 `profile_id == key`）。
+fn shared_profile_state() -> SettingsState {
+    let mut occupied = channel_row("openai-main", "OpenAI 主渠道", "openai", "gpt-5.2");
+    occupied.profile_id = "openai-main".to_string();
+    SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows())
+            .with_channels(vec![occupied.clone()], "openai-main", occupied),
+    )
+}
+
+#[test]
+fn channel_new_draft_gets_its_own_profile() {
+    let mut state = shared_profile_state();
+    goto(&mut state, "model_management");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Char('n'));
+
+    let form = state.channel_form().expect("应进入新建表单");
+    assert_eq!(form.row.key, "openai-main2");
+    assert_eq!(
+        form.row.profile_id, "openai-main2",
+        "新渠道按配置惯例用自己的 key 作 profile，不能沿用模板里那条"
+    );
+    assert!(
+        !state
+            .channel_rows()
+            .iter()
+            .any(|row| row.profile_id == form.row.profile_id),
+        "profile 必须与现有渠道互不相同：{}",
+        form.row.profile_id
+    );
+}
+
+#[test]
+fn channel_new_draft_profile_avoids_taken_one() {
+    let mut state = shared_profile_state();
+    // 另一条渠道恰好占着新 key 想要的 profile：草稿必须退到带后缀的形态。
+    let mut squatter = channel_row("other", "备用渠道", "openai", "gpt-4o");
+    squatter.profile_id = "openai-main2".to_string();
+    state.model_management.rows.push(squatter);
+
+    goto(&mut state, "model_management");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Char('n'));
+
+    let form = state.channel_form().expect("应进入新建表单");
+    assert_eq!(form.row.key, "openai-main2");
+    assert_ne!(form.row.profile_id, "openai-main2");
+    assert!(
+        !state
+            .channel_rows()
+            .iter()
+            .any(|row| row.profile_id == form.row.profile_id),
+        "被占用的 profile 要绕开：{}",
+        form.row.profile_id
+    );
+}
+
 #[test]
 fn channel_save_validates_then_emits_change() {
     let mut state = model_management_state();
@@ -1012,6 +1099,28 @@ fn channel_validation_rejects_duplicates_and_empty_fields() {
         .contains("至少需要启用一个"));
 
     rows[0].enabled = true;
+    assert!(validate_channels(&rows).is_ok());
+}
+
+#[test]
+fn channel_validation_rejects_shared_profile_with_different_settings() {
+    let mut rows = vec![
+        channel_row("a", "A", "openai", "m-a"),
+        channel_row("b", "B", "openai", "m-b"),
+    ];
+    let shared = rows[0].profile_id.clone();
+    rows[1].profile_id = shared.clone();
+    rows[1].base_url = "https://other.example.com/v1".to_string();
+    assert!(validate_channels(&rows)
+        .expect_err("同一 profile 连着不同基地址必须被拒")
+        .contains(&format!("Profile {shared} 被多个不同渠道配置复用")));
+
+    // 连接参数完全一致时共用一条 profile 是允许的（与配置侧同口径）。
+    rows[1] = ChannelRow {
+        profile_id: shared,
+        ..rows[0].clone()
+    };
+    rows[1].key = "b".to_string();
     assert!(validate_channels(&rows).is_ok());
 }
 
@@ -1667,6 +1776,49 @@ fn web_search_is_its_own_left_row() {
     let mut plain = SettingsState::new(SettingsValues::new(128_000, 80, tool_rows()));
     goto(&mut plain, "web_search");
     assert_eq!(plain.form_rows()[0].value, "duckduckgo");
+}
+
+#[test]
+fn web_search_url_field_lets_the_caret_move_inside_the_value() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    state.handle_key(KeyCode::Enter);
+    // 第 8 个字段是 DeepSeek 接口地址（0 基下标 7）。
+    for _ in 0..7 {
+        state.handle_key(KeyCode::Down);
+    }
+    state.handle_key(KeyCode::Enter);
+    for character in "https://api.example.com".chars() {
+        state.handle_key(KeyCode::Char(character));
+    }
+    assert_eq!(
+        state.form_rows()[7].value,
+        "https://api.example.com▌",
+        "打进末尾时光标停在末端"
+    );
+
+    // 左移三格：光标必须跟着走到中间，否则用户没法在 URL 里精确改一个字符。
+    for _ in 0..3 {
+        state.handle_key(KeyCode::Left);
+    }
+    assert_eq!(
+        state.form_rows()[7].value,
+        "https://api.example.▌com",
+        "光标移到中间时插入点要显示在中间"
+    );
+
+    // 在光标处补字：新字符落在插入点，而不是整段末尾。
+    state.handle_key(KeyCode::Char('X'));
+    assert_eq!(
+        state.form_rows()[7].value,
+        "https://api.example.X▌com",
+        "编辑落在光标处"
+    );
+
+    state.handle_key(KeyCode::Home);
+    assert_eq!(state.form_rows()[7].value, "▌https://api.example.Xcom");
+    state.handle_key(KeyCode::End);
+    assert_eq!(state.form_rows()[7].value, "https://api.example.Xcom▌");
 }
 
 #[test]
@@ -3066,4 +3218,154 @@ fn resident_skill_selector_supports_empty_installation_and_stale_selection() {
         SettingsChange::ResidentSkill { name: None }
     )));
     assert_eq!(super::super::row_label("suggestion"), "skills管理");
+}
+
+// ---------- 后台活跃页 ----------
+
+/// 后台活跃页的初始值：两项都开着、托盘在跑、平台支持。
+fn background_page_state() -> SettingsState {
+    SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows()).with_background(BackgroundValues {
+            resident: true,
+            autostart: true,
+            running: true,
+            supported: true,
+        }),
+    )
+}
+
+#[test]
+fn background_page_sits_second_in_the_row_order() {
+    assert_eq!(
+        super::super::ROW_ORDER[1],
+        "background",
+        "「后台活跃」排在第二位"
+    );
+    assert_eq!(super::super::row_label("background"), "后台活跃");
+}
+
+#[test]
+fn background_page_is_reachable_and_shows_two_rows() {
+    let mut state = SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows()).with_background(BackgroundValues {
+            resident: false,
+            autostart: false,
+            running: false,
+            supported: true,
+        }),
+    );
+    state.select_key("background");
+    assert_eq!(state.pane(), Pane::Background);
+    assert_eq!(state.background_selected(), 0);
+    assert_eq!(
+        state.background_row_value(BackgroundRow::Resident),
+        "已关闭",
+        "默认关闭"
+    );
+    assert_eq!(
+        state.background_row_value(BackgroundRow::Autostart),
+        "已关闭",
+        "默认关闭"
+    );
+}
+
+#[test]
+fn background_resident_row_emits_its_change() {
+    let mut state = background_page_state();
+    state.select_key("background");
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(SettingsEvent::Apply(SettingsChange::Background {
+            key: "resident".to_string(),
+            enabled: false,
+        }))
+    );
+    assert_eq!(
+        state.background_row_value(BackgroundRow::Resident),
+        "已关闭"
+    );
+}
+
+#[test]
+fn background_autostart_row_emits_its_change() {
+    let mut state = background_page_state();
+    state.select_key("background");
+    state.handle_key(KeyCode::Down);
+    assert_eq!(
+        state.handle_key(KeyCode::Right),
+        Some(SettingsEvent::Apply(SettingsChange::Background {
+            key: "autostart".to_string(),
+            enabled: false,
+        }))
+    );
+    assert_eq!(
+        state.background_row_value(BackgroundRow::Autostart),
+        "已关闭"
+    );
+}
+
+#[test]
+fn background_page_refuses_to_switch_on_unsupported_platforms() {
+    let mut state = SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows()).with_background(BackgroundValues {
+            resident: false,
+            autostart: false,
+            running: false,
+            supported: false,
+        }),
+    );
+    state.select_key("background");
+    assert_eq!(state.handle_key(KeyCode::Enter), None, "不支持时不该产出变更");
+    assert!(state.status().contains("不支持"), "{}", state.status());
+}
+
+#[test]
+fn background_success_fills_the_page_and_failure_keeps_the_value() {
+    let mut state = background_page_state();
+    state.select_key("background");
+    let change = SettingsChange::Background {
+        key: "resident".to_string(),
+        enabled: false,
+    };
+    state.apply_succeeded(&change, "后台已停止。".to_string());
+    assert_eq!(state.status(), "后台已停止。");
+    assert_eq!(
+        state.background_row_value(BackgroundRow::Resident),
+        "已关闭"
+    );
+
+    let mut state = background_page_state();
+    state.select_key("background");
+    state.apply_failed("设置未完成：拉起后台失败。".to_string());
+    assert_eq!(
+        state.background_row_value(BackgroundRow::Resident),
+        "已开启（后台运行中）",
+        "失败不改已存值"
+    );
+    assert!(state.status().contains("拉起后台失败"));
+}
+
+#[test]
+fn background_row_click_selects_then_activates() {
+    let mut state = background_page_state();
+    state.select_key("background");
+    // 命中区由渲染帧登记；这里直接登记第二行，避免把用例绑到整屏渲染细节上。
+    state.begin_frame();
+    state.record_hit(
+        ratatui::layout::Rect {
+            x: 40,
+            y: 1,
+            width: 20,
+            height: 1,
+        },
+        super::super::HitAction::PaneRow(1),
+    );
+    let action = state.hit_at(40, 1).expect("第二行应当可点");
+    assert!(state.click(action).is_none(), "首次点击只把选中移过去");
+    assert_eq!(state.background_selected(), 1);
+    let event = state.click(action).expect("再点当前行等同 Enter");
+    assert!(matches!(
+        event,
+        SettingsEvent::Apply(SettingsChange::Background { .. })
+    ));
 }

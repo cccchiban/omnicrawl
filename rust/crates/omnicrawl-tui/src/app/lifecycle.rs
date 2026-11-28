@@ -112,6 +112,9 @@ impl App {
         if let Some(installation) = self.agent_temp.as_mut() {
             installation.close();
         }
+        // 常驻后台：`[background] resident` 开着时托盘进程**不**随工作台退出
+        // （这正是该功能的全部意义）；只有用户已经关掉过它才顺手收拾残留。
+        self.settle_background_on_exit();
         self.request_shutdown();
     }
 

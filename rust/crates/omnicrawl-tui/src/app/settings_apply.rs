@@ -162,6 +162,31 @@ impl App {
         })
     }
 
+    /// 做梦开关：写 `[memory] dream`，返回落盘路径的说明。
+    ///
+    /// 只有一项写盘：整理什么时候发生由后台自己判定（工作台关掉 + 有 24 小时内的变更），
+    /// 宿主这里不预先起进程，也不额外记状态。
+    pub(super) fn apply_memory_dream(&mut self, enabled: bool) -> Result<String, String> {
+        let environment = ConfigEnvironment::from_process();
+        let path = omnicrawl_config::features::memory::save_memory_dream(
+            &environment,
+            enabled,
+            None,
+        )
+        .map_err(|error| format!("设置未完成：{}", error.message()))?;
+        if let Some(settings) = self.settings.as_mut() {
+            settings.set_memory_dream(enabled);
+        }
+        Ok(if enabled {
+            format!(
+                "自动整理记忆已开启，已保存到 {}；工作台关闭后由后台整理。",
+                path.display()
+            )
+        } else {
+            format!("自动整理记忆已关闭，已保存到 {}。", path.display())
+        })
+    }
+
     /// 按给定天数清理三类作用域的过期记忆，返回删掉的条数。
     fn clean_expired_memories_with_days(&self, days: i64) -> Result<usize, String> {
         use omnicrawl_controllers::tool_impl::MemoryScope;

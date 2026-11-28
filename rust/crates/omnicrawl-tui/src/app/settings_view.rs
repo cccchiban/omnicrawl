@@ -150,6 +150,11 @@ impl App {
                 .map(|config| config.forget_after_days)
                 .unwrap_or(omnicrawl_config::features::memory::DEFAULT_FORGET_AFTER_DAYS),
         )
+        .with_memory_dream(
+            omnicrawl_config::features::memory::load_memory_config(&environment, None)
+                .map(|config| config.dream)
+                .unwrap_or(omnicrawl_config::features::memory::DEFAULT_MEMORY_DREAM),
+        )
         .with_form(
             FormKind::Advisor,
             advisor_form_values(&advisor, &form_channel_rows),
@@ -187,7 +192,8 @@ impl App {
             vision.models.iter().map(vision_ref_from_config).collect(),
             vision_native,
         )
-        .with_tts(tts_values))
+        .with_tts(tts_values)
+        .with_background(self.background_values(&environment)))
     }
 
     /// 渠道页的初始列表与默认渠道（读不出来就留空，页面会提示按 N 新建）。
@@ -302,6 +308,24 @@ impl App {
         self.dispatch_settings_event(event);
         // 右侧可能刚切到「会话管理」页：两条入口（按键与鼠标）都汇到这里，统一按需载入列表。
         self.load_sessions_if_needed();
+        // 后台活跃页展示的是进程与登记表的现状：用户可能手工结束了托盘，
+        // 那一行必须跟着当前事实走，不能停在打开面板那一刻的快照上。
+        self.refresh_background_if_needed();
+    }
+
+    /// 右侧挂着「后台活跃」页时重读一次托盘进程与自启动登记的现状。
+    ///
+    /// 只在切到该页（或停在该页按键）时读：这一读要看 PID 文件与注册表，每帧都做没必要。
+    pub(super) fn refresh_background_if_needed(&mut self) {
+        let on_background_page = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.selected_key() == "background")
+            .unwrap_or(false);
+        if !on_background_page {
+            return;
+        }
+        self.refresh_background_view(String::new());
     }
 
     /// 右侧挂上「会话管理」页时按需加载列表。

@@ -196,7 +196,8 @@ impl SettingsState {
             // 记忆与知识库开关挂在各自的页上，状态写进那一页。
             SettingsChange::Feature { key, enabled } => {
                 if key == "memory" {
-                    self.memory.sync(*enabled, self.memory.forget_after_days());
+                    let (days, dream) = (self.memory.forget_after_days(), self.memory.dream());
+                    self.memory.sync(*enabled, days, dream);
                     self.memory.status = message;
                 } else if key == "knowledge" {
                     self.knowledge.sync(*enabled);
@@ -209,9 +210,23 @@ impl SettingsState {
                 self.tts.status = message;
             }
             SettingsChange::MemoryForgetAfter { days } => {
-                let enabled = self.memory.enabled();
-                self.memory.sync(enabled, *days);
+                let (enabled, dream) = (self.memory.enabled(), self.memory.dream());
+                self.memory.sync(enabled, *days, dream);
                 self.memory.status = message;
+            }
+            SettingsChange::MemoryDream { enabled } => {
+                let (parent, days) = (self.memory.enabled(), self.memory.forget_after_days());
+                self.memory.sync(parent, days, *enabled);
+                self.memory.status = message;
+            }
+            SettingsChange::Background { key, enabled } => {
+                if key.as_str() == BackgroundRow::Resident.key() {
+                    self.background.resident = *enabled;
+                    self.background.running = *enabled;
+                } else if key.as_str() == BackgroundRow::Autostart.key() {
+                    self.background.autostart = *enabled;
+                }
+                self.background.status = message;
             }
             SettingsChange::Mcp(change) => self.apply_mcp_succeeded(change, message),
         }
@@ -312,6 +327,7 @@ impl SettingsState {
             Pane::Sessions => self.sessions.status = message,
             Pane::Memory => self.memory.status = message,
             Pane::Knowledge => self.knowledge.status = message,
+            Pane::Background => self.background.status = message,
             Pane::Pending => {}
         }
         self.dropdown = None;
@@ -365,6 +381,8 @@ impl SettingsState {
             }
             SettingsChange::Tts(_) => self.tts.status.push_str(note),
             SettingsChange::MemoryForgetAfter { .. } => self.memory.status.push_str(note),
+            SettingsChange::MemoryDream { .. } => self.memory.status.push_str(note),
+            SettingsChange::Background { .. } => self.background.status.push_str(note),
         }
     }
 

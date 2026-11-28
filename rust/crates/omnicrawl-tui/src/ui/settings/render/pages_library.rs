@@ -9,7 +9,7 @@ use super::draw::row_hit;
 use super::helpers::{fit, window_offset};
 use super::list::render_pane_tail;
 use super::super::hit::HitAction;
-use super::super::state::{KnowledgeRow, MemoryRow, SettingsState};
+use super::super::state::{BackgroundRow, KnowledgeRow, MemoryRow, SettingsState};
 use super::FORM_TAIL_HEIGHT;
 
 /// 会话管理页：一列会话（标题 + 条数），底部状态行给出结果或确认提示。
@@ -180,6 +180,52 @@ pub(super) fn render_knowledge(frame: &mut Frame, area: Rect, state: &SettingsSt
         frame,
         tail,
         &status,
+        state.pane_hint(),
+        theme::rich_style(theme::TEXT_MUTED),
+    );
+}
+
+/// 后台活跃页：两行（常驻后台、开机自启动）+ 底部状态。
+///
+/// 与记忆页同形；常驻后台那一行的值把「配置开着」与「后台真的在跑」分开写，
+/// 因此用户手工结束托盘进程之后在界面上就能看出差异。
+pub(super) fn render_background(frame: &mut Frame, area: Rect, state: &SettingsState, focused: bool) {
+    let tail_height = FORM_TAIL_HEIGHT.min(area.height);
+    let list_area = Rect {
+        height: area.height.saturating_sub(tail_height),
+        ..area
+    };
+    let visible = list_area.height.max(1) as usize;
+    let rows = BackgroundRow::ORDER;
+    let offset = window_offset(state.background_selected(), rows.len(), visible);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, row) in rows.iter().enumerate().skip(offset).take(visible) {
+        let selected = index == state.background_selected();
+        let cursor = if selected { "› " } else { "  " };
+        let value = state.background_row_value(*row);
+        let text = format!("{cursor}{}：{value}", row.label());
+        let style = if selected && focused {
+            theme::rich_style(theme::ACCENT_WHITE)
+        } else if selected {
+            theme::rich_style(theme::TEXT_SECONDARY)
+        } else {
+            theme::rich_style(theme::TEXT_MUTED)
+        };
+        state.record_hit(row_hit(list_area, lines.len()), HitAction::PaneRow(index));
+        lines.push(Line::styled(fit(&text, area.width as usize), style));
+    }
+    Paragraph::new(lines).render(list_area, frame.buffer_mut());
+
+    let tail = Rect {
+        y: area.y + area.height.saturating_sub(tail_height),
+        height: tail_height,
+        ..area
+    };
+    render_pane_tail(
+        frame,
+        tail,
+        state.status(),
         state.pane_hint(),
         theme::rich_style(theme::TEXT_MUTED),
     );

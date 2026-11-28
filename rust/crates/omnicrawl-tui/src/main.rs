@@ -136,6 +136,9 @@ fn run() -> Result<ExitCode, String> {
     let diagnostic_lines = omnicrawl_tui::diagnostics::install(&environment);
     app.attach_diagnostics(diagnostic_lines);
     let mut guard = TerminalGuard::start()?;
+    // 登记「工作台在前台」：记忆的后台整理只在工作台关闭时才跑，判据是这个标记里的
+    // 进程是否还活着。登记失败只影响整理的时机，不阻断工作台。
+    omnicrawl_workspace::mark_workspace_running(&environment);
     // 事件循环按时间窗等待终端事件：Windows 默认计时器粒度约 15.6ms，睡 20ms 可能变成 31ms，
     // 这段白等待直接叠加在「回车 → 首字」上。提升到 1ms，随进程退出恢复。
     let timer_resolution = TimerResolutionGuard::acquire();
@@ -148,6 +151,8 @@ fn run() -> Result<ExitCode, String> {
     let result = event_loop(&mut terminal, &mut app, &mut guard);
     app.shutdown();
     app.kernel.wait_or_kill(SHUTDOWN_TIMEOUT);
+    // 工作台退出：清掉运行标记，后台随后就能整理记忆。
+    omnicrawl_workspace::clear_workspace_running(&environment);
     // 收尾诊断已经进过日志文件，这里摘掉接收端：之后的写入回落 stderr（此时已不占画布）。
     omnicrawl_tui::diagnostics::uninstall();
     drop(timer_resolution);
@@ -202,6 +207,8 @@ fn prepare_startup(
     app.autostart_decision_api();
     // 抓取接口：`[fetch_api]` 启用后随实例自启动（供 Python 等批量脚本调用）。
     app.autostart_fetch_api();
+    // 常驻后台：`[background] resident` 启用时拉起托盘进程（工作台退出后它继续留守）。
+    app.autostart_background();
     for line in app.startup_service_lines.clone() {
         sink.write_line(&line, LogLevel::Info);
     }

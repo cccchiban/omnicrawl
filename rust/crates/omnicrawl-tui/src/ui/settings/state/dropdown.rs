@@ -34,6 +34,7 @@ impl SettingsState {
             | Pane::Sessions
             | Pane::Memory
             | Pane::Knowledge
+            | Pane::Background
             | Pane::Pending => None,
         }
     }

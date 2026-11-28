@@ -11,7 +11,7 @@ use ratatui::Terminal;
 
 use omnicrawl_tui::ui::settings::render::helpers::left_column_width;
 use omnicrawl_tui::ui::settings::{
-    ChannelRow, DecisionRow, DecisionSwitchRow, DropdownField, FieldValue, Focus,
+    BackgroundValues, ChannelRow, DecisionRow, DecisionSwitchRow, DropdownField, FieldValue, Focus,
     FormKind, HitAction, KnowledgeRow, MemoryRow, ModelParamRow, Pane, SettingsChange,
     SettingsEvent, SettingsState, SettingsValues, SubagentRow, ToolSwitchRow, VisionModelRef,
 };
@@ -1368,4 +1368,46 @@ fn skills_management_renders_resident_selector_and_mouse_options() {
         SettingsChange::ResidentSkill { name: Some("sample-skill".to_string()) }
     )));
     assert_eq!(state.resident_skill_name(), None);
+}
+
+/// 「后台活跃」是左栏的第二项，且能单独进它自己的页。
+#[test]
+fn background_page_is_the_second_left_row() {
+    let mut state = state();
+    draw(&state, WIDTH, HEIGHT);
+    assert_eq!(
+        omnicrawl_tui::ui::settings::ROW_ORDER[1],
+        "background",
+        "后台活跃排在第二位"
+    );
+    let left = text_of(&draw(&state, WIDTH, HEIGHT), 0, LEFT_COLUMN_WIDTH);
+    assert!(left.contains("后台活跃"), "左栏第二项：{left}");
+
+    let index = omnicrawl_tui::ui::settings::ROW_ORDER
+        .iter()
+        .position(|key| *key == "background")
+        .expect("后台活跃在左栏");
+    let y = list_row_y(&state, index);
+    let action = state.hit_at(5, y).expect("左栏行应当可点");
+    assert!(state.click(action).is_none(), "切页不产出配置变更事件");
+    assert_eq!(state.selected_key(), "background");
+    assert_eq!(state.pane(), Pane::Background);
+}
+
+/// 后台活跃页把两个开关都画出来，值是「标签：已关闭」。
+#[test]
+fn background_page_renders_both_switches() {
+    let mut state = SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows()).with_background(BackgroundValues {
+            resident: false,
+            autostart: false,
+            running: false,
+            supported: true,
+        }),
+    );
+    state.select_key("background");
+    let screen = text(&draw(&state, WIDTH, HEIGHT));
+    assert!(screen.contains("常驻后台"), "{screen}");
+    assert!(screen.contains("开机自启动"), "{screen}");
+    assert!(screen.contains("已关闭"), "默认两项都关闭：{screen}");
 }

@@ -100,6 +100,7 @@ impl SettingsState {
             Pane::Sessions => self.handle_sessions_key(key),
             Pane::Memory => self.handle_memory_key(key),
             Pane::Knowledge => self.handle_knowledge_key(key),
+            Pane::Background => self.handle_background_key(key),
             Pane::Pending => match key {
                 KeyCode::Esc | KeyCode::Left => {
                     self.back_to_list();

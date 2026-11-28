@@ -54,7 +54,7 @@ impl SettingsState {
         }
     }
 
-    /// `←→`：开关翻面、遗忘时间换档；操作行不响应。
+    /// `←→`：开关翻面、遗忘时间换档、做梦开关翻面；操作行不响应。
     ///
     /// 改到配置后立刻交给宿主写盘：只在本地翻转草稿会让界面显示的状态与实际配置脱节，
     /// 而且随后按 `Enter` 会按「取反」再提交一次，等于把刚显示的状态又翻回去。
@@ -81,6 +81,16 @@ impl SettingsState {
                 );
                 Some(SettingsEvent::Apply(SettingsChange::MemoryForgetAfter { days }))
             }
+            MemoryRow::Dream => {
+                let dream = !self.memory.dream;
+                self.memory.dream = dream;
+                self.memory.status = if dream {
+                    "自动整理记忆已开启。".to_string()
+                } else {
+                    "自动整理记忆已关闭。".to_string()
+                };
+                Some(SettingsEvent::Apply(SettingsChange::MemoryDream { enabled: dream }))
+            }
             MemoryRow::ClearAll | MemoryRow::OpenFolder => None,
         }
     }
@@ -99,6 +109,11 @@ impl SettingsState {
             MemoryRow::ForgetAfter => Some(SettingsEvent::Apply(SettingsChange::MemoryForgetAfter {
                 days: self.memory.forget_after_days,
             })),
+            MemoryRow::Dream => {
+                let dream = !self.memory.dream;
+                self.memory.dream = dream;
+                Some(SettingsEvent::Apply(SettingsChange::MemoryDream { enabled: dream }))
+            }
             MemoryRow::ClearAll => self.request_clear_all(),
             MemoryRow::OpenFolder => Some(SettingsEvent::OpenMemoryFolder),
         }
