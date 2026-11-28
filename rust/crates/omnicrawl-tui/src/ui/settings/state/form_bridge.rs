@@ -348,6 +348,7 @@ pub(super) fn validate_channels(rows: &[ChannelRow]) -> Result<(), String> {
         return Err("至少需要启用一个模型渠道。".to_string());
     }
     let mut seen: Vec<&str> = Vec::new();
+    let mut profiles: Vec<(&str, &ChannelRow)> = Vec::new();
     for row in rows {
         let key = row.key.trim();
         if key.is_empty() {
@@ -366,8 +367,40 @@ pub(super) fn validate_channels(rows: &[ChannelRow]) -> Result<(), String> {
         if row.base_url.trim().is_empty() {
             return Err(format!("渠道 {key} 的基地址不能为空。"));
         }
+        // 与配置侧同口径：同一 profile 只允许连接参数完全一致的行共用。
+        let profile = row.profile_id.trim();
+        if let Some((_, previous)) = profiles.iter().find(|(id, _)| *id == profile) {
+            let same = previous.provider.trim() == row.provider.trim()
+                && previous.protocol.trim() == row.protocol.trim()
+                && previous.base_url.trim() == row.base_url.trim()
+                && previous.api_key.trim() == row.api_key.trim()
+                && previous.user_agent.trim() == row.user_agent.trim();
+            if !same {
+                return Err(format!("Profile {profile} 被多个不同渠道配置复用。"));
+            }
+        }
+        profiles.push((profile, row));
     }
     Ok(())
+}
+
+/// 给新渠道派一条不与现有渠道重复的 profile id。
+///
+/// 配置侧的惯例是 `profile_id == key`（`default_channel` 如此，磁盘上的渠道也如此），
+/// 因此先试 key 本身，被别的渠道占用时才退到带后缀的形态。
+pub(super) fn unique_profile_id(rows: &[ChannelRow], key: &str) -> String {
+    let taken = |candidate: &str| rows.iter().any(|row| row.profile_id == candidate);
+    if !taken(key) {
+        return key.to_string();
+    }
+    let base = format!("{key}-profile");
+    let mut candidate = base.clone();
+    let mut index = 2;
+    while taken(&candidate) {
+        candidate = format!("{base}-{index}");
+        index += 1;
+    }
+    candidate
 }
 
 /// 挑默认渠道：原来的那条还在且启用就沿用，否则取第一条启用的。

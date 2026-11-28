@@ -50,9 +50,9 @@ impl SettingsState {
         if row.name.trim().is_empty() {
             row.name = candidate.clone();
         }
-        if row.profile_id.trim().is_empty() {
-            row.profile_id = format!("{candidate}-profile");
-        }
+        // 模板取自默认渠道，它的 profile 通常已被现有渠道占用；表单里没有 profile 字段，
+        // 只能按新 key 派生一条不重复的，否则保存时会被判为「Profile 被多个渠道复用」。
+        row.profile_id = unique_profile_id(&self.model_management.rows, &candidate);
         self.model_management.status =
             format!("正在新建渠道 {candidate}；填好后按 Ctrl+S 保存，Esc 放弃。");
         self.model_management.form = Some(ChannelForm {
