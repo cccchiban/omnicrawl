@@ -140,7 +140,7 @@ impl App {
             ..self.registry_options.memory.clone()
         };
         self.registry_options.memory = memory;
-        // 知识库与 Skill 检索的第二阶段精排与记忆共用同一份向量模型配置。
+        // 工作日志与 Skill 检索的第二阶段精排与记忆共用同一份向量模型配置。
         self.registry_options.search_embedding = embedding;
     }
 
@@ -257,14 +257,14 @@ impl App {
         Ok(format!("常驻 Skill：{}。", name.unwrap_or("无")))
     }
 
-    /// 重建四处决策模型重排运行期（记忆搜索、知识库检索、Skill 检索与联网搜索各一份）。
+    /// 重建四处决策模型重排运行期（记忆搜索、工作日志检索、Skill 检索与联网搜索各一份）。
     pub(super) fn rebuild_rerank(&mut self, environment: &ConfigEnvironment) -> Result<(), String> {
         self.registry_options.memory.rerank =
             Arc::new(omnicrawl_host::tools::rerank_options_from_config(
                 environment,
                 DECISION_SWITCH_MEMORY_SEARCH,
             ));
-        self.registry_options.knowledge_rerank =
+        self.registry_options.worklog_rerank =
             Arc::new(omnicrawl_host::tools::rerank_options_from_config(
                 environment,
                 DECISION_SWITCH_KB_SEARCH,

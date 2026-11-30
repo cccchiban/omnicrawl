@@ -11,7 +11,7 @@
 **承载方决定能力边界**。宿主载荷里的 `omnicrawl-host connector <平台>` 由
 `omnicrawl-api` 的 `service::AgentService` 承载（`rust/crates/omnicrawl-api/src/connector.rs`）：
 连接器拿到的是**真实工具表、会话存储与 `omnicrawl-commands` 命令注册表**，因此远程任务能
-读写工作区、跑 shell、用记忆与知识库工具。内核自带的 `omnicrawl --connector <平台>` 只在
+读写工作区、跑 shell、用记忆与工作日志工具。内核自带的 `omnicrawl --connector <平台>` 只在
 进程内自持 `update_todos` / `ask_user` / `pause_work`，其余工具一律回 `tool_unavailable`、
 会话也不落盘，**只能对话**；它只保留给不带宿主载荷的平台（armv7 等）。
 
@@ -221,7 +221,7 @@ cd rust && cargo test -p omnicrawl-connectors
 
 宿主装配在 `omnicrawl-api/src/mqtt.rs`，两种规划器按 `[mqtt] planner` 选：
 
-- `agent`（默认）：拉起内核子进程跑一个回合，模型可用白名单里的工具（默认只读 + 记忆/知识库/
+- `agent`（默认）：拉起内核子进程跑一个回合，模型可用白名单里的工具（默认只读 + 记忆/工作日志/
   联网检索），审批固定自动审查；白名单外的工具既不声明给模型，宿主也不执行。
 - `decision`：一次结构化决策——决策模型（`decision_models.toml`）可用时走 choice，
   未配置时回落主模型单轮补全。

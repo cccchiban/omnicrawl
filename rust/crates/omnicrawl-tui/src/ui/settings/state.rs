@@ -59,11 +59,11 @@ mod memory;
 
 mod memory_page;
 
-mod knowledge;
+mod worklog;
 
-mod knowledge_page;
+mod worklog_page;
 
-pub use knowledge::{KnowledgeRow, KnowledgeState};
+pub use worklog::{WorklogRow, WorklogState};
 
 // 后台活跃页（`[background]`）：常驻后台与开机自启动两个开关。
 mod background;
@@ -197,8 +197,8 @@ pub enum Pane {
     Sessions,
     /// 记忆功能页：开关、遗忘时间，以及清空记忆与打开记忆目录两个操作。
     Memory,
-    /// 知识库页：开关，以及清除知识库与打开知识库目录两个操作。
-    Knowledge,
+    /// 工作日志页：开关，以及清除工作日志与打开工作日志目录两个操作。
+    Worklog,
     /// 后台活跃页：常驻后台与开机自启动两个开关。
     Background,
     /// 未知一级项（一级表与面板表不同步时的兜底）。
@@ -227,7 +227,7 @@ impl Pane {
             "vision" => Self::Vision,
             "suggestion" => Self::Suggestion,
             "memory" => Self::Memory,
-            "knowledge" => Self::Knowledge,
+            "worklog" => Self::Worklog,
             "background" => Self::Background,
             "tts" => Self::Tts,
             "sessions" => Self::Sessions,
@@ -576,8 +576,8 @@ pub struct SettingsValues {
     pub suggestion_skills: Vec<SuggestionSkillRow>,
     pub resident_skill: Option<String>,
     pub memory_enabled: bool,
-    /// 知识库开关（`[knowledge] enabled`）。
-    pub knowledge_enabled: bool,
+    /// 工作日志开关（`[worklog] enabled`）。
+    pub worklog_enabled: bool,
     /// 记忆遗忘时间（天，`[memory] forget_after_days`）。
     pub memory_forget_after_days: i64,
     /// 记忆后台整理开关（`[memory] dream`）。
@@ -659,8 +659,8 @@ impl SettingsValues {
             suggestion_skills: Vec::new(),
             resident_skill: None,
             memory_enabled: false,
-            knowledge_enabled:
-                omnicrawl_config::features::knowledge::DEFAULT_KNOWLEDGE_ENABLED,
+            worklog_enabled:
+                omnicrawl_config::features::worklog::DEFAULT_WORKLOG_ENABLED,
             memory_forget_after_days:
                 omnicrawl_config::features::memory::DEFAULT_FORGET_AFTER_DAYS,
             memory_dream: omnicrawl_config::features::memory::DEFAULT_MEMORY_DREAM,
@@ -1008,10 +1008,10 @@ pub enum SettingsEvent {
     ClearAllMemories,
     /// 打开记忆文件夹（宿主用系统文件管理器打开记忆根目录）。
     OpenMemoryFolder,
-    /// 清除所有知识库（知识库根目录下的笔记全删，不可撤销；界面已二次确认）。
-    ClearAllKnowledge,
-    /// 打开知识库文件夹（宿主用系统文件管理器打开知识库根目录）。
-    OpenKnowledgeFolder,
+    /// 清除所有工作日志（工作日志根目录下的笔记全删，不可撤销；界面已二次确认）。
+    ClearAllWorklog,
+    /// 打开工作日志文件夹（宿主用系统文件管理器打开工作日志根目录）。
+    OpenWorklogFolder,
 }
 
 const TOOLS_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换或换档  Esc 返回";
@@ -1041,7 +1041,7 @@ const EMBEDDING_FORM_HINT: &str = "↑↓/Tab 换字段  Enter 编辑  Ctrl+S �
 /// 会话管理页：删除要按两次（先确认再执行），当前会话拒绝删除。
 const SESSIONS_HINT: &str = "↑↓ 选择  D 删除（连按两次确认）  R 刷新  Esc 返回";
 const MEMORY_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换  D 清空  O 打开目录  Esc 返回";
-const KNOWLEDGE_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换  D 清除  O 打开目录  Esc 返回";
+const WORKLOG_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换  D 清除  O 打开目录  Esc 返回";
 /// 后台活跃页：两个开关选中即生效（拉起/停止托盘进程、登记/撤销自启动项）。
 const BACKGROUND_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换  Esc 返回";
 /// 沙盒页：列表字段用逗号分隔；保存后当场重建工具表。
@@ -1202,8 +1202,8 @@ pub struct SettingsState {
     sessions: SessionsState,
     /// 记忆功能页：开关、遗忘时间与两个操作行。
     memory: MemoryState,
-    /// 知识库页：开关与两个操作行。
-    knowledge: KnowledgeState,
+    /// 工作日志页：开关与两个操作行。
+    worklog: WorklogState,
     /// 后台活跃页：常驻后台与开机自启动两个开关。
     background: BackgroundState,
     /// 本次渲染记录下来的可点区域：渲染只拿 `&self`，所以用 `RefCell`。
@@ -1325,10 +1325,10 @@ impl SettingsState {
                 );
                 memory
             },
-            knowledge: {
-                let mut knowledge = KnowledgeState::default();
-                knowledge.sync(values.knowledge_enabled);
-                knowledge
+            worklog: {
+                let mut worklog = WorklogState::default();
+                worklog.sync(values.worklog_enabled);
+                worklog
             },
             background: {
                 let mut background = BackgroundState::default();

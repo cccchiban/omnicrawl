@@ -412,8 +412,8 @@ impl App {
             Some(SettingsEvent::RefreshSessions) => self.reload_session_rows(),
             Some(SettingsEvent::ClearAllMemories) => self.clear_all_memories_from_settings(),
             Some(SettingsEvent::OpenMemoryFolder) => self.open_memory_folder_from_settings(),
-            Some(SettingsEvent::ClearAllKnowledge) => self.clear_all_knowledge_from_settings(),
-            Some(SettingsEvent::OpenKnowledgeFolder) => self.open_knowledge_folder_from_settings(),
+            Some(SettingsEvent::ClearAllWorklog) => self.clear_all_worklog_from_settings(),
+            Some(SettingsEvent::OpenWorklogFolder) => self.open_worklog_folder_from_settings(),
         }
     }
 
@@ -456,7 +456,7 @@ impl App {
     /// 把记忆文件夹交给系统文件管理器打开。
     ///
     /// 打开的是记忆汇总根（`~/.omnicrawl/memory`），不是用户数据根：后者还装着配置、会话、
-    /// 知识库与日志，把那一整片当「记忆文件夹」打开只会让人找不到记忆。用户级与会话级记忆
+    /// 工作日志与日志，把那一整片当「记忆文件夹」打开只会让人找不到记忆。用户级与会话级记忆
     /// 都归口在这个根下，打开前先做一次归口迁移，旧布局的目录会就位。
     pub(super) fn open_memory_folder_from_settings(&mut self) {
         let environment = ConfigEnvironment::from_process();
@@ -489,17 +489,17 @@ impl App {
         self.state.show_notice_line(message, Instant::now());
     }
 
-    /// 设置面板「知识库」页：清空知识库根目录下的全部笔记。
+    /// 设置面板「工作日志」页：清空工作日志根目录下的全部笔记。
     ///
     /// 只删 `.md` 笔记，并重建 `INDEX.md`：根目录本身、`attachments/` 里用户放的图片
-    /// 与 `README.md` 都不动——「清除知识库」是清内容，不是删目录。
-    pub(super) fn clear_all_knowledge_from_settings(&mut self) {
-        let base = omnicrawl_host::tools::knowledge::KnowledgeBase::new(
-            omnicrawl_host::tools::knowledge::default_root(),
+    /// 与 `README.md` 都不动——「清除工作日志」是清内容，不是删目录。
+    pub(super) fn clear_all_worklog_from_settings(&mut self) {
+        let base = omnicrawl_host::tools::worklog::WorklogBase::new(
+            omnicrawl_host::tools::worklog::default_root(),
         );
         let message = match base.clear_notes() {
-            Ok(removed) => format!("已清除所有知识库笔记，共 {} 篇。", removed.len()),
-            Err(error) => format!("清除知识库失败：{}", error.message),
+            Ok(removed) => format!("已清除所有工作日志笔记，共 {} 篇。", removed.len()),
+            Err(error) => format!("清除工作日志失败：{}", error.message),
         };
         if let Some(settings) = self.settings.as_mut() {
             settings.apply_failed(message.clone());
@@ -507,14 +507,14 @@ impl App {
         self.state.show_notice_line(message, Instant::now());
     }
 
-    /// 把知识库文件夹交给系统文件管理器打开。
+    /// 把工作日志文件夹交给系统文件管理器打开。
     ///
-    /// 目录不存在就先建出来：用户点的就是「我要看看知识库在哪」，给个空目录比报错有用。
-    pub(super) fn open_knowledge_folder_from_settings(&mut self) {
-        let root = omnicrawl_host::tools::knowledge::default_root();
+    /// 目录不存在就先建出来：用户点的就是「我要看看工作日志在哪」，给个空目录比报错有用。
+    pub(super) fn open_worklog_folder_from_settings(&mut self) {
+        let root = omnicrawl_host::tools::worklog::default_root();
         if !root.is_dir() {
             if let Err(error) = std::fs::create_dir_all(&root) {
-                let message = format!("创建知识库文件夹失败：{error}");
+                let message = format!("创建工作日志文件夹失败：{error}");
                 if let Some(settings) = self.settings.as_mut() {
                     settings.apply_failed(message.clone());
                 }
@@ -531,8 +531,8 @@ impl App {
             "xdg-open"
         };
         let message = match std::process::Command::new(program).arg(&root).spawn() {
-            Ok(_) => format!("已打开知识库文件夹：{}", root.display()),
-            Err(error) => format!("打开知识库文件夹失败：{error}"),
+            Ok(_) => format!("已打开工作日志文件夹：{}", root.display()),
+            Err(error) => format!("打开工作日志文件夹失败：{error}"),
         };
         if let Some(settings) = self.settings.as_mut() {
             settings.apply_failed(message.clone());

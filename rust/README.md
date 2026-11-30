@@ -100,7 +100,7 @@ rust/
 ├── crates/omnicrawl-host/                  # 宿主执行层（TUI 与本地 API 共用）
 │   ├── src/kernel.rs                       # 内核进程客户端：NDJSON 帧读写、读线程与请求配对
 │   ├── src/host.rs                         # 工具批次：审批/提问判定、执行派发、观察构造
-│   ├── src/tools/                          # 工具执行体（30 个模块：文件、搜索、命令、监控、知识库、记忆、联网、视觉、桌面）
+│   ├── src/tools/                          # 工具执行体（30 个模块：文件、搜索、命令、监控、工作日志、记忆、联网、视觉、桌面）
 │   ├── src/approval.rs                     # 审批模式：manual / auto
 │   ├── src/turn.rs                         # 无头回合运行器：握手、定调、并发执行、超时收口、取消
 │   ├── src/prompt.rs                       # 启动期提示词装配：模板 / AGENTS.md / Skill 索引 / 模式区块 / 上下文消息
@@ -284,7 +284,7 @@ npm test -w @omnicrawl/cli                   # e2e：启动器 + 真二进制 + 
 `packages/cli`（启动器 + 三个平台分包，发布产物由 `scripts/prepare.mjs` 暂存到 `dist/npm`）。继续推进：
 `packages/plugin-host` 已接上协议 v1（`tool.batch` 的宿主对端、钩子挂到回合事件）；`omnicrawl-llm` 的
 请求构建、传输与回合运行已落地，内核自带 runtime 已接上（见下文），会话落盘与压缩触发也已在内核侧。
-分发路线见知识库「分发路线与内核宿主边界决策」：主程序最终走 npm，内核与宿主的边界以
+分发路线见工作日志「分发路线与内核宿主边界决策」：主程序最终走 npm，内核与宿主的边界以
 「进程 + NDJSON JSON-RPC / 平台二进制」为一等公民，PyO3 内联不再是路线图项。
 
 **启动编排已脱离 Python**：`omnicrawl-host` 的默认路由自己跑首次配置与渠道向导
@@ -400,7 +400,7 @@ ripgrep 同族的遍历与忽略规则、git argv 直调与有界输出、后台
 转录与界面看到仍是原名；Python 侧未收敛，见 `crates/omnicrawl-cli/README.md`）。
 身份指纹与 Python 逐字节对齐，见 `crates/omnicrawl-tui/README.md`。
 工具执行体本身（`read_image`、`web_search`、`fetcher`、
-`image_gen`、`tts_synthesize`、知识库、记忆、Windows 桌面、`advisor`）已在
+`image_gen`、`tts_synthesize`、工作日志、记忆、Windows 桌面、`advisor`）已在
 `omnicrawl-host/src/tools/` 落地，缺口在 `crates/omnicrawl-host/README.md` 与本文件的
 `crates/omnicrawl-tui/README.md` 里逐项列出。
 边界与缺口清单见 `crates/omnicrawl-tui/README.md`；Python 侧 Textual 工作台在迁移完成前仍在服役。

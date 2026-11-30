@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// 用户级与会话级记忆的汇总根（`~/.omnicrawl/memory`）。
 ///
 /// 它只是归口目录：三类作用域仍各在自己的子目录里，互不覆盖。用户数据根本身还装着配置、
-/// 会话、知识库等无关内容，直接打开它并不是「记忆文件夹」。
+/// 会话、工作日志等无关内容，直接打开它并不是「记忆文件夹」。
 pub const MEMORY_ROOT_DIRECTORY: &str = "memory";
 
 pub const USER_MEMORY_DIRECTORY: &str = "User_memory";
@@ -103,7 +103,7 @@ pub fn cleaned_entry(scope: &str, path: &Path) -> String {
 
 /// 把记忆归口到 `memory/` 之前的两个旧目录迁进来；返回实际迁移的条目（目录名）。
 ///
-/// 旧布局把 `User_memory/`、`Session_memory/` 直接放在用户数据根下，与配置、会话、知识库
+/// 旧布局把 `User_memory/`、`Session_memory/` 直接放在用户数据根下，与配置、会话、工作日志
 /// 混在一起，`[memory]` 打开的就是这一整片。迁移动词是**改名**：记忆正文、索引、时间戳与
 /// 触碰次数一律原样保留，不做导入重写。
 ///

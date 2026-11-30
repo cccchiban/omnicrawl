@@ -1572,7 +1572,7 @@ fn push_tool(lines: &mut Vec<DisplayLine>, card: &ToolCard, width: usize, state:
     }
 
     // 正文统一由对映层生成（Python `tool_disclosure_body`）：文件变更工具从参数
-    // 画出 diff 预览（运行中也能看到）、read 与记忆/知识库工具正文为空、
+    // 画出 diff 预览（运行中也能看到）、read 与记忆/工作日志工具正文为空、
     // fetcher 只留 URL/状态/标题、其余工具原样输出。
     // 例外是带图片的工具（`read_image` / `windows_screenshot`）：文本载荷对用户没有
     // 展示价值（一份是紧凑 JSON，一份是截图元信息），正文位置让给缩略图。

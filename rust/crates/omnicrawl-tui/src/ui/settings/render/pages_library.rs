@@ -9,7 +9,7 @@ use super::draw::row_hit;
 use super::helpers::{fit, window_offset};
 use super::list::render_pane_tail;
 use super::super::hit::HitAction;
-use super::super::state::{BackgroundRow, KnowledgeRow, MemoryRow, SettingsState};
+use super::super::state::{BackgroundRow, WorklogRow, MemoryRow, SettingsState};
 use super::FORM_TAIL_HEIGHT;
 
 /// 会话管理页：一列会话（标题 + 条数），底部状态行给出结果或确认提示。
@@ -133,21 +133,21 @@ pub(super) fn render_memory(frame: &mut Frame, area: Rect, state: &SettingsState
     );
 }
 
-pub(super) fn render_knowledge(frame: &mut Frame, area: Rect, state: &SettingsState, focused: bool) {
+pub(super) fn render_worklog(frame: &mut Frame, area: Rect, state: &SettingsState, focused: bool) {
     let tail_height = FORM_TAIL_HEIGHT.min(area.height);
     let list_area = Rect {
         height: area.height.saturating_sub(tail_height),
         ..area
     };
     let visible = list_area.height.max(1) as usize;
-    let rows = KnowledgeRow::ORDER;
-    let offset = window_offset(state.knowledge_selected(), rows.len(), visible);
+    let rows = WorklogRow::ORDER;
+    let offset = window_offset(state.worklog_selected(), rows.len(), visible);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (index, row) in rows.iter().enumerate().skip(offset).take(visible) {
-        let selected = index == state.knowledge_selected();
+        let selected = index == state.worklog_selected();
         let cursor = if selected { "› " } else { "  " };
-        let value = state.knowledge_row_value(*row);
+        let value = state.worklog_row_value(*row);
         let text = if value.is_empty() {
             format!("{cursor}{}", row.label())
         } else {
@@ -171,8 +171,8 @@ pub(super) fn render_knowledge(frame: &mut Frame, area: Rect, state: &SettingsSt
         ..area
     };
     // 确认态压过普通状态：这时最重要的是让人看清「再按一次就清空」。
-    let status = if state.knowledge_confirming_clear() {
-        "再按 Enter 或 D 确认清除所有知识库（Esc 取消）".to_string()
+    let status = if state.worklog_confirming_clear() {
+        "再按 Enter 或 D 确认清除所有工作日志（Esc 取消）".to_string()
     } else {
         state.status().to_string()
     };

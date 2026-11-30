@@ -2,7 +2,7 @@
 //! `rust/tools/gen_agent_tools_data.py` 从真实现导出到 `data/agent_tools.json`。
 //!
 //! 工具说明与参数 Schema 是**数据**（1,000 余行、易抄错），注册规则是**逻辑**：
-//! 哪些工具随 runner 缺席而省略、知识库与 Windows 两组「整组注册或整组不注册」、
+//! 哪些工具随 runner 缺席而省略、工作日志与 Windows 两组「整组注册或整组不注册」、
 //! 记忆组由开关控制、SubAgent 角色枚举来自运行时注册、`disabled_tools` 过滤。宿主提供
 //! 执行函数，这里只回答「模型能看到哪些工具、契约长什么样」。
 
@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 const AGENT_TOOLS_DATA: &str = include_str!("../data/agent_tools.json");
 
-const KNOWLEDGE_RUNNERS: [&str; 5] = ["kb_search", "kb_read", "kb_write", "kb_append", "kb_list"];
+const WORKLOG_RUNNERS: [&str; 5] = ["worklog_search", "worklog_read", "worklog_write", "worklog_append", "worklog_list"];
 
 /// Windows 桌面工具：只由专职 Computer Use 子代理的子回合声明（`windows_tools` 为真时），
 /// 主代理的工具表里没有它们。
@@ -240,10 +240,10 @@ pub fn build_agent_tools(options: &ToolCatalogOptions<'_>) -> Result<Vec<ToolSpe
     let has = |name: &str| options.available.contains(&name);
     let present = |names: &[&str]| names.iter().filter(|name| has(name)).count();
 
-    // 知识库组先校验：Python 在构建任何工具之前就检查「要么整组、要么一个不给」。
-    let knowledge_present = present(&KNOWLEDGE_RUNNERS);
-    if knowledge_present > 0 && knowledge_present < KNOWLEDGE_RUNNERS.len() {
-        return Err(group_rule_error("knowledge_partial"));
+    // 工作日志组先校验：Python 在构建任何工具之前就检查「要么整组、要么一个不给」。
+    let worklog_present = present(&WORKLOG_RUNNERS);
+    if worklog_present > 0 && worklog_present < WORKLOG_RUNNERS.len() {
+        return Err(group_rule_error("worklog_partial"));
     }
 
     let mut tools = build_mcp_tools(options);
@@ -253,8 +253,8 @@ pub fn build_agent_tools(options: &ToolCatalogOptions<'_>) -> Result<Vec<ToolSpe
             tools.push(ToolSpec::from_entry(entry));
         }
     }
-    if knowledge_present == KNOWLEDGE_RUNNERS.len() {
-        for entry in group("knowledge") {
+    if worklog_present == WORKLOG_RUNNERS.len() {
+        for entry in group("worklog") {
             tools.push(ToolSpec::from_entry(entry));
         }
     }

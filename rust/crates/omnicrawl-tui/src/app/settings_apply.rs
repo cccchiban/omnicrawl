@@ -233,12 +233,12 @@ impl App {
                     path.display()
                 ))
             }
-            "knowledge" => {
-                self.registry_options.knowledge_enabled = enabled;
+            "worklog" => {
+                self.registry_options.worklog_enabled = enabled;
                 self.rebuild_registry()?;
                 if let Some(settings) = self.settings.as_mut() {
                     settings.refresh_tools(tool_switch_rows(&self.registry));
-                    settings.set_knowledge_enabled(enabled);
+                    settings.set_worklog_enabled(enabled);
                 }
                 Ok(format!(
                     "{label}已{}，已保存到 {}。",

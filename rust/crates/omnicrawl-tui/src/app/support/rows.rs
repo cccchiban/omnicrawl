@@ -95,7 +95,7 @@ pub(crate) fn subagent_rows(config: &SubAgentConfig) -> Vec<SubagentRow> {
 pub(crate) fn feature_label(key: &str) -> String {
     match key {
         "memory" => "记忆功能".to_string(),
-        "knowledge" => "知识库".to_string(),
+        "worklog" => "工作日志".to_string(),
         other => other.to_string(),
     }
 }

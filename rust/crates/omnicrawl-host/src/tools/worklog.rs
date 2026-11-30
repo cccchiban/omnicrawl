@@ -1,8 +1,8 @@
-//! 知识库工具执行体：Markdown + YAML frontmatter + 自动索引。
+//! 工作日志工具执行体：Markdown + YAML frontmatter + 自动索引。
 //!
-//! 语义基准是 `omnicrawl/knowledge/__init__.py`（笔记读写、检索与 `INDEX.md` 维护）与
-//! `omnicrawl/agent/toolkit/knowledge_tools.py`（工具参数与结果适配）。知识库默认位于用户
-//! 主目录的 `.OmniCrawl/knowledge`，与工作区无关；所有读写路径都必须落在根目录内，`..` 拒绝。
+//! 语义基准是 `omnicrawl/worklog/__init__.py`（笔记读写、检索与 `INDEX.md` 维护）与
+//! `omnicrawl/agent/toolkit/worklog_tools.py`（工具参数与结果适配）。工作日志默认位于用户
+//! 主目录的 `.OmniCrawl/worklog`，与工作区无关；所有读写路径都必须落在根目录内，`..` 拒绝。
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -17,7 +17,7 @@ use super::error::{ToolError, ToolOutcome};
 use super::paths::resolve_lenient;
 use crate::embedding_client::{rerank_scores, EmbeddingOptions};
 
-pub const DEFAULT_KNOWLEDGE_DIRNAME: &str = "knowledge";
+pub const DEFAULT_WORKLOG_DIRNAME: &str = "worklog";
 pub const INDEX_FILENAME: &str = "INDEX.md";
 pub const README_FILENAME: &str = "README.md";
 pub const MAX_SEARCH_RESULTS: i64 = 50;
@@ -109,27 +109,43 @@ pub struct WriteRequest<'a> {
     pub mode: &'a str,
 }
 
-/// 默认知识库根：`~/.OmniCrawl/knowledge`（Windows 上 `USERPROFILE` 优先，与 `Path.home()` 同序）。
+/// 默认工作日志根：`~/.OmniCrawl/worklog`（Windows 上 `USERPROFILE` 优先，与 `Path.home()` 同序）。
+///
+/// 旧版本把同一份内容放在 `knowledge`，升级后仍旧目录：改名不该让用户的记录消失，
+/// 因此这里优先认旧目录，并在写盘时由 [`migrate_legacy_root`] 把它搬到新名字下。
 pub fn default_root() -> PathBuf {
     for name in ["USERPROFILE", "HOME"] {
         if let Ok(value) = std::env::var(name) {
             if !value.trim().is_empty() {
-                return PathBuf::from(value)
-                    .join(".OmniCrawl")
-                    .join(DEFAULT_KNOWLEDGE_DIRNAME);
+                let parent = PathBuf::from(value).join(".OmniCrawl");
+                return migrate_legacy_root(&parent);
             }
         }
     }
-    PathBuf::from(".")
-        .join(".OmniCrawl")
-        .join(DEFAULT_KNOWLEDGE_DIRNAME)
+    migrate_legacy_root(&PathBuf::from(".").join(".OmniCrawl"))
 }
 
-pub struct KnowledgeBase {
+/// 旧目录 `knowledge` 存在、新目录 `worklog` 不存在时，把前者整目录改名成后者。
+///
+/// 两侧都在时保持现状（不合并：两份内容可能已经各自演进，静默合并会丢东西），
+/// 改名失败也只回落旧目录——工作日志照旧能用，比报错更符合「读一次目录」这件事。
+fn migrate_legacy_root(parent: &Path) -> PathBuf {
+    let current = parent.join(DEFAULT_WORKLOG_DIRNAME);
+    let legacy = parent.join("knowledge");
+    if current.is_dir() || !legacy.is_dir() {
+        return current;
+    }
+    match fs::rename(&legacy, &current) {
+        Ok(()) => current,
+        Err(_) => legacy,
+    }
+}
+
+pub struct WorklogBase {
     root: PathBuf,
 }
 
-impl KnowledgeBase {
+impl WorklogBase {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: resolve_lenient(&root.into()),
@@ -144,13 +160,13 @@ impl KnowledgeBase {
     pub fn refresh_index(&self) -> Result<(), ToolError> {
         let root = resolve_lenient(&self.root);
         fs::create_dir_all(&root).map_err(|error| {
-            ToolError::new(format!("创建知识库目录失败：{}，{error}", root.display()))
+            ToolError::new(format!("创建工作日志目录失败：{}，{error}", root.display()))
         })?;
         let notes = self.list_notes();
         let mut lines = vec![
-            "# Knowledge Base Index".to_string(),
+            "# Worklog Index".to_string(),
             String::new(),
-            "本文件由知识库自动维护，请勿手工编辑。".to_string(),
+            "本文件由工作日志自动维护，请勿手工编辑。".to_string(),
             String::new(),
             format!("共 {} 篇笔记。", notes.len()),
             String::new(),
@@ -174,15 +190,15 @@ impl KnowledgeBase {
         lines.push(String::new());
         let tmp = root.join(".INDEX.md.tmp");
         fs::write(&tmp, lines.join("\n")).map_err(|error| {
-            ToolError::new(format!("写入知识库索引失败：{}，{error}", tmp.display()))
+            ToolError::new(format!("写入工作日志索引失败：{}，{error}", tmp.display()))
         })?;
         fs::rename(&tmp, root.join(INDEX_FILENAME)).map_err(|error| {
-            ToolError::new(format!("更新知识库索引失败：{}，{error}", tmp.display()))
+            ToolError::new(format!("更新工作日志索引失败：{}，{error}", tmp.display()))
         })?;
         Ok(())
     }
 
-    /// 把工具传入的相对路径解析到知识库内；`..` 与越界路径一律拒绝。
+    /// 把工具传入的相对路径解析到工作日志内；`..` 与越界路径一律拒绝。
     pub fn safe_join(&self, rel_path: &str, default_suffix: &str) -> Result<PathBuf, ToolError> {
         let raw = rel_path.trim().replace('\\', "/");
         let raw = raw.trim_start_matches('/');
@@ -192,7 +208,7 @@ impl KnowledgeBase {
             .map(|part| part.to_string())
             .collect();
         if parts.iter().any(|part| part == "..") {
-            return Err(ToolError::new("知识库路径不允许包含 ..。"));
+            return Err(ToolError::new("工作日志路径不允许包含 ..。"));
         }
         let root = resolve_lenient(&self.root);
         if parts.is_empty() {
@@ -209,12 +225,12 @@ impl KnowledgeBase {
             .fold(root.clone(), |path, part| path.join(part));
         let resolved = resolve_lenient(&candidate);
         if resolved != root && !resolved.starts_with(&root) {
-            return Err(ToolError::new("知识库路径超出根目录。"));
+            return Err(ToolError::new("工作日志路径超出根目录。"));
         }
         Ok(resolved)
     }
 
-    /// 根目录相对的知识库路径；越界时回落到文件名（与 Python `_display_path` 一致）。
+    /// 根目录相对的工作日志路径；越界时回落到文件名（与 Python `_display_path` 一致）。
     pub fn display_path(&self, target: &Path) -> String {
         let root = resolve_lenient(&self.root);
         match resolve_lenient(target).strip_prefix(&root) {
@@ -226,7 +242,7 @@ impl KnowledgeBase {
         }
     }
 
-    /// 扫描知识库全部笔记（跳过 `INDEX.md` / `README.md` 与隐藏项），按相对路径小写排序。
+    /// 扫描工作日志全部笔记（跳过 `INDEX.md` / `README.md` 与隐藏项），按相对路径小写排序。
     ///
     /// 只读 frontmatter，不把正文读进内存：列表/索引页只需要元数据。
     pub fn list_notes(&self) -> Vec<NoteMeta> {
@@ -242,7 +258,7 @@ impl KnowledgeBase {
         notes
     }
 
-    /// 遍历知识库里的 Markdown 文件，返回 `(绝对路径, 根目录相对路径)`。
+    /// 遍历工作日志里的 Markdown 文件，返回 `(绝对路径, 根目录相对路径)`。
     ///
     /// 只做路径发现，不读文件内容；列表与搜索各自决定读多少。
     fn scan_note_files(&self) -> Vec<(PathBuf, String)> {
@@ -305,14 +321,14 @@ impl KnowledgeBase {
         let target = self.safe_join(rel_path, ".md")?;
         if !target.is_file() {
             return Err(ToolError::new(format!(
-                "知识库笔记不存在：{}。",
+                "工作日志笔记不存在：{}。",
                 self.display_path(&target)
             )));
         }
         let bytes = fs::read(&target).map_err(|error| {
-            ToolError::new(format!("读取知识库笔记失败：{}。", python_os_error(&error)))
+            ToolError::new(format!("读取工作日志笔记失败：{}。", python_os_error(&error)))
         })?;
-        String::from_utf8(bytes).map_err(|_| ToolError::new("知识库笔记必须是 UTF-8 文本。"))
+        String::from_utf8(bytes).map_err(|_| ToolError::new("工作日志笔记必须是 UTF-8 文本。"))
     }
 
     /// 新建、覆盖或追加一篇笔记，并刷新索引。
@@ -346,10 +362,10 @@ impl KnowledgeBase {
         let mut extra: Vec<(String, Value)> = Vec::new();
         if existed {
             let bytes = fs::read(&target).map_err(|error| {
-                ToolError::new(format!("读取知识库笔记失败：{}。", python_os_error(&error)))
+                ToolError::new(format!("读取工作日志笔记失败：{}。", python_os_error(&error)))
             })?;
             let text = String::from_utf8(bytes)
-                .map_err(|_| ToolError::new("知识库笔记必须是 UTF-8 文本。"))?;
+                .map_err(|_| ToolError::new("工作日志笔记必须是 UTF-8 文本。"))?;
             let (meta, body, extras) = parse_frontmatter(&text);
             old_meta = meta;
             old_body = body;
@@ -455,7 +471,7 @@ impl KnowledgeBase {
 
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| {
-                ToolError::new(format!("创建知识库目录失败：{}，{error}", parent.display()))
+                ToolError::new(format!("创建工作日志目录失败：{}，{error}", parent.display()))
             })?;
         }
         let mut parts = vec![format_frontmatter(&merged, &extra)];
@@ -469,12 +485,13 @@ impl KnowledgeBase {
             .unwrap_or_default();
         let tmp = target.with_file_name(format!("{file_name}.tmp"));
         fs::write(&tmp, text).map_err(|error| {
-            ToolError::new(format!("写入知识库笔记失败：{}，{error}", tmp.display()))
+            ToolError::new(format!("写入工作日志笔记失败：{}，{error}", tmp.display()))
         })?;
         fs::rename(&tmp, &target).map_err(|error| {
-            ToolError::new(format!("保存知识库笔记失败：{}，{error}", target.display()))
+            ToolError::new(format!("保存工作日志笔记失败：{}，{error}", target.display()))
         })?;
         self.refresh_index()?;
+        self.record_change();
         self.meta_for(&target)
     }
 
@@ -490,14 +507,14 @@ impl KnowledgeBase {
         )
     }
 
-    /// 删除一篇笔记并刷新索引；`INDEX.md` / `README.md` 由知识库自动维护，不允许删除。
+    /// 删除一篇笔记并刷新索引；`INDEX.md` / `README.md` 由工作日志自动维护，不允许删除。
     ///
     /// 返回被删笔记的元数据，便于调用方回报「删了哪一篇」。
     pub fn delete(&self, rel_path: &str) -> Result<NoteMeta, ToolError> {
         let target = self.safe_join(rel_path, ".md")?;
         if !target.is_file() {
             return Err(ToolError::new(format!(
-                "知识库笔记不存在：{}。",
+                "工作日志笔记不存在：{}。",
                 self.display_path(&target)
             )));
         }
@@ -507,7 +524,7 @@ impl KnowledgeBase {
             .unwrap_or_default();
         if name == INDEX_FILENAME || name == README_FILENAME {
             return Err(ToolError::new(format!(
-                "{} 由知识库自动维护，不能删除。",
+                "{} 由工作日志自动维护，不能删除。",
                 self.display_path(&target)
             )));
         }
@@ -515,16 +532,17 @@ impl KnowledgeBase {
         let meta = self.meta_for(&target)?;
         fs::remove_file(&target).map_err(|error| {
             ToolError::new(format!(
-                "删除知识库笔记失败：{}，{}",
+                "删除工作日志笔记失败：{}，{}",
                 self.display_path(&target),
                 python_os_error(&error)
             ))
         })?;
         self.refresh_index()?;
+        self.record_change();
         Ok(meta)
     }
 
-    /// 清空知识库里的全部笔记，并刷新索引。
+    /// 清空工作日志里的全部笔记，并刷新索引。
     ///
     /// 只删 `scan_note_files` 认到的笔记（`.md`、跳过隐藏项与 `INDEX.md` / `README.md`）：
     /// 根目录、`attachments/` 里的图片与手工放的其它文件都不动。返回被删笔记的相对路径。
@@ -551,15 +569,21 @@ impl KnowledgeBase {
             )));
         }
         self.refresh_index()?;
+        self.record_change();
         Ok(removed)
+    }
+
+    /// 记一次工作日志变更：只抬高整理水位，失败忽略。
+    fn record_change(&self) {
+        omnicrawl_session::worklog_dream::record_change(&resolve_lenient(&self.root));
     }
 
     fn meta_for(&self, target: &Path) -> Result<NoteMeta, ToolError> {
         let bytes = fs::read(target).map_err(|error| {
-            ToolError::new(format!("读取知识库笔记失败：{}。", python_os_error(&error)))
+            ToolError::new(format!("读取工作日志笔记失败：{}。", python_os_error(&error)))
         })?;
         let text = String::from_utf8(bytes)
-            .map_err(|_| ToolError::new("知识库笔记必须是 UTF-8 文本。"))?;
+            .map_err(|_| ToolError::new("工作日志笔记必须是 UTF-8 文本。"))?;
         let (meta, _body, _extra) = parse_frontmatter(&text);
         let root = resolve_lenient(&self.root);
         let resolved = resolve_lenient(target);
@@ -642,7 +666,7 @@ impl KnowledgeBase {
         Ok(results)
     }
 
-    /// 浏览知识库目录，或按字段筛选笔记。
+    /// 浏览工作日志目录，或按字段筛选笔记。
     pub fn list_entries(
         &self,
         rel_path: Option<&str>,
@@ -658,7 +682,7 @@ impl KnowledgeBase {
             let root = resolve_lenient(&self.root);
             let resolved = resolve_lenient(&target);
             let Ok(relative) = resolved.strip_prefix(&root) else {
-                return Err(ToolError::new(format!("知识库路径不存在：{raw_path}。")));
+                return Err(ToolError::new(format!("工作日志路径不存在：{raw_path}。")));
             };
             let target_rel = to_posix(relative);
             if target.is_dir() {
@@ -671,7 +695,7 @@ impl KnowledgeBase {
             } else if target.is_file() {
                 notes.retain(|note| note.rel_path == target_rel);
             } else {
-                return Err(ToolError::new(format!("知识库路径不存在：{raw_path}。")));
+                return Err(ToolError::new(format!("工作日志路径不存在：{raw_path}。")));
             }
         }
 
@@ -1123,8 +1147,8 @@ const RERANK_INSTRUCTIONS: &str =
     "给定 state 里的检索查询与过滤条件，判断每个候选项与查询的相关程度；\
 state 是事实来源，不要根据候选项自身措辞推测查询。";
 
-pub fn kb_search(
-    base: &KnowledgeBase,
+pub fn worklog_search(
+    base: &WorklogBase,
     rerank: &RerankOptions,
     embedding: &EmbeddingOptions,
     arguments: &Map<String, Value>,
@@ -1184,7 +1208,7 @@ pub fn kb_search(
     ))
 }
 
-pub fn kb_read(base: &KnowledgeBase, arguments: &Map<String, Value>) -> ToolOutcome {
+pub fn worklog_read(base: &WorklogBase, arguments: &Map<String, Value>) -> ToolOutcome {
     let path = argument_text(arguments, "path");
     if path.is_empty() {
         return Err(ToolError::new("path 不能为空。"));
@@ -1206,7 +1230,7 @@ pub fn kb_read(base: &KnowledgeBase, arguments: &Map<String, Value>) -> ToolOutc
     Ok(text)
 }
 
-pub fn kb_write(base: &KnowledgeBase, arguments: &Map<String, Value>) -> ToolOutcome {
+pub fn worklog_write(base: &WorklogBase, arguments: &Map<String, Value>) -> ToolOutcome {
     let path = argument_text(arguments, "path");
     if path.is_empty() {
         return Err(ToolError::new("path 不能为空。"));
@@ -1245,7 +1269,7 @@ pub fn kb_write(base: &KnowledgeBase, arguments: &Map<String, Value>) -> ToolOut
     ))
 }
 
-pub fn kb_append(base: &KnowledgeBase, arguments: &Map<String, Value>) -> ToolOutcome {
+pub fn worklog_append(base: &WorklogBase, arguments: &Map<String, Value>) -> ToolOutcome {
     let path = argument_text(arguments, "path");
     if path.is_empty() {
         return Err(ToolError::new("path 不能为空。"));
@@ -1261,7 +1285,7 @@ pub fn kb_append(base: &KnowledgeBase, arguments: &Map<String, Value>) -> ToolOu
 }
 
 /// 删除一篇笔记（`INDEX.md` / `README.md` 不允许删除），并刷新索引。
-pub fn kb_delete(base: &KnowledgeBase, arguments: &Map<String, Value>) -> ToolOutcome {
+pub fn worklog_delete(base: &WorklogBase, arguments: &Map<String, Value>) -> ToolOutcome {
     let path = argument_text(arguments, "path");
     if path.is_empty() {
         return Err(ToolError::new("path 不能为空。"));
@@ -1270,7 +1294,7 @@ pub fn kb_delete(base: &KnowledgeBase, arguments: &Map<String, Value>) -> ToolOu
     Ok(python_dumps(&json!({"deleted": meta.to_value()}), 2))
 }
 
-pub fn kb_list(base: &KnowledgeBase, arguments: &Map<String, Value>) -> ToolOutcome {
+pub fn worklog_list(base: &WorklogBase, arguments: &Map<String, Value>) -> ToolOutcome {
     let path = optional_text(arguments, "path");
     let project = optional_text(arguments, "project");
     let tags = read_optional_string_list(arguments, "tags");
@@ -1297,10 +1321,41 @@ mod tests {
     use std::sync::Arc;
 
     fn temp_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("omnicrawl-tui-knowledge-{name}"));
+        let root = std::env::temp_dir().join(format!("omnicrawl-tui-worklog-{name}"));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("创建临时知识库");
+        std::fs::create_dir_all(&root).expect("创建临时工作日志");
         root
+    }
+
+    #[test]
+    fn the_legacy_directory_is_renamed_once_and_found_afterwards() {
+        let parent = std::env::temp_dir().join("omnicrawl-worklog-migrate");
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(parent.join("knowledge")).expect("建旧目录");
+        std::fs::write(parent.join("knowledge").join("note.md"), "正文").expect("写旧笔记");
+
+        let root = migrate_legacy_root(&parent);
+        assert_eq!(root, parent.join("worklog"));
+        assert!(parent.join("worklog").join("note.md").is_file(), "内容跟着搬过去");
+        assert!(!parent.join("knowledge").exists(), "旧目录不留副本");
+        // 再调一次是幂等的：新目录已在，直接返回它。
+        assert_eq!(migrate_legacy_root(&parent), parent.join("worklog"));
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn two_directories_are_never_merged() {
+        let parent = std::env::temp_dir().join("omnicrawl-worklog-migrate-both");
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(parent.join("knowledge")).expect("建旧目录");
+        std::fs::create_dir_all(parent.join("worklog")).expect("建新目录");
+
+        // 两侧都在时不合并：静默合并可能丢掉各自已经演进的内容。
+        assert_eq!(migrate_legacy_root(&parent), parent.join("worklog"));
+        assert!(parent.join("knowledge").exists(), "旧目录原样保留");
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     fn arguments(value: Value) -> Map<String, Value> {
@@ -1362,21 +1417,21 @@ mod tests {
 
     #[test]
     fn dot_dot_paths_are_rejected() {
-        let base = KnowledgeBase::new(temp_root("escape"));
+        let base = WorklogBase::new(temp_root("escape"));
         assert_eq!(
             base.safe_join("../secret.md", "").unwrap_err().message,
-            "知识库路径不允许包含 ..。"
+            "工作日志路径不允许包含 ..。"
         );
         assert_eq!(
             base.read("../secret").unwrap_err().message,
-            "知识库路径不允许包含 ..。"
+            "工作日志路径不允许包含 ..。"
         );
     }
 
     #[test]
     fn notes_are_written_with_frontmatter_and_indexed() {
         let root = temp_root("write");
-        let base = KnowledgeBase::new(&root);
+        let base = WorklogBase::new(&root);
         let meta = base
             .write(
                 "projects/demo/2026-09-20-笔记",
@@ -1405,7 +1460,7 @@ mod tests {
     #[test]
     fn search_scores_title_matches_higher_and_snippets_around_the_term() {
         let root = temp_root("search");
-        let base = KnowledgeBase::new(&root);
+        let base = WorklogBase::new(&root);
         base.write(
             "topics/rust.md",
             "Rust 内核重写进度：检索命中。",
@@ -1426,7 +1481,7 @@ mod tests {
             },
         )
         .expect("写入应当成功");
-        let hits = kb_search(
+        let hits = worklog_search(
             &base,
             &RerankOptions::default(),
             &EmbeddingOptions::default(),
@@ -1460,11 +1515,11 @@ mod tests {
     #[test]
     fn rerank_reorders_hits_and_keeps_max_results() {
         let root = temp_root("rerank");
-        let base = KnowledgeBase::new(&root);
+        let base = WorklogBase::new(&root);
         for (path, title, body) in [
             ("topics/a.md", "甲", "rust 检索：内核工具表"),
             ("topics/b.md", "乙", "rust 检索：记忆排序"),
-            ("topics/c.md", "丙", "rust 检索：知识库索引"),
+            ("topics/c.md", "丙", "rust 检索：工作日志索引"),
         ] {
             base.write(
                 path,
@@ -1495,7 +1550,7 @@ mod tests {
             }),
             ..RerankOptions::default()
         };
-        let hits = kb_search(
+        let hits = worklog_search(
             &base,
             &options,
             &EmbeddingOptions::default(),
@@ -1519,7 +1574,7 @@ mod tests {
     #[test]
     fn rerank_failure_falls_back_to_local_order() {
         let root = temp_root("rerank-fail");
-        let base = KnowledgeBase::new(&root);
+        let base = WorklogBase::new(&root);
         base.write(
             "topics/only.md",
             "rust 检索回退",
@@ -1536,7 +1591,7 @@ mod tests {
             channel: None,
             ..RerankOptions::default()
         };
-        let hits = kb_search(
+        let hits = worklog_search(
             &base,
             &options,
             &EmbeddingOptions::default(),
@@ -1551,7 +1606,7 @@ mod tests {
     #[test]
     fn deleting_a_note_removes_it_from_the_index() {
         let root = temp_root("delete");
-        let base = KnowledgeBase::new(&root);
+        let base = WorklogBase::new(&root);
         base.write(
             "topics/gone.md",
             "正文",
@@ -1566,7 +1621,7 @@ mod tests {
         assert_eq!(base.list_notes().len(), 1);
 
         let output =
-            kb_delete(&base, &arguments(json!({"path": "topics/gone"}))).expect("删除应当成功");
+            worklog_delete(&base, &arguments(json!({"path": "topics/gone"}))).expect("删除应当成功");
         let parsed: Value = serde_json::from_str(&output).expect("结果是 JSON");
         assert_eq!(parsed["deleted"]["title"], "待删", "{output}");
         assert_eq!(parsed["deleted"]["path"], "topics/gone.md", "{output}");
@@ -1583,33 +1638,33 @@ mod tests {
     #[test]
     fn deleting_a_missing_note_reports_its_path() {
         let root = temp_root("delete-missing");
-        let base = KnowledgeBase::new(&root);
-        let error = kb_delete(&base, &arguments(json!({"path": "topics/none"})))
+        let base = WorklogBase::new(&root);
+        let error = worklog_delete(&base, &arguments(json!({"path": "topics/none"})))
             .expect_err("不存在的笔记应当报错");
         assert!(
-            error.message.contains("知识库笔记不存在"),
+            error.message.contains("工作日志笔记不存在"),
             "{}",
             error.message
         );
     }
 
-    /// INDEX.md / README.md 由知识库自动维护，删除必须被拒绝。
+    /// INDEX.md / README.md 由工作日志自动维护，删除必须被拒绝。
     #[test]
     fn index_and_readme_cannot_be_deleted() {
         let root = temp_root("delete-index");
-        let base = KnowledgeBase::new(&root);
+        let base = WorklogBase::new(&root);
         base.refresh_index().expect("索引已建立");
         for name in ["INDEX.md", "README.md"] {
             std::fs::write(
                 root.join(name),
-                "# 由知识库维护
+                "# 由工作日志维护
 ",
             )
             .expect("写文件");
-            let error = kb_delete(&base, &arguments(json!({"path": name})))
+            let error = worklog_delete(&base, &arguments(json!({"path": name})))
                 .expect_err("不该允许删除自动维护的文件");
             assert!(
-                error.message.contains("由知识库自动维护"),
+                error.message.contains("由工作日志自动维护"),
                 "{name}: {}",
                 error.message
             );
@@ -1617,11 +1672,11 @@ mod tests {
         }
     }
 
-    /// 清除知识库只删笔记：根目录、`README.md`、`INDEX.md` 与非 Markdown 文件都留下。
+    /// 清除工作日志只删笔记：根目录、`README.md`、`INDEX.md` 与非 Markdown 文件都留下。
     #[test]
     fn clear_notes_keeps_the_directory_and_managed_files() {
         let root = temp_root("clear-notes");
-        let base = KnowledgeBase::new(&root);
+        let base = WorklogBase::new(&root);
         std::fs::create_dir_all(root.join("projects")).expect("建子目录");
         std::fs::create_dir_all(root.join("attachments")).expect("建附件目录");
         base.refresh_index().expect("索引已建立");
@@ -1635,7 +1690,7 @@ mod tests {
 
         assert_eq!(removed, vec!["a.md".to_string(), "projects/b.md".to_string()]);
         assert!(root.is_dir(), "根目录不该被删");
-        assert!(root.join("README.md").is_file(), "README 由知识库维护");
+        assert!(root.join("README.md").is_file(), "README 由工作日志维护");
         assert!(root.join(INDEX_FILENAME).is_file(), "索引要重建出来");
         assert!(root.join("attachments/pic.png").is_file(), "附件不是笔记");
         assert!(!root.join("a.md").exists());
@@ -1643,21 +1698,21 @@ mod tests {
         assert!(base.list_notes().is_empty(), "笔记应当全没了");
     }
 
-    /// 空知识库清除不报错，返回空清单。
+    /// 空工作日志清除不报错，返回空清单。
     #[test]
-    fn clearing_an_empty_knowledge_base_is_a_no_op() {
+    fn clearing_an_empty_worklog_base_is_a_no_op() {
         let root = temp_root("clear-empty");
-        let base = KnowledgeBase::new(&root);
+        let base = WorklogBase::new(&root);
         assert!(base.clear_notes().expect("空库也算成功").is_empty());
     }
 
     /// 越界路径与 write/read 同口径，一律拒绝。
     #[test]
-    fn deleting_outside_the_knowledge_base_is_rejected() {
+    fn deleting_outside_the_worklog_base_is_rejected() {
         let root = temp_root("delete-escape");
-        let base = KnowledgeBase::new(&root);
-        let error = kb_delete(&base, &arguments(json!({"path": "../secret"})))
+        let base = WorklogBase::new(&root);
+        let error = worklog_delete(&base, &arguments(json!({"path": "../secret"})))
             .expect_err("越界路径应当被拒绝");
-        assert_eq!(error.message, "知识库路径不允许包含 ..。");
+        assert_eq!(error.message, "工作日志路径不允许包含 ..。");
     }
 }

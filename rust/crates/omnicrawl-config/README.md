@@ -165,7 +165,7 @@ agent 不能按单次任务改搜索通路。与前几段分开是刻意的：`[
 同一文件里的 `[features]` 段是功能开关（`DECISION_SWITCHES` 是唯一来源：读盘、写盘、界面与
 测试都读它；新增开关只需往表里加一项）。当前七项：
 `tool_call_review`（工具调用审查使用决策模型）、`memory_search_rerank`（记忆搜索使用决策模型
-排序）、`kb_search_rerank`（知识库检索使用决策模型排序）、`skill_search_rerank`（Skill 检索使用
+排序）、`worklog_search_rerank`（工作日志检索使用决策模型排序）、`skill_search_rerank`（Skill 检索使用
 决策模型排序）、`web_search_rerank`（联网搜索使用决策模型重排序）、`ask_user_custody`（提问由
 决策模型自动作答）与 `tool_call_prune`（旧一轮工具调用按需淘汰），均默认关闭；读写走
 `load_decision_switches` / `save_decision_switch`——前者读不出来时

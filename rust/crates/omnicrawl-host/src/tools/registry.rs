@@ -29,7 +29,7 @@ use super::decision_search::RerankOptions;
 use super::error::{attach_notice, command_result, text_failure, text_success, ToolError};
 use super::fetcher::{self, FetcherOptions};
 use super::image_gen::{self, ImageGenOptions};
-use super::knowledge::{self, KnowledgeBase};
+use super::worklog::{self, WorklogBase};
 use super::memory::{self, MemoryOptions};
 use super::monitor::MonitorManager;
 use super::paths::WorkspacePaths;
@@ -53,12 +53,12 @@ pub const IMPLEMENTED_TOOLS: [&str; 36] = [
     "skill_search",
     "git",
     "monitor",
-    "kb_search",
-    "kb_read",
-    "kb_write",
-    "kb_append",
-    "kb_list",
-    "kb_delete",
+    "worklog_search",
+    "worklog_read",
+    "worklog_write",
+    "worklog_append",
+    "worklog_list",
+    "worklog_delete",
     "memory_search",
     "memory_read",
     "memory_expand_related",
@@ -82,14 +82,14 @@ pub const IMPLEMENTED_TOOLS: [&str; 36] = [
 pub const META_RUNNERS: [&str; 3] = ["update_todos", "ask_user", "pause_work"];
 /// 工具表里按 runner 绑定进表的工具：本宿主已绑定这三个。
 pub const BOUND_RUNNERS: [&str; 3] = ["find", "git", "monitor"];
-/// 知识库工具：runner 名即工具名，整组注册或整组不注册。
-pub const KNOWLEDGE_RUNNERS: [&str; 6] = [
-    "kb_search",
-    "kb_read",
-    "kb_write",
-    "kb_append",
-    "kb_list",
-    "kb_delete",
+/// 工作日志工具：runner 名即工具名，整组注册或整组不注册。
+pub const WORKLOG_RUNNERS: [&str; 6] = [
+    "worklog_search",
+    "worklog_read",
+    "worklog_write",
+    "worklog_append",
+    "worklog_list",
+    "worklog_delete",
 ];
 /// 记忆工具：整组由 `memory_enabled` 控制。
 pub const MEMORY_RUNNERS: [&str; 5] = [
@@ -190,24 +190,24 @@ pub struct RegistryOptions {
     /// 与 `disabled_tools` 的区别是语义方向：那边是「关掉几个」，这边是「只开这些」。
     /// 无人值守场景（`[mqtt]` 回路）用后者——新增工具不该因为没被拉黑就自动获得无人值守权限。
     pub allowed_tools: Option<Vec<String>>,
-    /// 知识库根目录；未配置时用 `~/.OmniCrawl/knowledge`。
-    pub knowledge_root: Option<PathBuf>,
-    /// 知识库工具是否注册（`[knowledge] enabled`）：整组进表或整组不进表。
+    /// 工作日志根目录；未配置时用 `~/.OmniCrawl/worklog`。
+    pub worklog_root: Option<PathBuf>,
+    /// 工作日志工具是否注册（`[worklog] enabled`）：整组进表或整组不进表。
     ///
-    /// 默认开启，与 `[knowledge]` 缺省时的业务默认值一致：知识库是既有能力，
+    /// 默认开启，与 `[worklog]` 缺省时的业务默认值一致：工作日志是既有能力，
     /// 升级后不该悄悄消失。装配处仍应显式按配置填入真值。
-    pub knowledge_enabled: bool,
+    pub worklog_enabled: bool,
     /// 配置工具的配置环境；未注入时按进程环境解析 `~/.OmniCrawl`。
     pub config_env: Option<ConfigEnvironment>,
     /// 沙盒运行期配置；未注入时按 `~/.OmniCrawl/config.toml` 的 `[sandbox]` 段构造。
     ///
     /// 沙盒关闭（`enabled = false`）时它是空操作，不改变任何执行行为。
     pub sandbox: Option<Arc<crate::sandbox::Sandbox>>,
-    /// 知识库检索重排（`decision_models.toml` 的 `kb_search_rerank` 开关）。
-    pub knowledge_rerank: Arc<RerankOptions>,
+    /// 工作日志检索重排（`decision_models.toml` 的 `worklog_search_rerank` 开关）。
+    pub worklog_rerank: Arc<RerankOptions>,
     /// Skill 检索重排（`decision_models.toml` 的 `skill_search_rerank` 开关）。
     pub skill_rerank: Arc<RerankOptions>,
-    /// Skill 与知识库检索的第二阶段精排（`[memory_rerank] enabled` 的重排序模型）。
+    /// Skill 与工作日志检索的第二阶段精排（`[memory_rerank] enabled` 的重排序模型）。
     pub search_embedding: Arc<crate::embedding_client::EmbeddingOptions>,
     /// 联网工具的运行期配置（传输可注入，测试用桩替换）。
     pub web_search: WebSearchOptions,
@@ -252,13 +252,13 @@ impl Default for RegistryOptions {
             session_held_by_kernel: false,
             disabled_tools: Vec::new(),
             allowed_tools: None,
-            knowledge_root: None,
-            // 知识库是既有能力：缺省构造也必须开启，否则凡是没显式装配的宿主
-            // （测试、子代理子回合）都会看到「知识库工具整组消失」。
-            knowledge_enabled: true,
+            worklog_root: None,
+            // 工作日志是既有能力：缺省构造也必须开启，否则凡是没显式装配的宿主
+            // （测试、子代理子回合）都会看到「工作日志工具整组消失」。
+            worklog_enabled: true,
             config_env: None,
             sandbox: None,
-            knowledge_rerank: Arc::default(),
+            worklog_rerank: Arc::default(),
             skill_rerank: Arc::default(),
             search_embedding: Arc::default(),
             web_search: WebSearchOptions::default(),
@@ -281,8 +281,8 @@ pub struct ToolRegistry {
     paths: WorkspacePaths,
     commands: Arc<CommandRunner>,
     monitors: MonitorManager,
-    knowledge: Arc<KnowledgeBase>,
-    knowledge_rerank: Arc<RerankOptions>,
+    worklog: Arc<WorklogBase>,
+    worklog_rerank: Arc<RerankOptions>,
     skill_rerank: Arc<RerankOptions>,
     search_embedding: Arc<crate::embedding_client::EmbeddingOptions>,
     memory: MemoryOptions,
@@ -366,10 +366,10 @@ impl ToolRegistry {
             .chain(IMAGE_RUNNERS.iter())
             .map(|name| (*name).to_string())
             .collect();
-        // 知识库组整组进表或整组不进表（`[knowledge] enabled`）：与记忆组同一口径，
-        // 关掉之后模型看不到 `kb_*`，也就不会去调用必然失败的入口。
-        if options.knowledge_enabled {
-            available.extend(KNOWLEDGE_RUNNERS.iter().map(|name| (*name).to_string()));
+        // 工作日志组整组进表或整组不进表（`[worklog] enabled`）：与记忆组同一口径，
+        // 关掉之后模型看不到 `worklog_*`，也就不会去调用必然失败的入口。
+        if options.worklog_enabled {
+            available.extend(WORKLOG_RUNNERS.iter().map(|name| (*name).to_string()));
         }
         if options.tts.is_some() {
             available.extend(TTS_RUNNERS.iter().map(|name| (*name).to_string()));
@@ -517,11 +517,11 @@ impl ToolRegistry {
         // 后台命令与同步命令走同一套隔离规则：`monitor` 起的进程必须也进容器，
         // 否则沙盒下它是一条以宿主身份运行的旁路。
         monitors.use_sandbox(sandbox.clone());
-        let knowledge = KnowledgeBase::new(
+        let worklog = WorklogBase::new(
             options
-                .knowledge_root
+                .worklog_root
                 .clone()
-                .unwrap_or_else(knowledge::default_root),
+                .unwrap_or_else(worklog::default_root),
         );
         let memory = MemoryOptions {
             workspace_root: paths.root().to_path_buf(),
@@ -539,8 +539,8 @@ impl ToolRegistry {
             paths,
             commands: Arc::new(commands),
             monitors,
-            knowledge: Arc::new(knowledge),
-            knowledge_rerank: options.knowledge_rerank.clone(),
+            worklog: Arc::new(worklog),
+            worklog_rerank: options.worklog_rerank.clone(),
             skill_rerank: options.skill_rerank.clone(),
             search_embedding: options.search_embedding.clone(),
             memory,
@@ -809,17 +809,17 @@ impl ToolRegistry {
                 Some(&IsolationGate::new(self.sandbox.clone())),
             ),
             "monitor" => self.run_monitor(&arguments),
-            "kb_search" => outcome_result(knowledge::kb_search(
-                &self.knowledge,
-                &self.knowledge_rerank,
+            "worklog_search" => outcome_result(worklog::worklog_search(
+                &self.worklog,
+                &self.worklog_rerank,
                 &self.search_embedding,
                 &arguments,
             )),
-            "kb_read" => outcome_result(knowledge::kb_read(&self.knowledge, &arguments)),
-            "kb_write" => outcome_result(knowledge::kb_write(&self.knowledge, &arguments)),
-            "kb_append" => outcome_result(knowledge::kb_append(&self.knowledge, &arguments)),
-            "kb_list" => outcome_result(knowledge::kb_list(&self.knowledge, &arguments)),
-            "kb_delete" => outcome_result(knowledge::kb_delete(&self.knowledge, &arguments)),
+            "worklog_read" => outcome_result(worklog::worklog_read(&self.worklog, &arguments)),
+            "worklog_write" => outcome_result(worklog::worklog_write(&self.worklog, &arguments)),
+            "worklog_append" => outcome_result(worklog::worklog_append(&self.worklog, &arguments)),
+            "worklog_list" => outcome_result(worklog::worklog_list(&self.worklog, &arguments)),
+            "worklog_delete" => outcome_result(worklog::worklog_delete(&self.worklog, &arguments)),
             "memory_search" => outcome_result(memory::memory_search(&self.memory, &arguments)),
             "memory_read" => outcome_result(memory::memory_read(&self.memory, &arguments)),
             "memory_expand_related" => {
@@ -1105,11 +1105,11 @@ mod tests {
             "skill_search",
             "git",
             "monitor",
-            "kb_search",
-            "kb_read",
-            "kb_write",
-            "kb_append",
-            "kb_list",
+            "worklog_search",
+            "worklog_read",
+            "worklog_write",
+            "worklog_append",
+            "worklog_list",
             "web_search",
             "fetcher",
             "image_gen",
@@ -1230,7 +1230,7 @@ mode = \"review\"
         assert_eq!(next.memory.session_id.as_deref(), Some("20260102-000000-abcdef"));
         assert!(next.memory.session_enabled);
         assert!(Arc::ptr_eq(&registry.commands, &next.commands));
-        assert!(Arc::ptr_eq(&registry.knowledge, &next.knowledge));
+        assert!(Arc::ptr_eq(&registry.worklog, &next.worklog));
         assert!(Arc::ptr_eq(&registry.sandbox, &next.sandbox));
         assert_eq!(registry.declarations(), next.declarations());
     }
@@ -1425,20 +1425,20 @@ mode = \"review\"
     }
 
     #[test]
-    fn knowledge_tools_run_through_the_registry() {
-        let root = std::env::temp_dir().join("omnicrawl-tui-registry-knowledge");
+    fn worklog_tools_run_through_the_registry() {
+        let root = std::env::temp_dir().join("omnicrawl-tui-registry-worklog");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("创建临时工作区");
-        let knowledge_root = root.join("kb");
+        let worklog_root = root.join("kb");
         let options = RegistryOptions {
-            knowledge_root: Some(knowledge_root.clone()),
+            worklog_root: Some(worklog_root.clone()),
             ..RegistryOptions::default()
         };
         let registry = ToolRegistry::new(&root, &options, 360).expect("工具表应当构建成功");
 
         let written = registry
             .execute(&call(
-                "kb_write",
+                "worklog_write",
                 json!({
                     "path": "projects/demo/note",
                     "content": "正文",
@@ -1446,14 +1446,14 @@ mode = \"review\"
                     "mode": "create",
                 }),
             ))
-            .expect("kb_write 应当被本宿主处理");
+            .expect("worklog_write 应当被本宿主处理");
         assert!(written.ok, "{}", written.output);
-        assert!(knowledge_root.join("projects/demo/note.md").is_file());
-        assert!(knowledge_root.join("INDEX.md").is_file());
+        assert!(worklog_root.join("projects/demo/note.md").is_file());
+        assert!(worklog_root.join("INDEX.md").is_file());
 
         let listed = registry
-            .execute(&call("kb_list", json!({})))
-            .expect("kb_list 应当被本宿主处理");
+            .execute(&call("worklog_list", json!({})))
+            .expect("worklog_list 应当被本宿主处理");
         assert!(listed.ok, "{}", listed.output);
         assert!(
             listed
@@ -1464,8 +1464,8 @@ mode = \"review\"
         );
 
         let searched = registry
-            .execute(&call("kb_search", json!({"query": "正文"})))
-            .expect("kb_search 应当被本宿主处理");
+            .execute(&call("worklog_search", json!({"query": "正文"})))
+            .expect("worklog_search 应当被本宿主处理");
         assert!(searched.ok, "{}", searched.output);
         assert!(
             searched.output.contains("\"score\":"),
@@ -1509,29 +1509,29 @@ mode = \"review\"
     }
 
     #[test]
-    fn knowledge_tools_follow_the_switch() {
-        let root = std::env::temp_dir().join("omnicrawl-tui-registry-knowledge-switch");
+    fn worklog_tools_follow_the_switch() {
+        let root = std::env::temp_dir().join("omnicrawl-tui-registry-worklog-switch");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("创建临时工作区");
 
         let on = RegistryOptions {
-            knowledge_enabled: true,
-            knowledge_root: Some(root.join("kb-on")),
+            worklog_enabled: true,
+            worklog_root: Some(root.join("kb-on")),
             ..RegistryOptions::default()
         };
         let names = declared_names(&ToolRegistry::new(&root, &on, 360).expect("工具表应当构建成功"));
-        for expected in KNOWLEDGE_RUNNERS {
+        for expected in WORKLOG_RUNNERS {
             assert!(names.contains(expected), "开关开启时缺少 {expected}");
         }
 
-        // 关掉之后整组消失：模型看不到入口，也就不会去调用必然失败的 `kb_*`。
+        // 关掉之后整组消失：模型看不到入口，也就不会去调用必然失败的 `worklog_*`。
         let off = RegistryOptions {
-            knowledge_enabled: false,
-            knowledge_root: Some(root.join("kb-off")),
+            worklog_enabled: false,
+            worklog_root: Some(root.join("kb-off")),
             ..RegistryOptions::default()
         };
         let names = declared_names(&ToolRegistry::new(&root, &off, 360).expect("工具表应当构建成功"));
-        for gone in KNOWLEDGE_RUNNERS {
+        for gone in WORKLOG_RUNNERS {
             assert!(!names.contains(gone), "开关关闭时不该出现 {gone}");
         }
         // 别的组不受牵连（记忆组在 default() 里本就是关闭的，换 core 工具做对照）。

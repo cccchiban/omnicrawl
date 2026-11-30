@@ -15,6 +15,7 @@ pub mod locking;
 pub mod memory;
 pub mod memory_ranking;
 pub mod memory_dream;
+pub mod worklog_dream;
 pub mod memory_store;
 pub mod naming;
 pub mod project;

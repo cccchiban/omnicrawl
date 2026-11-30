@@ -134,7 +134,7 @@ pub fn start_dream_worker(environment: &ConfigEnvironment) -> Arc<AtomicBool> {
             loop {
                 let (ok, note) = dream_once(&environment);
                 if !ok {
-                    eprintln!("[tray] 记忆整理未完成：{note}");
+                    eprintln!("[tray] 后台整理未完成：{note}");
                 }
                 // 逐段睡，好让 alive 置假后能及时收手。
                 for _ in 0..(DREAM_POLL_SECONDS / 5) {
@@ -149,7 +149,7 @@ pub fn start_dream_worker(environment: &ConfigEnvironment) -> Arc<AtomicBool> {
             }
         });
     if let Err(error) = spawned {
-        eprintln!("[tray] 启动记忆整理轮询失败：{error}");
+        eprintln!("[tray] 启动后台整理轮询失败：{error}");
     }
     alive
 }

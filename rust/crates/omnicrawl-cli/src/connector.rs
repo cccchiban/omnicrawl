@@ -47,7 +47,7 @@ const KERNEL_HELP_TEXT: &str =
     "/status 查看工作区与会话；/new 开启新会话；/workspace <路径> 切换工作区";
 
 /// 内核连接器模式自持的工具名，与 Python 侧 `omnicrawl/agent/toolkit/tools.py` 的常量一致。
-/// 文件、shell、git、知识库与记忆等工具仍由宿主提供，内核只挂不需要额外执行器的三个。
+/// 文件、shell、git、工作日志与记忆等工具仍由宿主提供，内核只挂不需要额外执行器的三个。
 const TODO_TOOL_NAME: &str = "update_todos";
 const ASK_USER_TOOL_NAME: &str = "ask_user";
 const PAUSE_WORK_TOOL_NAME: &str = "pause_work";

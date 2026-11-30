@@ -182,7 +182,7 @@ pub(super) fn options_from_process_profile(
         ),
         ..MemoryOptions::default()
     };
-    // 知识库与 Skill 检索的第二阶段精排：与记忆召回共用同一份向量模型配置。
+    // 工作日志与 Skill 检索的第二阶段精排：与记忆召回共用同一份向量模型配置。
     options.registry_options.search_embedding = Arc::new(
         omnicrawl_host::embedding_client::embedding_options_from_config(
             env,
@@ -190,8 +190,8 @@ pub(super) fn options_from_process_profile(
             load_feature_enabled(env, "memory_rerank", false, None, None).unwrap_or(false),
         ),
     );
-    // 知识库检索重排：与 TUI 同源，按 `[decision_models.features] kb_search_rerank` 装配。
-    options.registry_options.knowledge_rerank = Arc::new(
+    // 工作日志检索重排：与 TUI 同源，按 `[decision_models.features] worklog_search_rerank` 装配。
+    options.registry_options.worklog_rerank = Arc::new(
         omnicrawl_host::tools::rerank_options_from_config(env, DECISION_SWITCH_KB_SEARCH),
     );
     // Skill 检索重排：同一装配口径（`[decision_models.features] skill_search_rerank`）。
@@ -201,16 +201,16 @@ pub(super) fn options_from_process_profile(
     // 工具开关（`[tools]` 段）同样在启动期装载：若这里不装，`config.toml` 里关掉的
     // 内置工具（如 `powershell`）启动后仍会照旧进表，模型可见即可调用，开关形同虚设。
     options.registry_options.disabled_tools = load_disabled_tools(env, None).unwrap_or_default();
-    // 知识库组整组进出（`[knowledge] enabled`）：与记忆组同源装配，不装的话配置里
-    // 关掉知识库后工具仍会照旧进表，开关形同虚设。
-    options.registry_options.knowledge_enabled = load_feature_enabled(
+    // 工作日志组整组进出（`[worklog] enabled`）：与记忆组同源装配，不装的话配置里
+    // 关掉工作日志后工具仍会照旧进表，开关形同虚设。
+    options.registry_options.worklog_enabled = load_feature_enabled(
         env,
-        "knowledge",
-        omnicrawl_config::features::knowledge::DEFAULT_KNOWLEDGE_ENABLED,
+        "worklog",
+        omnicrawl_config::features::worklog::DEFAULT_WORKLOG_ENABLED,
         None,
         None,
     )
-    .unwrap_or(omnicrawl_config::features::knowledge::DEFAULT_KNOWLEDGE_ENABLED);
+    .unwrap_or(omnicrawl_config::features::worklog::DEFAULT_WORKLOG_ENABLED);
     // 联网搜索同样在启动期装载：`RegistryOptions::default()` 的搜索选项是「默认引擎 duckduckgo +
     // 无凭据」，这里不装的话 `[web_search]` 里选的 tavily/exa/firecrawl/anysearch/tinyfish 与各自的 API Key 全部
     // 失效，工具会一直报「来源：duckduckgo」（与 TUI 同源，见 `web_search_options_from_config`）。

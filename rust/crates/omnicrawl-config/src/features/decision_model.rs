@@ -597,8 +597,8 @@ pub const DECISION_SWITCH_TOOL_REVIEW: &str = "tool_call_review";
 /// 「记忆搜索走决策模型排序」开关的配置键。
 pub const DECISION_SWITCH_MEMORY_SEARCH: &str = "memory_search_rerank";
 
-/// 「知识库检索走决策模型排序」开关的配置键。
-pub const DECISION_SWITCH_KB_SEARCH: &str = "kb_search_rerank";
+/// 「工作日志检索走决策模型排序」开关的配置键。
+pub const DECISION_SWITCH_KB_SEARCH: &str = "worklog_search_rerank";
 
 /// 「Skill 检索走决策模型排序」开关的配置键。
 pub const DECISION_SWITCH_SKILL_SEARCH: &str = "skill_search_rerank";
@@ -649,7 +649,7 @@ pub const DECISION_SWITCHES: [DecisionSwitchSpec; 7] = [
     },
     DecisionSwitchSpec {
         key: DECISION_SWITCH_KB_SEARCH,
-        label: "知识库检索使用决策模型排序",
+        label: "工作日志检索使用决策模型排序",
         default: false,
         page: SwitchPage::Decision,
     },
@@ -1488,7 +1488,7 @@ mod tests {
         );
 
         // 新开关各自独立写回，互不影响。
-        save_decision_switch(&env, DECISION_SWITCH_KB_SEARCH, true, None).expect("写知识库开关");
+        save_decision_switch(&env, DECISION_SWITCH_KB_SEARCH, true, None).expect("写工作日志开关");
         save_decision_switch(&env, DECISION_SWITCH_SKILL_SEARCH, true, None)
             .expect("写 Skill 开关");
         save_decision_switch(&env, DECISION_SWITCH_WEB_SEARCH, true, None).expect("写联网搜索开关");

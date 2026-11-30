@@ -48,6 +48,25 @@ pub const DREAM_TOOLS: [&str; 6] = [
     "update_todos",
 ];
 
+/// 工作日志整理回合允许的工具（白名单，不是黑名单）。
+///
+/// 比记忆那组多一组 `worklog_*` 与 `read`：整理要读笔记正文，正文往往引用工作区里的文件。
+/// 仍然没有 `bash`／`write_file`／`Edit_file`／联网——工作日志的增删改只能经 `worklog_*`，
+/// 因此这个回合改不到工作区，也改不到工作日志之外的任何文件。
+pub const WORKLOG_TOOLS: [&str; 11] = [
+    "worklog_search",
+    "worklog_read",
+    "worklog_write",
+    "worklog_append",
+    "worklog_list",
+    "worklog_delete",
+    "read",
+    "list",
+    "find",
+    "grep",
+    "update_todos",
+];
+
 /// 一次整理的结局。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DreamOutcome {
@@ -83,6 +102,70 @@ impl DreamOutcome {
             Self::Failed { .. } => 1,
             _ => 0,
         }
+    }
+}
+
+/// 一次工作日志整理的结局。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorklogOutcome {
+    /// 整理完成。
+    Completed,
+    /// 没有待整理的内容（不需要起进程）。
+    NothingToDo,
+    /// 失败：原因可读，状态保留为未整理。
+    Failed { error: String },
+}
+
+impl WorklogOutcome {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Completed => "工作日志整理完成。".to_string(),
+            Self::NothingToDo => "没有需要整理的工作日志变更。".to_string(),
+            Self::Failed { error } => format!("工作日志整理失败：{error}"),
+        }
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Failed { .. } => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// 跑一次工作日志整理：有变更才动，跑完落水位。
+pub fn worklog_once(environment: &ConfigEnvironment, workspace: &Path) -> WorklogOutcome {
+    let Some(root) = crate::worklog_task::due_target(environment) else {
+        return WorklogOutcome::NothingToDo;
+    };
+    let notes = omnicrawl_host::tools::worklog::WorklogBase::new(&root).list_notes();
+    if notes.is_empty() {
+        // 空工作日志没有可整理的内容：照样记水位，免得留着待整理标记反复触发。
+        let _ = omnicrawl_session::worklog_dream::mark_dreamed(&root, Local::now().fixed_offset());
+        return WorklogOutcome::Completed;
+    }
+    let state = omnicrawl_session::worklog_dream::load_state(&root);
+    let message = crate::worklog_task::worklog_message(
+        &state,
+        &crate::worklog_task::render_listing(&notes),
+    );
+    omnicrawl_session::worklog_dream::record_attempt(&root, Local::now().fixed_offset());
+    match run_turn_with(
+        environment,
+        workspace,
+        &message,
+        &WORKLOG_TOOLS,
+        crate::worklog_task::WORKLOG_PROMPT_APPEND,
+    ) {
+        Ok(()) => {
+            if let Err(error) =
+                omnicrawl_session::worklog_dream::mark_dreamed(&root, Local::now().fixed_offset())
+            {
+                eprintln!("[dream] 写工作日志整理状态失败：{error}");
+            }
+            WorklogOutcome::Completed
+        }
+        Err(error) => WorklogOutcome::Failed { error },
     }
 }
 
@@ -136,10 +219,27 @@ fn run_turn(
     workspace: &Path,
     message: &str,
 ) -> Result<(), String> {
+    run_turn_with(
+        environment,
+        workspace,
+        message,
+        &DREAM_TOOLS,
+        DREAM_PROMPT_APPEND,
+    )
+}
+
+/// 同上，工具白名单与提示词追加段由调用方给出（工作日志整理与记忆整理各用一套）。
+fn run_turn_with(
+    environment: &ConfigEnvironment,
+    workspace: &Path,
+    message: &str,
+    tools: &[&str],
+    prompt_append: &str,
+) -> Result<(), String> {
     let mut options: ServiceOptions = omnicrawl_api::service::connector_options_from_process(environment)?;
     // 没有人在终端前点确认：审批只能靠自动审查（审查闸仍会拦下危险调用）。
     options.approval = ApprovalMode::Review;
-    options.registry_options.allowed_tools = Some(DREAM_TOOLS.iter().map(|name| name.to_string()).collect());
+    options.registry_options.allowed_tools = Some(tools.iter().map(|name| name.to_string()).collect());
     // 等人工确认的上限压到几秒：等不到就按拒绝处理。
     options.confirmation_timeout_seconds = options.confirmation_timeout_seconds.min(5.0);
     // 托管提问不启用：后台整理没有答主，宁可让模型按现有清单给结论。
@@ -150,9 +250,9 @@ fn run_turn(
     // 提示词与 TUI 同源，只在末尾追加后台约束：改写 `model.system_prompt` 会被
     // `runner_options` 用装配结果覆盖掉。
     if let Some(runtime) = options.prompt.as_ref() {
-        runtime.set_system_prompt_append(DREAM_PROMPT_APPEND.to_string());
+        runtime.set_system_prompt_append(prompt_append.to_string());
     } else {
-        options.model.system_prompt = append_prompt(&options.model.system_prompt);
+        options.model.system_prompt = append_prompt(&options.model.system_prompt, prompt_append);
     }
     // 内核可执行文件由宿主那套解析链给出，随宿主目录猜会在安装后找不到。
     let kernel = omnicrawl_api::service::resolve_kernel_program(environment, None);
@@ -224,10 +324,10 @@ fn drive(service: &Arc<AgentService>, message: &str) -> Result<(), String> {
 }
 
 /// 装不出 `PromptRuntime` 时的兜底：把约束直接接到整份系统提示词末尾。
-fn append_prompt(base: &str) -> String {
+fn append_prompt(base: &str, prompt_append: &str) -> String {
     let mut out = base.trim_end().to_string();
     out.push_str("\n\n");
-    out.push_str(DREAM_PROMPT_APPEND);
+    out.push_str(prompt_append);
     out
 }
 
@@ -244,6 +344,22 @@ pub fn maybe_dream(environment: &ConfigEnvironment, workspace: &Path) -> DreamOu
     }
     let targets = crate::memory_dream_task::due_targets(environment, workspace);
     dream_once(environment, workspace, &targets)
+}
+
+/// 托盘与 CLI 共用的入口：同一次轮询里先整理记忆，再整理工作日志。
+///
+/// 两件事各看各的水位、各有各的白名单，因此一条失败不影响另一条；工作台还开着时
+/// 两条都不做（后台整理的前提就是没人在看）。
+pub fn maybe_tidy(
+    environment: &ConfigEnvironment,
+    workspace: &Path,
+) -> (DreamOutcome, WorklogOutcome) {
+    if omnicrawl_workspace::workspace_running(environment) {
+        return (DreamOutcome::NothingToDo, WorklogOutcome::NothingToDo);
+    }
+    let memory = maybe_dream(environment, workspace);
+    let worklog = worklog_once(environment, workspace);
+    (memory, worklog)
 }
 
 #[cfg(test)]
@@ -310,7 +426,7 @@ mod tests {
 
     #[test]
     fn the_fallback_prompt_keeps_the_original_text() {
-        let prompt = append_prompt("基础提示词");
+        let prompt = append_prompt("基础提示词", DREAM_PROMPT_APPEND);
         assert!(prompt.starts_with("基础提示词"));
         assert!(prompt.contains("不要调用 ask_user"));
         assert!(!prompt.ends_with("\n\n"));

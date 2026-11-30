@@ -12,7 +12,7 @@ use ratatui::Terminal;
 use omnicrawl_tui::ui::settings::render::helpers::left_column_width;
 use omnicrawl_tui::ui::settings::{
     BackgroundValues, ChannelRow, DecisionRow, DecisionSwitchRow, DropdownField, FieldValue, Focus,
-    FormKind, HitAction, KnowledgeRow, MemoryRow, ModelParamRow, Pane, SettingsChange,
+    FormKind, HitAction, WorklogRow, MemoryRow, ModelParamRow, Pane, SettingsChange,
     SettingsEvent, SettingsState, SettingsValues, SubagentRow, ToolSwitchRow, VisionModelRef,
 };
 
@@ -703,18 +703,18 @@ fn feature_page_status_line_reports_saved_path() {
 }
 
 #[test]
-fn knowledge_page_renders_its_three_rows() {
+fn worklog_page_renders_its_three_rows() {
     let mut state = state();
-    while state.selected_key() != "knowledge" {
+    while state.selected_key() != "worklog" {
         state.handle_key(KeyCode::Down);
     }
-    assert_eq!(state.pane(), Pane::Knowledge);
-    assert_eq!(state.knowledge_row_value(KnowledgeRow::Enabled), "已开启", "缺省开启");
+    assert_eq!(state.pane(), Pane::Worklog);
+    assert_eq!(state.worklog_row_value(WorklogRow::Enabled), "已开启", "缺省开启");
 
     let screen = text(&draw(&state, WIDTH, HEIGHT));
-    assert!(screen.contains("知识库"), "左栏与页内都要有这一项：{screen}");
-    assert!(screen.contains("清除所有知识库"), "缺一行：{screen}");
-    assert!(screen.contains("打开知识库文件夹"), "缺一行：{screen}");
+    assert!(screen.contains("工作日志"), "左栏与页内都要有这一项：{screen}");
+    assert!(screen.contains("清除所有工作日志"), "缺一行：{screen}");
+    assert!(screen.contains("打开工作日志文件夹"), "缺一行：{screen}");
     assert!(screen.contains("已开启"), "开关状态要显示出来");
 }
 

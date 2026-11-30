@@ -158,12 +158,12 @@ impl SettingsState {
                 }
                 already
             }
-            Pane::Knowledge => {
-                let target = index.min(KnowledgeRow::ORDER.len() - 1);
-                let already = self.knowledge.selected() == target;
+            Pane::Worklog => {
+                let target = index.min(WorklogRow::ORDER.len() - 1);
+                let already = self.worklog.selected() == target;
                 if !already {
-                    let delta = target as isize - self.knowledge.selected() as isize;
-                    self.knowledge.move_selection(delta);
+                    let delta = target as isize - self.worklog.selected() as isize;
+                    self.worklog.move_selection(delta);
                 }
                 already
             }

@@ -62,15 +62,25 @@ impl DreamState {
 
     /// 待整理变更是否仍在 24 小时窗口内。
     pub fn is_fresh(&self, now: DateTime<FixedOffset>) -> bool {
+        self.is_fresh_at(now, DREAM_WINDOW_HOURS)
+    }
+
+    /// 待整理变更是否仍在 `hours` 小时窗口内。
+    pub fn is_fresh_at(&self, now: DateTime<FixedOffset>, hours: i64) -> bool {
         match self.changed_at {
-            Some(changed_at) => now - changed_at <= Duration::hours(DREAM_WINDOW_HOURS),
+            Some(changed_at) => now - changed_at <= Duration::hours(hours),
             None => false,
         }
     }
 
     /// 现在该不该尝试整理：有新鲜的未整理变更，且同一修订号不在冷却窗口内。
     pub fn wants_attempt(&self, now: DateTime<FixedOffset>) -> bool {
-        if !self.has_pending_changes() || !self.is_fresh(now) {
+        self.wants_attempt_at(now, DREAM_WINDOW_HOURS)
+    }
+
+    /// 同上，窗口时长由调用方给出（工作日志与记忆的窗口各自独立）。
+    pub fn wants_attempt_at(&self, now: DateTime<FixedOffset>, hours: i64) -> bool {
+        if !self.has_pending_changes() || !self.is_fresh_at(now, hours) {
             return false;
         }
         if self.attempted_revision != self.revision {
@@ -93,7 +103,12 @@ pub fn state_path(store_root: &Path) -> PathBuf {
 /// 坏状态文件不该让整个功能静默失效：退回默认值时 `revision` 为 0，判定就是
 /// 「没有变更、不该做梦」，而下一记变更会重新写出完整状态。
 pub fn load_state(store_root: &Path) -> DreamState {
-    let Ok(text) = std::fs::read_to_string(state_path(store_root)) else {
+    load_state_from(&state_path(store_root))
+}
+
+/// 同一个读取逻辑，文件路径由调用方给出（工作日志的状态文件不在记忆根下）。
+pub fn load_state_from(path: &Path) -> DreamState {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return DreamState::default();
     };
     let Ok(data) = serde_json::from_str::<Value>(&text) else {
@@ -120,13 +135,21 @@ pub fn load_state(store_root: &Path) -> DreamState {
 /// 不做 fsync：水位是「下次要不要整理」的提示，掉电丢一次最多少整理一次，
 /// 不值得在每次记忆写入时多付一次同步。
 pub fn save_state(store_root: &Path, state: &DreamState) -> Result<(), SessionStoreError> {
-    std::fs::create_dir_all(store_root).map_err(|error| {
+    save_state_to(&state_path(store_root), store_root, state)
+}
+
+/// 同一个落盘逻辑，文件路径与要建出来的目录由调用方给出。
+pub fn save_state_to(
+    path: &Path,
+    directory: &Path,
+    state: &DreamState,
+) -> Result<(), SessionStoreError> {
+    std::fs::create_dir_all(directory).map_err(|error| {
         SessionStoreError::new(format!(
             "创建记忆目录失败：{}，{error}",
-            store_root.display()
+            directory.display()
         ))
     })?;
-    let path = state_path(store_root);
     let payload = json!({
         "revision": state.revision,
         "changed_at": state.changed_at.map(format_memory_datetime),

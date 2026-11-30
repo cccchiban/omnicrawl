@@ -472,12 +472,12 @@
         "expected": "memory_read 2 条记忆"
       },
       {
-        "name": "kb_read",
+        "name": "worklog_read",
         "arguments": {
           "path": "projects/x.md"
         },
         "result": "",
-        "expected": "kb_read projects/x.md"
+        "expected": "worklog_read projects/x.md"
       },
       {
         "name": "mcp__x__custom",
@@ -635,7 +635,7 @@
         "expected": ""
       },
       {
-        "name": "kb_read",
+        "name": "worklog_read",
         "arguments": {
           "path": "projects/x.md"
         },

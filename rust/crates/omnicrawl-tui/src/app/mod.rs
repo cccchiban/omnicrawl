@@ -760,15 +760,15 @@ impl App {
                 );
             }
         }
-        // 知识库组同理：`[knowledge] enabled` 缺省开启，读不出来也按开启（既有能力不该消失）。
-        let knowledge_enabled = load_feature_enabled(
+        // 工作日志组同理：`[worklog] enabled` 缺省开启，读不出来也按开启（既有能力不该消失）。
+        let worklog_enabled = load_feature_enabled(
             &environment,
-            "knowledge",
-            omnicrawl_config::features::knowledge::DEFAULT_KNOWLEDGE_ENABLED,
+            "worklog",
+            omnicrawl_config::features::worklog::DEFAULT_WORKLOG_ENABLED,
             None,
             None,
         )
-        .unwrap_or(omnicrawl_config::features::knowledge::DEFAULT_KNOWLEDGE_ENABLED);
+        .unwrap_or(omnicrawl_config::features::worklog::DEFAULT_WORKLOG_ENABLED);
         // `[tools]` 段的禁用开关同样要在构造期装载：此前只在设置面板切换
         // （`apply_tool_switch`）时才赋值，启动路径漏装，配置里关掉的工具重启后照旧进表。
         let disabled_tools = load_disabled_tools(&environment, None).unwrap_or_default();
@@ -808,7 +808,7 @@ impl App {
             // 用户级常开（目录由 `MemoryOptions::store` 按 `DEFAULT_MEMORY_DIRECTORY` 与
             // `$HOME` 解析）。会话级目录要 session id，而 id 只在内核回执里出现。
             memory_enabled,
-            knowledge_enabled,
+            worklog_enabled,
             memory: MemoryOptions {
                 project_enabled: true,
                 user_enabled: true,
@@ -833,8 +833,8 @@ impl App {
                 ),
                 ..MemoryOptions::default()
             },
-            // 知识库检索重排：与记忆搜索同一套装配口径。
-            knowledge_rerank: Arc::new(omnicrawl_host::tools::rerank_options_from_config(
+            // 工作日志检索重排：与记忆搜索同一套装配口径。
+            worklog_rerank: Arc::new(omnicrawl_host::tools::rerank_options_from_config(
                 &environment,
                 DECISION_SWITCH_KB_SEARCH,
             )),
@@ -843,7 +843,7 @@ impl App {
                 &environment,
                 DECISION_SWITCH_SKILL_SEARCH,
             )),
-            // 知识库与 Skill 检索的第二阶段精排：与记忆召回共用同一份向量模型配置。
+            // 工作日志与 Skill 检索的第二阶段精排：与记忆召回共用同一份向量模型配置。
             search_embedding: Arc::new(
                 omnicrawl_host::embedding_client::embedding_options_from_config(
                     &environment,

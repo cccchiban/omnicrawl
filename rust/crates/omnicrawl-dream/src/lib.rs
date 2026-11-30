@@ -23,11 +23,16 @@ pub mod dream;
 pub mod memory_dream_task;
 
 pub use dream::{
-    dream_once, dream_session_root, maybe_dream, DreamOutcome, DREAM_TIMEOUT_SECONDS,
-    DREAM_TOOLS,
+    dream_once, dream_session_root, maybe_dream, maybe_tidy, worklog_once, DreamOutcome,
+    WorklogOutcome, DREAM_TIMEOUT_SECONDS, DREAM_TOOLS, WORKLOG_TOOLS,
+};
+pub use worklog_task::{
+    describe as describe_worklog, enabled as worklog_enabled, worklog_message, worklog_root,
+    WORKLOG_MAX_NOTES, WORKLOG_PROMPT_APPEND,
 };
 pub use memory_dream_task::{
     describe_targets, dream_message, dreams_enabled, due_targets, load_listing, project_root,
     render_listing, user_root, DreamScope, DreamTarget, DREAM_MAX_MEMORIES,
     DREAM_PROMPT_APPEND,
 };
+pub mod worklog_task;

@@ -255,7 +255,7 @@ impl ToolBatchHost for RemoteTools {
         // 送审裁决就在那里发生（本批此刻还是「小登」，从不被淘汰）。
         // 只有落事件的批次参与：子代理批次的调用不进父会话，也不该按父会话的历史淘汰。
         if persist_events {
-            // 淘汰范围在这里定：记忆 / 知识库 / `read` / `grep` 永不进送审（`prunable_tool`）。
+            // 淘汰范围在这里定：记忆 / 工作日志 / `read` / `grep` 永不进送审（`prunable_tool`）。
             // 放在内核而不是宿主，是为了让这些原文根本不离开本进程——送审负载是出网内容，
             // 「判了也大概率保留」的调用没必要先带出去再请宿主说保留。
             let batch: Vec<&AgentLoopObservation> = ordered

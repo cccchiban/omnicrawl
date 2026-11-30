@@ -9,7 +9,7 @@
 >
 > **执行进度见文末「九、执行记录」**：前 6 名已拆完 2 个、未接线功能已双通、零引用代码已清空。
 > **2026-11-19 有第三轮**（死码清理口径修正、trigger 去重缺陷修复、纯文本规模门禁），
-> 结论不在本文件内，见知识库 `projects/OmniCrawl/code-health-audit-round3.md`；
+> 结论不在本文件内，见工作日志 `projects/OmniCrawl/code-health-audit-round3.md`；
 > 本轮实测基线：生产行 >1000 的文件 **40 个**，门禁名单为 `rust/scripts/size_guard_allowlist.txt`。
 
 ---
@@ -72,7 +72,7 @@
 | 26 | `omnicrawl-jsdom/src/fetch_api.rs` | **1,187** | 1,187 | 0 | `fetch` / `Request` / `Response` / `Headers` 的 JS 面实现 |
 | 27 | `omnicrawl-llm/src/runtime.rs` | **1,168** | 1,215 | 47 | 4 个 `run_turn` 实现 + 运行时装配 |
 | 28 | `omnicrawl-controllers/src/subagents/tasks.rs` | **1,137** | 1,137 | 0 | 任务表、worker 池、空闲回调、取消 |
-| 29 | `omnicrawl-host/src/tools/knowledge.rs` | **1,114** | 1,312 | 198 | 知识库 CRUD + 索引 + 重排 |
+| 29 | `omnicrawl-host/src/tools/worklog.rs` | **1,114** | 1,312 | 198 | 工作日志 CRUD + 索引 + 重排 |
 | 30 | `omnicrawl-ipc/src/bridge.rs` | **1,107** | 1,107 | 0 | 协议帧桥 + 全部 V1 载荷类型（纯类型定义占大头） |
 
 31–37 名（`controllers/src/tool_args.rs` 1083、`context_compaction/policy.rs` 1077、`subagents/definitions.rs` 1077、`api/src/shared_store.rs` 1043、`host/src/review.rs` 1035、`mcp/src/client.rs` 1031、`extensions/src/skill.rs` 1010）略。

@@ -99,7 +99,7 @@ impl SettingsState {
             Pane::Tts => self.handle_tts_key(key),
             Pane::Sessions => self.handle_sessions_key(key),
             Pane::Memory => self.handle_memory_key(key),
-            Pane::Knowledge => self.handle_knowledge_key(key),
+            Pane::Worklog => self.handle_worklog_key(key),
             Pane::Background => self.handle_background_key(key),
             Pane::Pending => match key {
                 KeyCode::Esc | KeyCode::Left => {

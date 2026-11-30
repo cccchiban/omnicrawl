@@ -21,8 +21,8 @@ pub mod fetch_api;
 // 抓取引擎（`[fetcher]`）：本地直连或第三方抓取接口（Rust 侧新增，Python 无对映）。
 pub mod fetcher;
 pub mod image_gen;
-// 知识库开关（`[knowledge] enabled`）：工具组整组进出（Rust 侧新增，Python 无对映）。
-pub mod knowledge;
+// 工作日志开关（`[worklog] enabled`）：工具组整组进出（Rust 侧新增，Python 无对映）。
+pub mod worklog;
 // 记忆功能（`[memory]`）：遗忘时间（Rust 侧新增，Python 无对映）。
 pub mod memory;
 pub mod run_guard;

@@ -11,7 +11,7 @@
 //!
 //! 另有两条范围约束（同样由用户指定）：
 //! * 送审内容里带**用户本回合的请求原文**（`task`），作为判断「还有没有用」的背景；
-//! * 记忆与知识库工具、编辑与替换（`write_file` / `Edit_file`）与 `git` **永不送审**
+//! * 记忆与工作日志工具、编辑与替换（`write_file` / `Edit_file`）与 `git` **永不送审**
 //!   （见 [`prunable_tool`]）：前者给出的是跨回合的持久知识，写文件与替换文本是**已落盘的副作用**
 //!   （重跑既不幂等也未必复现，记录必须留在上下文里），`git` 的结果是仓库当时的快照；
 //!   反过来 `read` / `grep` 参与送审（用户指定）：文件内容与检索结果重读重查就能拿回。
@@ -37,7 +37,7 @@ pub const PRUNE_TASK_CHARS: usize = 1_200;
 /// 永不参与淘汰的工具名。
 ///
 /// 共同点是「结果本身就是事实，不能靠重跑拿回来」：
-/// * 记忆 / 知识库是跨回合持久知识的读写口，输出即后续步骤要引用的原文；
+/// * 记忆 / 工作日志是跨回合持久知识的读写口，输出即后续步骤要引用的原文；
 /// * `write_file` / `Edit_file` / `config_edit` 是**已落盘的副作用**，记录一旦被删，模型就不知道
 ///   文件或配置已经变成什么样、也无从判断后续还要不要接着改（重跑一次未必得到同一结果，甚至冲突）；
 /// * `git` 的结果是仓库在当时的快照（提交、差异、分支状态），重跑可能落到另一个状态上。
@@ -51,12 +51,12 @@ pub const PRUNE_EXCLUDED_TOOLS: [&str; 13] = [
     "memory_read",
     "memory_expand_related",
     "memory_write",
-    // 知识库组（同一个目录的 `knowledge` 组：`kb_search` 到 `kb_list` 是整组注册的）。
-    "kb_search",
-    "kb_read",
-    "kb_write",
-    "kb_append",
-    "kb_list",
+    // 工作日志组（同一个目录的 `worklog` 组：`worklog_search` 到 `worklog_list` 是整组注册的）。
+    "worklog_search",
+    "worklog_read",
+    "worklog_write",
+    "worklog_append",
+    "worklog_list",
     // 编辑、替换与配置写入：已落盘的副作用，记录本身就是要留的证据（注意大小写，写作 `Edit_file`）。
     "write_file",
     "Edit_file",
@@ -247,7 +247,7 @@ mod tests {
         PruneCandidate::bounded(call_id, tool, "{}", true, output)
     }
 
-    /// 记忆 / 知识库 / 编辑替换 / `git` 永不送审；`read` / `grep` 与其余工具照旧参与。
+    /// 记忆 / 工作日志 / 编辑替换 / `git` 永不送审；`read` / `grep` 与其余工具照旧参与。
     #[test]
     fn excluded_tools_never_enter_the_review() {
         for tool in PRUNE_EXCLUDED_TOOLS {

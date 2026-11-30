@@ -42,11 +42,11 @@ pub const HIDDEN_BODY_TOOLS: &[&str] = &[
     "memory_read",
     "memory_expand_related",
     "memory_write",
-    "kb_search",
-    "kb_read",
-    "kb_write",
-    "kb_append",
-    "kb_list",
+    "worklog_search",
+    "worklog_read",
+    "worklog_write",
+    "worklog_append",
+    "worklog_list",
 ];
 pub const MAX_DIFF_BODY_LINES: usize = 80;
 pub const MAX_PATH_CHARS: usize = 48;
@@ -103,7 +103,7 @@ pub fn read_result_line_range(result_text: &str) -> Option<(i64, i64)> {
 
 /// 工具卡正文该在 `records` 里保留多少文本。
 ///
-/// 隐藏正文的工具（`read` / 记忆 / 知识库）渲染时不会读正文；但 `read` 的标题要用
+/// 隐藏正文的工具（`read` / 记忆 / 工作日志）渲染时不会读正文；但 `read` 的标题要用
 /// 首尾行号算「第 a-b 行」，所以只留首尾两条非空行。其余工具保留完整输出；
 /// 正文改成一个 `String` 后，渲染不再每帧 `join` 一次。
 pub fn stored_result_text(tool_name: &str, output: &str) -> String {
@@ -508,7 +508,7 @@ pub fn tool_disclosure_body(tool_name: &str, arguments: &Value, result_text: &st
         return fetcher_body(result_text);
     }
     if HIDDEN_BODY_TOOLS.contains(&operation) {
-        // read 与记忆/知识库类工具的正文不展示给终端用户：正文为空，无提示行。
+        // read 与记忆/工作日志类工具的正文不展示给终端用户：正文为空，无提示行。
         return StyledText::new();
     }
 
@@ -1174,7 +1174,7 @@ mod tests {
         assert!(tool_disclosure_body("memory_write", &json!({}), "内容")
             .plain()
             .is_empty());
-        assert!(tool_disclosure_body("kb_search", &json!({}), "内容")
+        assert!(tool_disclosure_body("worklog_search", &json!({}), "内容")
             .plain()
             .is_empty());
         assert_eq!(
@@ -1247,8 +1247,8 @@ mod tests {
             "   1: a
    3: c"
         );
-        // 记忆/知识库正文完全不展示：不留在 ToolCard 里。
-        assert_eq!(stored_result_text("kb_search", "很长的一篇笔记"), "");
+        // 记忆/工作日志正文完全不展示：不留在 ToolCard 里。
+        assert_eq!(stored_result_text("worklog_search", "很长的一篇笔记"), "");
         assert_eq!(stored_result_text("memory_read", "很长的一条记忆"), "");
         // 普通工具仍需完整正文。
         assert_eq!(stored_result_text("bash", "第一行

@@ -293,7 +293,7 @@ mod tests {
         for (name, description) in [
             ("skill-a", "rust 内核：工具表装配"),
             ("skill-b", "rust 内核：检索重排"),
-            ("skill-c", "rust 内核：知识库索引"),
+            ("skill-c", "rust 内核：工作日志索引"),
         ] {
             write_skill(
                 &root,

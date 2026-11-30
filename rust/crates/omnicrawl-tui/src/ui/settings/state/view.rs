@@ -283,7 +283,7 @@ impl SettingsState {
             Pane::Tts => &self.tts.status,
             Pane::Sessions => &self.sessions.status,
             Pane::Memory => &self.memory.status,
-            Pane::Knowledge => &self.knowledge.status,
+            Pane::Worklog => &self.worklog.status,
             Pane::Background => &self.background.status,
             Pane::Pending => "",
         }
@@ -339,7 +339,7 @@ impl SettingsState {
             Pane::Tts => TTS_HINT,
             Pane::Sessions => SESSIONS_HINT,
             Pane::Memory => MEMORY_HINT,
-            Pane::Knowledge => KNOWLEDGE_HINT,
+            Pane::Worklog => WORKLOG_HINT,
             Pane::Background => BACKGROUND_HINT,
             Pane::Pending => "",
         }
@@ -424,24 +424,24 @@ impl SettingsState {
         self.memory.sync(parent, days, enabled);
     }
 
-    /// 知识库页当前选中的行（渲染与宿主回填用）。
-    pub fn knowledge_selected(&self) -> usize {
-        self.knowledge.selected()
+    /// 工作日志页当前选中的行（渲染与宿主回填用）。
+    pub fn worklog_selected(&self) -> usize {
+        self.worklog.selected()
     }
 
-    /// 知识库页某一行的展示值。
-    pub fn knowledge_row_value(&self, row: KnowledgeRow) -> String {
-        self.knowledge.row_value(row)
+    /// 工作日志页某一行的展示值。
+    pub fn worklog_row_value(&self, row: WorklogRow) -> String {
+        self.worklog.row_value(row)
     }
 
-    /// 知识库页是否处于「清除所有知识库」的待确认态。
-    pub fn knowledge_confirming_clear(&self) -> bool {
-        self.knowledge.confirming_clear()
+    /// 工作日志页是否处于「清除所有工作日志」的待确认态。
+    pub fn worklog_confirming_clear(&self) -> bool {
+        self.worklog.confirming_clear()
     }
 
-    /// 宿主回填：知识库开关的最新值（写盘成功后调用）。
-    pub fn set_knowledge_enabled(&mut self, enabled: bool) {
-        self.knowledge.sync(enabled);
+    /// 宿主回填：工作日志开关的最新值（写盘成功后调用）。
+    pub fn set_worklog_enabled(&mut self, enabled: bool) {
+        self.worklog.sync(enabled);
     }
 
     /// 后台活跃页当前选中的行（渲染与宿主回填用）。

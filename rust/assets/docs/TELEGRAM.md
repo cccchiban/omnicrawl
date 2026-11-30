@@ -21,7 +21,7 @@ OmniCrawl Agent——发送任务文本、审批敏感工具调用、查看状�
     `OMNICRAWL_AUTO_START_CONNECTORS=0` 可关闭 Telegram/飞书自动联动。
 - **由宿主承载**：连接器进程是宿主载荷里的 `omnicrawl-host connector telegram`，因此
   远程任务用的是**与本地 TUI 同一套**工具表、会话目录与斜杠命令——能读写工作区文件、
-  跑 shell、用记忆与知识库工具。内核自带的 `omnicrawl --connector telegram` 只自持
+  跑 shell、用记忆与工作日志工具。内核自带的 `omnicrawl --connector telegram` 只自持
   `update_todos` / `ask_user` / `pause_work`，其余工具一律回 `tool_unavailable`、
   会话也不落盘，**只能对话**；只有不带宿主载荷的平台（如 armv7）才会退回那条路径。
 - 跨进程同步：推理强度（`/reasoning`）、审批模式（`/approval`，默认 `review` 自动审查）与工作区（`/workspace`）通过 `config.toml`
@@ -197,7 +197,7 @@ Agent 处理；消息 `caption` 作为补充说明一并附带（例如发截图
   已作废的半截输出。
 - **工具调用**：调用一开始就发送独立消息（`● 摘要 · … 调用中`），结果落地后在同一格里补齐
   状态、真实耗时与采样正文；任务取消或失败时仍在运行的记录收口为 `↷ 已取消`。摘要与正文
-  的生成规则和飞书、TUI 共用同一份实现（`read`/记忆/知识库工具不展示正文，`write_file`/
+  的生成规则和飞书、TUI 共用同一份实现（`read`/记忆/工作日志工具不展示正文，`write_file`/
   `Edit_file` 展示变更预览）。
 - **提问与计划不产生工具消息**：`ask_user` 有独立提问消息，`update_todos` 由计划条目原地更新。
 - **不做逐秒编辑**：Telegram 对同内容编辑会回 400，连接器按「最后落地内容」去重。

@@ -623,7 +623,7 @@ mod tests {
         for content in [
             "内核重写：工具表装配完成",
             "内核重写：记忆中检索排序",
-            "内核重写：知识库索引计划",
+            "内核重写：工作日志索引计划",
         ] {
             let record = memory_write(
                 &options,

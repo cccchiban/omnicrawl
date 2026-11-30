@@ -38,7 +38,10 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         .map(String::as_str)
         .unwrap_or(RUN_COMMAND);
     match command {
-        RUN_COMMAND => Ok(omnicrawl_dream::maybe_dream(&environment, &workspace).exit_code()),
+        RUN_COMMAND => {
+            let (memory, worklog) = omnicrawl_dream::maybe_tidy(&environment, &workspace);
+            Ok(memory.exit_code().max(worklog.exit_code()))
+        }
         TRIGGER_COMMAND => {
             let targets = omnicrawl_dream::due_targets(&environment, &workspace);
             let targets = if targets.is_empty() {
@@ -47,16 +50,19 @@ fn run(args: Vec<String>) -> Result<i32, String> {
             } else {
                 targets
             };
-            Ok(omnicrawl_dream::dream_once(&environment, &workspace, &targets).exit_code())
+            let memory = omnicrawl_dream::dream_once(&environment, &workspace, &targets);
+            let worklog = omnicrawl_dream::worklog_once(&environment, &workspace);
+            Ok(memory.exit_code().max(worklog.exit_code()))
         }
         STATUS_COMMAND => {
             println!("{}", omnicrawl_dream::describe_targets(&environment, &workspace));
+            println!("{}", omnicrawl_dream::describe_worklog(&environment));
             println!(
                 "工作台：{}",
                 if omnicrawl_workspace::workspace_running(&environment) {
-                    "在前台运行（不做梦）"
+                    "在前台运行（不整理）"
                 } else {
-                    "已关闭（可以做梦）"
+                    "已关闭（可以整理）"
                 }
             );
             Ok(0)

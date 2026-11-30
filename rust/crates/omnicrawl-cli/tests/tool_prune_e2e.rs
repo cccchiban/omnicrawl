@@ -608,7 +608,7 @@ fn empty_verdict_keeps_everything_and_writes_no_event() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 白名单：记忆 / 知识库 / 编辑替换 / `git` 不进送审；`read` / `grep` 与普通工具一起送审。
+/// 白名单：记忆 / 工作日志 / 编辑替换 / `git` 不进送审；`read` / `grep` 与普通工具一起送审。
 /// 回合收尾统一处理时，也只有进过送审的那几次会被移出上下文。
 #[test]
 fn excluded_tools_are_never_sent_for_review() {
@@ -617,7 +617,7 @@ fn excluded_tools_are_never_sent_for_review() {
             ("call-r", "read", "{\"path\":\"a.txt\"}"),
             ("call-g", "grep", "{\"pattern\":\"x\"}"),
             ("call-m", "memory_search", "{\"query\":\"偏好\"}"),
-            ("call-k", "kb_search", "{\"query\":\"规范\"}"),
+            ("call-k", "worklog_search", "{\"query\":\"规范\"}"),
             ("call-w", "write_file", "{\"path\":\"b.txt\"}"),
             ("call-e", "Edit_file", "{\"path\":\"c.txt\"}"),
             ("call-t", "git", "{\"command\":\"status\"}"),
@@ -650,7 +650,7 @@ fn excluded_tools_are_never_sent_for_review() {
                 "call-g".to_string(),
                 "call-b1".to_string()
             ],
-            "read / grep 进送审，记忆 / 知识库 / 编辑替换 / git 不进：{params}"
+            "read / grep 进送审，记忆 / 工作日志 / 编辑替换 / git 不进：{params}"
         );
         assert_eq!(params["task"], "整理仓库", "送审要带用户本回合的请求");
         Some(vec![
@@ -691,7 +691,7 @@ fn a_batch_of_only_excluded_tools_skips_the_review_entirely() {
     let server = StubServer::spawn(vec![
         tool_batch_stream(&[
             ("call-m", "memory_search", "{\"query\":\"偏好\"}"),
-            ("call-k", "kb_search", "{\"query\":\"规范\"}"),
+            ("call-k", "worklog_search", "{\"query\":\"规范\"}"),
             ("call-w", "write_file", "{\"path\":\"b.txt\"}"),
             ("call-e", "Edit_file", "{\"path\":\"c.txt\"}"),
             ("call-t", "git", "{\"command\":\"status\"}"),

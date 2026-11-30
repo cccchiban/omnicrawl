@@ -1122,8 +1122,8 @@ mod tests {
         // 其他删除类工具仍进审查。
         assert!(needs_review(
             mode,
-            "kb_delete",
-            "删除知识库笔记",
+            "worklog_delete",
+            "删除工作日志笔记",
             "{\"properties\":{\"path\":{\"type\":\"string\"}}}",
             &arguments(json!({"path": "notes/a.md"})),
         ));

@@ -63,8 +63,8 @@ tool_call_review = false
 # 检索工具不会因此失败。
 memory_search_rerank = false
 
-# 知识库检索使用决策模型排序：对 kb_search 同理，候选描述用标题、路径与摘要。
-kb_search_rerank = false
+# 工作日志检索使用决策模型排序：对 worklog_search 同理，候选描述用标题、路径与摘要。
+worklog_search_rerank = false
 
 # Skill 检索使用决策模型排序：开启后 skill_search 带关键词检索时先取更宽的候选池（最多 20 条），
 # 再让决策模型按相关程度排序，按各候选项的置信度降序返回，条数仍按调用方给的 max_results。
@@ -103,9 +103,9 @@ ask_user_custody = false
 # （tool_call_evicted），本回合的上下文原样保留原文；到**回合收尾**才把本轮所有标注一次性
 # 移出，且先于工具调用概括与上下文压缩——被淘汰的原文因此不会被概括或压缩摘要再带回来。
 #
-# 送审范围不含记忆与知识库工具（memory_search / memory_read / memory_expand_related /
-# memory_write、kb_search / kb_read / kb_write / kb_append / kb_list）、编辑与替换
-# （write_file / Edit_file）与 git：记忆与知识库给的是跨回合的持久知识，重跑一次未必拿回同一份
+# 送审范围不含记忆与工作日志工具（memory_search / memory_read / memory_expand_related /
+# memory_write、worklog_search / worklog_read / worklog_write / worklog_append / worklog_list）、编辑与替换
+# （write_file / Edit_file）与 git：记忆与工作日志给的是跨回合的持久知识，重跑一次未必拿回同一份
 # 内容；写文件与替换文本是已落盘的副作用，记录一旦被删，模型就不知道文件已经变成什么样、也无从
 # 判断后续还要不要接着改；git 的结果是仓库当时的快照，重跑可能落在另一个状态上。
 # read 与 grep **参与送审**：文件内容与检索结果重读重查即可拿回，适合交给决策模型判断。

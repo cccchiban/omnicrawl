@@ -478,7 +478,7 @@ max_urls = 0
 # 自己的会话根与并发池，无人值守任务不会和用户抢名额，也不污染用户的对话历史。
 #
 # 条件判定完全在外部组件：这里不内置调度器、不解析 cron。
-# 接口不做鉴权，host 只允许回环地址；工具白名单默认只读 + 记忆/知识库 + 联网检索，
+# 接口不做鉴权，host 只允许回环地址；工具白名单默认只读 + 记忆/工作日志 + 联网检索，
 # 审批固定为自动审查（危险调用仍被审查闸拦下）。默认关闭。
 [trigger_api]
 enabled = false
@@ -498,7 +498,7 @@ default_workspace = ""
 # 无人值守工具白名单（白名单语义：表外的工具既不声明给模型，宿主也不执行）。
 # 要放开 bash / write_file，前提是调用来源可信——报文、日志与网页内容会进模型上下文。
 tools = ["read", "read_image", "list", "find", "grep", "memory_search", "memory_read",
-         "memory_expand_related", "memory_write", "kb_search", "kb_read", "web_search",
+         "memory_expand_related", "memory_write", "worklog_search", "worklog_read", "web_search",
          "fetcher"]
 # 追加到固定无人值守约束之后的部署专属提示（例如「回复用中文，不超过 300 字」）。
 system_prompt_append = ""
@@ -610,8 +610,8 @@ audit_log_enabled = true
 # planner = "agent"
 # turn_timeout_seconds = 120
 # 无人值守白名单：不在表里的工具既不声明给模型，宿主也不执行。
-# 默认只读 + 记忆/知识库/联网检索；追加 bash / write_file 前先想清楚报文来源是否可信。
-# tools = ["read", "list", "find", "grep", "memory_search", "memory_read", "kb_search",
+# 默认只读 + 记忆/工作日志/联网检索；追加 bash / write_file 前先想清楚报文来源是否可信。
+# tools = ["read", "list", "find", "grep", "memory_search", "memory_read", "worklog_search",
 #          "web_search", "fetcher"]
 #
 # [[mqtt.actions]]

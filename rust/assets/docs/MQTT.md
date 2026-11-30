@@ -174,7 +174,7 @@ omnicrawl-host connector mqtt     # 或 omnicrawl connector mqtt
 
 ### agent（默认）：内核回合 + 工具白名单
 
-拉起内核子进程跑一个回合：模型能查天气、翻知识库、读记忆、多步推理，最后输出动作 JSON。
+拉起内核子进程跑一个回合：模型能查天气、翻工作日志、读记忆、多步推理，最后输出动作 JSON。
 
 - **每次唤醒都从干净会话开始**：上一次遥测的推理对本次没有价值，留着只会累积上下文。
 - **审批固定 review**：无人值守没人点确认，危险调用交给审查模型判定（fail-closed）。
@@ -183,12 +183,12 @@ omnicrawl-host connector mqtt     # 或 omnicrawl connector mqtt
 - **回合超时**（`turn_timeout_seconds`，默认 120 秒）会取消并要求内核收口，避免占用
   单活动运行名额——否则下一次触发会直接撞上 `RUN_ACTIVE`。
 
-默认白名单（只读 + 记忆/知识库 + 联网检索）：
+默认白名单（只读 + 记忆/工作日志 + 联网检索）：
 
 ```
 read, read_image, list, find, grep,
 memory_search, memory_read, memory_expand_related, memory_write,
-kb_search, kb_read, web_search, fetcher
+worklog_search, worklog_read, web_search, fetcher
 ```
 
 **没有** shell、文件写入、桌面控制、子代理与配置改写：这些在无人值守下没有安全的失败模式。

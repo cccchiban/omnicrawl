@@ -40,7 +40,7 @@ fn offending_paths(node: &Value, path: &str, out: &mut Vec<String>) {
 
 #[test]
 fn every_builtin_declaration_satisfies_strict_schema_compilation() {
-    // 把内置目录里所有工具都纳入（包括桌面组与知识库组），MCP 的工具另由各自的
+    // 把内置目录里所有工具都纳入（包括桌面组与工作日志组），MCP 的工具另由各自的
     // Schema 决定，这里只能覆盖仓库自带的那部分。
     let specs = build_agent_tools(&ToolCatalogOptions {
         available: &[
@@ -60,12 +60,12 @@ fn every_builtin_declaration_satisfies_strict_schema_compilation() {
             "advisor",
             "computer_use",
             "config_edit",
-            "kb_search",
-            "kb_read",
-            "kb_write",
-            "kb_append",
-            "kb_list",
-            "kb_delete",
+            "worklog_search",
+            "worklog_read",
+            "worklog_write",
+            "worklog_append",
+            "worklog_list",
+            "worklog_delete",
             "update_todos",
             "ask_user",
             "pause_work",

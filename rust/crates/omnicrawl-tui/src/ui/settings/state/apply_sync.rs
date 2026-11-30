@@ -193,15 +193,15 @@ impl SettingsState {
                 self.model_management.reasoning = effort.clone();
                 self.model_management.status = message;
             }
-            // 记忆与知识库开关挂在各自的页上，状态写进那一页。
+            // 记忆与工作日志开关挂在各自的页上，状态写进那一页。
             SettingsChange::Feature { key, enabled } => {
                 if key == "memory" {
                     let (days, dream) = (self.memory.forget_after_days(), self.memory.dream());
                     self.memory.sync(*enabled, days, dream);
                     self.memory.status = message;
-                } else if key == "knowledge" {
-                    self.knowledge.sync(*enabled);
-                    self.knowledge.status = message;
+                } else if key == "worklog" {
+                    self.worklog.sync(*enabled);
+                    self.worklog.status = message;
                 }
             }
             SettingsChange::Tts(TtsChange::Save(draft)) => {
@@ -326,7 +326,7 @@ impl SettingsState {
             Pane::Tts => self.tts.status = message,
             Pane::Sessions => self.sessions.status = message,
             Pane::Memory => self.memory.status = message,
-            Pane::Knowledge => self.knowledge.status = message,
+            Pane::Worklog => self.worklog.status = message,
             Pane::Background => self.background.status = message,
             Pane::Pending => {}
         }
@@ -368,8 +368,8 @@ impl SettingsState {
             SettingsChange::Feature { key, .. } => {
                 if key == "memory" {
                     self.memory.status.push_str(note);
-                } else if key == "knowledge" {
-                    self.knowledge.status.push_str(note);
+                } else if key == "worklog" {
+                    self.worklog.status.push_str(note);
                 }
             }
             SettingsChange::Form { kind, .. } => {

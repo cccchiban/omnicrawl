@@ -1,4 +1,4 @@
-//! 检索重排：把记忆搜索与知识库检索的候选交给结构化决策模型按相关度排序。
+//! 检索重排：把记忆搜索与工作日志检索的候选交给结构化决策模型按相关度排序。
 //!
 //! 可选项、默认关闭（`decision_models.toml` 的 `[features]` 里两个工具各一个开关）。开启后本地
 //! 检索先按关键词取一份更宽的候选池，再**按命中的不同关键词种类**挑出
@@ -96,7 +96,7 @@ pub trait RerankClient: Send + Sync {
     fn rank(&self, request: &RerankRequest<'_>) -> Result<Vec<usize>, String>;
 }
 
-/// 检索重排的运行期：一个工具一份（记忆搜索、知识库检索各一个开关）。
+/// 检索重排的运行期：一个工具一份（记忆搜索、工作日志检索各一个开关）。
 #[derive(Clone)]
 pub struct RerankOptions {
     /// 该工具的开关状态。

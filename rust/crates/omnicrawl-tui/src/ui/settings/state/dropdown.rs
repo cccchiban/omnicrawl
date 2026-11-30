@@ -33,7 +33,7 @@ impl SettingsState {
             | Pane::Tts
             | Pane::Sessions
             | Pane::Memory
-            | Pane::Knowledge
+            | Pane::Worklog
             | Pane::Background
             | Pane::Pending => None,
         }

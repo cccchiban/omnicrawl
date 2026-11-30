@@ -54,7 +54,7 @@ default_timeout_seconds = 900
 session_mode = "per_trigger"
 default_workspace = ""
 tools = ["read", "list", "find", "grep", "memory_search", "memory_read",
-         "kb_search", "kb_read", "web_search", "fetcher"]
+         "worklog_search", "worklog_read", "web_search", "fetcher"]
 system_prompt_append = ""
 retention_hours = 168
 ```
@@ -69,7 +69,7 @@ retention_hours = 168
 | `default_timeout_seconds` | `900` | 单次触发的回合上限；请求可用 `timeout_seconds` 收窄（60–7200） |
 | `session_mode` | `per_trigger` | `per_trigger`：每次新会话；`keyed`：允许请求用 `session_key` 复用持久会话 |
 | `default_workspace` | 空 | 请求未给 `workspace` 时用它；空表示用 `config.toml` 的当前工作区 |
-| `tools` | 只读 + 记忆/知识库 + 联网检索 | 无人值守工具白名单（**白名单语义**，见第 6 节） |
+| `tools` | 只读 + 记忆/工作日志 + 联网检索 | 无人值守工具白名单（**白名单语义**，见第 6 节） |
 | `system_prompt_append` | 空 | 追加到无人值守约束之后的部署专属提示（见 4.1） |
 | `retention_hours` | `168` | 触发记录与事件在**服务进程内**的保留时长 |
 
@@ -368,7 +368,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8769/v1/triggers `
   （`approval.mode = review`，危险调用仍被审查闸拦下），人工确认超时压到 5 秒且**等不到即拒绝**；
   没有审查运行期时一律 fail-closed（不因为「没人能批」就放行）。
 - **工具白名单**：`[trigger_api] tools` 是白名单而不是黑名单——表外的工具既不声明给模型，宿主也不执行。
-  默认只读 + 记忆/知识库 + 联网检索。要放开 `bash` / `write_file`，前提是调用来源可信：
+  默认只读 + 记忆/工作日志 + 联网检索。要放开 `bash` / `write_file`，前提是调用来源可信：
   报文/日志/网页内容会进模型上下文，那是提示注入的入口。
 - **`ask_user` 不在表里**：无人值守没有答主。托管提问（`ask_user_custody`）也不启用——
   宁可让模型自己给出结论，也不让决策模型替用户编一个答案。
@@ -387,7 +387,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8769/v1/triggers `
 - **`session_mode = "keyed"` 只保证同名串行**：同名 `session_key` 的任务永不并发（后到的排队，
   避免两个 slot 同时往同一份转录里写）。**当前版本不复用历史会话**——每次触发仍然新开会话，
   因此「每天早上追加到同一个每日新闻会话」还没实现，`GET /v1/triggers/{id}/transcript` 各自独立。
-  需要跨触发累积上下文时，把状态写进知识库或记忆（那两条本身就是跨会话持久的）。
+  需要跨触发累积上下文时，把状态写进工作日志或记忆（那两条本身就是跨会话持久的）。
 - **不写用户会话**：会话根是触发接口专用的 `~/.OmniCrawl/trigger/sessions`，与 TUI / 本地 API /
   连接器都不共享，因此无人值守噪音不会进用户的对话历史，`/sessions` 里也翻不到它们
   （要查就走上面的 `transcript` 端点）。

@@ -846,8 +846,8 @@ mod tests {
 
     #[test]
     fn inline_code_uses_code_background() {
-        let rendered = render_markdown("调用 `kb_search` 工具");
-        assert!(rendered.plain().contains("kb_search"));
+        let rendered = render_markdown("调用 `worklog_search` 工具");
+        assert!(rendered.plain().contains("worklog_search"));
         assert!(rendered
             .spans()
             .iter()
@@ -1223,7 +1223,7 @@ mod tests {
             "代码行已被 is_code_line 排除，不应再算结构前缀：{prefixes:?}"
         );
         // 行内代码与代码块共用同一块灰底，但它是正文，不能算代码行（否则列表项会丢悬挂缩进）。
-        let inline = render_markdown("`kb_search` 后面还有正文");
+        let inline = render_markdown("`worklog_search` 后面还有正文");
         let inline_line = inline.split_lines()[0].clone();
         assert!(!is_code_line(&inline_line), "行内代码不是代码块行");
     }

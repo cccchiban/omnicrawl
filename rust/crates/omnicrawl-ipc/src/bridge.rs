@@ -1032,7 +1032,7 @@ impl ModelRequest {
 ///
 /// 最新一批调用（还在被使用的「小登」）从不进这里：淘汰点因此贴近上下文尾部。
 ///
-/// 淘汰范围已由内核先收敛：记忆与知识库工具、`write_file` / `Edit_file` 与 `git`
+/// 淘汰范围已由内核先收敛：记忆与工作日志工具、`write_file` / `Edit_file` 与 `git`
 /// 永不进 `groups`（`omnicrawl_controllers::turn::tool_prune::prunable_tool`）；
 /// `read` / `grep` 参与送审（文件与检索结果重读重查即可拿回）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

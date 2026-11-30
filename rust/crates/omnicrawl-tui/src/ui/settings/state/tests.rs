@@ -771,66 +771,66 @@ fn memory_dream_row_emits_a_memory_change() {
 }
 
 #[test]
-fn knowledge_page_toggle_emits_feature_change() {
+fn worklog_page_toggle_emits_feature_change() {
     let mut state = page_state();
-    state.select_key("knowledge");
-    assert_eq!(state.pane(), Pane::Knowledge);
-    assert_eq!(state.knowledge_row_value(KnowledgeRow::Enabled), "已开启");
+    state.select_key("worklog");
+    assert_eq!(state.pane(), Pane::Worklog);
+    assert_eq!(state.worklog_row_value(WorklogRow::Enabled), "已开启");
 
     // 第一行是开关，`Enter` 直接翻面并交给宿主写盘。
     assert_eq!(
         state.handle_key(KeyCode::Enter),
         Some(SettingsEvent::Apply(SettingsChange::Feature {
-            key: "knowledge".to_string(),
+            key: "worklog".to_string(),
             enabled: false,
         }))
     );
-    assert_eq!(state.knowledge_row_value(KnowledgeRow::Enabled), "已关闭");
+    assert_eq!(state.worklog_row_value(WorklogRow::Enabled), "已关闭");
 }
 
 #[test]
-fn knowledge_clear_needs_two_presses() {
+fn worklog_clear_needs_two_presses() {
     let mut state = page_state();
-    state.select_key("knowledge");
-    state.handle_key(KeyCode::Down); // 落到「清除所有知识库」
+    state.select_key("worklog");
+    state.handle_key(KeyCode::Down); // 落到「清除所有工作日志」
 
     assert_eq!(state.handle_key(KeyCode::Char('d')), None, "第一次只进确认");
-    assert!(state.knowledge_confirming_clear());
+    assert!(state.worklog_confirming_clear());
     assert_eq!(
         state.handle_key(KeyCode::Char('d')),
-        Some(SettingsEvent::ClearAllKnowledge),
+        Some(SettingsEvent::ClearAllWorklog),
         "第二次才真的发出"
     );
-    assert!(!state.knowledge_confirming_clear());
+    assert!(!state.worklog_confirming_clear());
 }
 
 #[test]
-fn knowledge_esc_cancels_the_pending_clear_instead_of_leaving() {
+fn worklog_esc_cancels_the_pending_clear_instead_of_leaving() {
     let mut state = page_state();
-    state.select_key("knowledge");
+    state.select_key("worklog");
     state.handle_key(KeyCode::Down);
     state.handle_key(KeyCode::Char('d'));
-    assert!(state.knowledge_confirming_clear());
+    assert!(state.worklog_confirming_clear());
 
     assert_eq!(state.handle_key(KeyCode::Esc), None);
-    assert!(!state.knowledge_confirming_clear(), "Esc 先取消确认");
-    assert_eq!(state.pane(), Pane::Knowledge, "不连带退出页面");
+    assert!(!state.worklog_confirming_clear(), "Esc 先取消确认");
+    assert_eq!(state.pane(), Pane::Worklog, "不连带退出页面");
 }
 
 #[test]
-fn knowledge_open_folder_has_its_own_key() {
+fn worklog_open_folder_has_its_own_key() {
     let mut state = page_state();
-    state.select_key("knowledge");
+    state.select_key("worklog");
     assert_eq!(
         state.handle_key(KeyCode::Char('o')),
-        Some(SettingsEvent::OpenKnowledgeFolder)
+        Some(SettingsEvent::OpenWorklogFolder)
     );
 }
 
 #[test]
 fn panes_keep_their_own_status() {
     let mut state = page_state();
-    goto(&mut state, "knowledge");
+    goto(&mut state, "worklog");
     state.apply_failed("设置未完成：磁盘只读。".to_string());
     assert_eq!(state.status(), "设置未完成：磁盘只读。");
 
@@ -838,7 +838,7 @@ fn panes_keep_their_own_status() {
     assert_eq!(state.selected_key(), "memory");
     assert_eq!(state.status(), "", "别的页还没有状态文本");
     state.handle_key(KeyCode::Down);
-    assert_eq!(state.selected_key(), "knowledge");
+    assert_eq!(state.selected_key(), "worklog");
     assert_eq!(
         state.status(),
         "设置未完成：磁盘只读。",

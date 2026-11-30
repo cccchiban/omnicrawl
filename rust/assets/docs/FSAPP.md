@@ -98,7 +98,7 @@ WebSocket 长连接。
 
 - 摘要包含工具名与关键参数（路径、搜索目标、命令、文件变更统计等）；其余工具附带紧凑参数摘要，MCP 工具保留 `server.operation` 原名；
 - 输出正文与 TUI 一致：最多五行，超出时保留首尾各两行有效行，单行最长 160 字符；
-- `read`、记忆类与知识库类工具不展示正文（与 TUI 相同）；
+- `read`、记忆类与工作日志类工具不展示正文（与 TUI 相同）；
 - `write_file` / `Edit_file` 展示文件变更预览（`+`/`-` 行与统计），而不是原始输出；
 - 工具摘要与输出都会先做敏感信息脱敏；
 - 提问（`ask_user`）与执行计划（`update_todos`）不产生工具消息：提问有独立选项卡片，计划由独立消息原地更新。
@@ -326,7 +326,7 @@ omnicrawl --connector feishu
 ```
 
 **承载方决定能力边界**：宿主载荷里的连接器跑在 `omnicrawl-api` 的同一套
-`AgentService` 上，因此远程任务能读写工作区、跑 shell、用记忆与知识库工具，斜杠命令
+`AgentService` 上，因此远程任务能读写工作区、跑 shell、用记忆与工作日志工具，斜杠命令
 也是本地 TUI 那一套注册表。内核自带的 `--connector feishu` 只在进程内自持
 `update_todos` / `ask_user` / `pause_work`，其余工具一律回 `tool_unavailable`、会话
 也不落盘——那条路径**只能对话**，只保留给不带宿主载荷的平台。

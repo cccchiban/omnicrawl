@@ -41,7 +41,7 @@ Agent 记忆系统用于在需要时检索相关历史信息，在产生长期�
 | 会话级 | `~/.omnicrawl/memory/Session_memory/<session_id>/` | 当前会话压缩后的目标、约束、决策、文件、完成状态和后续事项 | 只读当前 Session |
 | 用户级 | `~/.omnicrawl/memory/User_memory/` | 用户习惯、稳定偏好和用户明确纠错 | 跨项目、跨会话 |
 
-用户级与会话级共享一个**记忆汇总根** `~/.omnicrawl/memory/`。用户数据根本身还装着配置、会话、知识库与日志，因此「打开记忆文件夹」指向的是这个汇总根，而不是 `~/.omnicrawl`。项目级记忆按作用域隔离留在工作区内，不进汇总根。
+用户级与会话级共享一个**记忆汇总根** `~/.omnicrawl/memory/`。用户数据根本身还装着配置、会话、工作日志与日志，因此「打开记忆文件夹」指向的是这个汇总根，而不是 `~/.omnicrawl`。项目级记忆按作用域隔离留在工作区内，不进汇总根。
 
 工具命名按作用域分组：`project_memory_*`、`session_memory_*`、`user_memory_*`，每组包含 `search`、`read`、`expand_related` 和 `write`。上下文压缩结果只写入当前会话级记忆，不再写入项目级记忆。
 

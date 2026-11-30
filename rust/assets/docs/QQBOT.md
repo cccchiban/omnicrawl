@@ -16,7 +16,7 @@ OmniCrawl Agent——下达任务、审批敏感工具调用、查看状态、�
 - 鉴权用 `AppID + AppSecret` 换 **AccessToken**（7200 秒，提前 5 分钟续期），业务请求带
   `Authorization: QQBot <token>`。
 - **由宿主承载**：连接器进程是 `omnicrawl-host connector qqbot`，拿到的是与本地 TUI
-  **同一套**真实工具表、会话目录与斜杠命令——能读写工作区文件、跑 shell、用记忆与知识库工具。
+  **同一套**真实工具表、会话目录与斜杠命令——能读写工作区文件、跑 shell、用记忆与工作日志工具。
   内核自带的 `omnicrawl --connector qqbot` 只自持 `update_todos`/`ask_user`/`pause_work`，
   其余工具一律 `tool_unavailable`，**只能对话**；只有不带宿主载荷的平台（armv7 等）才回退。
 - TUI 启动时若 `[qqbot]` 同时有 `app_id` 与 `app_secret`，会自动拉起该子进程；TUI 退出时
