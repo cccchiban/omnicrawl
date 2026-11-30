@@ -212,11 +212,16 @@ pub fn terminate_process_tree(
 
 #[cfg(windows)]
 fn taskkill_tree(pid: u32, wait: bool) -> bool {
+    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+
+    /// 进程以无控制台窗口的方式运行。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let mut command = Command::new("taskkill");
     command
         .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

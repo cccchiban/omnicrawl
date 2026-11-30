@@ -27,6 +27,41 @@ pub type KernelEnv = Vec<(String, String)>;
 /// 内核 stderr 行的接收器：`spawn_with_stderr` 用它接住「会话已就绪」这类通知。
 type StderrSink = Box<dyn Fn(&str) + Send>;
 
+/// 起内核时不新开控制台窗口。
+///
+/// 内核是控制台子系统程序：父进程没有控制台时（托盘拉起的整理、连脱离式常驻服务、
+/// 由它们再拉起的宿主），Windows 会为它新建一个可见的控制台窗口。
+///
+/// 但 `CREATE_NO_WINDOW` 给子进程的是一个**不可见**控制台，继承来的控制台句柄随之失效，
+/// 因此不能无条件加：`stderr_piped` 为假时内核的 stderr 是继承的（TUI 启动路径之外的
+/// 简单宿主），那种情况下加标志会把内核的日志整段吞掉。只在 stderr 已被接管（走管道）
+/// 或当前进程本来就没有控制台时才加——前者的日志不受影响，后者不加就必然弹窗。
+#[cfg(windows)]
+fn hide_console(command: &mut Command, stderr_piped: bool) {
+    use std::os::windows::process::CommandExt;
+
+    /// 进程以无控制台窗口的方式运行。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if stderr_piped || !has_console() {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_console(_command: &mut Command, _stderr_piped: bool) {}
+
+/// 当前进程的 stderr 是否指向一个可用的控制台。
+///
+/// 判的是「内核继承这条 stderr 还能不能写出日志」：被重定向到文件或管道时为假，
+/// 那时继承会把内核日志丢进宿主的管道而不是终端，加不加窗口标志都不影响日志。
+#[cfg(windows)]
+fn has_console() -> bool {
+    use std::io::IsTerminal;
+
+    std::io::stderr().is_terminal()
+}
+
 impl KernelClient {
     /// 起内核进程：stdout 交给读线程，stderr 直接继承（内核只在那里写日志）。
     pub fn spawn(program: &Path) -> io::Result<Self> {
@@ -68,6 +103,7 @@ impl KernelClient {
         for (name, value) in envs {
             command.env(name, value);
         }
+        hide_console(&mut command, sink.is_some());
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -375,5 +411,38 @@ mod disconnect_tests {
         );
         assert!(client.recv_timeout(Duration::from_secs(1)).is_none());
         assert!(client.is_closed());
+    }
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::*;
+
+    /// stderr 被接管后，内核不能再拿到控制台窗口；同时日志必须原样走管道回来。
+    ///
+    /// 两个判据缺一不可：只看窗口会把「不弹窗但把日志吞了」当成修好了。
+    #[test]
+    #[cfg(windows)]
+    fn the_kernel_gets_no_console_window_and_keeps_its_log() {
+        let script = r#"Add-Type -Name W -Namespace P -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();'; [Console]::Error.WriteLine('KERNEL-LOG'); if ([P.W]::GetConsoleWindow() -eq [IntPtr]::Zero) { [Console]::Error.WriteLine('NOCONSOLE') } else { [Console]::Error.WriteLine('CONSOLE') }"#;
+
+        let mut command = Command::new("powershell");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_console(&mut command, true);
+
+        let output = command.output().expect("拉起探测子进程");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("KERNEL-LOG"),
+            "内核日志没有完整走管道回来，实际：{stderr}"
+        );
+        assert!(
+            stderr.contains("NOCONSOLE"),
+            "内核仍拿到了控制台窗口，实际：{stderr}"
+        );
     }
 }

@@ -43,6 +43,20 @@ pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 拉起外部命令行工具时不新开控制台窗口。
+///
+/// 沙盒这一层调用的都是控制台子系统程序（`CheckNetIsolation.exe` 等）：父进程没有
+/// 控制台时（脱离式常驻服务、托盘拉起的整理链），Windows 会为它们新建可见窗口。
+/// 它们的输出全部走管道，因此统一加标志不影响任何日志。
+pub(super) fn hide_console(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+
+    /// 进程以无控制台窗口的方式运行。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
 pub(super) fn last_error() -> u32 {
     // SAFETY: 无参数、无副作用。
     unsafe { GetLastError() }
