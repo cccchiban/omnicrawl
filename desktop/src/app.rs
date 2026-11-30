@@ -1,0 +1,806 @@
+//! 接线层：把后端更新翻成界面状态，把用户动作翻成后端命令。
+//!
+//! 与 TUI 的差别只在这层：这里没有按键状态机、没有渲染队列，一帧就是一次
+//! 「读数据 → 画界面」，用户动作在调用处立即产生副作用（发命令 / 入队 / 切视图）。
+
+use std::time::{Duration, Instant};
+
+use cpui::{App, Key, Shortcut, Ui};
+use serde_json::Value;
+
+use crate::backend::{Backend, Command, HistoryItem, SessionRow, TaskRow, Update};
+use crate::chat::Chat;
+use crate::chatview;
+use crate::commands::{self, Action};
+use crate::ui;
+use crate::views::{self, SessionsAction, SettingsAction, TasksAction, View};
+
+/// 顶栏与侧栏要展示的固定信息。
+pub struct Meta {
+    pub model: String,
+    pub workspace: String,
+    pub session: String,
+}
+
+/// 本轮用量与吞吐。
+#[derive(Default)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    /// 最近一次事件换算出的 token/s。
+    pub rate: Option<f32>,
+}
+
+impl Usage {
+    /// 底部与侧栏共用的那一行。
+    pub fn rate_line(&self) -> String {
+        match self.rate {
+            Some(rate) if rate > 0.0 => format!("{rate:.0} t/s"),
+            _ => "— t/s".to_string(),
+        }
+    }
+}
+
+/// 等待用户处理的交互：审批（带倒计时）或提问。
+pub enum Pending {
+    Confirm {
+        confirmation_id: String,
+        tool: String,
+        arguments: Value,
+        deadline: Option<Instant>,
+        total: u64,
+    },
+    Question {
+        question_id: String,
+        kind: String,
+        question: String,
+        options: Vec<String>,
+        draft: String,
+    },
+}
+
+pub struct Desktop {
+    backend: Backend,
+    chat: Chat,
+    composer: String,
+    status: String,
+    running: bool,
+    run_id: Option<String>,
+    usage: Usage,
+    meta: Meta,
+    pending: Option<Pending>,
+    /// 启动期错误等需要常驻提示的信息。
+    banner: Option<String>,
+    /// 任务清单（`todo.updated`）。
+    todo: Vec<(String, bool)>,
+    /// 生成期间排队的消息。
+    queue: Vec<String>,
+    /// 提交历史（输入框空着时按上下键翻）与当前翻到的位置。
+    history: Vec<String>,
+    history_cursor: Option<usize>,
+    view: View,
+    sessions: Vec<SessionRow>,
+    tasks: Vec<TaskRow>,
+    approval: String,
+    effort: String,
+    snapshot: String,
+    rename_draft: String,
+    /// 提交时间与起始输出量，用来算 token/s。
+    run_started: Option<Instant>,
+    output_at_start: u64,
+    should_quit: bool,
+}
+
+impl Desktop {
+    pub fn new() -> Desktop {
+        Desktop {
+            backend: Backend::start(),
+            chat: Chat::new(),
+            composer: String::new(),
+            status: "正在启动内核…".to_string(),
+            running: false,
+            run_id: None,
+            usage: Usage::default(),
+            meta: Meta {
+                model: "读取配置中".to_string(),
+                workspace: "—".to_string(),
+                session: String::new(),
+            },
+            pending: None,
+            banner: None,
+            todo: Vec::new(),
+            queue: Vec::new(),
+            history: Vec::new(),
+            history_cursor: None,
+            view: View::Chat,
+            sessions: Vec::new(),
+            tasks: Vec::new(),
+            approval: "auto".to_string(),
+            effort: "—".to_string(),
+            snapshot: String::new(),
+            rename_draft: String::new(),
+            run_started: None,
+            output_at_start: 0,
+            should_quit: false,
+        }
+    }
+
+    /// 排空后端更新。
+    fn pump(&mut self) {
+        for update in self.backend.drain() {
+            match update {
+                Update::Ready { model, workspace } => {
+                    self.meta.model = model;
+                    self.meta.workspace = workspace;
+                    self.status = "就绪".to_string();
+                    self.backend.send(Command::LoadSettings);
+                }
+                Update::Failed(detail) => {
+                    self.chat.push_error(&detail);
+                    if self.banner.is_none() {
+                        self.banner = Some(detail);
+                    }
+                    self.running = false;
+                    self.status = "出错".to_string();
+                }
+                Update::Notice(text) => {
+                    if text.contains("会话") {
+                        self.backend.send(Command::ListSessions);
+                    }
+                    self.chat.push_notice(&text);
+                }
+                Update::Started { run_id, session_id } => {
+                    self.run_id = Some(run_id);
+                    if !session_id.is_empty() {
+                        self.meta.session = session_id;
+                    }
+                    self.running = true;
+                    self.status = "生成中".to_string();
+                    self.chat.begin_run();
+                    self.run_started = Some(Instant::now());
+                    self.output_at_start = self.usage.output;
+                }
+                Update::Event { name, data } => self.apply_event(&name, &data),
+                Update::Finished { run_id } => {
+                    if self.run_id.as_deref() == Some(run_id.as_str()) {
+                        self.run_id = None;
+                    }
+                    self.running = false;
+                    self.run_started = None;
+                    if self.status == "生成中" {
+                        self.status = "就绪".to_string();
+                    }
+                    // 排队里还有消息就接着发，和 TUI 的排队语义一致。
+                    if let Some(next) = self.queue.first().cloned() {
+                        self.queue.remove(0);
+                        self.chat.push_user(&next);
+                        self.status = "提交中".to_string();
+                        self.backend.send(Command::Submit(next));
+                    }
+                }
+                Update::Sessions { rows, current } => {
+                    self.sessions = rows;
+                    if !current.is_empty() {
+                        self.meta.session = current;
+                    }
+                }
+                Update::History(items) => {
+                    self.chat.clear();
+                    self.todo.clear();
+                    for item in items {
+                        match item {
+                            HistoryItem::User(text) => self.chat.push_user(&text),
+                            HistoryItem::Assistant(text) => self.chat.push_assistant(&text),
+                            HistoryItem::Tool {
+                                id,
+                                name,
+                                ok,
+                                output,
+                            } => {
+                                self.chat.tool_started(
+                                    &id,
+                                    if name.is_empty() { "tool" } else { &name },
+                                    Value::Object(Default::default()),
+                                );
+                                self.chat.tool_finished(&id, ok, &output);
+                            }
+                        }
+                    }
+                    self.backend.send(Command::ListSessions);
+                }
+                Update::Settings {
+                    approval,
+                    effort,
+                    model,
+                    snapshot,
+                } => {
+                    self.approval = approval;
+                    self.effort = effort;
+                    if !model.is_empty() {
+                        self.meta.model = model;
+                    }
+                    self.snapshot = snapshot;
+                }
+                Update::Tasks(rows) => self.tasks = rows,
+                Update::Renamed(title) => {
+                    self.chat
+                        .push_notice(&format!("会话已重命名为「{title}」。"));
+                    self.backend.send(Command::ListSessions);
+                }
+            }
+        }
+    }
+
+    /// 公开事件 → 界面状态（事件名与 `docs/API.md` 一致）。
+    fn apply_event(&mut self, name: &str, data: &Value) {
+        let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("");
+        match name {
+            "assistant.delta" => self.chat.append_delta(text("delta")),
+            "tool.started" => {
+                let tool = text("tool");
+                if !tool.is_empty() {
+                    let arguments = data
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(Value::Object(Default::default()));
+                    self.chat
+                        .tool_started(text("tool_call_id"), tool, arguments);
+                }
+            }
+            "tool.completed" => {
+                let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                self.chat
+                    .tool_finished(text("tool_call_id"), ok, text("output"));
+            }
+            "todo.updated" => {
+                self.todo.clear();
+                if let Some(items) = data.get("todos").and_then(Value::as_array) {
+                    for item in items {
+                        let step = item
+                            .get("step")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let completed = item
+                            .get("completed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !step.is_empty() {
+                            self.todo.push((step, completed));
+                        }
+                    }
+                }
+            }
+            "run.completed" => {
+                self.chat.finish(text("result"));
+                self.status = "就绪".to_string();
+                self.todo.clear();
+                self.usage.rate = None;
+            }
+            "run.failed" => {
+                let message = match text("message") {
+                    "" => "生成任务失败。",
+                    other => other,
+                };
+                self.chat.push_error(message);
+                self.status = "出错".to_string();
+            }
+            "run.cancelled" => {
+                self.chat.push_notice("已取消本次生成。");
+                self.status = "就绪".to_string();
+            }
+            "status.changed" => {
+                let message = text("message");
+                if !message.is_empty() {
+                    self.status = message.to_string();
+                }
+            }
+            "usage.updated" => {
+                self.usage.input = data
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.usage.output = data
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if let Some(started) = self.run_started {
+                    let seconds = started.elapsed().as_secs_f32();
+                    let produced = self.usage.output.saturating_sub(self.output_at_start) as f32;
+                    if seconds > 0.3 {
+                        self.usage.rate = Some(produced / seconds);
+                    }
+                }
+            }
+            "confirmation.required" => {
+                let total = data
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.pending = Some(Pending::Confirm {
+                    confirmation_id: text("confirmation_id").to_string(),
+                    tool: text("tool").to_string(),
+                    arguments: data
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(Value::Object(Default::default())),
+                    deadline: if total > 0 {
+                        Some(Instant::now() + Duration::from_secs(total))
+                    } else {
+                        None
+                    },
+                    total,
+                });
+            }
+            "ask_user.required" => {
+                let options = data
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.pending = Some(Pending::Question {
+                    question_id: text("question_id").to_string(),
+                    kind: text("kind").to_string(),
+                    question: text("question").to_string(),
+                    options,
+                    draft: String::new(),
+                });
+            }
+            "subagent.batch.started" | "subagent.task.started" => {
+                self.chat.push_notice("子代理已启动，可在「任务」里查看。");
+            }
+            "subagent.batch.finished" | "subagent.task.finished" => {
+                self.chat.push_notice("子代理已收尾。");
+            }
+            _ => {}
+        }
+    }
+
+    /// 键盘快捷键：Ctrl+Enter 发送、Esc 取消 / 返回、空输入框里上下键翻历史。
+    fn shortcuts(&mut self, ui: &mut Ui<'_>) {
+        if ui.shortcut_pressed(Shortcut::new(Key::Enter).ctrl()) {
+            self.submit();
+        }
+        if ui.key_pressed(Key::Escape) {
+            if self.pending.is_some() {
+                self.pending = None;
+            } else if self.running {
+                self.backend.send(Command::Cancel);
+            } else if self.view != View::Chat {
+                self.view = View::Chat;
+            }
+        }
+        // 只有输入框空着才抢上下键：里面有字时那是光标移动。
+        if self.view == View::Chat && self.composer.trim().is_empty() && !self.history.is_empty() {
+            if ui.key_pressed(Key::Up) {
+                self.history_cursor = Some(match self.history_cursor {
+                    None => self.history.len() - 1,
+                    Some(0) => 0,
+                    Some(index) => index - 1,
+                });
+                if let Some(index) = self.history_cursor {
+                    self.composer = self.history[index].clone();
+                }
+            }
+            if ui.key_pressed(Key::Down) {
+                match self.history_cursor {
+                    Some(index) if index + 1 < self.history.len() => {
+                        self.history_cursor = Some(index + 1);
+                        self.composer = self.history[index + 1].clone();
+                    }
+                    Some(_) => {
+                        self.history_cursor = None;
+                        self.composer.clear();
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// 提交输入框内容：命令直接执行，普通消息在生成期间进队列。
+    fn submit(&mut self) {
+        let text = self.composer.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.composer.clear();
+        self.history_cursor = None;
+        if text.starts_with('/') {
+            self.run_command(&text);
+            return;
+        }
+        // 同一条连着发两次只记一次，和 TUI 的历史一样。
+        if self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+            if self.history.len() > 200 {
+                self.history.remove(0);
+            }
+        }
+        if self.running {
+            self.queue.push(text);
+            return;
+        }
+        self.chat.push_user(&text);
+        self.status = "提交中".to_string();
+        self.backend.send(Command::Submit(text));
+    }
+
+    /// 执行一条斜杠命令。
+    fn run_command(&mut self, text: &str) {
+        match commands::parse(text) {
+            Action::New => {
+                self.backend.send(Command::NewSession);
+                self.view = View::Chat;
+            }
+            Action::Sessions => {
+                self.backend.send(Command::ListSessions);
+                self.view = View::Sessions;
+            }
+            Action::Rename(title) => {
+                self.rename_draft = title.clone();
+                self.backend.send(Command::Rename(title));
+            }
+            Action::Compact => self.backend.send(Command::Compact),
+            Action::Undo => self.backend.send(Command::Undo),
+            Action::Archive => {
+                self.backend.send(Command::Archive);
+                self.view = View::Chat;
+            }
+            Action::Approval(mode) => {
+                self.approval = mode.clone();
+                self.backend.send(Command::SetApproval(mode));
+            }
+            Action::Effort(level) => {
+                self.effort = level.clone();
+                self.backend.send(Command::SetEffort(level));
+            }
+            Action::Tasks => {
+                self.backend.send(Command::LoadTasks);
+                self.view = View::Tasks;
+            }
+            Action::Settings => {
+                self.backend.send(Command::LoadSettings);
+                self.view = View::Settings;
+            }
+            Action::Clear => {
+                self.chat.clear();
+                self.todo.clear();
+            }
+            Action::Help => {
+                let mut lines = String::from("可用命令：\n");
+                for item in commands::LIST {
+                    lines.push_str(&format!("{}  —  {}\n", item.name, item.hint));
+                }
+                self.chat.push_notice(lines.trim_end());
+            }
+            Action::Quit => self.should_quit = true,
+            Action::Blocked(why) => self.chat.push_notice(&why),
+            Action::Usage(usage) => self.chat.push_notice(&format!("用法：{usage}")),
+        }
+    }
+
+    /// 审批与提问的弹层。
+    fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        if self.pending.is_none() {
+            if ui.is_dialog_open("confirm") {
+                ui.close_dialog("confirm");
+            }
+            if ui.is_dialog_open("question") {
+                ui.close_dialog("question");
+            }
+            return;
+        }
+        // 先取出来：弹层里要发命令，留着 `&mut self.pending` 会和 `self.backend` 打架。
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        let mut resolved = false;
+
+        match &mut pending {
+            Pending::Confirm {
+                confirmation_id,
+                tool,
+                arguments,
+                deadline,
+                total,
+            } => {
+                if !ui.is_dialog_open("confirm") {
+                    ui.open_dialog("confirm");
+                }
+                // 倒计时到点就按超时拒绝：内核那边也会拒，界面不能留一个点不动的按钮。
+                let remaining = deadline
+                    .map(|at| at.saturating_duration_since(Instant::now()).as_secs())
+                    .unwrap_or(0);
+                let expired = deadline.is_some() && remaining == 0;
+                let mut approved_clicked: Option<bool> = None;
+                let _ = ui.dialog("confirm").title("需要确认").children(|ui| {
+                    ui.text(format_args!("工具 {tool} 请求执行")).w_fill();
+                    if *total > 0 {
+                        ui.text(format_args!(
+                            "{}（{remaining} 秒后按超时拒绝）",
+                            if expired {
+                                "已超时"
+                            } else {
+                                "等待你的决定"
+                            }
+                        ))
+                        .text_sm()
+                        .muted();
+                    }
+                    crate::toolcard::approval_preview(ui, tool, arguments);
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("拒绝").clicked() {
+                            approved_clicked = Some(false);
+                        }
+                        if ui.button("允许").primary().clicked() {
+                            approved_clicked = Some(true);
+                        }
+                    });
+                });
+                if let Some(approved) = approved_clicked {
+                    self.backend.send(Command::Confirm {
+                        run_id: self.run_id.clone().unwrap_or_default(),
+                        confirmation_id: confirmation_id.clone(),
+                        approved,
+                    });
+                    resolved = true;
+                } else if expired {
+                    self.backend.send(Command::Confirm {
+                        run_id: self.run_id.clone().unwrap_or_default(),
+                        confirmation_id: confirmation_id.clone(),
+                        approved: false,
+                    });
+                    self.chat.push_notice("审批超时，已按拒绝处理。");
+                    resolved = true;
+                } else if deadline.is_some() {
+                    // 倒计时每秒都在变，得让界面继续画。
+                    ui.request_repaint();
+                }
+            }
+            Pending::Question {
+                question_id,
+                kind,
+                question,
+                options,
+                draft,
+            } => {
+                if !ui.is_dialog_open("question") {
+                    ui.open_dialog("question");
+                }
+                let slot: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+                let has_options = !options.is_empty();
+                let _ = ui.dialog("question").title("需要你的回答").children(|ui| {
+                    ui.text(question.as_str()).w_fill();
+                    if has_options {
+                        ui.text("请选择一项").text_sm().muted();
+                        for option in options.iter() {
+                            if ui.button(option.clone()).clicked() {
+                                *slot.borrow_mut() = Some(option.clone());
+                            }
+                        }
+                    }
+                    if *kind == "text" || !has_options {
+                        let _ = ui.text_input(draft).placeholder("输入回答后提交");
+                        if ui.button("提交").primary().clicked() {
+                            *slot.borrow_mut() = Some(draft.clone());
+                        }
+                    }
+                });
+                if let Some(answer) = slot.into_inner() {
+                    self.backend.send(Command::Answer {
+                        run_id: self.run_id.clone().unwrap_or_default(),
+                        question_id: question_id.clone(),
+                        answer,
+                    });
+                    resolved = true;
+                }
+            }
+        }
+
+        if resolved {
+            ui.close_dialog("confirm");
+            ui.close_dialog("question");
+        } else {
+            self.pending = Some(pending);
+        }
+    }
+}
+
+impl App for Desktop {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 每帧登记唤醒器：后台线程推完事件就请求一帧，空闲时一帧都不画。
+        self.backend.send(Command::Waker(ui.waker()));
+        self.pump();
+        self.shortcuts(ui);
+
+        if self.should_quit {
+            ui.quit();
+            return;
+        }
+
+        let theme = ui.theme();
+        let mut next_view: Option<View> = None;
+        let mut cancel = false;
+        let mut send = false;
+        let mut picked: Option<String> = None;
+        let mut sessions_action = SessionsAction::None;
+        let mut settings_action = SettingsAction::None;
+        let mut tasks_action = TasksAction::None;
+
+        {
+            let Desktop {
+                composer,
+                status,
+                running,
+                usage,
+                meta,
+                banner,
+                todo,
+                queue,
+                view,
+                sessions,
+                tasks,
+                approval,
+                effort,
+                snapshot,
+                rename_draft,
+                chat,
+                ..
+            } = self;
+
+            ui.column().fill().bg(theme.background).children(|ui| {
+                // 提示条先拷一份：闭包里要读文本，又要能把它关掉，直接借 banner 会打架。
+                if let Some(text) = banner.clone() {
+                    let mut dismiss = false;
+                    ui.row()
+                        .w_fill()
+                        .px(16)
+                        .py(8)
+                        .gap(8)
+                        .items_center()
+                        .bg(theme.danger.alpha(0.12))
+                        .children(|ui| {
+                            ui.text(text.as_str()).text_sm().text_color(theme.danger);
+                            ui.spacer();
+                            if ui.button("知道了").small().clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    if dismiss {
+                        *banner = None;
+                    }
+                }
+
+                ui.row().fill().children(|ui| {
+                    if let Some(target) = ui::sidebar(ui, meta, usage, todo, *running, *view) {
+                        next_view = Some(target);
+                    }
+                    ui.column().fill().children(|ui| {
+                        if ui::header(ui, meta, status.as_str(), *running, approval) {
+                            cancel = true;
+                        }
+                        match *view {
+                            View::Chat => {
+                                chatview::transcript(ui, chat);
+                                let palette = commands::candidates(composer.as_str())
+                                    .into_iter()
+                                    .map(|item| (item.name, item.hint))
+                                    .collect::<Vec<_>>();
+                                let queue_rows = queue.clone();
+                                let (wants_send, picked_cmd) = chatview::composer(
+                                    ui,
+                                    composer,
+                                    *running,
+                                    &queue_rows,
+                                    &palette,
+                                );
+                                send = wants_send;
+                                picked = picked_cmd;
+                            }
+                            View::Sessions => {
+                                let rows = sessions
+                                    .iter()
+                                    .map(|row| {
+                                        (
+                                            row.id.clone(),
+                                            row.title.clone(),
+                                            row.updated.clone(),
+                                            row.messages,
+                                            row.current,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                sessions_action = views::sessions(ui, &rows, rename_draft);
+                            }
+                            View::Settings => {
+                                settings_action = views::settings(
+                                    ui,
+                                    approval.as_str(),
+                                    effort.as_str(),
+                                    meta.model.as_str(),
+                                    snapshot.as_str(),
+                                );
+                            }
+                            View::Tasks => {
+                                let rows = tasks
+                                    .iter()
+                                    .map(|row| {
+                                        (
+                                            row.id.clone(),
+                                            row.title.clone(),
+                                            row.state.clone(),
+                                            row.detail.clone(),
+                                            row.cancellable,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                tasks_action = views::tasks(ui, &rows);
+                            }
+                        }
+                        ui::footer(ui, meta, usage);
+                    });
+                });
+            });
+
+            if let Some(command) = picked {
+                composer.push_str(&command);
+                composer.push(' ');
+            }
+        }
+
+        if let Some(target) = next_view {
+            self.view = target;
+            match target {
+                View::Sessions => self.backend.send(Command::ListSessions),
+                View::Settings => self.backend.send(Command::LoadSettings),
+                View::Tasks => self.backend.send(Command::LoadTasks),
+                View::Chat => {}
+            }
+        }
+        if cancel {
+            self.backend.send(Command::Cancel);
+        }
+        if send {
+            self.submit();
+        }
+
+        match sessions_action {
+            SessionsAction::None => {}
+            SessionsAction::Refresh => self.backend.send(Command::ListSessions),
+            SessionsAction::New => self.backend.send(Command::NewSession),
+            SessionsAction::Switch(id) => {
+                self.backend.send(Command::SwitchSession(id));
+                self.view = View::Chat;
+            }
+            SessionsAction::Rename(title) => self.backend.send(Command::Rename(title)),
+        }
+
+        match settings_action {
+            SettingsAction::None => {}
+            SettingsAction::Refresh => self.backend.send(Command::LoadSettings),
+            SettingsAction::Approval(mode) => {
+                self.approval = mode.clone();
+                self.backend.send(Command::SetApproval(mode));
+            }
+            SettingsAction::Effort(level) => {
+                self.effort = level.clone();
+                self.backend.send(Command::SetEffort(level));
+            }
+        }
+
+        match tasks_action {
+            TasksAction::None => {}
+            TasksAction::Refresh => self.backend.send(Command::LoadTasks),
+            TasksAction::Cancel(id) => self.backend.send(Command::CancelTask(id)),
+        }
+
+        // 弹层放在最后：它盖在整页之上，并且自己要吃键盘。
+        self.dialogs(ui);
+    }
+}

@@ -1,0 +1,180 @@
+//! 斜杠命令：与 TUI 的命令表对齐，能接的直接做，接不了的明确报「暂不可用」。
+//!
+//! TUI 的命令来自 `omnicrawl-commands` 的注册表（20 个）。桌面端先落地与「会话 / 回合 /
+//! 设置」有关的那部分，其余保持同样的交互位置，但返回一条明确的提示，而不是让输入
+//! 悄悄变成一次模型对话。
+
+/// 命令菜单里的一条候选。
+pub struct Item {
+    pub name: &'static str,
+    pub hint: &'static str,
+}
+
+/// 命令候选表：顺序即菜单顺序。
+pub const LIST: &[Item] = &[
+    Item {
+        name: "/new",
+        hint: "新建会话",
+    },
+    Item {
+        name: "/sessions",
+        hint: "会话列表与切换",
+    },
+    Item {
+        name: "/rename",
+        hint: "重命名当前会话：/rename 标题",
+    },
+    Item {
+        name: "/compact",
+        hint: "压缩当前上下文",
+    },
+    Item {
+        name: "/undo",
+        hint: "回退上一轮",
+    },
+    Item {
+        name: "/archive",
+        hint: "归档当前会话",
+    },
+    Item {
+        name: "/approval",
+        hint: "审批模式：auto / manual / review",
+    },
+    Item {
+        name: "/effort",
+        hint: "推理强度：low / medium / high",
+    },
+    Item {
+        name: "/tasks",
+        hint: "子代理与后台任务",
+    },
+    Item {
+        name: "/settings",
+        hint: "设置面板",
+    },
+    Item {
+        name: "/clear",
+        hint: "清空当前对话视图",
+    },
+    Item {
+        name: "/help",
+        hint: "命令表",
+    },
+    Item {
+        name: "/quit",
+        hint: "退出",
+    },
+];
+
+/// 解析结果。
+pub enum Action {
+    New,
+    Sessions,
+    Rename(String),
+    Compact,
+    Undo,
+    Archive,
+    Approval(String),
+    Effort(String),
+    Tasks,
+    Settings,
+    Clear,
+    Help,
+    Quit,
+    /// 命令存在但桌面端还没接：给出原因，别让它变成一次提问。
+    Blocked(String),
+    /// 参数不对：带一句用法。
+    Usage(&'static str),
+}
+
+/// 解析一条以 `/` 开头的输入。
+pub fn parse(input: &str) -> Action {
+    let trimmed = input.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+
+    match head {
+        "/new" => Action::New,
+        "/sessions" => Action::Sessions,
+        "/rename" => {
+            if rest.is_empty() {
+                Action::Usage("/rename 新标题")
+            } else {
+                Action::Rename(rest.to_string())
+            }
+        }
+        "/compact" => Action::Compact,
+        "/undo" => Action::Undo,
+        "/archive" => Action::Archive,
+        "/approval" | "/approval:auto" | "/approval:manual" | "/approval:review" => {
+            let mode = if head == "/approval" {
+                rest.to_string()
+            } else {
+                head.trim_start_matches("/approval:").to_string()
+            };
+            match mode.as_str() {
+                "auto" | "manual" | "review" => Action::Approval(mode),
+                "" => Action::Usage("/approval auto|manual|review"),
+                _ => Action::Usage("/approval auto|manual|review"),
+            }
+        }
+        "/effort" => match rest {
+            "low" | "medium" | "high" => Action::Effort(rest.to_string()),
+            _ => Action::Usage("/effort low|medium|high"),
+        },
+        "/tasks" => Action::Tasks,
+        "/settings" => Action::Settings,
+        "/clear" => Action::Clear,
+        "/help" => Action::Help,
+        "/quit" => Action::Quit,
+        "/mcp" => Action::Blocked("/mcp：MCP 设置页还没搬到桌面端".to_string()),
+        "/skills" => Action::Blocked("/skills：Skills 列表还没搬到桌面端".to_string()),
+        "/memory:clean" => Action::Blocked("/memory:clean：记忆清理还没搬到桌面端".to_string()),
+        "/plan" | "/solve" | "/programming" => {
+            Action::Blocked("计划模式还没搬到桌面端".to_string())
+        }
+        "/sandbox" => Action::Blocked("/sandbox：沙盒设置页还没搬到桌面端".to_string()),
+        "/history" | "/resume" | "/review" => Action::Blocked("该命令还没搬到桌面端".to_string()),
+        other => Action::Blocked(format!("未知命令 {other}")),
+    }
+}
+
+/// 当前输入前缀命中的候选（含命令名与描述）。
+pub fn candidates(prefix: &str) -> Vec<&'static Item> {
+    let prefix = prefix.trim();
+    if !prefix.starts_with('/') || prefix.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    LIST.iter()
+        .filter(|item| item.name.starts_with(prefix))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_supported_commands() {
+        assert!(matches!(parse("/new"), Action::New));
+        assert!(matches!(parse("/approval:manual"), Action::Approval(mode) if mode == "manual"));
+        assert!(matches!(parse("/approval review"), Action::Approval(mode) if mode == "review"));
+        assert!(matches!(parse("/rename 新标题"), Action::Rename(title) if title == "新标题"));
+        assert!(matches!(parse("/rename"), Action::Usage(_)));
+        assert!(matches!(parse("/effort high"), Action::Effort(level) if level == "high"));
+    }
+
+    #[test]
+    fn unknown_and_blocked_commands_are_explicit() {
+        assert!(matches!(parse("/mcp"), Action::Blocked(_)));
+        assert!(matches!(parse("/nope"), Action::Blocked(_)));
+    }
+
+    #[test]
+    fn prefix_filters_the_menu() {
+        let hits = candidates("/se");
+        assert!(hits.iter().any(|item| item.name == "/sessions"));
+        assert!(candidates("普通文本").is_empty());
+    }
+}

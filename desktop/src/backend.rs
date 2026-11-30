@@ -1,0 +1,478 @@
+//! 宿主后端：把 `omnicrawl_api::AgentService` 放在工作线程上，界面线程只收发消息。
+//!
+//! 这是整个桌面端唯一需要「适配」的地方：`AgentService` 是项目里已经给 HTTP / 连接器
+//! 用的那套编排（同一张工具表、同一份提示词装配、同一套审批与提问），接口是
+//! `start_run` / `events_after` / `decide_confirmation` / `decide_question`，会话、运行期
+//! 设置、子代理与监控也都有现成方法。界面只消费它的结果，因此不需要照搬 TUI 的状态机。
+
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use cpui::Waker;
+use omnicrawl_api::service::{options_from_process, resolve_kernel_program};
+use omnicrawl_api::AgentService;
+use omnicrawl_config::core::runtime::ConfigEnvironment;
+use serde_json::Value;
+
+/// 事件轮询间隔：与 API 服务的事件泵同量级，肉眼看不出延迟，也不空转 CPU。
+const POLL: Duration = Duration::from_millis(80);
+
+/// 主线程 → 后端。
+pub enum Command {
+    /// 提交一条用户消息。
+    Submit(String),
+    /// 取消当前回合。
+    Cancel,
+    /// 审批决议。
+    Confirm {
+        run_id: String,
+        confirmation_id: String,
+        approved: bool,
+    },
+    /// 回答提问。
+    Answer {
+        run_id: String,
+        question_id: String,
+        answer: String,
+    },
+    /// 登记重绘唤醒器（每帧更新一次，界面重建后仍然有效）。
+    Waker(Waker),
+    /// 拉会话列表。
+    ListSessions,
+    /// 新建会话（空 id 就是新建，与 `POST /sessions` 同一条路径）。
+    NewSession,
+    /// 切到指定会话。
+    SwitchSession(String),
+    /// 重命名当前会话。
+    Rename(String),
+    /// 压缩当前上下文。
+    Compact,
+    /// 回退上一轮。
+    Undo,
+    /// 归档当前会话。
+    Archive,
+    /// 切换审批模式（auto / manual / review）。
+    SetApproval(String),
+    /// 设置推理强度（low / medium / high）。
+    SetEffort(String),
+    /// 拉运行期设置与子代理、后台任务。
+    LoadSettings,
+    LoadTasks,
+    /// 取消一个子代理任务。
+    CancelTask(String),
+    /// 退出：收尾隔离工作区并按策略清理。
+    Shutdown,
+}
+
+/// 会话列表里的一行。
+pub struct SessionRow {
+    pub id: String,
+    pub title: String,
+    pub updated: String,
+    pub messages: u64,
+    /// 工作区路径：列表里暂时不画，留着以后按工作区分组。
+    #[allow(dead_code)]
+    pub workspace: String,
+    pub current: bool,
+}
+
+/// 子代理 / 后台任务的一行。
+pub struct TaskRow {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub detail: String,
+    pub cancellable: bool,
+}
+
+/// 历史消息（切换会话时回放）。
+pub enum HistoryItem {
+    User(String),
+    Assistant(String),
+    Tool {
+        id: String,
+        name: String,
+        ok: bool,
+        output: String,
+    },
+}
+
+/// 后端 → 主线程。
+pub enum Update {
+    /// 内核握手与工具表就绪。
+    Ready { model: String, workspace: String },
+    /// 启动失败或运行失败（文案来自服务端，已脱敏）。
+    Failed(String),
+    /// 非致命的提示（命令结果等）。
+    Notice(String),
+    /// 回合受理。
+    Started { run_id: String, session_id: String },
+    /// 一条公开事件（事件名与 `docs/API.md` 的 SSE 清单一致）。
+    Event { name: String, data: Value },
+    /// 回合进入终态。
+    Finished { run_id: String },
+    /// 会话列表。
+    Sessions {
+        rows: Vec<SessionRow>,
+        current: String,
+    },
+    /// 切换会话后的历史。
+    History(Vec<HistoryItem>),
+    /// 运行期设置。
+    Settings {
+        approval: String,
+        effort: String,
+        model: String,
+        snapshot: String,
+    },
+    /// 子代理与后台任务。
+    Tasks(Vec<TaskRow>),
+    /// 当前会话换了名字。
+    Renamed(String),
+}
+
+/// 后端句柄：工作线程的生命周期跟着它走。
+pub struct Backend {
+    commands: Sender<Command>,
+    updates: Receiver<Update>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Backend {
+    pub fn start() -> Backend {
+        let (commands, command_rx) = channel();
+        let (update_tx, updates) = channel();
+        let thread = thread::Builder::new()
+            .name("omnicrawl-desktop-backend".into())
+            .spawn(move || worker(update_tx, command_rx))
+            .ok();
+        Backend {
+            commands,
+            updates,
+            thread,
+        }
+    }
+
+    pub fn send(&self, command: Command) {
+        // 线程已经退出时 send 失败：界面继续跑，只是不再有响应。
+        let _ = self.commands.send(command);
+    }
+
+    /// 取走这一帧之前到达的全部更新。
+    pub fn drain(&self) -> Vec<Update> {
+        self.updates.try_iter().collect()
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+        // 不 join：内核子进程的收尾由工作线程自己完成，界面关窗不应该被它阻塞。
+        let _ = self.thread.take();
+    }
+}
+
+/// 工作线程：起服务、跑一轮命令、把事件推回界面。
+fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
+    /// 推一条更新，并把「本轮有变化」的标记置上（标记按参数传，避免宏卫生问题）。
+    macro_rules! push {
+        ($flag:ident, $update:expr) => {
+            if updates.send($update).is_ok() {
+                $flag = true;
+            }
+        };
+    }
+
+    let environment = ConfigEnvironment::from_process();
+    let mut options = match options_from_process(&environment) {
+        Ok(options) => options,
+        Err(detail) => {
+            let _ = updates.send(Update::Failed(detail));
+            return;
+        }
+    };
+    let program = resolve_kernel_program(&environment, None);
+    options.kernel_program = Some(program.clone());
+    let model = options.model.model.clone();
+    let workspace = options.workspace_root.display().to_string();
+    let service = match AgentService::spawn(options, &program) {
+        Ok(service) => Arc::new(service),
+        Err(detail) => {
+            let _ = updates.send(Update::Failed(detail));
+            return;
+        }
+    };
+    service.start_event_pump();
+    let _ = updates.send(Update::Ready { model, workspace });
+
+    let mut waker: Option<Waker> = None;
+    // 当前在途回合：run_id 与事件游标。
+    let mut active: Option<(String, u64)> = None;
+    // 本轮是否推出过更新：空闲时一帧都不画，只有真变化才唤醒界面。
+    let mut dirty = false;
+
+    loop {
+        match commands.recv_timeout(POLL) {
+            Ok(Command::Waker(next)) => waker = Some(next),
+            Ok(Command::Submit(text)) => match service.start_run(&text) {
+                Ok(record) => {
+                    push!(
+                        dirty,
+                        Update::Started {
+                            run_id: record.run_id.clone(),
+                            session_id: record.session_id.clone(),
+                        }
+                    );
+                    active = Some((record.run_id, 0));
+                }
+                Err(error) => push!(dirty, Update::Failed(error.message)),
+            },
+            Ok(Command::Cancel) => {
+                if let Some((run_id, _)) = &active {
+                    let _ = service.cancel_run(run_id);
+                }
+            }
+            Ok(Command::Confirm {
+                run_id,
+                confirmation_id,
+                approved,
+            }) => {
+                // 决议失败（重复、过期）不该打断界面：服务端已经广播了状态变化。
+                let _ = service.decide_confirmation(&run_id, &confirmation_id, approved);
+            }
+            Ok(Command::Answer {
+                run_id,
+                question_id,
+                answer,
+            }) => {
+                let _ = service.decide_question(&run_id, &question_id, &answer);
+            }
+            Ok(Command::ListSessions) => match service.list_sessions(50, false) {
+                Ok(entries) => {
+                    let current = service.current_session_id();
+                    let rows = entries
+                        .into_iter()
+                        .map(|entry| SessionRow {
+                            current: entry.session_id == current,
+                            id: entry.session_id,
+                            title: if entry.title.trim().is_empty() {
+                                "（未命名会话）".to_string()
+                            } else {
+                                entry.title
+                            },
+                            updated: entry.updated_at.format("%m-%d %H:%M").to_string(),
+                            messages: entry.message_count,
+                            workspace: entry.workspace_root,
+                        })
+                        .collect();
+                    push!(dirty, Update::Sessions { rows, current });
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::NewSession) => match service.switch_session("", None) {
+                Ok(id) => {
+                    push!(dirty, Update::Notice(format!("已新建会话 {id}")));
+                    push!(dirty, Update::History(Vec::new()));
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::SwitchSession(id)) => match service.switch_session(&id, None) {
+                Ok(switched) => {
+                    let history = replay(&service, &switched);
+                    push!(dirty, Update::Notice(format!("已切换到会话 {switched}")));
+                    push!(dirty, Update::History(history));
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::Rename(title)) => match service.rename_current_session(&title) {
+                Ok(entry) => push!(dirty, Update::Renamed(entry.title)),
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::Compact) => match service.compact_current_session() {
+                Ok(_) => push!(dirty, Update::Notice("上下文已压缩。".to_string())),
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::Undo) => match service.undo_current_session() {
+                Ok(_) => {
+                    let id = service.current_session_id();
+                    let history = replay(&service, &id);
+                    push!(dirty, Update::Notice("已回退上一轮。".to_string()));
+                    push!(dirty, Update::History(history));
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::Archive) => match service.archive_current_session() {
+                Ok(entry) => {
+                    push!(dirty, Update::Notice(format!("已归档 {}。", entry.title)));
+                    push!(dirty, Update::History(Vec::new()));
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::SetApproval(mode)) => {
+                match omnicrawl_host::approval::ApprovalMode::from_config(&mode) {
+                    Some(parsed) => match service.set_runtime_approval_mode(parsed) {
+                        Ok(()) => push!(dirty, Update::Notice(format!("审批模式已切到 {mode}。"))),
+                        Err(error) => push!(dirty, Update::Notice(error.message)),
+                    },
+                    None => push!(dirty, Update::Notice(format!("未知审批模式 {mode}。"))),
+                }
+            }
+            Ok(Command::SetEffort(level)) => match service.apply_reasoning_effort(&level) {
+                Ok(()) => push!(dirty, Update::Notice(format!("推理强度已设为 {level}。"))),
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::LoadSettings) => {
+                let snapshot = service.runtime_snapshot();
+                push!(
+                    dirty,
+                    Update::Settings {
+                        approval: service.approval_mode(),
+                        effort: service.reasoning_effort(),
+                        model: service.current_model(),
+                        snapshot: serde_json::to_string_pretty(&snapshot).unwrap_or_default(),
+                    }
+                );
+            }
+            Ok(Command::LoadTasks) => {
+                let mut rows: Vec<TaskRow> = Vec::new();
+                if let Ok(tasks) = service.list_subagent_tasks() {
+                    for task in tasks {
+                        rows.push(task_row(&task, true));
+                    }
+                }
+                if let Ok(monitors) = service.list_monitors() {
+                    for monitor in monitors {
+                        rows.push(task_row(&monitor, false));
+                    }
+                }
+                push!(dirty, Update::Tasks(rows));
+            }
+            Ok(Command::CancelTask(id)) => {
+                let _ = service.cancel_subagent_task(&id);
+                push!(dirty, Update::Notice(format!("已请求取消 {id}。")));
+            }
+            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        if let Some((run_id, cursor)) = active.as_mut() {
+            let mut done = false;
+            if let Ok(events) = service.events_after(run_id, *cursor) {
+                for event in events {
+                    *cursor = event.id;
+                    done |= matches!(
+                        event.event.as_str(),
+                        "run.completed" | "run.cancelled" | "run.failed"
+                    );
+                    push!(
+                        dirty,
+                        Update::Event {
+                            name: event.event,
+                            data: event.data,
+                        }
+                    );
+                }
+            }
+            if done {
+                push!(
+                    dirty,
+                    Update::Finished {
+                        run_id: run_id.clone(),
+                    }
+                );
+                active = None;
+            }
+        }
+
+        if dirty {
+            if let Some(waker) = &waker {
+                waker.wake();
+            }
+            dirty = false;
+        }
+    }
+
+    // 退出前收尾：隔离工作区的 apply / 清理都在这条路径上。
+    service.close();
+}
+
+/// 把一条会话事件流还原成对话历史。
+///
+/// 事件类型沿用会话存储的写法（`user_message` / `assistant_message` / `tool_call` /
+/// `tool_result`），字段名按几种常见键兜底取，读不出来就跳过——回放失败不该影响切换会话。
+fn replay(service: &AgentService, session_id: &str) -> Vec<HistoryItem> {
+    let Ok(events) = service.session_events(session_id) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for event in events {
+        let payload = Value::Object(event.payload.clone());
+        let text = pick(&payload, &["content", "text", "message"]).unwrap_or_default();
+        match event.event_type.as_str() {
+            "user_message" => {
+                if !text.is_empty() {
+                    items.push(HistoryItem::User(text));
+                }
+            }
+            "assistant_message" => {
+                if !text.is_empty() {
+                    items.push(HistoryItem::Assistant(text));
+                }
+            }
+            "tool_call" => {
+                let id = pick(&payload, &["tool_call_id", "call_id", "id"]).unwrap_or_default();
+                let name = pick(&payload, &["name", "tool"]).unwrap_or_else(|| "tool".to_string());
+                let output = pick(&payload, &["arguments"]).unwrap_or_default();
+                items.push(HistoryItem::Tool {
+                    id,
+                    name,
+                    ok: true,
+                    output,
+                });
+            }
+            "tool_result" => {
+                let id = pick(&payload, &["tool_call_id", "call_id", "id"]).unwrap_or_default();
+                let output = pick(&payload, &["output", "content", "result"]).unwrap_or_default();
+                let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                items.push(HistoryItem::Tool {
+                    id,
+                    name: String::new(),
+                    ok,
+                    output,
+                });
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+fn pick(value: &Value, keys: &[&str]) -> Option<String> {
+    let object = value.as_object()?;
+    for key in keys {
+        match object.get(*key) {
+            Some(Value::String(text)) if !text.is_empty() => return Some(text.clone()),
+            Some(other) if !other.is_null() => {
+                let rendered = other.to_string();
+                if !rendered.is_empty() && rendered != "{}" && rendered != "[]" {
+                    return Some(rendered);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn task_row(value: &Value, cancellable: bool) -> TaskRow {
+    TaskRow {
+        id: pick(value, &["task_id", "batch_id", "id", "monitor_id"]).unwrap_or_default(),
+        title: pick(value, &["title", "objective", "summary", "name", "prompt"])
+            .unwrap_or_else(|| "未命名任务".to_string()),
+        state: pick(value, &["status", "state", "phase"]).unwrap_or_else(|| "运行中".to_string()),
+        detail: pick(value, &["detail", "progress", "message", "last_event"]).unwrap_or_default(),
+        cancellable,
+    }
+}
