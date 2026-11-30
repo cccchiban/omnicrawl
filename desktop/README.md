@@ -46,10 +46,20 @@ cargo run
 
 前提和 TUI 一样：本机要有可用的内核可执行文件，配置从 `omnicrawl-config` 读（`ConfigEnvironment`
 → `options_from_process` → `resolve_kernel_program`），路径规则与 `omnicrawl-api` 的 `main.rs` 一致。
+`PATH` 里找不到 `omnicrawl` 时，会再看一眼桌面程序所在目录（`cargo` 编出来两者本来就在一起）。
 启动失败不会白屏，错误会以横幅和对话块的形式显示出来。
 
 编译产物默认落在 `target/`；本机把 `CARGO_TARGET_DIR` 指到 `G:\compile\cargo-target`，
 所以仓库里不产生大文件。
+
+### 无窗口自检
+
+```powershell
+cargo run -- --probe
+```
+
+起后端、等内核握手（最多 60 秒），打印模型与工作区后按 `Shutdown` 正常收尾。
+退出码 0 = 就绪、1 = 启动失败（会打印原因）、2 = 超时。用来确认「界面 → 后端 → 内核」这段没断。
 
 ### 离屏快照
 

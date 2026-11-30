@@ -194,6 +194,8 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
         }
     };
     let program = resolve_kernel_program(&environment, None);
+    // 内核没在 PATH 里、但和桌面程序放在同一目录时就用它：免去用户改 PATH。
+    let program = sibling_kernel(&program).unwrap_or(program);
     options.kernel_program = Some(program.clone());
     let model = options.model.model.clone();
     let workspace = options.workspace_root.display().to_string();
@@ -398,8 +400,26 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
     service.close();
 }
 
-/// 把一条会话事件流还原成对话历史。
-///
+/// 解析出来的内核路径若不存在，就看桌面程序同目录下有没有 `omnicrawl`。
+fn sibling_kernel(resolved: &std::path::Path) -> Option<std::path::PathBuf> {
+    if resolved.exists() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let name = if cfg!(windows) {
+        "omnicrawl.exe"
+    } else {
+        "omnicrawl"
+    };
+    let candidate = exe.parent()?.join(name);
+    if candidate.exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// 把一条会话事件流还原成对话历史。///
 /// 事件类型沿用会话存储的写法（`user_message` / `assistant_message` / `tool_call` /
 /// `tool_result`），字段名按几种常见键兜底取，读不出来就跳过——回放失败不该影响切换会话。
 fn replay(service: &AgentService, session_id: &str) -> Vec<HistoryItem> {

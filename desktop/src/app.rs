@@ -612,6 +612,33 @@ impl Desktop {
     }
 }
 
+/// 无窗口自检：起后端、等内核握手（或失败），打印结果后让 `Backend` 自行收尾。
+///
+/// 退出码：0 就绪、1 启动失败、2 超时。
+pub fn probe() -> i32 {
+    let backend = Backend::start();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        for update in backend.drain() {
+            match update {
+                Update::Ready { model, workspace } => {
+                    println!("内核就绪：模型 {model}，工作区 {workspace}");
+                    return 0;
+                }
+                Update::Failed(detail) => {
+                    eprintln!("启动失败：{detail}");
+                    return 1;
+                }
+                Update::Notice(text) => println!("{text}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("60 秒内没有等到内核握手");
+    2
+}
+
 impl App for Desktop {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         // 每帧登记唤醒器：后台线程推完事件就请求一帧，空闲时一帧都不画。
