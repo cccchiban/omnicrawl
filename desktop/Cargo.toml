@@ -28,9 +28,11 @@ omnicrawl-host = { path = "../rust/crates/omnicrawl-host" }
 serde_json = "1"
 
 # 托盘与开机自启都要直接调 Win32（cpui 不暴露窗口句柄，也没有托盘能力）。
+# `Win32_Graphics_Gdi` 是托盘自绘图标要用的：`CreateDIBSection` 画像素、`CreateIconIndirect` 裹成 HICON。
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_LibraryLoader",

@@ -15,6 +15,7 @@ use crate::chat::Chat;
 use crate::chatview;
 use crate::commands::{self, Action};
 use crate::configview::ConfigSection;
+use crate::tray::{self, IconState, Level};
 use crate::ui;
 use crate::views::{self, SessionsAction, SettingsAction, SettingsTab, TasksAction, View};
 
@@ -128,6 +129,10 @@ pub struct Desktop {
     boot: Vec<String>,
     /// 带 `--minimized` 启动：等托盘挂上就把窗口藏起来（最多等这么多帧）。
     hide_after_tray: u8,
+    /// 窗口藏着的时候有结果落地：托盘图标转成包装成「有事等你」的琥珀环。
+    tray_attention: bool,
+    /// 「已缩到托盘」这句气泡只提示一次，别每次关窗都烦人。
+    tray_hinted: bool,
     /// 提交时间与起始输出量，用来算 token/s。
     run_started: Option<Instant>,
     output_at_start: u64,
@@ -189,6 +194,8 @@ impl Desktop {
             onejev: String::new(),
             boot: Vec::new(),
             hide_after_tray: 0,
+            tray_attention: false,
+            tray_hinted: false,
             run_started: None,
             output_at_start: 0,
             should_quit: false,
@@ -214,16 +221,24 @@ impl Desktop {
                         crate::log::line(&format!("启动服务 {line}"));
                         self.chat.push_notice(line);
                     }
+                    // 自启进托盘时界面是藏着的：启动结果得冒个气泡，否则等于没做。
+                    if !lines.is_empty() && !tray::window_visible() {
+                        tray::notify("外部服务", &lines[0], Level::Info);
+                    }
                     self.boot = lines;
                 }
                 Update::Failed(detail) => {
                     crate::log::line(&format!("失败：{detail}"));
                     self.chat.push_error(&detail);
                     if self.banner.is_none() {
-                        self.banner = Some(detail);
+                        self.banner = Some(detail.clone());
                     }
                     self.running = false;
                     self.status = "出错".to_string();
+                    if !tray::window_visible() {
+                        tray::notify("出错了", &brief(&detail), Level::Error);
+                        self.tray_attention = true;
+                    }
                 }
                 Update::Notice(text) => {
                     if text.contains("会话") {
@@ -248,9 +263,22 @@ impl Desktop {
                         self.run_id = None;
                     }
                     self.running = false;
-                    self.run_started = None;
+                    let spent = self
+                        .run_started
+                        .take()
+                        .map(|at| at.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
                     if self.status == "生成中" {
                         self.status = "就绪".to_string();
+                    }
+                    // 窗口藏在托盘里：跑完得吱一声，不然人根本不知道有结果了。
+                    if !tray::window_visible() {
+                        tray::notify(
+                            "回合结束",
+                            &format!("用时 {spent:.0} 秒 · 输出 {} tokens", self.usage.output),
+                            Level::Info,
+                        );
+                        self.tray_attention = true;
                     }
                     // 排队里还有消息就接着发，和 TUI 的排队语义一致。
                     if let Some(next) = self.queue.first().cloned() {
@@ -441,6 +469,15 @@ impl Desktop {
                     },
                     total,
                 });
+                // 藏着窗口时来了审批：不冒气泡就等于把这一轮卡死在那儿。
+                if !tray::window_visible() {
+                    tray::notify(
+                        "需要你确认",
+                        &format!("工具 {} 等你批准，超时按拒绝算。", text("tool")),
+                        Level::Warning,
+                    );
+                    self.tray_attention = true;
+                }
             }
             "ask_user.required" => {
                 let options = data
@@ -460,6 +497,10 @@ impl Desktop {
                     options,
                     draft: String::new(),
                 });
+                if !tray::window_visible() {
+                    tray::notify("需要你回答", &brief(text("question")), Level::Warning);
+                    self.tray_attention = true;
+                }
             }
             "subagent.batch.started" | "subagent.task.started" => {
                 self.chat.push_notice("子代理已启动，可在「任务」里查看。");
@@ -865,6 +906,73 @@ impl Desktop {
             self.pending = Some(pending);
         }
     }
+
+    /// 托盘菜单抛回来的动作：在界面这一帧执行（托盘线程改不了界面状态）。
+    fn apply_tray_actions(&mut self) {
+        for action in tray::take_actions() {
+            match action {
+                tray::Action::NewSession => {
+                    self.backend.send(Command::NewSession);
+                    self.view = View::Chat;
+                    self.chat.push_notice("托盘菜单：已新建会话");
+                    crate::log::line("托盘菜单：新建会话");
+                }
+                tray::Action::CancelRun => {
+                    if self.running {
+                        self.backend.send(Command::Cancel);
+                        crate::log::line("托盘菜单：停止当前回合");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 每帧把「现在是什么状态」播给托盘：图标、悬停提示、菜单项的灰度。
+    ///
+    /// 全都走「先比较再发送」，同一状态重复调用不发消息，所以每帧调不心疼。
+    fn sync_tray(&mut self) {
+        if !tray::ready() {
+            return;
+        }
+        tray::set_running(self.running);
+        // 窗口露出来就算「看过了」，琥珀环退回常亮。
+        if self.tray_attention && tray::window_visible() {
+            self.tray_attention = false;
+        }
+        let state = if self.running {
+            IconState::Busy
+        } else if self.tray_attention {
+            IconState::Attention
+        } else {
+            IconState::Idle
+        };
+        tray::set_state(state);
+        if self.running {
+            if self.queue.is_empty() {
+                tray::set_tip("OmniCrawl Desktop · 生成中");
+            } else {
+                tray::set_tip(&format!(
+                    "OmniCrawl Desktop · 生成中 · 排队 {} 条",
+                    self.queue.len()
+                ));
+            }
+        } else if self.tray_attention {
+            tray::set_tip("OmniCrawl Desktop · 有新结果，点开看看");
+        } else {
+            tray::set_tip("OmniCrawl Desktop · 就绪");
+        }
+    }
+}
+
+/// 气泡里塞不下整段错误：取第一行、掐到 120 字。
+fn brief(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= 120 {
+        return line.to_string();
+    }
+    let mut cut: String = line.chars().take(120).collect();
+    cut.push('…');
+    cut
 }
 
 /// 无窗口自检：起后端、等内核握手（或失败），打印结果后让 `Backend` 自行收尾。
@@ -953,6 +1061,8 @@ impl App for Desktop {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         // 每帧登记唤醒器：后台线程推完事件就请求一帧，空闲时一帧都不画。
         self.backend.send(Command::Waker(ui.waker()));
+        // 托盘线程也要一只：菜单里「新建会话 / 停止回合」得把界面叫醒才办得了。
+        tray::attach_waker(ui.waker());
         // 自启的实例（`--minimized`）：cpui 没有「以隐藏状态创建窗口」的开关，只能等窗口
         // 与托盘都真的就绪再藏。托盘迟迟起不来就放弃隐藏——宁可多一个窗口，也别让人打不开。
         if self.hide_after_tray > 0 {
@@ -966,6 +1076,12 @@ impl App for Desktop {
             }
         }
         self.pump();
+        self.apply_tray_actions();
+        self.sync_tray();
+        // 生成中要让图标一直转：界面空闲时本来不画帧，这里按 80ms 排一次叫醒。
+        if self.running {
+            tray::pulse(80);
+        }
         self.shortcuts(ui);
 
         // 拖进窗口的文件：cpui 每帧结束会清掉 `dropped`，这里拿到的就是这一帧新丢进来的。
@@ -1116,7 +1232,7 @@ impl App for Desktop {
                                     } else {
                                         match crate::tray::state() {
                                             crate::tray::STATE_READY => {
-                                                "已挂到通知区（左键显隐、右键菜单）"
+                                                "已挂到通知区（左键显隐 · 右键直达新会话 · 气泡提醒）"
                                             }
                                             crate::tray::STATE_STARTING => "正在挂载…",
                                             crate::tray::STATE_FAILED => "挂载失败（窗口照常可用）",
@@ -1306,7 +1422,18 @@ impl App for Desktop {
 
     /// 关窗：有托盘就藏进托盘（`Ctrl+Q` 或托盘菜单「退出」才是真退出），
     /// 托盘没挂上就按老规矩关掉。判定在 `tray` 里，这里只转发。
+    ///
+    /// 第一次缩到托盘会冒一句气泡——否则窗口凭空消失，谁也不知道它去哪了。
     fn close_requested(&mut self, window: cpui::Window) -> bool {
-        crate::tray::close_allowed(window)
+        let allowed = tray::close_allowed(window);
+        if !allowed && !self.tray_hinted {
+            self.tray_hinted = true;
+            tray::notify(
+                "已缩到托盘",
+                "左键点图标回来；右键菜单可新建会话或退出；Ctrl+Q 直接退出。",
+                Level::Info,
+            );
+        }
+        allowed
     }
 }

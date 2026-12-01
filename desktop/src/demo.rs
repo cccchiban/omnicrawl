@@ -324,7 +324,7 @@ impl App for Demo {
                                 config: &self.config,
                                 config_note: self.config_note.as_str(),
                                 config_edit: &mut self.config_edit,
-                                tray: "已挂到通知区（左键显隐、右键菜单）",
+                                tray: "已挂到通知区（左键显隐 · 右键直达新会话 · 气泡提醒）",
                                 autostart: self.autostart,
                                 onejev: self.onejev.as_str(),
                                 boot: &self.boot,

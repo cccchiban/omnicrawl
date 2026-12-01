@@ -42,8 +42,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state = tray::state();
         }
         println!("托盘状态 {state}（1=已挂载，2=失败）");
+        if state == tray::STATE_READY {
+            // 富交互的三条线各走一遍：自绘图标（GDI 真造句柄）、悬停提示、气泡通知。
+            for (icon, phase, note) in [
+                (tray::IconState::Busy, 0.10_f32, "生成中 10%"),
+                (tray::IconState::Busy, 0.55, "生成中 55%"),
+                (tray::IconState::Attention, 0.0, "有事等你"),
+                (tray::IconState::Idle, 0.0, "就绪"),
+            ] {
+                tray::set_tip(&format!("OmniCrawl Desktop · 自检 · {note}"));
+                let accepted = tray::set_state(icon);
+                println!("图标 {icon:?} 相位 {phase:.2} 提示「{note}」 NIM_MODIFY={accepted}");
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            let accepted = tray::notify(
+                "托盘自检",
+                "气泡、图标、悬停提示三条线都通了；右键菜单里的“新建会话”“停止当前回合”会排队给界面。",
+                tray::Level::Info,
+            );
+            println!("气泡已发：托盘自检 NIM_MODIFY={accepted}");
+        }
         tray::stop();
         std::process::exit(if state == tray::STATE_READY { 0 } else { 3 });
+    }
+    // 图标自检：把几种状态放大拼成一张 PNG，肉眼确认画的到底是什么。
+    if let Some(index) = args.iter().position(|arg| arg == "--tray-icon") {
+        let out = args
+            .get(index + 1)
+            .ok_or("--tray-icon 需要一个输出路径，例如 --tray-icon icon.png")?;
+        tray_icon_sheet(std::path::Path::new(out))?;
+        println!("已写出 {out}");
+        return Ok(());
     }
     // 开机自启自检：读 → 写 → 回读 → 还原，报告三段的真实结果。
     if args.iter().any(|arg| arg == "--autostart-selftest") {
@@ -121,12 +150,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.iter().any(|arg| arg == "--no-tray") {
         tray::start();
     }
-    let options = Options::new(tray::WINDOW_TITLE)
+    let mut options = Options::new(tray::WINDOW_TITLE)
         .size(1280.0, 860.0)
         .min_size(960.0, 640.0);
+    // 窗口图标与托盘图标同一份像素：任务栏、Alt+Tab、通知区三处长得一样。
+    if let Some(icon) = cpui::Bitmap::from_rgba(
+        tray::icon::SIZE,
+        tray::icon::SIZE,
+        tray::icon::rgba(tray::IconState::Idle, 0.0),
+    ) {
+        options = options.icon(icon);
+    }
     let result = cpui::run(options, desktop);
     // 主循环退出后把托盘图标摘掉，否则通知区会留一个点不开的灰图标。
     tray::stop();
     result?;
+    Ok(())
+}
+
+/// 把托盘图标的几种状态放大拼成一张 PNG：空闲、扫掠三帧、有事等你。
+///
+/// 图标是算出来的像素，出问题时肉眼比日志快；`6×` 放大后锯齿与配色一眼能看出来。
+fn tray_icon_sheet(out: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use image::{imageops, ImageFormat, Rgba, RgbaImage};
+
+    use tray::icon::{rgba, State, SIZE};
+
+    let frames = [
+        (State::Idle, 0.0_f32),
+        (State::Busy, 0.0),
+        (State::Busy, 0.33),
+        (State::Busy, 0.66),
+        (State::Attention, 0.0),
+    ];
+    let zoom = 6_u32;
+    let pad = 8_u32;
+    let side = SIZE * zoom;
+    let width = frames.len() as u32 * side + (frames.len() as u32 + 1) * pad;
+    let height = side + 2 * pad;
+    let mut sheet = RgbaImage::from_pixel(width, height, Rgba([22, 26, 36, 255]));
+    for (index, (state, phase)) in frames.iter().enumerate() {
+        let icon = RgbaImage::from_raw(SIZE, SIZE, rgba(*state, *phase))
+            .ok_or("图标像素长度对不上 32×32×4")?;
+        let scaled = imageops::resize(&icon, side, side, imageops::FilterType::Nearest);
+        let x = pad + index as u32 * (side + pad);
+        imageops::overlay(&mut sheet, &scaled, x as i64, pad as i64);
+    }
+    sheet.save_with_format(out, ImageFormat::Png)?;
     Ok(())
 }
