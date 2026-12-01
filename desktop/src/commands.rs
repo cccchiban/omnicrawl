@@ -61,6 +61,14 @@ pub const LIST: &[Item] = &[
         hint: "切到指定会话：/resume <id>",
     },
     Item {
+        name: "/review",
+        hint: "代码评审：/review [git 范围]",
+    },
+    Item {
+        name: "/sandbox",
+        hint: "沙盒设置（开关 / 模式 / 网络策略）",
+    },
+    Item {
         name: "/plan",
         hint: "进入计划模式（还有 /solve /programming）",
     },
@@ -114,6 +122,8 @@ pub enum Action {
     ExitMode,
     /// 切到指定会话。
     Resume(String),
+    /// `/review [范围]`：派生评审子代理。
+    Review(String),
     Clear,
     Help,
     Quit,
@@ -184,8 +194,9 @@ pub fn parse(input: &str) -> Action {
         "/clear" => Action::Clear,
         "/help" => Action::Help,
         "/quit" => Action::Quit,
-        "/sandbox" => Action::Blocked("/sandbox：沙盒设置页还没搬到桌面端".to_string()),
-        "/review" => Action::Blocked("/review：审查流程还没搬到桌面端".to_string()),
+        // `/sandbox` 在 TUI 是「查状态」：桌面端直接跳到沙盒那一栏，那里既能看也能改。
+        "/sandbox" => Action::OpenSettings(crate::views::SettingsTab::Config("sandbox")),
+        "/review" => Action::Review(rest.to_string()),
         other => Action::Blocked(format!("未知命令 {other}")),
     }
 }
@@ -204,6 +215,7 @@ pub fn candidates(prefix: &str) -> Vec<&'static Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::SettingsTab;
 
     #[test]
     fn parses_supported_commands() {
@@ -217,13 +229,17 @@ mod tests {
 
     #[test]
     fn unknown_and_blocked_commands_are_explicit() {
-        assert!(matches!(parse("/sandbox"), Action::Blocked(_)));
         assert!(matches!(parse("/nope"), Action::Blocked(_)));
-        // 已经接上的（MCP / Skills / 记忆 / 历史）不再是 Blocked。
+        // 已经接上的（MCP / Skills / 记忆 / 历史 / 沙盒 / 评审）不再是 Blocked。
         assert!(matches!(parse("/mcp"), Action::OpenSettings(_)));
         assert!(matches!(parse("/skills"), Action::OpenSettings(_)));
         assert!(matches!(parse("/memory:clean"), Action::CleanMemory));
         assert!(matches!(parse("/history"), Action::History));
+        assert!(
+            matches!(parse("/sandbox"), Action::OpenSettings(SettingsTab::Config("sandbox")))
+        );
+        assert!(matches!(parse("/review"), Action::Review(scope) if scope.is_empty()));
+        assert!(matches!(parse("/review HEAD~3..HEAD"), Action::Review(scope) if scope == "HEAD~3..HEAD"));
     }
 
     #[test]

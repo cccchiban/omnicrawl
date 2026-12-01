@@ -18,6 +18,8 @@
 | 会话 | `list_sessions` / `switch_session` / `rename_current_session` / `delete_session` / `session_events` |
 | 运行期设置 | `set_runtime_approval_mode` / `apply_reasoning_effort` / `runtime_snapshot` / `activate_mode` / `deactivate_mode` |
 | 设置页数据 | `model_options` / `switch_model` / `tool_switches` / `set_tool_switch` / `prompt_append` / `set_prompt_append` / `mcp_status` / `skills` / `list_projects` / `session_diagnostics` / `clean_memory` |
+| 通用配置读写 | `settings_sections()`（整份 `config.toml` 按段摊平，凭据脱敏）/ `set_setting_leaf(段, 键, 值)` |
+| 沙盒与评审 | `sandbox_status()` / `start_review(scope)` / `review_precheck(scope)` |
 | 子代理与监控 | `list_subagent_tasks` / `cancel_subagent_task` / `list_monitors` |
 | 沙盒联网审批 | `net_approvals()`（宿主 `ApprovalStation` 的只读快照） |
 | 装配与生命周期 | `AgentService::spawn(options, &kernel_program)`、`start_event_pump()`、`close()` |
@@ -41,7 +43,8 @@
 | `commands.rs` | 斜杠命令表：解析、筛选出候选、未接的命令给出说明 |
 | `chatview.rs` | 对话区（按实测块高取一屏；空对话时铺欢迎页/启动画面）+ 输入区（排队/命令菜单/输入框） |
 | `ui.rs` | 外壳：侧栏（四入口 + 工作区/模型/会话/用量/任务清单）、顶栏、底栏 |
-| `views.rs` | 整页视图：会话（含删除）、设置（八栏）、任务 |
+| `views.rs` | 整页视图：会话（含删除）、设置（8 个拼装栏 + 配置栏）、任务 |
+| `configview.rs` | 配置栏的数据形态：段 → 键 → 值，段的中文名与顺序 |
 | `app.rs` | 接线层：`Update` → 界面状态，用户动作 → `Command`，含快捷键、撤回栈与弹层 |
 | `log.rs` | 日志落地：`logs/desktop.log` 追加写，超过 4MB 重写 |
 | `demo.rs` / `snapshot.rs` | 示例数据与离屏渲染 |
@@ -69,6 +72,8 @@ cargo run -- --probe
 
 起后端、等内核握手（最多 60 秒），打印模型与工作区后按 `Shutdown` 正常收尾。
 退出码 0 = 就绪、1 = 启动失败（会打印原因）、2 = 超时。用来确认「界面 → 后端 → 内核」这段没断。
+握手成功后还会额外走三条真实读路径：配置段快照（打印段数与行数）、沙盒状态一行、
+评审前置检查——这三条读的都是真实 `config.toml` 与 git 工作区，握手成功不代表它们能用。
 
 ### 离屏快照
 
@@ -86,10 +91,12 @@ cargo run -- --snapshot G:\compile\shots\skills.bmp settings:skills
 cargo run -- --snapshot G:\compile\shots\tasks.bmp tasks
 cargo run -- --snapshot G:\compile\shots\approval.bmp chat --dialog
 cargo run -- --snapshot G:\compile\shots\net.bmp chat --net
+cargo run -- --snapshot G:\compile\shots\cfg_sandbox.bmp settings:config:sandbox
 ```
 
-`settings:<栏名>` 里的栏名就是设置页的八个标签：`runtime`（默认）、`models`、`tools`、
-`prompt`、`mcp`、`skills`、`projects`、`diagnostics`。`--tall` 拍 1280×1400 的高图，
+`settings:<栏名>` 里的栏名就是设置页的八个拼装栏：`runtime`（默认）、`models`、`tools`、
+`prompt`、`mcp`、`skills`、`projects`、`diagnostics`；配置栏写成 `settings:config:<段名>`，
+例如 `settings:config:sandbox`、`settings:config:llm`。`--tall` 拍 1280×1400 的高图，
 用来看一屏装不下的上半段；`--net` 把沙盒联网审批弹层支起来。
 
 不开窗口，用 `cpui::Offscreen` 把界面画进 32 位 BMP。数据来自 `demo.rs` 里写死的一段对话，
@@ -118,6 +125,10 @@ cargo run -- --snapshot G:\compile\shots\net.bmp chat --net
 - **cpui 没有富文本 span**：一行只能一种颜色，所以语法高亮是把一行切成若干短 `ui.text`
   用 `ui.row().gap(0)` 拼起来（`gap(0)` 才不会把字距拉开）。
 - **`Key` 枚举没有字母变体**（无 `Key::Z`），字母组合键走 `Shortcut::new('z').ctrl()`。
-- 没有 LaTeX 二维排版、图片预览、粘贴识别、24 页设置、托盘自启（详见 `PARITY.md`）。
+- 没有 LaTeX 二维排版、图片预览、粘贴识别、托盘自启（详见 `PARITY.md`）。
   公式只做「等宽 + 强调色 + 单独成块」，不画分式与矩阵。
+- **配置栏只做单叶子写入**：布尔直翻、其余点「改」后编辑一格。模型管理、向量模型、
+  决策模型、TTS 渠道这类「对象列表 + 增删 + 多字段」的表单还没搬。
+- 设置页与配置栏没有独立滚动条：cpui 不暴露滚动 offset，段内行数超过一屏时会被截断，
+  只能靠拆段或扩大窗口看全。
 - 输入框里 `Enter` 是换行，发送用 `Ctrl+Enter` 或点「发送」。

@@ -5,6 +5,8 @@
 
 use cpui::{IconName, Style, Ui};
 
+use crate::configview::{self, ConfigSection};
+
 /// 整页视图由侧栏切换。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -25,6 +27,10 @@ pub enum SessionsAction {
 }
 
 /// 设置页的分栏。
+///
+/// 前八栏是拼装好的东西（运行期、模型、工具开关、提示词、MCP、Skills、项目、诊断）；
+/// 后面用 `Config(段名)` 覆盖 TUI 那 24 页里所有的纯配置页——每一栏就是把
+/// `config.toml` 的一个段逐键铺开。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Runtime,
@@ -35,10 +41,11 @@ pub enum SettingsTab {
     Skills,
     Projects,
     Diagnostics,
+    Config(&'static str),
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 8] = [
+    pub const BASE: [SettingsTab; 8] = [
         SettingsTab::Runtime,
         SettingsTab::Models,
         SettingsTab::Tools,
@@ -49,31 +56,47 @@ impl SettingsTab {
         SettingsTab::Diagnostics,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            SettingsTab::Runtime => "运行期",
-            SettingsTab::Models => "模型",
-            SettingsTab::Tools => "工具",
-            SettingsTab::Prompt => "提示词",
-            SettingsTab::Mcp => "MCP",
-            SettingsTab::Skills => "Skills",
-            SettingsTab::Projects => "项目",
-            SettingsTab::Diagnostics => "诊断",
+            SettingsTab::Runtime => "运行期".to_string(),
+            SettingsTab::Models => "模型".to_string(),
+            SettingsTab::Tools => "工具".to_string(),
+            SettingsTab::Prompt => "提示词".to_string(),
+            SettingsTab::Mcp => "MCP".to_string(),
+            SettingsTab::Skills => "Skills".to_string(),
+            SettingsTab::Projects => "项目".to_string(),
+            SettingsTab::Diagnostics => "诊断".to_string(),
+            SettingsTab::Config(key) => format!("配置·{}", configview::section_label(key)),
         }
     }
 
-    /// `--snapshot settings:<名字>` 用的短名。
-    pub fn key(self) -> &'static str {
+    /// `--snapshot settings:<名字>` 用的短名：`config:<段名>` 落到配置栏。
+    pub fn key(self) -> String {
         match self {
-            SettingsTab::Runtime => "runtime",
-            SettingsTab::Models => "models",
-            SettingsTab::Tools => "tools",
-            SettingsTab::Prompt => "prompt",
-            SettingsTab::Mcp => "mcp",
-            SettingsTab::Skills => "skills",
-            SettingsTab::Projects => "projects",
-            SettingsTab::Diagnostics => "diagnostics",
+            SettingsTab::Runtime => "runtime".to_string(),
+            SettingsTab::Models => "models".to_string(),
+            SettingsTab::Tools => "tools".to_string(),
+            SettingsTab::Prompt => "prompt".to_string(),
+            SettingsTab::Mcp => "mcp".to_string(),
+            SettingsTab::Skills => "skills".to_string(),
+            SettingsTab::Projects => "projects".to_string(),
+            SettingsTab::Diagnostics => "diagnostics".to_string(),
+            SettingsTab::Config(key) => format!("config:{key}"),
         }
+    }
+
+    /// 解析 `--snapshot settings:<名字>`；认不出时返回 `None`。
+    pub fn parse(name: &str) -> Option<SettingsTab> {
+        if let Some(section) = name.strip_prefix("config:") {
+            return configview::SECTIONS
+                .iter()
+                .find(|(key, _)| *key == section)
+                .map(|(key, _)| SettingsTab::Config(key));
+        }
+        SettingsTab::BASE
+            .iter()
+            .copied()
+            .find(|tab| tab.key() == name)
     }
 }
 
@@ -92,6 +115,12 @@ pub struct SettingsData<'a> {
     pub tool_switches: &'a [(String, bool)],
     /// 提示词附加段的可变草稿（输入框直接改它）。
     pub prompt_append: &'a mut String,
+    /// `config.toml` 的段快照（配置栏用）。
+    pub config: &'a [ConfigSection],
+    /// 配置栏顶部的说明（沙盒会带一行「当前实际能力」）。
+    pub config_note: &'a str,
+    /// 正在编辑的那一行：(点分键, 草稿)。
+    pub config_edit: &'a mut Option<(String, String)>,
 }
 
 /// 设置页点出来的动作。
@@ -110,6 +139,14 @@ pub enum SettingsAction {
     ToggleTool { name: String, enabled: bool },
     /// 保存提示词附加段。
     SavePrompt,
+    /// 配置栏：翻一个布尔值。
+    ConfigToggle { section: &'static str, key: String, value: bool },
+    /// 配置栏：开始编辑一行（非布尔）。
+    ConfigEdit { key: String, value: String },
+    /// 配置栏：提交编辑。
+    ConfigSave,
+    /// 配置栏：放弃编辑。
+    ConfigCancel,
 }
 
 /// 任务页点出来的动作。
@@ -217,7 +254,7 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
         });
 
         ui.row().w_fill().gap(6).children(|ui| {
-            for tab in SettingsTab::ALL {
+            for tab in SettingsTab::BASE {
                 let mut button = ui.button(tab.label()).small();
                 if tab == data.tab {
                     button = button.primary();
@@ -227,6 +264,20 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 }
             }
         });
+        // 配置段单独一行：25 个段和 8 个拼装栏混在一起会挤成一团。每行 8 个。
+        for chunk in configview::SECTIONS.chunks(8) {
+            ui.row().w_fill().gap(6).children(|ui| {
+                for (key, label) in chunk {
+                    let mut button = ui.button(*label).small();
+                    if matches!(data.tab, SettingsTab::Config(current) if current == *key) {
+                        button = button.primary();
+                    }
+                    if button.clicked() {
+                        action = SettingsAction::Tab(SettingsTab::Config(key));
+                    }
+                }
+            });
+        }
         ui.text(format_args!("当前模型：{}", data.model))
             .text_sm()
             .muted();
@@ -414,6 +465,9 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 }
                 text_box(ui, data.diagnostics, 420.0);
             }
+            SettingsTab::Config(section) => {
+                action = config_pane(ui, section, data);
+            }
         }
     });
     action
@@ -435,6 +489,97 @@ fn text_box(ui: &mut Ui<'_>, text: &str, max_h: f32) {
     .children(|ui| {
         ui.text(text).mono().text_sm();
     });
+}
+
+/// 配置栏：把 `config.toml` 的一个段逐键铺开。
+///
+/// 布尔值点一下就翻；其余类型点「改」之后在顶部输入框里改，回车/保存才落盘——
+/// 每行一个输入框会让 cpui 的焦点管理失控，而且一段里常有二十来行。
+fn config_pane(ui: &mut Ui<'_>, section: &'static str, data: &mut SettingsData<'_>) -> SettingsAction {
+    let theme = ui.theme();
+    let mut action = SettingsAction::None;
+    let rows = configview::section(data.config, section)
+        .map(|found| found.rows.as_slice())
+        .unwrap_or(&[]);
+    // 先按共享借用取说明文本，再把 `config_edit` 的独占借用拿出来给闭包用。
+    let note = data.config_note;
+    let edit = &mut *data.config_edit;
+
+    if !note.is_empty() {
+        ui.text(note).text_sm().muted();
+    }
+    ui.text("布尔值点一下即翻；其余类型点「改」后编辑。凭据只会显示是否已配置。")
+        .text_sm()
+        .muted();
+
+    if let Some((active_key, draft)) = edit.as_mut() {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text(active_key.as_str()).mono().text_sm();
+            let _ = ui.text_input(draft).placeholder("新值，回车保存");
+            if ui.button("保存").small().primary().clicked() {
+                action = SettingsAction::ConfigSave;
+            }
+            if ui.button("取消").small().clicked() {
+                action = SettingsAction::ConfigCancel;
+            }
+        });
+        ui.separator();
+    }
+
+    if rows.is_empty() {
+        ui.empty("这一段还没有配置").icon(IconName::Settings);
+        return action;
+    }
+
+    for row in rows {
+        let editing = edit
+            .as_ref()
+            .map(|(key, _)| key == &row.key)
+            .unwrap_or(false);
+        ui.row().w_fill().gap(10).items_center().children(|ui| {
+            ui.text(row.key.as_str()).mono().text_sm().truncate();
+            ui.spacer();
+            if row.kind != "bool" {
+                let shown = if row.value.is_empty() {
+                    "（空）".to_string()
+                } else {
+                    row.value.clone()
+                };
+                ui.text(shown)
+                    .text_sm()
+                    .text_color(if row.secret {
+                        theme.muted_foreground
+                    } else {
+                        theme.foreground
+                    })
+                    .truncate();
+            }
+            match row.kind.as_str() {
+                "bool" => {
+                    let on = row.value == "开";
+                    if ui.button(if on { "关闭" } else { "开启" }).small().clicked() {
+                        action = SettingsAction::ConfigToggle {
+                            section,
+                            key: row.key.clone(),
+                            value: !on,
+                        };
+                    }
+                }
+                "table" => {}
+                _ if editing => {}
+                _ => {
+                    if ui.button("改").small().clicked() {
+                        action = SettingsAction::ConfigEdit {
+                            key: row.key.clone(),
+                            value: row.value.clone(),
+                        };
+                    }
+                }
+            }
+        });
+        ui.separator();
+    }
+    action
 }
 
 /// 任务页：子代理与后台任务。

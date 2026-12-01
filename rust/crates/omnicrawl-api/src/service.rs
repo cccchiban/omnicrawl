@@ -43,8 +43,9 @@ use omnicrawl_host::tools::monitor::{MonitorManager, MonitorPollView, MonitorTas
 use omnicrawl_host::tools::{MemoryOptions, RegistryOptions};
 use omnicrawl_host::turn::{Interactor, RunnerOptions, TurnControl, TurnError, TurnRunner};
 use omnicrawl_ipc::bridge::{
-    HostEvent, KernelCompactionConfig, KernelModelConfig, KernelSessionConfig,
-    SessionModelSettings, SessionSettingsParams, SubagentEventPayload,
+    Command, HostEvent, KernelCompactionConfig, KernelModelConfig, KernelSessionConfig,
+    SessionAppendParams, SessionModelSettings, SessionSettingsParams, SubagentEventPayload,
+    SubagentRunParams,
 };
 use omnicrawl_mcp::client::McpClientManager;
 use omnicrawl_session::redaction::redact_sensitive_values;
@@ -585,6 +586,7 @@ impl AgentService {
 mod catalog;
 mod mcp;
 mod monitors;
+mod review;
 mod runs;
 mod sessions;
 mod settings;

@@ -16,6 +16,8 @@ use omnicrawl_api::AgentService;
 use omnicrawl_config::core::runtime::ConfigEnvironment;
 use serde_json::Value;
 
+use crate::configview::{sections_from_json, ConfigSection};
+
 /// 事件轮询间隔：与 API 服务的事件泵同量级，肉眼看不出延迟，也不空转 CPU。
 const POLL: Duration = Duration::from_millis(80);
 
@@ -88,6 +90,20 @@ pub enum Command {
     /// 进入 / 退出计划模式（`plan` / `solve` / `programming`）。
     EnterMode(String),
     ExitMode,
+    /// 配置栏：读全部配置段。
+    LoadConfig,
+    /// 配置栏：写回一个叶子（值统一走字符串，后端按现值定类型）。
+    SetConfig {
+        section: String,
+        key: String,
+        value: String,
+    },
+    /// 沙盒状态一行字（`/sandbox` 用它说明「配置说想要什么、本机真能做到什么」）。
+    LoadSandbox,
+    /// `/review [范围]`：派生评审子代理，报告进对话流。
+    Review(String),
+    /// 自检用：只跑评审前置检查，不真起评审（真跑会调用模型并有费用）。
+    ProbeReview,
     /// 退出：收尾隔离工作区并按策略清理。
     Shutdown,
 }
@@ -175,6 +191,12 @@ pub enum Update {
     Mode(String),
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)；`None` 表示没有待决。
     NetApproval(Option<(u64, String, u64)>),
+    /// `config.toml` 的段快照（设置页配置栏）。
+    Config(Vec<ConfigSection>),
+    /// 沙盒状态说明（配置意图 + 本机实际能力）。
+    SandboxNote(String),
+    /// 自检输出：评审前置检查的结论。
+    ReviewProbe(String),
 }
 
 /// 后端句柄：工作线程的生命周期跟着它走。
@@ -538,6 +560,66 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
                     station.answer(id, approved);
                 }
             }
+            Ok(Command::LoadConfig) => push!(dirty, Update::Config(config_sections(&service))),
+            Ok(Command::SetConfig {
+                section,
+                key,
+                value,
+            }) => {
+                // 统一按字符串送进来，类型由后端对着现值判定：这样界面不必知道
+                // 「这一格是整数还是浮点」。
+                if section == "sandbox" {
+                    // 沙盒改动只写盘：是否真能隔离由宿主下次起命令时决定，不必现在重启内核。
+                }
+                match service.set_setting_leaf(&section, &key, Value::String(value)) {
+                    Ok(_) => {
+                        push!(dirty, Update::Notice(format!("已写入 {section}.{key}。")));
+                        push!(dirty, Update::Config(config_sections(&service)));
+                        if section == "tools" {
+                            if let Ok(switches) = service.tool_switches() {
+                                push!(
+                                    dirty,
+                                    Update::ToolSwitches(switches.into_iter().collect())
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => push!(dirty, Update::Notice(error.message)),
+                }
+            }
+            Ok(Command::LoadSandbox) => {
+                match service.sandbox_status() {
+                    Ok(note) => push!(dirty, Update::SandboxNote(note)),
+                    Err(error) => push!(dirty, Update::SandboxNote(error.message)),
+                }
+            }
+            Ok(Command::ProbeReview) => {
+                let verdict = match service.review_precheck("") {
+                    None => "评审前置检查：通过（工作区有未提交改动）".to_string(),
+                    Some(reason) => format!("评审前置检查：{reason}"),
+                };
+                push!(dirty, Update::ReviewProbe(verdict));
+            }
+            Ok(Command::Review(scope)) => {
+                // 前置检查先问一次：不满足时说人话，别起一个必然失败的后台回合。
+                if let Some(reason) = service.review_precheck(&scope) {
+                    push!(dirty, Update::Notice(reason));
+                } else {
+                    match service.start_review(&scope) {
+                        Ok(record) => {
+                            push!(
+                                dirty,
+                                Update::Started {
+                                    run_id: record.run_id.clone(),
+                                    session_id: record.session_id.clone(),
+                                }
+                            );
+                            active = Some((record.run_id, 0));
+                        }
+                        Err(error) => push!(dirty, Update::Notice(error.message)),
+                    }
+                }
+            }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -606,6 +688,17 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
         station.set_interactive(false);
     }
     service.close();
+}
+
+/// `config.toml` 的段快照；读失败时给空表，界面显示「这一段还没有配置」。
+fn config_sections(service: &AgentService) -> Vec<ConfigSection> {
+    match service.settings_sections() {
+        Ok(snapshot) => sections_from_json(&snapshot),
+        Err(error) => {
+            let _ = error;
+            Vec::new()
+        }
+    }
 }
 
 /// 模型目录 → 设置页的行（读失败时返回空表，界面显示「没有可选模型」）。

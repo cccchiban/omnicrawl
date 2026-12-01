@@ -9,6 +9,7 @@ mod backend;
 mod chat;
 mod chatview;
 mod commands;
+mod configview;
 mod demo;
 mod diff;
 mod highlight;
@@ -41,14 +42,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "sessions" => (View::Sessions, SettingsTab::Runtime, false),
             "tasks" => (View::Tasks, SettingsTab::Runtime, false),
             "welcome" => (View::Chat, SettingsTab::Runtime, true),
-            // `settings` / `settings:<栏名>`，栏名取 `SettingsTab::key()`。
+            // `settings` / `settings:<栏名>`，栏名取 `SettingsTab::key()`
+            // （配置栏是 `settings:config:<段名>`，例如 `settings:config:sandbox`）。
             other => match other.strip_prefix("settings") {
                 Some(rest) => {
                     let key = rest.trim_start_matches(':');
-                    let tab = SettingsTab::ALL
-                        .into_iter()
-                        .find(|tab| key.is_empty() || tab.key() == key)
-                        .unwrap_or(SettingsTab::Runtime);
+                    let tab = if key.is_empty() {
+                        SettingsTab::Runtime
+                    } else {
+                        SettingsTab::parse(key).unwrap_or(SettingsTab::Runtime)
+                    };
                     (View::Settings, tab, false)
                 }
                 None => (View::Chat, SettingsTab::Runtime, false),

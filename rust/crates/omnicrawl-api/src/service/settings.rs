@@ -1,6 +1,8 @@
 //! 由 `service.rs` 按职责拆出，语义未变。
 
 use super::*;
+use omnicrawl_config::core::settings::load_settings_snapshot;
+use omnicrawl_config::toml::{Table as TomlTable, Value as TomlValue};
 
 impl AgentService {
         /// 审查配置的热应用：外部改 `config.toml` / `decision_models.toml` 后即时换掉运行期。
@@ -348,4 +350,282 @@ impl AgentService {
             self.tool_switches()
         }
 
+    /// 设置面板的通用快照：`config.toml` 全部段，逐层摊平成「段 → 键 → 值」。
+    ///
+    /// 这一层只负责「把配置如实铺开并脱敏」，不做语义解释：段的顺序、中文标签、
+    /// 哪些键该给下拉框，都是界面的判断。TUI 那 24 页设置里凡是纯配置页的，
+    /// 桌面都靠这一份快照画出来，不必为每个字段单独开接口。
+    pub fn settings_sections(&self) -> Result<Value, ApiError> {
+        let snapshot = load_settings_snapshot(&self.options.env, None)
+            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        let mut sections: Vec<(String, Value)> = Vec::new();
+        for key in SETTINGS_SECTION_ORDER {
+            if let Some(value) = snapshot.get(*key) {
+                sections.push(((*key).to_string(), flatten_section(value)));
+            }
+        }
+        // 顺序表之外的自定义段照原样排在后面，免得用户手写的段在界面里消失。
+        let mut others: Vec<&String> = snapshot.keys().collect();
+        others.sort();
+        for key in others {
+            if SETTINGS_SECTION_ORDER.contains(&key.as_str()) {
+                continue;
+            }
+            sections.push((key.clone(), flatten_section(&snapshot[key])));
+        }
+        Ok(json!({
+            "sections": sections
+                .into_iter()
+                .map(|(key, rows)| json!({"key": key, "rows": rows}))
+                .collect::<Vec<Value>>(),
+        }))
+    }
+
+    /// 通用写回：段 + 点分键 + 值。类型必须与现值同族（整数可写进浮点叶子）。
+    ///
+    /// 写盘后按新配置重建工具表，让 `[tools]` 这类开关立刻生效；其余段由内核在下次
+    /// 请求或下次启动时读取，与 TUI 写盘后的行为一致。
+    pub fn set_setting_leaf(
+        &self,
+        section: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<Value, ApiError> {
+        self.ensure_mutation_allowed()?;
+        let env = self.options.env.clone();
+        let current = load_settings_snapshot(&env, None)
+            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        let existing = lookup_leaf(&current, section, key);
+        let toml_value = to_toml_value(value, existing).ok_or_else(|| {
+            ApiError::bad_request("INVALID_SETTING", format!("配置项 {section}.{key} 的值无法识别。"))
+        })?;
+        if toml_value.is_secret_placeholder() && existing.is_some() {
+            return Err(ApiError::bad_request(
+                "INVALID_SETTING",
+                "凭据没有改动，不需要写回。",
+            ));
+        }
+        omnicrawl_config::core::settings::save_setting_leaf(
+            &env, section, key, toml_value, None,
+        )
+        .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        // `[tools]` 的开关决定工具进不进表，写盘后必须重建一次。
+        if section == "tools" {
+            if let Ok(disabled) = load_disabled_tools(&env, None) {
+                let _ = self.reload_tool_switches(disabled);
+            }
+        }
+        self.settings_sections()
+    }
+
+    /// 沙盒状态说明：配置意图（开没开、哪种模式、网络策略）与本机实际能做到什么。
+    ///
+    /// 对应 `/sandbox` 查询命令的输出，但只保留「配置 → 能力」这两层事实：宿主侧的
+    /// 能力探测要运行器，API 侧没有 `CommandAgent` 那层抽象，就不在这里假装有。
+    pub fn sandbox_status(&self) -> Result<String, ApiError> {
+        let config = omnicrawl_config::features::sandbox::load_sandbox_config(&self.options.env, None)
+            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        let mut lines = vec![config.status_line()];
+        if config.enabled {
+            lines.push(format!(
+                "可写：工作区 + `.agent_tmp`{}",
+                if config.writable.is_empty() {
+                    String::new()
+                } else {
+                    format!(" + {}", config.writable.join("、"))
+                }
+            ));
+            if !config.readable.is_empty() {
+                lines.push(format!("额外可读：{}", config.readable.join("、")));
+            }
+            if !config.net_allow.is_empty() {
+                lines.push(format!("网络白名单：{}", config.net_allow.join("、")));
+            }
+            if !config.net_deny.is_empty() {
+                lines.push(format!("网络黑名单：{}", config.net_deny.join("、")));
+            }
+            lines.push(
+                "改开 / 关 / 模式 / 网络策略：翻下面的 `enabled`、`mode`、`net.policy` 三项即时落盘。"
+                    .to_string(),
+            );
+        }
+        Ok(lines.join("\n"))
+    }
+
+}
+
+/// 设置页认为值得单独列出的配置段（顺序就是界面顺序）。
+///
+/// 只列 `config.toml` 里的段：`models.toml` / `subagents.toml` 之外的独立文件
+/// （模型目录、渠道、决策模型）各有专门入口，不在这里重复展开。
+const SETTINGS_SECTION_ORDER: &[&str] = &[
+    "llm",
+    "approval",
+    "tools",
+    "background",
+    "context_compaction",
+    "suggestion",
+    "advisor",
+    "tool_output_compression",
+    "web_search",
+    "fetcher",
+    "vision",
+    "image_gen",
+    "computer_use",
+    "tts",
+    "tts_cloud",
+    "run_guard",
+    "agent_workspace",
+    "desensitization",
+    "memory",
+    "worklog",
+    "subagents",
+    "session_release",
+    "sandbox",
+    "mcp",
+    "ui",
+];
+
+/// 段 → 行列表；嵌套表用点分键摊平，数组原样成一格。
+fn flatten_section(value: &TomlValue) -> Value {
+    let TomlValue::Table(table) = value else {
+        return json!([]);
+    };
+    let mut rows: Vec<Value> = Vec::new();
+    flatten_table(table, "", 0, &mut rows);
+    Value::Array(rows)
+}
+
+fn flatten_table(table: &TomlTable, prefix: &str, depth: usize, rows: &mut Vec<Value>) {
+    let mut keys: Vec<&String> = table.keys().collect();
+    keys.sort();
+    for key in keys {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match &table[key] {
+            TomlValue::Table(nested) if depth < 2 => flatten_table(nested, &path, depth + 1, rows),
+            TomlValue::Table(nested) => {
+                // 第三层以下不再展开：数组表（渠道清单之类）本来就没有单值可编辑。
+                rows.push(json!({
+                    "key": path,
+                    "kind": "table",
+                    "value": format!("{} 项", nested.len()),
+                    "secret": false,
+                }));
+            }
+            leaf => rows.push(json!({
+                "key": path,
+                "kind": leaf_kind(leaf),
+                "value": display_leaf(&path, leaf),
+                "secret": is_secret_key(&path),
+            })),
+        }
+    }
+}
+
+fn leaf_kind(value: &TomlValue) -> &'static str {
+    match value {
+        TomlValue::Boolean(_) => "bool",
+        TomlValue::Integer(_) => "int",
+        TomlValue::Float(_) => "float",
+        TomlValue::String(_) => "string",
+        TomlValue::Array(_) => "array",
+        TomlValue::Datetime(_) => "datetime",
+        TomlValue::Table(_) => "table",
+    }
+}
+
+fn is_secret_key(path: &str) -> bool {
+    let tail = path.rsplit('.').next().unwrap_or(path);
+    matches!(
+        tail,
+        "api_key" | "token" | "secret" | "password" | "access_token" | "app_secret"
+    )
+}
+
+/// 凭据一律脱敏：界面只需要知道「这里配了/没配」，不需要看到明文。
+fn display_leaf(path: &str, value: &TomlValue) -> Value {
+    if is_secret_key(path) {
+        return match value {
+            TomlValue::String(text) if !text.trim().is_empty() => json!("******"),
+            _ => json!(""),
+        };
+    }
+    match value {
+        TomlValue::String(text) => json!(text),
+        TomlValue::Integer(number) => json!(number),
+        TomlValue::Float(number) => json!(number),
+        TomlValue::Boolean(flag) => json!(flag),
+        TomlValue::Datetime(time) => json!(time.to_string()),
+        TomlValue::Array(items) => json!(items
+            .iter()
+            .map(|item| match item {
+                TomlValue::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<String>>()),
+        TomlValue::Table(_) => json!(""),
+    }
+}
+
+/// JSON 值 → TOML 叶子；`existing` 只用来决定数字写整数还是浮点。
+fn to_toml_value(value: Value, existing: Option<&TomlValue>) -> Option<TomlValue> {
+    match value {
+        Value::Bool(flag) => Some(TomlValue::Boolean(flag)),
+        Value::String(text) => {
+            if let Some(TomlValue::Integer(_)) = existing {
+                return text.trim().parse::<i64>().ok().map(TomlValue::Integer);
+            }
+            if let Some(TomlValue::Float(_)) = existing {
+                return text.trim().parse::<f64>().ok().map(TomlValue::Float);
+            }
+            if let Some(TomlValue::Boolean(_)) = existing {
+                return match text.trim() {
+                    "true" => Some(TomlValue::Boolean(true)),
+                    "false" => Some(TomlValue::Boolean(false)),
+                    _ => None,
+                };
+            }
+            Some(TomlValue::String(text))
+        }
+        Value::Number(number) => {
+            if matches!(existing, Some(TomlValue::Float(_))) {
+                number.as_f64().map(TomlValue::Float)
+            } else {
+                number.as_i64().map(TomlValue::Integer)
+            }
+        }
+        Value::Array(items) => Some(TomlValue::Array(
+            items
+                .into_iter()
+                .filter_map(|item| item.as_str().map(|text| TomlValue::String(text.to_string())))
+                .collect(),
+        )),
+        _ => None,
+    }
+}
+
+fn lookup_leaf<'a>(data: &'a TomlTable, section: &str, key: &str) -> Option<&'a TomlValue> {
+    let mut current = data.get(section)?;
+    for part in key.split('.') {
+        current = match current {
+            TomlValue::Table(table) => table.get(part)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// 脱敏占位符：写回时若还是这个字符串，说明用户没改凭据，不该把星号写进配置。
+trait SecretPlaceholder {
+    fn is_secret_placeholder(&self) -> bool;
+}
+
+impl SecretPlaceholder for TomlValue {
+    fn is_secret_placeholder(&self) -> bool {
+        matches!(self, TomlValue::String(text) if text == "******")
+    }
 }

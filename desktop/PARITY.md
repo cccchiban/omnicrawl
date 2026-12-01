@@ -6,9 +6,9 @@
 
 | | TUI | 桌面 |
 | --- | --- | --- |
-| 源码 | 52,024 行（`src/`） | 4,700 行（16 个文件） |
-| 斜杠命令 | 20 个 + `/skill:<名>` | 23 条可用 + 2 条占位提示 |
-| 设置页 | 24 页 | 8 栏（运行期 / 模型 / 工具 / 提示词 / MCP / Skills / 项目 / 诊断） |
+| 源码 | 52,024 行（`src/`） | 5,400 行（18 个文件） |
+| 斜杠命令 | 20 个 + `/skill:<名>` | 25 条可用 |
+| 设置页 | 24 页 | 8 个拼装栏 + 25 个配置段（覆盖全部纯配置页） |
 | 会话管理 | 列表/切换/改名/归档/删除/回看 | 列表/新建/切换/改名/归档/删除/回看 |
 
 行数不是对齐指标：TUI 的体量大头是字符网格上的排版算法（latex、highlight、image_preview），
@@ -66,6 +66,18 @@
 | 会话直达 | `/resume <id>` |
 | 行内与块级公式 | `markdown::Md::Math` + `render_md::split_inline_math`（等宽 + 强调色；不做二维排版） |
 
+## 第四轮补齐（跨 crate）：24 页设置与两条命令）
+
+| 能力 | 实现位置 |
+| --- | --- |
+| 通用配置读写（所有纯配置页） | `omnicrawl-config::core::settings::{load_settings_snapshot, save_setting_leaf}`：整份 `config.toml` 按段摊平，按「段 + 点分键」写单个叶子，类型漂移直接拒；`[subagents]` 走独立文件那条写回路径 |
+| 配置快照与写回接口 | `AgentService::settings_sections()`（凭据脱敏成 `******`，脱敏值写回被拒）/ `set_setting_leaf()`（`[tools]` 写后即时重建工具表） |
+| 设置页配置栏（25 段） | `views.rs::config_pane` + `configview.rs`：布尔点一下即翻，其余类型点「改」后在顶部输入框编辑；段名与顺序在 `configview::SECTIONS` |
+| 沙盒状态 | `AgentService::sandbox_status()`：配置意图 + 可写/可读/网络名单，`/sandbox` 跳到配置栏并显示这一行 |
+| `/sandbox` | 打开 `设置 · 配置·沙盒`，`enabled` / `mode` / `net.policy` 三行即时落盘 |
+| `/review [范围]` | `service/review.rs::start_review()`：`subagent.run` 派生评审子代理 → `format_review_report` → `session.append` 注入上下文；前置检查（非 git / 无改动 / 无提交）先说人话，不起必然失败的回合 |
+| 自检加强 | `--probe` 追加三条真实读路径：配置段行数、沙盒状态、评审前置检查 |
+
 ## 仍然缺（TUI 有、桌面没有）
 
 ### 表达力
@@ -84,23 +96,22 @@
 ### 会话、工作区与子代理
 
 5. **子代理独立窗口**（TUI 用 `CREATE_NEW_CONSOLE` 拉一个跟随窗口）；桌面是一个「任务」页。
-6. `/sandbox` `/review` 仍是占位提示：沙盒策略页与审查流程页都还没搬。
 
 ### 设置与系统集成
 
-7. **24 页设置**：8 栏覆盖了运行期/模型/工具/提示词/MCP/Skills/项目/诊断，还缺记忆浏览、
-   工作日志、TTS、上下文长度、图像生成等纯配置页。
-8. **常驻托盘 / 开机自启 / OneJev 自启动**：cpui 没有托盘与原位启动项能力，得走 Win32 或
+6. **结构化表单页**（模型管理、向量模型、决策模型、渠道与 TTS 渠道增删改）：这些不是
+   `config.toml` 的键值，而是 `models.toml` / 决策模型清单里的对象，需要「列表 + 增删 +
+   多字段编辑」，配置栏那种一格一改的形态装不下。目前只有「模型」栏能做切换。
+7. **常驻托盘 / 开机自启 / OneJev 自启动**：cpui 没有托盘与原位启动项能力，得走 Win32 或
    另起一个壳进程。
 
 ## 为什么这些没补
 
 - 第 1、2 项缺的是渲染能力（数学排版器、图片控件），不是「接一下就有」。
 - 第 3、4 项缺的是输入/剪贴板接口：cpui 目前不暴露「粘贴事件」与「写系统剪贴板」。
-- 第 7 项是纯机械劳动，接口基本齐（`runtime_snapshot`、`mcp_status`、`model_options`、
-  `tool_switches`、`skills`、`list_projects`、`session_diagnostics`、`clean_memory`），
-  一页一页接即可。
-- 第 8 项是操作系统集成，与界面框架无关，属于单独一条线。
+- 第 6 项不是「多写几页」的事：要先把这些清单文件抽象成可增删的实体接口，再配一套
+  对象编辑界面；现在的通用配置栏刻意只做单叶子写入，硬塞会把类型校验冲垮。
+- 第 7 项是操作系统集成，与界面框架无关，属于单独一条线。
 
 ## cpui 的坑（踩过，记下来）
 
@@ -132,12 +143,18 @@ cargo test
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\tasks.bmp tasks
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\approval.bmp chat --dialog
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\net.bmp chat --net
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\cfg_sandbox.bmp settings:config:sandbox
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\cfg_llm.bmp settings:config:llm
 .\omnicrawl-desktop.exe --probe
 ```
 
 `--tall` 拍 1280×1400 的高图：一屏装得多，能看见平时滚出视野的上半段（思考块等）。
 
-跨 crate 部分（事件面）另有验证：`cd rust; cargo test -p omnicrawl-api`（42 项）。
+`settings:config:<段名>` 拍任意配置栏，段名即 `configview::SECTIONS` 里的键。
+
+跨 crate 部分另有验证：
+`cd rust; cargo test -p omnicrawl-api`（42 项）、`cargo test -p omnicrawl-config`（含配置叶子写入的三条用例）。
+`--probe` 在握手之后还会走过配置段快照、沙盒状态、评审前置检查这三条真实读路径。
 
 `OMNI_DEBUG_LAYOUT=1` 会把对话区高度、可见块区间与每块实测高度打到 stderr，
 用来查「一屏取几块」这类排版问题。

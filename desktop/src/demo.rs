@@ -5,6 +5,8 @@
 use cpui::{App, Ui};
 use serde_json::json;
 
+use crate::configview::ConfigSection;
+
 use crate::app::{Meta, Usage};
 use crate::chat::Chat;
 use crate::chatview;
@@ -37,6 +39,10 @@ pub struct Demo {
     projects: Vec<(String, String, bool)>,
     tool_switches: Vec<(String, bool)>,
     prompt_append: String,
+    /// 配置栏的示例数据（截图用，不读真实配置）。
+    config: Vec<ConfigSection>,
+    config_note: String,
+    config_edit: Option<(String, String)>,
     /// 截图用：打开网络审批弹层时填 (目标, 剩余秒数)。
     net: Option<(String, u64)>,
 }
@@ -209,6 +215,9 @@ impl Demo {
                 ("worklog_write".to_string(), false),
             ],
             prompt_append: "回答一律用中文，先说结论；代码改动标出改了哪几行。".to_string(),
+            config: demo_config(),
+            config_note: String::new(),
+            config_edit: None,
             net: None,
         }
     }
@@ -268,6 +277,9 @@ impl App for Demo {
                                 projects: &self.projects,
                                 tool_switches: &self.tool_switches,
                                 prompt_append: &mut self.prompt_append,
+                                config: &self.config,
+                                config_note: self.config_note.as_str(),
+                                config_edit: &mut self.config_edit,
                             };
                             match views::settings(ui, &mut data) {
                                 SettingsAction::None => {}
@@ -331,4 +343,50 @@ impl App for Demo {
             });
         }
     }
+}
+
+/// 配置栏的示例数据：抽几段真实存在的键，够检查排版就行。
+fn demo_config() -> Vec<crate::configview::ConfigSection> {
+    use crate::configview::{ConfigRow, ConfigSection};
+    fn row(key: &str, kind: &str, value: &str) -> ConfigRow {
+        ConfigRow {
+            key: key.to_string(),
+            kind: kind.to_string(),
+            value: value.to_string(),
+            secret: key.ends_with("api_key"),
+        }
+    }
+    vec![
+        ConfigSection {
+            key: "sandbox".to_string(),
+            rows: vec![
+                row("enabled", "bool", "开"),
+                row("mode", "string", "appcontainer"),
+                row("net.policy", "string", "ask"),
+                row("net.allow", "array", "pypi.org、api.deepseek.com"),
+                row("net.deny", "array", ""),
+                row("writable", "array", "C:\\Temp"),
+                row("dry_run", "bool", "关"),
+            ],
+        },
+        ConfigSection {
+            key: "llm".to_string(),
+            rows: vec![
+                row("model", "string", "deepseek-v4.1-flash"),
+                row("provider", "string", "deepseek"),
+                row("base_url", "string", "https://api.deepseek.com"),
+                row("api_key", "string", "******"),
+                row("context_window_tokens", "int", "131072"),
+                row("reasoning_effort", "string", "medium"),
+            ],
+        },
+        ConfigSection {
+            key: "worklog".to_string(),
+            rows: vec![
+                row("enabled", "bool", "开"),
+                row("base_dir", "string", "C:\\Users\\Administrator\\.OmniCrawl\\worklog"),
+                row("flush_seconds", "int", "30"),
+            ],
+        },
+    ]
 }

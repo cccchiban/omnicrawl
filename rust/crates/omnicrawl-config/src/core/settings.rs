@@ -355,3 +355,211 @@ pub fn save_show_thinking(
     data.insert("ui".to_string(), Value::Table(section));
     save_config_data(env, &data, config_path)
 }
+
+/// 设置面板的只读快照：整份 `config.toml`（`subagents` 段从独立文件补齐）。
+///
+/// 返回的是段表本身，界面按段逐个展开成「键 → 值」行；调用方负责把凭据类叶子脱敏。
+/// `subagents` 在 Rust 侧已迁到独立文件，这里按面板语义合并回来，免得设置页少一段。
+pub fn load_settings_snapshot(
+    env: &ConfigEnvironment,
+    config_path: Option<&Path>,
+) -> Result<Table, ConfigError> {
+    let mut data = load_config_data(env, config_path)?;
+    let subagents_path = resolve_subagents_path(env, None)?;
+    if subagents_path.exists() {
+        let subagents = load_config_data(env, Some(&subagents_path))?;
+        if let Some(Value::Table(section)) = subagents.get("subagents") {
+            data.insert("subagents".to_string(), Value::Table(section.clone()));
+        }
+    }
+    Ok(data)
+}
+
+/// 按「段 + 点分键」写回一个叶子值（设置面板的通用写入）。
+///
+/// 三条边界：
+/// - `subagents` 段落在独立文件里，写回目标随之切换，否则会写出一个各段读不到的影子配置；
+/// - 只允许写叶子。目标已有值时必须同族（整数可写进浮点叶子，反之拒绝），避免把
+///   `tools` 这种表写成字符串后整段失效；
+/// - 目标不存在时允许新增，但父级必须已经是表。
+pub fn save_setting_leaf(
+    env: &ConfigEnvironment,
+    section: &str,
+    key: &str,
+    value: Value,
+    config_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    let section = section.trim();
+    let key = key.trim();
+    if section.is_empty() || key.is_empty() {
+        return Err(ConfigError::new("配置段与键名都不能为空。"));
+    }
+    if key.split('.').any(|part| part.trim().is_empty()) {
+        return Err(ConfigError::new(format!("配置键不合法：{key}。")));
+    }
+    // `[subagents]` 走独立文件，与 `save_subagent_switch` 同一条写回路径。
+    let (mut data, target) = if section == "subagents" {
+        let path = resolve_subagents_write_path(env, None)?;
+        (load_config_data(env, Some(&path))?, Some(path))
+    } else {
+        (load_config_data(env, config_path)?, None)
+    };
+    let mut table = get_section(&data, section)?;
+    insert_leaf(&mut table, key, value)?;
+    data.insert(section.to_string(), Value::Table(table));
+    match target {
+        Some(path) => save_config_data(env, &data, Some(&path)),
+        None => save_config_data(env, &data, config_path),
+    }
+}
+
+/// 沿点分路径把值写进表；类型必须与现值同族。
+fn insert_leaf(table: &mut Table, key: &str, value: Value) -> Result<(), ConfigError> {
+    let (head, rest) = match key.split_once('.') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (key, None),
+    };
+    match rest {
+        Some(rest) => {
+            let mut child = match table.get(head) {
+                None => Table::new(),
+                Some(Value::Table(child)) => child.clone(),
+                Some(_) => {
+                    return Err(ConfigError::new(format!(
+                        "配置项 {head} 是叶子值，不能再往下写 {key}。"
+                    )))
+                }
+            };
+            insert_leaf(&mut child, rest, value)?;
+            table.insert(head.to_string(), Value::Table(child));
+            Ok(())
+        }
+        None => {
+            if let Some(existing) = table.get(head) {
+                if !same_family(existing, &value) {
+                    return Err(ConfigError::new(format!(
+                        "配置项 {key} 的类型是 {}，不能写成 {}。",
+                        type_name(existing),
+                        type_name(&value)
+                    )));
+                }
+            }
+            table.insert(head.to_string(), value);
+            Ok(())
+        }
+    }
+}
+
+fn same_family(existing: &Value, next: &Value) -> bool {
+    matches!(
+        (existing, next),
+        (Value::Boolean(_), Value::Boolean(_))
+            | (Value::String(_), Value::String(_))
+            | (Value::Integer(_), Value::Integer(_))
+            | (Value::Integer(_), Value::Float(_))
+            | (Value::Float(_), Value::Float(_))
+            | (Value::Array(_), Value::Array(_))
+            | (Value::Table(_), Value::Table(_))
+            | (Value::Datetime(_), Value::Datetime(_))
+    )
+}
+
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::String(_) => "字符串",
+        Value::Integer(_) => "整数",
+        Value::Float(_) => "浮点数",
+        Value::Boolean(_) => "布尔",
+        Value::Datetime(_) => "时间",
+        Value::Array(_) => "数组",
+        Value::Table(_) => "表",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::runtime::ConfigEnvironment;
+
+    fn environment(tag: &str) -> ConfigEnvironment {
+        let root = std::env::temp_dir().join(format!("oc-settings-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(crate::core::runtime::USER_CONFIG_DIRNAME))
+            .expect("建立临时配置目录");
+        ConfigEnvironment::new(root.to_string_lossy().to_string(), "win32")
+    }
+
+    fn seed(env: &ConfigEnvironment, text: &str) {
+        let path = env
+            .home()
+            .join(crate::core::runtime::USER_CONFIG_DIRNAME)
+            .join("config.toml");
+        std::fs::write(path, text).expect("写 config.toml");
+    }
+
+    /// 写一个叶子不能带动同段的兄弟键：设置面板一次只改一格。
+    #[test]
+    fn writing_one_leaf_keeps_its_siblings() {
+        let env = environment("leaf");
+        seed(
+            &env,
+            "[sandbox]\nenabled = false\nmode = \"off\"\n\n[sandbox.net]\npolicy = \"ask\"\n",
+        );
+        save_setting_leaf(
+            &env,
+            "sandbox",
+            "net.policy",
+            Value::String("allowlist".to_string()),
+            None,
+        )
+        .expect("写网络策略");
+        let snapshot = load_settings_snapshot(&env, None).expect("读回快照");
+        let sandbox = snapshot
+            .get("sandbox")
+            .and_then(|value| match value {
+                Value::Table(table) => Some(table.clone()),
+                _ => None,
+            })
+            .expect("sandbox 段");
+        assert_eq!(sandbox.get("enabled"), Some(&Value::Boolean(false)));
+        let policy = match sandbox.get("net") {
+            Some(Value::Table(net)) => net.get("policy").cloned(),
+            _ => None,
+        };
+        assert_eq!(policy, Some(Value::String("allowlist".to_string())));
+        let _ = std::fs::remove_dir_all(env.home());
+    }
+
+    /// 类型漂移必须被拒：把布尔写成字符串会让整段读不出来。
+    #[test]
+    fn type_drift_is_rejected() {
+        let env = environment("drift");
+        seed(&env, "[sandbox]\nenabled = true\n");
+        let failed = save_setting_leaf(
+            &env,
+            "sandbox",
+            "enabled",
+            Value::String("yes".to_string()),
+            None,
+        );
+        assert!(failed.is_err(), "布尔叶子不能写成字符串");
+        let _ = std::fs::remove_dir_all(env.home());
+    }
+
+    /// 新键允许落盘：默认配置里没有的键（用户自己加的）也要能改。
+    #[test]
+    fn new_leaf_is_created() {
+        let env = environment("new-leaf");
+        seed(&env, "[worklog]\nenabled = true\n");
+        save_setting_leaf(&env, "worklog", "flush_seconds", Value::Integer(30), None)
+            .expect("新增键");
+        let snapshot = load_settings_snapshot(&env, None).expect("读回快照");
+        let worklog = match snapshot.get("worklog") {
+            Some(Value::Table(table)) => table.clone(),
+            _ => panic!("应有 worklog 段"),
+        };
+        assert_eq!(worklog.get("flush_seconds"), Some(&Value::Integer(30)));
+        assert_eq!(worklog.get("enabled"), Some(&Value::Boolean(true)));
+        let _ = std::fs::remove_dir_all(env.home());
+    }
+}

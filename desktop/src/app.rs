@@ -12,6 +12,7 @@ use crate::backend::{Backend, Command, HistoryItem, SessionRow, TaskRow, Update}
 use crate::chat::Chat;
 use crate::chatview;
 use crate::commands::{self, Action};
+use crate::configview::ConfigSection;
 use crate::ui;
 use crate::views::{self, SessionsAction, SettingsAction, SettingsTab, TasksAction, View};
 
@@ -101,6 +102,12 @@ pub struct Desktop {
     prompt_append: String,
     /// 计划模式（`plan` / `solve` / `programming`，空串表示普通模式）。
     mode: String,
+    /// `config.toml` 的段快照（设置页配置栏）。
+    config: Vec<ConfigSection>,
+    /// 配置栏顶部的说明（沙盒会用上）。
+    config_note: String,
+    /// 正在编辑的配置行：(点分键, 草稿)。
+    config_edit: Option<(String, String)>,
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)。
     net: Option<(u64, String, u64)>,
     /// 正在等第二次点击的删除目标（会话 id）。
@@ -153,6 +160,9 @@ impl Desktop {
             tool_switches: Vec::new(),
             prompt_append: String::new(),
             mode: String::new(),
+            config: Vec::new(),
+            config_note: String::new(),
+            config_edit: None,
             net: None,
             pending_delete: None,
             undo: Vec::new(),
@@ -279,6 +289,10 @@ impl Desktop {
                     self.mode = mode;
                 }
                 Update::NetApproval(pending) => self.net = pending,
+                Update::Config(sections) => self.config = sections,
+                Update::SandboxNote(note) => self.config_note = note,
+                // 只有 `--probe` 会发这条；正常运行期不该有界面消费它。
+                Update::ReviewProbe(line) => eprintln!("{line}"),
             }
         }
     }
@@ -552,6 +566,20 @@ impl Desktop {
                 self.view = View::Chat;
             }
             Action::CleanMemory => self.backend.send(Command::CleanMemory),
+            Action::Review(scope) => {
+                if self.running {
+                    self.chat
+                        .push_notice("当前回合还在跑，等它结束再发起评审。");
+                } else {
+                    self.chat
+                        .push_notice(&format!("开始评审{}…", if scope.is_empty() {
+                            "未提交改动".to_string()
+                        } else {
+                            format!("范围 {scope}")
+                        }));
+                    self.backend.send(Command::Review(scope));
+                }
+            }
             Action::History => {
                 if self.history.is_empty() {
                     self.chat.push_notice("还没有提交过消息。");
@@ -597,7 +625,12 @@ impl Desktop {
             SettingsTab::Skills => Command::LoadSkills,
             SettingsTab::Projects => Command::LoadProjects,
             SettingsTab::Diagnostics => Command::LoadDiagnostics,
+            // 配置栏一律先要整份快照，再按需补一段状态说明（沙盒才有）。
+            SettingsTab::Config(_) => Command::LoadConfig,
         });
+        if let SettingsTab::Config("sandbox") = tab {
+            self.backend.send(Command::LoadSandbox);
+        }
     }
 
     /// 审批与提问的弹层。
@@ -774,12 +807,13 @@ impl Desktop {
 pub fn probe() -> i32 {
     let backend = Backend::start();
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut ready = false;
     while Instant::now() < deadline {
         for update in backend.drain() {
             match update {
                 Update::Ready { model, workspace } => {
                     println!("内核就绪：模型 {model}，工作区 {workspace}");
-                    return 0;
+                    ready = true;
                 }
                 Update::Failed(detail) => {
                     eprintln!("启动失败：{detail}");
@@ -789,10 +823,54 @@ pub fn probe() -> i32 {
                 _ => {}
             }
         }
+        if ready {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    eprintln!("60 秒内没有等到内核握手");
-    2
+    if !ready {
+        eprintln!("60 秒内没有等到内核握手");
+        return 2;
+    }
+    // 内核起来之后再走一遍设置页真正依赖的两条读路径：配置段快照与沙盒状态。
+    // 这两条读的是真实 `config.toml`，握手成功不代表它们能用。
+    backend.send(Command::LoadConfig);
+    backend.send(Command::LoadSandbox);
+    backend.send(Command::ProbeReview);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut sections: Option<usize> = None;
+    let mut sandbox = false;
+    let mut review = false;
+    while Instant::now() < deadline && (sections.is_none() || !sandbox || !review) {
+        for update in backend.drain() {
+            match update {
+                Update::Config(rows) => {
+                    let total: usize = rows.iter().map(|section| section.rows.len()).sum();
+                    println!("配置段 {} 个，共 {} 行", rows.len(), total);
+                    sections = Some(rows.len());
+                }
+                Update::SandboxNote(note) => {
+                    println!("沙盒：{}", note.lines().next().unwrap_or(""));
+                    sandbox = true;
+                }
+                Update::ReviewProbe(line) => {
+                    println!("{line}");
+                    review = true;
+                }
+                Update::Failed(detail) => {
+                    eprintln!("启动失败：{detail}");
+                    return 1;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if sections.is_none() {
+        eprintln!("10 秒内没有读到配置段");
+        return 2;
+    }
+    0
 }
 
 impl App for Desktop {
@@ -841,6 +919,9 @@ impl App for Desktop {
                 diagnostics,
                 tool_switches,
                 prompt_append,
+                config,
+                config_note,
+                config_edit,
                 pending_delete,
                 chat,
                 ..
@@ -929,6 +1010,9 @@ impl App for Desktop {
                                     projects,
                                     tool_switches,
                                     prompt_append,
+                                    config,
+                                    config_note: config_note.as_str(),
+                                    config_edit,
                                 };
                                 settings_action = views::settings(ui, &mut data);
                             }
@@ -963,16 +1047,7 @@ impl App for Desktop {
             self.view = target;
             match target {
                 View::Sessions => self.backend.send(Command::ListSessions),
-                View::Settings => self.backend.send(match self.settings_tab {
-                    SettingsTab::Runtime => Command::LoadSettings,
-                    SettingsTab::Models => Command::LoadModels,
-                    SettingsTab::Tools => Command::LoadToolSwitches,
-                    SettingsTab::Prompt => Command::LoadPromptAppend,
-                    SettingsTab::Mcp => Command::LoadMcp,
-                    SettingsTab::Skills => Command::LoadSkills,
-                    SettingsTab::Projects => Command::LoadProjects,
-                    SettingsTab::Diagnostics => Command::LoadDiagnostics,
-                }),
+                View::Settings => self.load_settings_tab(self.settings_tab),
                 View::Tasks => self.backend.send(Command::LoadTasks),
                 View::Chat => {}
             }
@@ -1036,6 +1111,34 @@ impl App for Desktop {
                 let text = self.prompt_append.clone();
                 self.backend.send(Command::SetPromptAppend(text));
             }
+            SettingsAction::ConfigToggle {
+                section,
+                key,
+                value,
+            } => {
+                // 布尔直接写：值统一走字符串，后端按现值定类型。
+                self.backend.send(Command::SetConfig {
+                    section: section.to_string(),
+                    key,
+                    value: value.to_string(),
+                });
+            }
+            SettingsAction::ConfigEdit { key, value } => {
+                self.config_edit = Some((key, value));
+            }
+            SettingsAction::ConfigSave => {
+                if let Some((key, value)) = self.config_edit.clone() {
+                    if let SettingsTab::Config(section) = self.settings_tab {
+                        self.backend.send(Command::SetConfig {
+                            section: section.to_string(),
+                            key,
+                            value,
+                        });
+                    }
+                }
+                self.config_edit = None;
+            }
+            SettingsAction::ConfigCancel => self.config_edit = None,
         }
 
         match tasks_action {
