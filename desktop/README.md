@@ -45,6 +45,7 @@
 | `ui.rs` | 外壳：侧栏（四入口 + 工作区/模型/会话/用量/任务清单）、顶栏、底栏 |
 | `views.rs` | 整页视图：会话（含删除）、设置（8 个拼装栏 + 配置栏）、任务 |
 | `configview.rs` | 配置栏的数据形态：段 → 键 → 值，段的中文名与顺序 |
+| `attach.rs` | 「路径即附件」：拖入文件/粘贴路径的识别与分类、图片解码缓存、手搓的图片预览控件（`ui.image(&Bitmap)`） |
 | `app.rs` | 接线层：`Update` → 界面状态，用户动作 → `Command`，含快捷键、撤回栈与弹层 |
 | `log.rs` | 日志落地：`logs/desktop.log` 追加写，超过 4MB 重写 |
 | `demo.rs` / `snapshot.rs` | 示例数据与离屏渲染 |
@@ -92,16 +93,33 @@ cargo run -- --snapshot G:\compile\shots\tasks.bmp tasks
 cargo run -- --snapshot G:\compile\shots\approval.bmp chat --dialog
 cargo run -- --snapshot G:\compile\shots\net.bmp chat --net
 cargo run -- --snapshot G:\compile\shots\cfg_sandbox.bmp settings:config:sandbox
+cargo run -- --snapshot G:\compile\shots\attach.bmp chat --attach C:\Users\Administrator\AppData\Local\Temp\omni\demo_attach.png
 ```
 
 `settings:<栏名>` 里的栏名就是设置页的八个拼装栏：`runtime`（默认）、`models`、`tools`、
 `prompt`、`mcp`、`skills`、`projects`、`diagnostics`；配置栏写成 `settings:config:<段名>`，
 例如 `settings:config:sandbox`、`settings:config:llm`。`--tall` 拍 1280×1400 的高图，
-用来看一屏装不下的上半段；`--net` 把沙盒联网审批弹层支起来。
+用来看一屏装不下的上半段；`--net` 把沙盒联网审批弹层支起来；`--attach <文件>` 给输入区挂
+一个附件（图片自动展开预览），用来核对「路径 → 附件 → 预览」这条链。
 
 不开窗口，用 `cpui::Offscreen` 把界面画进 32 位 BMP。数据来自 `demo.rs` 里写死的一段对话，
 因此没有显示器、没有内核也能检查排版。`OMNI_DEBUG_LAYOUT=1` 会打印对话区高度、可见块范围与
 实测块高。
+
+## 附件与图片预览
+
+cpui 没有图片控件，也没有「读剪贴板」的接口，所以这一块是把三件事按「路径」统一起来：
+
+1. **拖进窗口的文件**：`Ui::dropped_files()` 每帧清空，`Desktop::ui` 每帧收一次，转成附件。
+2. **粘贴的路径**：输入框只能拿到文本，于是「整段文本能落到一个真实文件上」就当成附件——
+   资源管理器「复制为路径」出来的 `"C:\...\a.png"` 正好是这个形态。混在句子里的路径不猜。
+3. **工具卡里的图**：从参数（`path` / `file` 之类）与输出里捞出真实存在的图片路径。
+
+附件行显示 `#n 类型 · 文件名 · 大小 · 尺寸`，带「预览 / 收起 / 复制路径 / 移除」；图片预览是
+手搓的：`image` 解码 → 等比缩略 → `Bitmap::from_rgba` → `ui.image(&Bitmap)`，解码结果按
+`(路径, 上限)` 缓存，文件超过 24 MB 不读。发送时正文不动，只在末尾补 `#1 = C:\...` 的图例。
+
+「拖选复制」走 `Ui::copy_text()`，复制的是完整路径 + 文件名（读剪贴板仍然没有接口）。
 
 ## 快捷键
 

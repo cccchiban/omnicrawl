@@ -3,11 +3,13 @@
 //! 与 TUI 的差别只在这层：这里没有按键状态机、没有渲染队列，一帧就是一次
 //! 「读数据 → 画界面」，用户动作在调用处立即产生副作用（发命令 / 入队 / 切视图）。
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use cpui::{App, Key, Shortcut, Ui};
 use serde_json::Value;
 
+use crate::attach::{self, Attachment};
 use crate::backend::{Backend, Command, HistoryItem, SessionRow, TaskRow, Update};
 use crate::chat::Chat;
 use crate::chatview;
@@ -116,6 +118,8 @@ pub struct Desktop {
     undo: Vec<String>,
     /// 上一帧的输入框内容，用来判断这一帧有没有改过（改了才记快照）。
     last_composer: String,
+    /// 输入区挂着的附件：拖进来的文件、识别成路径的粘贴内容。
+    attach: Vec<Attachment>,
     /// 提交时间与起始输出量，用来算 token/s。
     run_started: Option<Instant>,
     output_at_start: u64,
@@ -167,6 +171,7 @@ impl Desktop {
             pending_delete: None,
             undo: Vec::new(),
             last_composer: String::new(),
+            attach: Vec::new(),
             run_started: None,
             output_at_start: 0,
             should_quit: false,
@@ -487,13 +492,41 @@ impl Desktop {
         }
     }
 
+    /// 往输入区挂一个附件；重复路径不重复挂，编号永远连号。
+    fn push_attachment(&mut self, path: PathBuf) {
+        if self.attach.iter().any(|item| item.path == path) {
+            return;
+        }
+        let index = self.attach.len() + 1;
+        self.attach.push(Attachment::new(index, path));
+        crate::log::line(&format!("附加文件：{}", self.attach[index - 1].path.display()));
+    }
+
+    /// 附件图例：`#1 = C:\a\b.png`。正文保持用户原样，路径按编号补在后面，
+    /// 模型与工具都按路径取文件——和 TUI 的 `[ #1 ]` 记号是同一套口径。
+    fn attachment_legend(&self) -> String {
+        if self.attach.is_empty() {
+            return String::new();
+        }
+        let mut legend = String::new();
+        for item in &self.attach {
+            legend.push_str(&format!("\n#{} = {}", item.index, item.path.display()));
+        }
+        legend
+    }
+
     /// 提交输入框内容：命令直接执行，普通消息在生成期间进队列。
     fn submit(&mut self) {
-        let text = self.composer.trim().to_string();
+        let mut text = self.composer.trim().to_string();
         if text.is_empty() {
             return;
         }
+        // 命令不吃附件图例（`/review src` 这类参数不能被路径串味）。
+        if !text.starts_with('/') {
+            text.push_str(&self.attachment_legend());
+        }
         self.composer.clear();
+        self.attach.clear();
         self.history_cursor = None;
         crate::log::line(&format!("提交 {} 字", text.chars().count()));
         if text.starts_with('/') {
@@ -880,6 +913,11 @@ impl App for Desktop {
         self.pump();
         self.shortcuts(ui);
 
+        // 拖进窗口的文件：cpui 每帧结束会清掉 `dropped`，这里拿到的就是这一帧新丢进来的。
+        for path in ui.dropped_files().to_vec() {
+            self.push_attachment(path);
+        }
+
         if self.should_quit {
             ui.quit();
             return;
@@ -924,6 +962,7 @@ impl App for Desktop {
                 config_edit,
                 pending_delete,
                 chat,
+                attach,
                 ..
             } = self;
 
@@ -972,6 +1011,7 @@ impl App for Desktop {
                                     *running,
                                     &queue_rows,
                                     &palette,
+                                    attach,
                                 );
                                 send = wants_send;
                                 picked = picked_cmd;
@@ -1149,6 +1189,16 @@ impl App for Desktop {
 
         // 弹层放在最后：它盖在整页之上，并且自己要吃键盘。
         self.dialogs(ui);
+
+        // 粘贴/敲进来的「一整条路径」：落到真实文件上就转成附件，输入框清空。
+        // cpui 读不到剪贴板（只有 `copy_text` 单向写），所以「粘贴」只能按「粘贴的文本
+        // 本身就是一个路径」来认出——资源管理器里的「复制为路径」正好是这种形态。
+        if self.composer != self.last_composer && !self.composer.trim().is_empty() {
+            if let Some(path) = attach::parse_path(&self.composer) {
+                self.push_attachment(path);
+                self.composer.clear();
+            }
+        }
 
         // 这一帧输入框改过就记一份快照，Ctrl+Z 才有东西可退。
         if self.composer != self.last_composer {

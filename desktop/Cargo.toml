@@ -13,6 +13,15 @@ description = "OmniCrawl 桌面客户端（cpui 即时模式 GUI），与 TUI �
 [dependencies]
 # 0.1 系列的最新发布是 0.1.1（README 里的 0.1.2 尚未发布到 crates.io）。
 cpui = "0.1"
+# 工具卡与附件的图片预览：cpui 只接受 `Bitmap`，解码交给自己做。
+# 与 rust/ 工作区里 TUI 的那份配置保持一致（png/jpeg/gif/webp），再加 bmp 方便看快照。
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+] }
 omnicrawl-api = { path = "../rust/crates/omnicrawl-api" }
 omnicrawl-config = { path = "../rust/crates/omnicrawl-config" }
 omnicrawl-host = { path = "../rust/crates/omnicrawl-host" }

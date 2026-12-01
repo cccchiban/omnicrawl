@@ -5,6 +5,7 @@
 //! 自检：`omnicrawl-desktop.exe --probe`（起内核、等握手、打印结果后正常收尾）
 
 mod app;
+mod attach;
 mod backend;
 mod chat;
 mod chatview;
@@ -58,6 +59,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         };
         let mut app = demo::Demo::new(view, dialog, tab, empty);
+        // `--attach <文件>` 拍一张输入区挂着附件的图（图片会自动展开预览）。
+        if let Some(index) = args.iter().position(|arg| arg == "--attach") {
+            if let Some(path) = args.get(index + 1) {
+                app = app.with_attachment(std::path::PathBuf::from(path), true);
+            }
+        }
         // `--net` 拍网络审批弹层。
         if args.iter().any(|arg| arg == "--net") {
             app.open_net_dialog("https://pypi.org:443", 23);

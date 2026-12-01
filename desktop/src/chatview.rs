@@ -5,6 +5,7 @@
 
 use cpui::{IconName, Style, Ui};
 
+use crate::attach::{self, Attachment, Kind};
 use crate::chat::{Chat, GAP};
 use crate::toolcard;
 
@@ -146,6 +147,7 @@ pub fn composer(
     running: bool,
     queue: &[String],
     palette: &[(&'static str, &'static str)],
+    attach: &mut Vec<Attachment>,
 ) -> (bool, Option<String>) {
     let theme = ui.theme();
     let mut send = false;
@@ -171,10 +173,55 @@ pub fn composer(
                 ui.separator();
             }
 
+            // 附件：拖进窗口的文件与「粘贴进来的一整条路径」都落在这里。正文不替用户塞
+            // 路径，发出去时统一补 `#n = 路径` 的图例（见 `Desktop::submit`）。
+            let mut drop_one: Option<usize> = None;
+            for item in attach.iter_mut() {
+                let is_image = item.kind == Kind::Image;
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(if is_image {
+                        IconName::FileImage
+                    } else {
+                        IconName::FileText
+                    });
+                    ui.text(item.chip()).text_sm().mono().truncate();
+                    ui.spacer();
+                    if is_image
+                        && ui
+                            .button(if item.open { "收起" } else { "预览" })
+                            .small()
+                            .clicked()
+                    {
+                        item.open = !item.open;
+                    }
+                    if ui.button("复制路径").small().clicked() {
+                        // 只有写剪贴板这一条通道：cpui 不提供读回。
+                        ui.copy_text(item.path.display().to_string());
+                    }
+                    if ui.button("移除").small().clicked() {
+                        drop_one = Some(item.index);
+                    }
+                });
+                if item.open {
+                    // 文件名/摘要上一行已经列过，这里只画图；尺寸收着点，输入区别被图顶掉。
+                    attach::preview(ui, &item.path, 360.0, 200.0, false);
+                }
+            }
+            if let Some(index) = drop_one {
+                attach.retain(|item| item.index != index);
+                // 编号要连号：删中间那条，后面的整体前移。
+                for (position, item) in attach.iter_mut().enumerate() {
+                    item.index = position + 1;
+                }
+            }
+            if !attach.is_empty() {
+                ui.separator();
+            }
+
             let _ = ui
                 .textarea(text)
                 .multiline(3)
-                .placeholder("问点什么…  / 打开命令，Ctrl+Enter 发送");
+                .placeholder("问点什么…  拖文件进来或粘贴路径可直接加附件，/ 打开命令");
 
             if !palette.is_empty() {
                 // 菜单最多占 6 行：再多就把对话区挤没了，剩下的靠继续输入筛选。

@@ -5,6 +5,7 @@
 use cpui::{App, Ui};
 use serde_json::json;
 
+use crate::attach::Attachment;
 use crate::configview::ConfigSection;
 
 use crate::app::{Meta, Usage};
@@ -45,11 +46,15 @@ pub struct Demo {
     config_edit: Option<(String, String)>,
     /// 截图用：打开网络审批弹层时填 (目标, 剩余秒数)。
     net: Option<(String, u64)>,
+    /// 输入区的示例附件（拖入文件 / 粘贴路径后的样子）。
+    attach: Vec<Attachment>,
 }
 
 impl Demo {
     /// `empty` 为真时不给示例对话，用来拍欢迎页。
-    pub fn new(view: View, dialog: bool, tab: SettingsTab, empty: bool) -> Demo {        let mut chat = Chat::new();
+    pub fn new(view: View, dialog: bool, tab: SettingsTab, empty: bool) -> Demo {
+        let mut chat = Chat::new();
+        let mut attach: Vec<Attachment> = Vec::new();
         if !empty {
             chat.push_user("把 rust/crates 下的 unsafe 用法列出来，顺便看下 desktop 目录多大。");
             chat.begin_run();
@@ -92,6 +97,23 @@ impl Demo {
                 "call-3",
                 "{\"path\": \"rust/crates/omnicrawl-host/src/sandbox/windows/handle.rs\", \"content\": \"// 句柄封装：",
             );
+            // 图片预览：临时目录里真写一张 PNG，让工具卡与附件条都有东西可画。
+            // 走的是与真实界面完全相同的解码/缩略路径（`attach::preview`）。
+            if let Some(sample) = sample_image() {
+                chat.tool_started(
+                    "call-4",
+                    "read_image",
+                    json!({ "path": sample.display().to_string() }),
+                );
+                chat.tool_finished(
+                    "call-4",
+                    true,
+                    format!("已读取 {}（480×280）", sample.display()).as_str(),
+                );
+                let mut item = Attachment::new(1, sample);
+                item.open = true;
+                attach.push(item);
+            }
             chat.finish("");
         }
 
@@ -219,12 +241,21 @@ impl Demo {
             config_note: String::new(),
             config_edit: None,
             net: None,
+            attach,
         }
     }
 
     /// 截图用：把网络审批弹层支起来。
     pub fn open_net_dialog(&mut self, target: &str, remaining: u64) {
         self.net = Some((target.to_string(), remaining));
+    }
+
+    /// 截图用：给输入区挂一个附件（拖入文件 / 粘贴路径之后的样子）。
+    pub fn with_attachment(mut self, path: std::path::PathBuf, open: bool) -> Demo {
+        let mut item = Attachment::new(self.attach.len() + 1, path);
+        item.open = open;
+        self.attach.push(item);
+        self
     }
 }
 
@@ -254,6 +285,7 @@ impl App for Demo {
                                 false,
                                 &self.queue,
                                 &palette,
+                                &mut self.attach,
                             );
                         }
                         View::Sessions => {
@@ -389,4 +421,24 @@ fn demo_config() -> Vec<crate::configview::ConfigSection> {
             ],
         },
     ]
+}
+
+/// 截图用的示例图片：临时目录里画一张渐变 PNG（已存在就复用，不反复写盘）。
+///
+/// 走的是与真实附件完全相同的解码路径，所以「截图里能看见图」就等于「读图这条链是通的」。
+fn sample_image() -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("omni");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("demo_attach.png");
+    if path.is_file() {
+        return Some(path);
+    }
+    let mut buffer = image::RgbaImage::new(480, 280);
+    for (x, y, pixel) in buffer.enumerate_pixels_mut() {
+        let r = (x * 255 / 480) as u8;
+        let g = (y * 255 / 280) as u8;
+        *pixel = image::Rgba([r, g, 140, 255]);
+    }
+    buffer.save(&path).ok()?;
+    Some(path)
 }

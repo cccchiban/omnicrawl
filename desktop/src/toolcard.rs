@@ -3,6 +3,7 @@
 use cpui::{IconName, Style, Ui};
 use serde_json::Value;
 
+use crate::attach;
 use crate::chat::{Block, Kind};
 use crate::diff::{self, Op};
 use crate::render_md;
@@ -257,6 +258,21 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
                 ui.separator();
                 ui.text(tool.output.as_str()).mono().text_sm();
             }
+        }
+
+        // 图片类工具（读图、生图、截图）：参数或输出里出现真实存在的图片路径就画出来。
+        // 上限两张——工具卡是流水账，不是画廊；完整列表去会话记录里翻。
+        let mut shots = attach::json_image_paths(&tool.arguments);
+        for path in attach::find_image_paths(&tool.output) {
+            if shots.len() >= 2 {
+                break;
+            }
+            if !shots.contains(&path) {
+                shots.push(path);
+            }
+        }
+        for path in shots.iter().take(2) {
+            attach::preview(ui, path, 420.0, 260.0, true);
         }
     });
     toggle
