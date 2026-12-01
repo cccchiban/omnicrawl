@@ -21,6 +21,8 @@ pub enum Md {
         head: Vec<String>,
         rows: Vec<Vec<String>>,
     },
+    /// 块级公式（`$$ ... $$`，可以跨行）。
+    Math(String),
     Rule,
 }
 
@@ -56,6 +58,40 @@ pub fn parse(text: &str) -> Vec<Md> {
             out.push(Md::Heading(level, strip_inline(rest)));
             i += 1;
             continue;
+        }
+
+        // 块级公式：`$$` 独占的块。没配对的 `$$` 当普通段落，别把后半段整段吞掉。
+        if let Some(rest) = trimmed.strip_prefix("$$") {
+            let mut body = String::new();
+            if let Some(tail) = rest.strip_suffix("$$") {
+                out.push(Md::Math(tail.trim().to_string()));
+                i += 1;
+                continue;
+            }
+            if !rest.trim().is_empty() {
+                body.push_str(rest.trim());
+                body.push('\n');
+            }
+            let mut end = None;
+            let mut cursor = i + 1;
+            while cursor < lines.len() {
+                let line = lines[cursor].trim();
+                if let Some(tail) = line.strip_suffix("$$") {
+                    if !tail.trim().is_empty() {
+                        body.push_str(tail.trim());
+                    }
+                    end = Some(cursor);
+                    break;
+                }
+                body.push_str(lines[cursor]);
+                body.push('\n');
+                cursor += 1;
+            }
+            if let Some(end) = end {
+                out.push(Md::Math(body.trim_end().to_string()));
+                i = end + 1;
+                continue;
+            }
         }
 
         if is_rule(trimmed) {
@@ -317,5 +353,17 @@ mod tests {
             }
             _ => panic!("应解析出表格"),
         }
+    }
+
+    #[test]
+    fn display_math_becomes_its_own_block() {
+        let blocks = parse("前文\n\n$$\n\\frac{a}{b} = c\n$$\n\n后文");
+        assert!(matches!(&blocks[1], Md::Math(body) if body.contains("frac")));
+        // 单行写法也认。
+        let inline = parse("$$ E = mc^2 $$");
+        assert!(matches!(&inline[0], Md::Math(body) if body == "E = mc^2"));
+        // 没配对时回落成段落，不能把后面的内容一起吞掉。
+        let broken = parse("$$\n只有开头\n\n后面照旧");
+        assert!(matches!(&broken[0], Md::Para(_)));
     }
 }

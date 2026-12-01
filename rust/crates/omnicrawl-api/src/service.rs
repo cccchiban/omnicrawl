@@ -4,6 +4,7 @@
 //! Agent 就在本进程，这里由 `omnicrawl-host` 起内核子进程、用协议 v1 驱动一个回合，
 //! 并把内核通知翻成 `omnicrawl://docs/API.md` 列出的 SSE 事件。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -22,7 +23,7 @@ use omnicrawl_config::features::context_compaction::load_context_compaction_conf
 use omnicrawl_config::features::decision_model::{
     DECISION_SWITCH_KB_SEARCH, DECISION_SWITCH_MEMORY_SEARCH, DECISION_SWITCH_SKILL_SEARCH,
 };
-use omnicrawl_config::features::tools::load_disabled_tools;
+use omnicrawl_config::features::tools::{load_disabled_tools, load_tool_switches};
 use omnicrawl_config::models::llm::{load_llm_config, LlmConfig};
 use omnicrawl_config::models::model_catalog::{
     build_catalog, detect_model_options, ensure_current_model_option, Catalog, CatalogPorts,
@@ -170,6 +171,12 @@ pub struct ServiceOptions {
     /// 提示词装配结果（模板 + AGENTS.md + Skill 索引 + 运行环境），交给 `TurnRunner` 使用；
     /// `None` 表示本进程不做装配（嵌入与测试），system prompt 取 `model.system_prompt`。
     pub prompt: Option<Arc<PromptRuntime>>,
+    /// 是否把「界面增量」类内核通知也下发成 SSE 事件（隐藏推理、工具流式三段、工具输出改写）。
+    ///
+    /// 默认 `false`：HTTP 契约只承诺文档里那份固定事件清单，推理内容不落在网络请求里。
+    /// 嵌入方（桌面客户端）在自己进程内消费事件，把它置 `true` 才能拿到逐字思考与
+    /// 「参数还在流里就把卡片立起来」的能力——事件名见 `docs/API.md` 的可选事件一节。
+    pub stream_partials: bool,
 }
 
 impl ServiceOptions {
@@ -198,6 +205,7 @@ impl ServiceOptions {
             kernel_program: None,
             isolation: Mutex::new(None),
             prompt: None,
+            stream_partials: false,
         }
     }
 }
@@ -237,6 +245,11 @@ pub struct AgentService {
     /// 重建，而 `options` 在装配完成后不再可变。`None` 表示 `[agent_temp] enabled` 为假
     /// 或嵌入模式没装（嵌入/测试不碰真实磁盘）。
     agent_temp: Mutex<Option<omnicrawl_workspace::AgentTempInstallation>>,
+    /// 沙盒网络审批站：沙盒在工具表重建时会换新的一份，所以这里存「最近一次装配到的」，
+    /// 由 `remember_net_approvals` 在每次重建后刷新。界面每帧取队列、回答请求。
+    ///
+    /// 不能每次现取：`runner` 的锁被整段回合占着，而网络审批恰好发生在回合进行中。
+    net_approval: Mutex<Option<Arc<omnicrawl_host::sandbox::net_approval::ApprovalStation>>>,
     options: ServiceOptions,
 }
 
@@ -391,6 +404,8 @@ impl AgentService {
         // Agent 临时目录：建分类子目录、按 `[agent_temp]` 间隔补清理并起后台线程。
         // 此前这部分只有对照测试在调，无头服务从不回收临时产物。
         service.install_agent_temp();
+        // 网络审批站：握手后的这份工具表才是真正会跑命令的那一份。
+        service.remember_net_approvals();
         Ok(service)
     }
 
@@ -447,6 +462,7 @@ impl AgentService {
             closed: AtomicBool::new(false),
             mcp: Mutex::new(mcp),
             agent_temp: Mutex::new(None),
+            net_approval: Mutex::new(None),
             options,
         }
     }
@@ -457,6 +473,33 @@ impl AgentService {
             *guard = Some(spawner);
         }
         self
+    }
+
+    /// 沙盒网络审批站（界面接管后每帧从这里取待决请求）。
+    ///
+    /// 返回的是「最近一次工具表装配到的」那一份：沙盒重建会换新实例，所以每次重建之后
+    /// 都要调 [`Self::remember_net_approvals`] 刷新，否则面板会盯着一份没人再用的站点。
+    pub fn net_approvals(
+        &self,
+    ) -> Option<Arc<omnicrawl_host::sandbox::net_approval::ApprovalStation>> {
+        self.net_approval
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// 从当前运行器上摘下网络审批站并存下来（工具表重建后、启动握手后各调一次）。
+    pub(super) fn remember_net_approvals(&self) {
+        let Ok(guard) = self.runner.try_lock() else {
+            return;
+        };
+        let Some(runner) = guard.as_ref() else {
+            return;
+        };
+        let station = runner.registry().sandbox().approvals();
+        if let Ok(mut slot) = self.net_approval.lock() {
+            *slot = Some(station);
+        }
     }
 
     /// 换运行状态后端：`api.workers > 1` 时切到跨进程共享存储（默认是内存）。

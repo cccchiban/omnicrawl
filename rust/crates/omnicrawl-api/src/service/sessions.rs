@@ -217,6 +217,8 @@ impl AgentService {
             *runner_guard = Some(runner);
             drop(spawner_guard);
             drop(runner_guard);
+            // 重起内核等于换了一份工具表（与新沙盒）：网络审批站也要换成新的。
+            self.remember_net_approvals();
 
             // 新会话 ID 由内核经 stderr 报出；等不到就沿用请求值（ID 未知不影响回合）。
             let resolved = if opened.is_empty() {

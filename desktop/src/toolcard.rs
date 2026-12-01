@@ -104,6 +104,37 @@ pub fn draw(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
             None
         }
         Kind::Tool => tool_card(ui, block),
+        Kind::Thinking => {
+            // 思考段：弱化的等宽小字，最多展示 8 行（cpui 没有折叠控件，超长推理靠截断
+            // 控制高度；完整内容在会话记录里能查到）。
+            let body = block.text.trim();
+            if body.is_empty() {
+                return None;
+            }
+            let lines: Vec<&str> = body.lines().collect();
+            let shown = lines.len().min(8);
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.row().gap(6).items_center().children(|ui| {
+                    ui.icon(IconName::Lightbulb);
+                    ui.text("思考").text_sm().muted();
+                    if lines.len() > shown {
+                        ui.text(format_args!("… 还有 {} 行", lines.len() - shown))
+                            .text_sm()
+                            .muted();
+                    }
+                });
+                for line in lines.iter().take(shown) {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    ui.text(*line)
+                        .text_sm()
+                        .mono()
+                        .text_color(theme.muted_foreground);
+                }
+            });
+            None
+        }
     }
 }
 
@@ -112,10 +143,15 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
     let theme = ui.theme();
     let tool = block.tool.as_ref()?;
     let mut toggle = None;
-    let (label, color) = match tool.ok {
-        None => ("执行中", theme.muted_foreground),
-        Some(true) => ("完成", theme.success),
-        Some(false) => ("失败", theme.danger),
+    // 还在写参数阶段：卡片先立着，状态是「准备中」，此时既没有结果也没有完整参数。
+    let (label, color) = if tool.pending {
+        ("准备中", theme.muted_foreground)
+    } else {
+        match tool.ok {
+            None => ("执行中", theme.muted_foreground),
+            Some(true) => ("完成", theme.success),
+            Some(false) => ("失败", theme.danger),
+        }
     };
     ui.container(
         Style::column()
@@ -128,10 +164,14 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
     )
     .children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.icon(match tool.ok {
-                None => IconName::Loader,
-                Some(true) => IconName::Check,
-                Some(false) => IconName::Close,
+            ui.icon(if tool.pending {
+                IconName::More
+            } else {
+                match tool.ok {
+                    None => IconName::Loader,
+                    Some(true) => IconName::Check,
+                    Some(false) => IconName::Close,
+                }
             });
             ui.text(tool.name.as_str()).mono().text_sm();
             ui.text(label).text_sm().text_color(color);
@@ -144,6 +184,27 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
                 toggle = Some(block.id);
             }
         });
+
+        // 参数还在流里：把最后一段原文铺出来，让人看见「它在写什么」。
+        // 放进嵌套容器再画——直接跟在状态行后面的裸 text 在 cpui 里量不到高度，会被卡边切掉。
+        if tool.pending {
+            let tail = tail_of(&tool.raw_arguments, 110);
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .p(8)
+                    .bg(theme.background)
+                    .rounded(theme.radius_sm),
+            )
+            .children(|ui| {
+                ui.text(if tail.is_empty() { "…".to_string() } else { tail })
+                    .mono()
+                    .text_sm()
+                    .muted()
+                    .truncate();
+            });
+            return;
+        }
 
         // 写文件 / 改文件：参数就够还原改动，不用等输出。
         if let Some(changes) = diff::for_tool(&tool.name, &tool.arguments) {
@@ -199,4 +260,15 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
         }
     });
     toggle
+}
+
+/// 取字符串末尾的一段，按字符切（不能让多字节字符被截半）。
+fn tail_of(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(text.chars().skip(count - max_chars));
+    out
 }

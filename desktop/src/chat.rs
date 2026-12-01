@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 /// 一个对话块的种类，决定渲染方式。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     User,
     Assistant,
     Notice,
     Error,
     Tool,
+    /// 模型的隐藏推理：与正文分开沉淀，渲染成弱化的斜体块。
+    Thinking,
 }
 
 /// 一次工具调用的卡片。
@@ -23,6 +25,10 @@ pub struct Tool {
     pub output: String,
     /// 是否展开参数与输出。
     pub expanded: bool,
+    /// 还在「模型写参数」阶段：卡片先立着，`arguments` 尚未成形。
+    pub pending: bool,
+    /// 半截 JSON 原文，只用于展示（`arguments` 要等 `tool.started` 才有完整值）。
+    pub raw_arguments: String,
 }
 
 /// 对话里的一块。
@@ -42,6 +48,8 @@ pub struct Chat {
     next_id: u64,
     /// 正在流式增长的那块助手消息。
     streaming: Option<u64>,
+    /// 正在流式增长的那块思考段。
+    reasoning: Option<u64>,
     /// 每块上一帧实测的高度，用来算一屏能放几块。
     heights: HashMap<u64, f32>,
     /// 跟随最新：新内容永远在视野底部。
@@ -63,6 +71,7 @@ impl Chat {
             blocks: Vec::new(),
             next_id: 1,
             streaming: None,
+            reasoning: None,
             heights: HashMap::new(),
             follow: true,
             page_end: 0,
@@ -80,6 +89,7 @@ impl Chat {
         self.heights.clear();
         self.next_id = 1;
         self.streaming = None;
+        self.reasoning = None;
         self.follow = true;
         self.page_end = 0;
     }
@@ -132,6 +142,39 @@ impl Chat {
     /// 新回合开始：上一段流式消息到此结束。
     pub fn begin_run(&mut self) {
         self.streaming = None;
+        self.close_reasoning();
+    }
+
+    /// 思考段增量：逐字接到当前的思考块后面。
+    ///
+    /// 与正文分开存的原因有两条：一是渲染权重不同（弱化、等宽），二是收尾后整段要能
+    /// 折叠成一行，不能污染助手正文。
+    pub fn append_reasoning(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        if let Some(id) = self.reasoning {
+            if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
+                block.text.push_str(delta);
+                self.follow = true;
+                return;
+            }
+        }
+        let id = self.push(Kind::Thinking, delta);
+        self.reasoning = Some(id);
+        self.follow = true;
+    }
+
+    /// 收起思考段：正文或工具开始时调用（空思考块直接丢掉，免得留一行「思考」）。
+    pub fn close_reasoning(&mut self) {
+        if let Some(id) = self.reasoning.take() {
+            if let Some(index) = self.blocks.iter().position(|b| b.id == id) {
+                if self.blocks[index].text.trim().is_empty() {
+                    self.blocks.remove(index);
+                    self.heights.remove(&id);
+                }
+            }
+        }
     }
 
     /// 助手增量：没有流式块就起一块，有就往后接。
@@ -139,6 +182,7 @@ impl Chat {
         if delta.is_empty() {
             return;
         }
+        self.close_reasoning();
         if let Some(id) = self.streaming {
             if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
                 block.text.push_str(delta);
@@ -152,8 +196,19 @@ impl Chat {
     }
 
     /// 工具开跑：卡片立起来，并结束当前助手段落（工具之后模型会另起一段）。
+    ///
+    /// 已经因为 `tool.call_started` 立过卡片时走「回填」分支：更新参数、摘掉 pending 标记，
+    /// 不新建第二张卡。
     pub fn tool_started(&mut self, call_id: &str, name: &str, arguments: Value) {
+        self.close_reasoning();
         self.streaming = None;
+        if let Some(tool) = self.tool_mut(call_id) {
+            tool.name = name.to_string();
+            tool.arguments = arguments;
+            tool.pending = false;
+            self.follow = true;
+            return;
+        }
         let id = self.push(Kind::Tool, String::new());
         if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
             block.tool = Some(Tool {
@@ -163,23 +218,69 @@ impl Chat {
                 ok: None,
                 output: String::new(),
                 expanded: false,
+                pending: false,
+                raw_arguments: String::new(),
             });
         }
         self.follow = true;
     }
 
+    /// 模型开始吐一个工具调用（参数还在流里）：先把卡片立起来。
+    pub fn tool_call_started(&mut self, call_id: &str, name: &str) {
+        if self.tool_mut(call_id).is_some() {
+            return;
+        }
+        self.close_reasoning();
+        self.streaming = None;
+        let id = self.push(Kind::Tool, String::new());
+        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
+            block.tool = Some(Tool {
+                call_id: call_id.to_string(),
+                name: name.to_string(),
+                arguments: Value::Null,
+                ok: None,
+                output: String::new(),
+                expanded: false,
+                pending: true,
+                raw_arguments: String::new(),
+            });
+        }
+        self.follow = true;
+    }
+
+    /// 参数分片到达：只累加原文，展示用。
+    pub fn tool_arguments(&mut self, call_id: &str, delta: &str) {
+        if let Some(tool) = self.tool_mut(call_id) {
+            tool.raw_arguments.push_str(delta);
+            self.follow = true;
+        }
+    }
+
+    /// 工具输出改写（压缩等）：按 `call_id` 覆盖最新输出。
+    pub fn tool_output(&mut self, call_id: &str, ok: Option<bool>, output: &str) {
+        if let Some(tool) = self.tool_mut(call_id) {
+            if let Some(ok) = ok {
+                tool.ok = Some(ok);
+            }
+            tool.output = output.to_string();
+        }
+    }
+
+    /// 按 `call_id` 取最近一张同 id 的卡片。
+    fn tool_mut(&mut self, call_id: &str) -> Option<&mut Tool> {
+        self.blocks
+            .iter_mut()
+            .rev()
+            .filter_map(|block| block.tool.as_mut())
+            .find(|tool| tool.call_id == call_id)
+    }
+
     /// 工具收尾：按 call_id 回填。
     pub fn tool_finished(&mut self, call_id: &str, ok: bool, output: &str) {
-        for block in self.blocks.iter_mut().rev() {
-            let Some(tool) = block.tool.as_mut() else {
-                continue;
-            };
-            if tool.call_id != call_id {
-                continue;
-            }
+        if let Some(tool) = self.tool_mut(call_id) {
             tool.ok = Some(ok);
             tool.output = output.to_string();
-            break;
+            tool.pending = false;
         }
     }
 
@@ -194,6 +295,7 @@ impl Chat {
 
     /// 回合收尾：流式块没有正文时用最终结果补齐，随后锁死流式目标。
     pub fn finish(&mut self, result: &str) {
+        self.close_reasoning();
         if let Some(id) = self.streaming.take() {
             if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
                 if block.text.is_empty() && !result.is_empty() {
@@ -296,6 +398,47 @@ mod tests {
         assert_eq!(tool.ok, Some(true));
         assert_eq!(tool.output, "ok");
         assert!(chat.blocks()[1].tool.as_ref().expect("工具卡").ok.is_none());
+    }
+
+    #[test]
+    fn reasoning_has_its_own_block_and_closes_when_text_starts() {
+        let mut chat = Chat::new();
+        chat.append_reasoning("先数一遍");
+        chat.append_reasoning("，再核对");
+        assert_eq!(chat.blocks().len(), 1);
+        assert_eq!(chat.blocks()[0].kind, Kind::Thinking);
+        assert_eq!(chat.blocks()[0].text, "先数一遍，再核对");
+
+        chat.append_delta("答案是 27");
+        assert_eq!(chat.blocks().len(), 2);
+        assert_eq!(chat.blocks()[1].kind, Kind::Assistant);
+        // 思考段已收口：后面的增量只进正文。
+        chat.append_delta(" 处");
+        assert_eq!(chat.blocks()[1].text, "答案是 27 处");
+    }
+
+    #[test]
+    fn empty_reasoning_block_is_dropped_on_close() {
+        let mut chat = Chat::new();
+        chat.append_reasoning("   ");
+        chat.close_reasoning();
+        assert!(chat.blocks().is_empty(), "空思考块不该留一行空壳");
+    }
+
+    #[test]
+    fn pending_tool_card_is_reused_by_the_started_event() {
+        let mut chat = Chat::new();
+        chat.tool_call_started("call-9", "write_file");
+        chat.tool_arguments("call-9", "{\"path\": \"a.rs\"");
+        let pending = chat.blocks()[0].tool.as_ref().expect("先立卡");
+        assert!(pending.pending);
+        assert_eq!(pending.raw_arguments, "{\"path\": \"a.rs\"");
+
+        chat.tool_started("call-9", "write_file", json!({"path": "a.rs"}));
+        assert_eq!(chat.blocks().len(), 1, "同一 call_id 不能立第二张卡");
+        let tool = chat.blocks()[0].tool.as_ref().expect("工具卡");
+        assert!(!tool.pending);
+        assert_eq!(tool.arguments["path"], "a.rs");
     }
 
     #[test]

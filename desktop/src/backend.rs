@@ -37,6 +37,8 @@ pub enum Command {
         question_id: String,
         answer: String,
     },
+    /// 回答沙盒内的网络连接审批。
+    AnswerNet { id: u64, approved: bool },
     /// 登记重绘唤醒器（每帧更新一次，界面重建后仍然有效）。
     Waker(Waker),
     /// 拉会话列表。
@@ -72,6 +74,20 @@ pub enum Command {
     LoadDiagnostics,
     /// 清理记忆（返回被清理的条目说明）。
     CleanMemory,
+    /// 切换到指定工作区（`switch_session` 带新根，内核会重起）。
+    SwitchWorkspace(String),
+    /// 切换模型。
+    SwitchModel(String),
+    /// 设置页「工具」栏：读开关表。
+    LoadToolSwitches,
+    /// 翻一个工具开关。
+    SetToolSwitch { name: String, enabled: bool },
+    /// 提示词附加段：读 / 写。
+    LoadPromptAppend,
+    SetPromptAppend(String),
+    /// 进入 / 退出计划模式（`plan` / `solve` / `programming`）。
+    EnterMode(String),
+    ExitMode,
     /// 退出：收尾隔离工作区并按策略清理。
     Shutdown,
 }
@@ -151,6 +167,14 @@ pub enum Update {
     Projects(Vec<(String, String, bool)>),
     /// 会话诊断文本。
     Diagnostics(String),
+    /// `[tools]` 开关表（名称, 是否启用，按名称排序）。
+    ToolSwitches(Vec<(String, bool)>),
+    /// 提示词附加段。
+    PromptAppend(String),
+    /// 计划模式当前值（空串表示没进模式）。
+    Mode(String),
+    /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)；`None` 表示没有待决。
+    NetApproval(Option<(u64, String, u64)>),
 }
 
 /// 后端句柄：工作线程的生命周期跟着它走。
@@ -217,6 +241,9 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
     // 内核没在 PATH 里、但和桌面程序放在同一目录时就用它：免去用户改 PATH。
     let program = sibling_kernel(&program).unwrap_or(program);
     options.kernel_program = Some(program.clone());
+    // 桌面端是嵌入方：推理增量与工具流式三段要逐条拿到，否则思考区与「参数还在流里」的
+    // 卡片都没有数据来源。HTTP 服务端不开这个开关，网络侧事件契约不受影响。
+    options.stream_partials = true;
     let model = options.model.model.clone();
     let workspace = options.workspace_root.display().to_string();
     let service = match AgentService::spawn(options, &program) {
@@ -227,6 +254,12 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
         }
     };
     service.start_event_pump();
+    // 沙盒网络审批：桌面端接管之后，代理线程的「要不要放行」才会来问界面；
+    // 没有界面接管时宿主按拒绝处理，不会把命令拖住一个超时。
+    let net_station = service.net_approvals();
+    if let Some(station) = net_station.as_ref() {
+        station.set_interactive(true);
+    }
     let _ = updates.send(Update::Ready { model, workspace });
 
     let mut waker: Option<Waker> = None;
@@ -234,6 +267,8 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
     let mut active: Option<(String, u64)> = None;
     // 本轮是否推出过更新：空闲时一帧都不画，只有真变化才唤醒界面。
     let mut dirty = false;
+    // 上一轮看到的网络审批（用于去重，避免每秒都因为倒计时而重画）。
+    let mut net_seen: Option<(u64, String, u64)> = None;
 
     loop {
         match commands.recv_timeout(POLL) {
@@ -362,18 +397,9 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
                 }
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
-            Ok(Command::LoadModels) => match service.model_options() {
-                Ok(options) => push!(
-                    dirty,
-                    Update::Models(
-                        options
-                            .into_iter()
-                            .map(|item| (item.id, item.name, item.provider))
-                            .collect()
-                    )
-                ),
-                Err(error) => push!(dirty, Update::Notice(error.message)),
-            },
+            Ok(Command::LoadModels) => {
+                push!(dirty, Update::Models(model_rows(&service)));
+            }
             Ok(Command::LoadMcp) => push!(dirty, Update::Mcp(service.mcp_status())),
             Ok(Command::LoadSkills) => {
                 let rows = service
@@ -395,24 +421,9 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
                     .collect();
                 push!(dirty, Update::Skills(rows));
             }
-            Ok(Command::LoadProjects) => match service.list_projects() {
-                Ok(entries) => {
-                    let current = service.workspace_root().display().to_string();
-                    push!(
-                        dirty,
-                        Update::Projects(
-                            entries
-                                .into_iter()
-                                .map(|entry| {
-                                    let is_current = entry.path == current;
-                                    (entry.name, entry.path, is_current)
-                                })
-                                .collect()
-                        )
-                    );
-                }
-                Err(error) => push!(dirty, Update::Notice(error.message)),
-            },
+            Ok(Command::LoadProjects) => {
+                push!(dirty, Update::Projects(project_rows(&service)));
+            }
             Ok(Command::LoadDiagnostics) => {
                 let id = service.current_session_id();
                 match service.session_diagnostics(Some(&id)) {
@@ -436,6 +447,97 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
                 }
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
+            Ok(Command::SwitchWorkspace(path)) => {
+                // 会话不绑工作区：切根之后仍然是同一条会话，因此沿用当前 session_id。
+                let id = service.current_session_id();
+                match service.switch_session(&id, Some(std::path::Path::new(&path))) {
+                    Ok(switched) => {
+                        let history = replay(&service, &switched);
+                        push!(
+                            dirty,
+                            Update::Notice(format!(
+                                "已切换到工作区 {path}（内核已按新根重起）"
+                            ))
+                        );
+                        push!(dirty, Update::Projects(project_rows(&service)));
+                        push!(dirty, Update::History(history));
+                        push!(
+                            dirty,
+                            Update::Ready {
+                                model: service.current_model(),
+                                workspace: service.workspace_root().display().to_string(),
+                            }
+                        );
+                    }
+                    Err(error) => push!(dirty, Update::Notice(error.message)),
+                }
+            }
+            Ok(Command::SwitchModel(id)) => match service.switch_model(&id) {
+                Ok(model) => {
+                    push!(dirty, Update::Notice(format!("已切换模型：{model}")));
+                    push!(dirty, Update::Models(model_rows(&service)));
+                    push!(
+                        dirty,
+                        Update::Ready {
+                            model,
+                            workspace: service.workspace_root().display().to_string(),
+                        }
+                    );
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::LoadToolSwitches) => match service.tool_switches() {
+                Ok(switches) => push!(
+                    dirty,
+                    Update::ToolSwitches(switches.into_iter().collect())
+                ),
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::SetToolSwitch { name, enabled }) => {
+                match service.set_tool_switch(&name, enabled) {
+                    Ok(switches) => {
+                        let state = if enabled { "开启" } else { "关闭" };
+                        push!(
+                            dirty,
+                            Update::Notice(format!("已{state}工具 {name}，工具表已重建"))
+                        );
+                        push!(
+                            dirty,
+                            Update::ToolSwitches(switches.into_iter().collect())
+                        );
+                    }
+                    Err(error) => push!(dirty, Update::Notice(error.message)),
+                }
+            }
+            Ok(Command::LoadPromptAppend) => {
+                push!(dirty, Update::PromptAppend(service.prompt_append()))
+            }
+            Ok(Command::SetPromptAppend(text)) => match service.set_prompt_append(&text) {
+                Ok(()) => {
+                    push!(dirty, Update::Notice("提示词附加段已保存。".to_string()));
+                    push!(dirty, Update::PromptAppend(service.prompt_append()));
+                }
+                Err(detail) => push!(dirty, Update::Notice(detail)),
+            },
+            Ok(Command::EnterMode(mode)) => match service.activate_mode(&mode) {
+                Ok(active) => {
+                    push!(dirty, Update::Notice(format!("已进入 {active} 模式")));
+                    push!(dirty, Update::Mode(service.active_mode()));
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::ExitMode) => match service.deactivate_mode() {
+                Ok(previous) => {
+                    push!(dirty, Update::Notice(format!("已退出 {previous} 模式")));
+                    push!(dirty, Update::Mode(service.active_mode()));
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::AnswerNet { id, approved }) => {
+                if let Some(station) = net_station.as_ref() {
+                    station.answer(id, approved);
+                }
+            }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -469,6 +571,27 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
             }
         }
 
+        // 网络审批：轮询队列第一条。变了才推（剩余秒数算在内，面板上的倒计时才会走）。
+        if let Some(station) = net_station.as_ref() {
+            let now = std::time::Instant::now();
+            let next = station
+                .pending()
+                .into_iter()
+                .next()
+                .filter(|pending| pending.remaining_seconds(now) > 0)
+                .map(|pending| {
+                    (
+                        pending.id,
+                        pending.target(),
+                        pending.remaining_seconds(now),
+                    )
+                });
+            if next != net_seen {
+                net_seen = next.clone();
+                push!(dirty, Update::NetApproval(next));
+            }
+        }
+
         if dirty {
             if let Some(waker) = &waker {
                 waker.wake();
@@ -477,13 +600,50 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
         }
     }
 
-    // 退出前收尾：隔离工作区的 apply / 清理都在这条路径上。
+    // 退出前收尾：先交还网络审批的接管权（等着的请求按拒绝收场，不留在原地等超时），
+    // 再走隔离工作区的 apply / 清理。
+    if let Some(station) = net_station.as_ref() {
+        station.set_interactive(false);
+    }
     service.close();
 }
 
+/// 模型目录 → 设置页的行（读失败时返回空表，界面显示「没有可选模型」）。
+fn model_rows(service: &AgentService) -> Vec<(String, String, String)> {
+    match service.model_options() {
+        Ok(options) => options
+            .into_iter()
+            .map(|item| (item.id, item.name, item.provider))
+            .collect(),
+        Err(error) => {
+            let _ = error;
+            Vec::new()
+        }
+    }
+}
+
+/// 项目列表 → 设置页的行（名字, 路径, 是否当前工作区）。
+fn project_rows(service: &AgentService) -> Vec<(String, String, bool)> {
+    match service.list_projects() {
+        Ok(entries) => {
+            let current = service.workspace_root().display().to_string();
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let is_current = entry.path == current;
+                    (entry.name, entry.path, is_current)
+                })
+                .collect()
+        }
+        Err(error) => {
+            let _ = error;
+            Vec::new()
+        }
+    }
+}
+
 /// 拉一次会话列表（`ListSessions` 与删除后刷新共用）。
-fn sessions_update(service: &AgentService) -> Update {
-    match service.list_sessions(50, false) {
+fn sessions_update(service: &AgentService) -> Update {    match service.list_sessions(50, false) {
         Ok(entries) => {
             let current = service.current_session_id();
             let rows = entries

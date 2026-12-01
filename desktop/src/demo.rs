@@ -35,15 +35,22 @@ pub struct Demo {
     models: Vec<(String, String, String)>,
     skills: Vec<(String, String)>,
     projects: Vec<(String, String, bool)>,
+    tool_switches: Vec<(String, bool)>,
+    prompt_append: String,
+    /// 截图用：打开网络审批弹层时填 (目标, 剩余秒数)。
+    net: Option<(String, u64)>,
 }
 
 impl Demo {
     /// `empty` 为真时不给示例对话，用来拍欢迎页。
-    pub fn new(view: View, dialog: bool, tab: SettingsTab, empty: bool) -> Demo {
-        let mut chat = Chat::new();
+    pub fn new(view: View, dialog: bool, tab: SettingsTab, empty: bool) -> Demo {        let mut chat = Chat::new();
         if !empty {
             chat.push_user("把 rust/crates 下的 unsafe 用法列出来，顺便看下 desktop 目录多大。");
             chat.begin_run();
+            chat.append_reasoning(
+                "先按 crate 分组数一遍 unsafe 的调用点，再用 grep 交叉核对计数。\n\
+                 目录占用打算走一遍 du，把 target 与 node_modules 排除掉，否则 G 盘的编译产物会盖过源码量。\n",
+            );
             chat.append_delta(
                 "## 结论：27 处 `unsafe`\n\n\
                  - 内核程序的 FFI 边界（14 处）\n\
@@ -73,6 +80,12 @@ impl Demo {
                 }),
             );
             chat.tool_finished("call-2", true, "已替换 1 处。");
+            // 还在写参数的卡片：截图里用来核对「准备中」那一态。
+            chat.tool_call_started("call-3", "write_file");
+            chat.tool_arguments(
+                "call-3",
+                "{\"path\": \"rust/crates/omnicrawl-host/src/sandbox/windows/handle.rs\", \"content\": \"// 句柄封装：",
+            );
             chat.finish("");
         }
 
@@ -95,6 +108,7 @@ impl Demo {
                 model: "claude-sonnet-4.5".to_string(),
                 workspace: "D:\\PythonProject\\Python程序设计\\omnicrawl仓库".to_string(),
                 session: "20261201-093012-7f3a".to_string(),
+                mode: "plan".to_string(),
             },
             usage: Usage {
                 input: 18240,
@@ -186,7 +200,22 @@ impl Demo {
                 ),
                 ("scratch".to_string(), "D:\\scratch".to_string(), false),
             ],
+            tool_switches: vec![
+                ("bash".to_string(), true),
+                ("edit_file".to_string(), true),
+                ("memory_search".to_string(), true),
+                ("powershell".to_string(), false),
+                ("web_search".to_string(), true),
+                ("worklog_write".to_string(), false),
+            ],
+            prompt_append: "回答一律用中文，先说结论；代码改动标出改了哪几行。".to_string(),
+            net: None,
         }
+    }
+
+    /// 截图用：把网络审批弹层支起来。
+    pub fn open_net_dialog(&mut self, target: &str, remaining: u64) {
+        self.net = Some((target.to_string(), remaining));
     }
 }
 
@@ -226,7 +255,7 @@ impl App for Demo {
                             }
                         }
                         View::Settings => {
-                            let data = views::SettingsData {
+                            let mut data = views::SettingsData {
                                 tab: self.tab,
                                 approval: self.approval.as_str(),
                                 effort: self.effort.as_str(),
@@ -237,8 +266,10 @@ impl App for Demo {
                                 models: &self.models,
                                 skills: &self.skills,
                                 projects: &self.projects,
+                                tool_switches: &self.tool_switches,
+                                prompt_append: &mut self.prompt_append,
                             };
-                            match views::settings(ui, &data) {
+                            match views::settings(ui, &mut data) {
                                 SettingsAction::None => {}
                                 _ => {}
                             }
@@ -257,6 +288,28 @@ impl App for Demo {
         });
         if let Some(target) = next_view {
             self.view = target;
+        }
+
+        if let Some((target, remaining)) = self.net.clone() {
+            if !ui.is_dialog_open("net") {
+                ui.open_dialog("net");
+            }
+            let _ = ui
+                .dialog("net")
+                .title("沙盒内程序要联网")
+                .children(|ui| {
+                    ui.text(target).mono().text_sm();
+                    ui.text(format_args!("还有 {remaining} 秒，超时按拒绝处理。"))
+                        .text_sm()
+                        .muted();
+                    ui.text("这条连接来自沙盒里跑的命令，放行只影响这一次请求。")
+                        .text_sm()
+                        .muted();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        ui.button("拒绝");
+                        ui.button("放行").primary();
+                    });
+                });
         }
 
         if self.dialog {

@@ -24,17 +24,23 @@ pub fn draw(ui: &mut Ui<'_>, text: &str) {
                 }
             }
             Md::Para(body) => {
-                ui.text(body).selectable();
+                inline(ui, body.as_str());
             }
             Md::Bullets(items) => {
                 for (indent, body) in items {
                     let pad = "  ".repeat(indent.min(4));
-                    ui.text(format_args!("{pad}• {body}")).selectable();
+                    ui.row().w_fill().gap(0).children(|ui| {
+                        ui.text(format_args!("{pad}• ")).selectable();
+                        inline(ui, body.as_str());
+                    });
                 }
             }
             Md::Ordered(items) => {
                 for (number, body) in items {
-                    ui.text(format_args!("{number}. {body}")).selectable();
+                    ui.row().w_fill().gap(0).children(|ui| {
+                        ui.text(format_args!("{number}. ")).selectable();
+                        inline(ui, body.as_str());
+                    });
                 }
             }
             Md::Quote(body) => {
@@ -106,8 +112,89 @@ pub fn draw(ui: &mut Ui<'_>, text: &str) {
             Md::Rule => {
                 ui.separator();
             }
+            Md::Math(body) => {
+                // 不做二维排版（那需要自己排分式/根号的图形），但公式单独成块、等宽、着色，
+                // 与正文区分开，不会把 `\frac{a}{b}` 混进句子里被当成普通文字。
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .p(10)
+                        .gap(2)
+                        .bg(theme.muted)
+                        .rounded(theme.radius_sm),
+                )
+                .children(|ui| {
+                    for line in body.lines() {
+                        ui.text(format_args!("  {line}"))
+                            .mono()
+                            .text_sm()
+                            .text_color(theme.accent);
+                    }
+                });
+            }
         }
     }
+}
+
+/// 一行文字：把行内公式（`$...$`）拆出来单独着色，其余照旧。
+///
+/// cpui 没有富文本，所以只能按片段拼：公式用等宽 + 强调色，普通文字正常字号。
+fn inline(ui: &mut Ui<'_>, text: &str) {
+    let theme = ui.theme();
+    let segments = split_inline_math(text);
+    if segments.len() <= 1 {
+        ui.text(text).selectable();
+        return;
+    }
+    ui.row().w_fill().gap(0).children(|ui| {
+        for (part, math) in segments {
+            if math {
+                ui.text(part).mono().text_sm().text_color(theme.accent);
+            } else {
+                ui.text(part).selectable();
+            }
+        }
+    });
+}
+
+/// 按 `$` 切段：`(文本, 是否是公式)`。落单的 `$`（没有配对）不当公式，原样留在文本里。
+fn split_inline_math(text: &str) -> Vec<(String, bool)> {
+    if !text.contains('$') {
+        return vec![(text.to_string(), false)];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut buffer = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '$' && index + 1 < chars.len() && chars[index + 1] == '$' {
+            // 行内不该出现 `$$`：当成普通美元符号，避免把整行吃掉。
+            buffer.push_str("$$");
+            index += 2;
+            continue;
+        }
+        if chars[index] == '$' {
+            // 找配对：找不到就把这个 `$` 当普通字符。
+            match chars[index + 1..].iter().position(|ch| *ch == '$') {
+                Some(offset) if offset > 0 => {
+                    if !buffer.is_empty() {
+                        out.push((std::mem::take(&mut buffer), false));
+                    }
+                    let body: String = chars[index + 1..index + 1 + offset].iter().collect();
+                    out.push((body, true));
+                    index = index + 1 + offset + 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        buffer.push(chars[index]);
+        index += 1;
+    }
+    if !buffer.is_empty() {
+        out.push((buffer, false));
+    }
+    out
 }
 
 /// 一行代码：按片段拼成同一行（cpui 没有富文本，只能多个短 text 首尾相接）。

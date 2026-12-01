@@ -281,4 +281,71 @@ impl AgentService {
             Ok(())
         }
 
+        /// 运行期切换模型：从配置里取当前 `LlmConfig`，只换模型身份与端点，再走 `apply_model_switch`。
+        ///
+        /// 端点来源优先级：`[channels]` 里同 `model_id` 且启用的渠道 → 保持当前端点不变。
+        /// 找不到渠道时不改 `base_url`/`api_key`，让「同一个网关下的另一个模型」这种常见用法
+        /// 直接可用；这也意味着切换不会替用户凭空发明凭据。
+        pub fn switch_model(&self, model_id: &str) -> Result<String, ApiError> {
+            let id = model_id.trim();
+            if id.is_empty() {
+                return Err(ApiError::bad_request("INVALID_MODEL", "模型 ID 不能为空。"));
+            }
+            self.ensure_mutation_allowed()?;
+            let env = self.options.env.clone();
+            let mut llm = omnicrawl_config::models::llm::load_llm_config(&env)
+                .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+            if llm.model == id {
+                return Ok(self.current_model());
+            }
+            let channel = omnicrawl_config::models::channels::load_channel_configuration(
+                &env, None, None,
+            )
+            .ok()
+            .and_then(|configuration| {
+                configuration
+                    .channels
+                    .into_iter()
+                    .find(|channel| channel.enabled && channel.model_id == id)
+            });
+            llm.model = id.to_string();
+            if let Some(channel) = channel {
+                if !channel.provider.trim().is_empty() {
+                    llm.provider = channel.provider.clone();
+                }
+                if !channel.base_url.trim().is_empty() {
+                    llm.base_url = channel.base_url.clone();
+                }
+                if !channel.api_key.trim().is_empty() {
+                    llm.api_key = channel.api_key.clone();
+                }
+            }
+            self.apply_model_switch(&llm)?;
+            Ok(self.current_model())
+        }
+
+        /// `[tools]` 段的全部开关（名称 → 是否启用），按名称排序（`BTreeMap` 天然有序）。
+        pub fn tool_switches(&self) -> Result<BTreeMap<String, bool>, ApiError> {
+            load_tool_switches(&self.options.env, None)
+                .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))
+        }
+
+        /// 写回单个工具开关并让新表即时生效。
+        ///
+        /// 顺序与 TUI 一致：先落盘（失败就整件事失败，不留「磁盘新、运行期旧」），
+        /// 再按新配置算出禁用名单重建工具表，最后回读一份当前开关交给界面。
+        pub fn set_tool_switch(
+            &self,
+            name: &str,
+            enabled: bool,
+        ) -> Result<BTreeMap<String, bool>, ApiError> {
+            let env = self.options.env.clone();
+            omnicrawl_config::features::tools::save_tool_switch(&env, name, enabled, None)
+                .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+            let disabled = load_disabled_tools(&env, None)
+                .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+            self.reload_tool_switches(disabled)?;
+            self.tool_switches()
+        }
+
 }

@@ -202,6 +202,13 @@ data: {"delta":"你好"}
 - `run.cancelled`
 - `run.failed`
 
+以上是 HTTP 侧的固定事件清单。嵌入方（同一进程内直接构造 `AgentService`，例如桌面客户端）可以打开 `ServiceOptions::stream_partials`，此时同一条 SSE 流里会**额外**出现四个界面增量事件；HTTP 服务端保持关闭，网络契约不变：
+
+- `assistant.reasoning`：`{"delta": "..."}`，模型隐藏推理的逐字增量。
+- `tool.call_started`：`{"tool_call_id": "...", "tool": "..."}`，模型开始写某个工具调用、参数还没写完。
+- `tool.call_arguments`：`{"tool_call_id": "...", "delta": "..."}`，`arguments` 的半截 JSON 分片，只用于展示。
+- `tool.output`：`{"tool_call_id": "...", "ok": true, "output": "..."}`，工具输出被压缩等操作改写后的最新文本。
+
 后台任务日志使用独立 SSE 路径：标准输出和标准错误事件为 `monitor.output`，启动、停止、完成和失败事件为 `monitor.status`。这些接口只读；启动和停止后台任务仍必须经 Agent 的 `monitor` 内置工具，继续遵循工具审批模式。
 
 `/api/v1/subagents/events` 是当前会话的独立后台控制流：即使创建任务的父 Run 已终态，仍会发送安全的生命周期、审批请求、决议、超时和取消事件。事件只包含任务来源、工具名、脱敏参数和风险类别，不包含任务 prompt、隐藏推理或原始工具输出。断线重连可使用 `Last-Event-ID`；游标早于最早保留事件时返回 `EVENT_CURSOR_EXPIRED`。
@@ -210,7 +217,7 @@ data: {"delta":"你好"}
 
 服务关闭时会先取消活动任务、唤醒待确认请求并等待生成线程退出；若等待超时，不会提前关闭仍被线程使用的 Agent，而是在最后一个生成线程退出后延迟关闭资源。关闭后创建新任务会返回 `SERVICE_CLOSED`。
 
-模型隐藏推理内容和 HTML artifact 正文不会写入 SSE；`tool.completed` 与 `artifact.available` 仅返回可公开的 artifact 元数据。`assistant.rollback` 表示模型流中断重试：此前流出的 `assistant.delta` 已作废，客户端应丢弃对应片段，不要追加显示。客户端应使用 artifact 读取接口获取 HTML 正文。SubAgent 生命周期事件只包含 batch/task ID、角色、描述、状态、安全摘要、usage 和 artifact 引用；`subagent.task.waiting_approval` 只追加工具名、脱敏参数摘要与风险类别。外层 `subagent` 的 `tool.started` 参数会被压缩为任务数量、角色列表、并发和 `fail_fast`，不会发送完整任务 prompt。
+模型隐藏推理内容和 HTML artifact 正文不会写入 HTTP 侧的 SSE（嵌入方可用 `stream_partials` 显式打开推理与工具流式四条事件，见上节）；`tool.completed` 与 `artifact.available` 仅返回可公开的 artifact 元数据。`assistant.rollback` 表示模型流中断重试：此前流出的 `assistant.delta` 已作废，客户端应丢弃对应片段，不要追加显示。客户端应使用 artifact 读取接口获取 HTML 正文。SubAgent 生命周期事件只包含 batch/task ID、角色、描述、状态、安全摘要、usage 和 artifact 引用；`subagent.task.waiting_approval` 只追加工具名、脱敏参数摘要与风险类别。外层 `subagent` 的 `tool.started` 参数会被压缩为任务数量、角色列表、并发和 `fail_fast`，不会发送完整任务 prompt。
 
 ## 5. 调用示例
 

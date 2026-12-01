@@ -130,6 +130,11 @@ pub fn header(ui: &mut Ui<'_>, meta: &Meta, status: &str, running: bool, approva
             ui.text(status).text_sm().muted();
             ui.text("·").text_sm().muted();
             ui.text(format_args!("审批 {approval}")).text_sm().muted();
+            if !meta.mode.is_empty() {
+                ui.text(format_args!("· {} 模式", meta.mode))
+                    .text_sm()
+                    .text_color(theme.accent);
+            }
             ui.spacer();
             if running && ui.button("取消").small().danger().clicked() {
                 cancel = true;

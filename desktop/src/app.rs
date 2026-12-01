@@ -20,6 +20,8 @@ pub struct Meta {
     pub model: String,
     pub workspace: String,
     pub session: String,
+    /// 计划模式（`plan` / `solve` / `programming`，空串表示普通模式）。
+    pub mode: String,
 }
 
 /// 本轮用量与吞吐。
@@ -93,6 +95,14 @@ pub struct Desktop {
     skills: Vec<(String, String)>,
     projects: Vec<(String, String, bool)>,
     diagnostics: String,
+    /// `[tools]` 开关表（名称, 是否启用）。
+    tool_switches: Vec<(String, bool)>,
+    /// 提示词附加段的编辑草稿。
+    prompt_append: String,
+    /// 计划模式（`plan` / `solve` / `programming`，空串表示普通模式）。
+    mode: String,
+    /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)。
+    net: Option<(u64, String, u64)>,
     /// 正在等第二次点击的删除目标（会话 id）。
     pending_delete: Option<String>,
     /// 输入框的历史快照，Ctrl+Z 用。
@@ -119,6 +129,7 @@ impl Desktop {
                 model: "读取配置中".to_string(),
                 workspace: "—".to_string(),
                 session: String::new(),
+                mode: String::new(),
             },
             pending: None,
             banner: None,
@@ -139,6 +150,10 @@ impl Desktop {
             skills: Vec::new(),
             projects: Vec::new(),
             diagnostics: String::new(),
+            tool_switches: Vec::new(),
+            prompt_append: String::new(),
+            mode: String::new(),
+            net: None,
             pending_delete: None,
             undo: Vec::new(),
             last_composer: String::new(),
@@ -257,6 +272,13 @@ impl Desktop {
                 Update::Skills(rows) => self.skills = rows,
                 Update::Projects(rows) => self.projects = rows,
                 Update::Diagnostics(text) => self.diagnostics = text,
+                Update::ToolSwitches(rows) => self.tool_switches = rows,
+                Update::PromptAppend(text) => self.prompt_append = text,
+                Update::Mode(mode) => {
+                    self.meta.mode = mode.clone();
+                    self.mode = mode;
+                }
+                Update::NetApproval(pending) => self.net = pending,
             }
         }
     }
@@ -266,6 +288,17 @@ impl Desktop {
         let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("");
         match name {
             "assistant.delta" => self.chat.append_delta(text("delta")),
+            // 下面四条只在嵌入模式（`stream_partials`）出现，见 `docs/API.md` 的可选事件。
+            "assistant.reasoning" => self.chat.append_reasoning(text("delta")),
+            "tool.call_started" => {
+                self.chat
+                    .tool_call_started(text("tool_call_id"), text("tool"))
+            }
+            "tool.call_arguments" => self.chat.tool_arguments(text("tool_call_id"), text("delta")),
+            "tool.output" => {
+                let ok = data.get("ok").and_then(Value::as_bool);
+                self.chat.tool_output(text("tool_call_id"), ok, text("output"));
+            }
             "tool.started" => {
                 let tool = text("tool");
                 if !tool.is_empty() {
@@ -504,21 +537,19 @@ impl Desktop {
             }
             Action::Settings => {
                 self.settings_tab = SettingsTab::Runtime;
-                self.backend.send(Command::LoadSettings);
+                self.load_settings_tab(SettingsTab::Runtime);
                 self.view = View::Settings;
             }
             Action::OpenSettings(tab) => {
                 self.settings_tab = tab;
-                self.backend
-                    .send(match tab {
-                        SettingsTab::Runtime => Command::LoadSettings,
-                        SettingsTab::Models => Command::LoadModels,
-                        SettingsTab::Mcp => Command::LoadMcp,
-                        SettingsTab::Skills => Command::LoadSkills,
-                        SettingsTab::Projects => Command::LoadProjects,
-                        SettingsTab::Diagnostics => Command::LoadDiagnostics,
-                    });
+                self.load_settings_tab(tab);
                 self.view = View::Settings;
+            }
+            Action::Mode(mode) => self.backend.send(Command::EnterMode(mode)),
+            Action::ExitMode => self.backend.send(Command::ExitMode),
+            Action::Resume(id) => {
+                self.backend.send(Command::SwitchSession(id));
+                self.view = View::Chat;
             }
             Action::CleanMemory => self.backend.send(Command::CleanMemory),
             Action::History => {
@@ -555,8 +586,63 @@ impl Desktop {
         }
     }
 
+    /// 按分栏去后端要数据（切栏、刷新、`/mcp` 这类直达命令共用一份映射）。
+    fn load_settings_tab(&self, tab: SettingsTab) {
+        self.backend.send(match tab {
+            SettingsTab::Runtime => Command::LoadSettings,
+            SettingsTab::Models => Command::LoadModels,
+            SettingsTab::Tools => Command::LoadToolSwitches,
+            SettingsTab::Prompt => Command::LoadPromptAppend,
+            SettingsTab::Mcp => Command::LoadMcp,
+            SettingsTab::Skills => Command::LoadSkills,
+            SettingsTab::Projects => Command::LoadProjects,
+            SettingsTab::Diagnostics => Command::LoadDiagnostics,
+        });
+    }
+
     /// 审批与提问的弹层。
     fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        // 网络审批优先：沙盒里的命令正卡在连接上等这一句回答，超时即失败。
+        if let Some((id, target, remaining)) = self.net.clone() {
+            if !ui.is_dialog_open("net") {
+                ui.open_dialog("net");
+            }
+            let mut answer = None;
+            let _ = ui
+                .dialog("net")
+                .title("沙盒内程序要联网")
+                .children(|ui| {
+                    ui.text(target.as_str()).mono().text_sm();
+                    ui.text(format_args!("还有 {remaining} 秒，超时按拒绝处理。"))
+                        .text_sm()
+                        .muted();
+                    ui.text("这条连接来自沙盒里跑的命令，放行只影响这一次请求。")
+                        .text_sm()
+                        .muted();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("拒绝").clicked() {
+                            answer = Some(false);
+                        }
+                        if ui.button("放行").primary().clicked() {
+                            answer = Some(true);
+                        }
+                    });
+                });
+            if let Some(approved) = answer {
+                self.backend.send(Command::AnswerNet { id, approved });
+                self.net = None;
+                ui.close_dialog("net");
+                self.chat.push_notice(&if approved {
+                    format!("已放行沙盒内网络连接 {target}")
+                } else {
+                    format!("已拒绝沙盒内网络连接 {target}")
+                });
+            }
+            return;
+        }
+        if ui.is_dialog_open("net") {
+            ui.close_dialog("net");
+        }
         if self.pending.is_none() {
             if ui.is_dialog_open("confirm") {
                 ui.close_dialog("confirm");
@@ -753,6 +839,8 @@ impl App for Desktop {
                 skills,
                 projects,
                 diagnostics,
+                tool_switches,
+                prompt_append,
                 pending_delete,
                 chat,
                 ..
@@ -828,7 +916,7 @@ impl App for Desktop {
                                 );
                             }
                             View::Settings => {
-                                let data = views::SettingsData {
+                                let mut data = views::SettingsData {
                                     tab: *settings_tab,
                                     approval: approval.as_str(),
                                     effort: effort.as_str(),
@@ -839,8 +927,10 @@ impl App for Desktop {
                                     models,
                                     skills,
                                     projects,
+                                    tool_switches,
+                                    prompt_append,
                                 };
-                                settings_action = views::settings(ui, &data);
+                                settings_action = views::settings(ui, &mut data);
                             }
                             View::Tasks => {
                                 let rows = tasks
@@ -876,6 +966,8 @@ impl App for Desktop {
                 View::Settings => self.backend.send(match self.settings_tab {
                     SettingsTab::Runtime => Command::LoadSettings,
                     SettingsTab::Models => Command::LoadModels,
+                    SettingsTab::Tools => Command::LoadToolSwitches,
+                    SettingsTab::Prompt => Command::LoadPromptAppend,
                     SettingsTab::Mcp => Command::LoadMcp,
                     SettingsTab::Skills => Command::LoadSkills,
                     SettingsTab::Projects => Command::LoadProjects,
@@ -921,23 +1013,9 @@ impl App for Desktop {
             SettingsAction::None => {}
             SettingsAction::Tab(tab) => {
                 self.settings_tab = tab;
-                match tab {
-                    SettingsTab::Runtime => self.backend.send(Command::LoadSettings),
-                    SettingsTab::Models => self.backend.send(Command::LoadModels),
-                    SettingsTab::Mcp => self.backend.send(Command::LoadMcp),
-                    SettingsTab::Skills => self.backend.send(Command::LoadSkills),
-                    SettingsTab::Projects => self.backend.send(Command::LoadProjects),
-                    SettingsTab::Diagnostics => self.backend.send(Command::LoadDiagnostics),
-                }
+                self.load_settings_tab(tab);
             }
-            SettingsAction::Refresh => match self.settings_tab {
-                SettingsTab::Runtime => self.backend.send(Command::LoadSettings),
-                SettingsTab::Models => self.backend.send(Command::LoadModels),
-                SettingsTab::Mcp => self.backend.send(Command::LoadMcp),
-                SettingsTab::Skills => self.backend.send(Command::LoadSkills),
-                SettingsTab::Projects => self.backend.send(Command::LoadProjects),
-                SettingsTab::Diagnostics => self.backend.send(Command::LoadDiagnostics),
-            },
+            SettingsAction::Refresh => self.load_settings_tab(self.settings_tab),
             SettingsAction::Approval(mode) => {
                 self.approval = mode.clone();
                 self.backend.send(Command::SetApproval(mode));
@@ -947,6 +1025,17 @@ impl App for Desktop {
                 self.backend.send(Command::SetEffort(level));
             }
             SettingsAction::CleanMemory => self.backend.send(Command::CleanMemory),
+            SettingsAction::SwitchModel(id) => self.backend.send(Command::SwitchModel(id)),
+            SettingsAction::SwitchWorkspace(path) => {
+                self.backend.send(Command::SwitchWorkspace(path))
+            }
+            SettingsAction::ToggleTool { name, enabled } => self
+                .backend
+                .send(Command::SetToolSwitch { name, enabled }),
+            SettingsAction::SavePrompt => {
+                let text = self.prompt_append.clone();
+                self.backend.send(Command::SetPromptAppend(text));
+            }
         }
 
         match tasks_action {

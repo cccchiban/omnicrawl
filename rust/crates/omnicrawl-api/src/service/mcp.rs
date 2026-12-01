@@ -83,6 +83,8 @@ impl AgentService {
                 requires_restart = false;
             }
             drop(guard);
+            // 新工具表带着新沙盒，也就有新审批站：界面侧要换成这一份。
+            self.remember_net_approvals();
 
             // 下一次内核重起（切会话 / 切工作区）也要用新选项，否则会被启动时的旧值覆盖回去。
             if let Ok(mut spawner) = self.spawner.lock() {

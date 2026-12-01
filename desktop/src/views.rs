@@ -1,4 +1,4 @@
-//! 整页视图：会话列表、设置（六栏）、子代理与后台任务。
+//! 整页视图：会话列表、设置（八栏）、子代理与后台任务。
 //!
 //! 与 `ui` 的分工：`ui` 画对话那条主链路，这里画侧栏切出来的三个整页。
 //! 同样只读数据、只回动作，不碰后端。
@@ -24,11 +24,13 @@ pub enum SessionsAction {
     Delete(String),
 }
 
-/// 设置页的六栏。
+/// 设置页的分栏。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Runtime,
     Models,
+    Tools,
+    Prompt,
     Mcp,
     Skills,
     Projects,
@@ -36,9 +38,11 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 6] = [
+    pub const ALL: [SettingsTab; 8] = [
         SettingsTab::Runtime,
         SettingsTab::Models,
+        SettingsTab::Tools,
+        SettingsTab::Prompt,
         SettingsTab::Mcp,
         SettingsTab::Skills,
         SettingsTab::Projects,
@@ -49,10 +53,26 @@ impl SettingsTab {
         match self {
             SettingsTab::Runtime => "运行期",
             SettingsTab::Models => "模型",
+            SettingsTab::Tools => "工具",
+            SettingsTab::Prompt => "提示词",
             SettingsTab::Mcp => "MCP",
             SettingsTab::Skills => "Skills",
             SettingsTab::Projects => "项目",
             SettingsTab::Diagnostics => "诊断",
+        }
+    }
+
+    /// `--snapshot settings:<名字>` 用的短名。
+    pub fn key(self) -> &'static str {
+        match self {
+            SettingsTab::Runtime => "runtime",
+            SettingsTab::Models => "models",
+            SettingsTab::Tools => "tools",
+            SettingsTab::Prompt => "prompt",
+            SettingsTab::Mcp => "mcp",
+            SettingsTab::Skills => "skills",
+            SettingsTab::Projects => "projects",
+            SettingsTab::Diagnostics => "diagnostics",
         }
     }
 }
@@ -69,6 +89,9 @@ pub struct SettingsData<'a> {
     pub models: &'a [(String, String, String)],
     pub skills: &'a [(String, String)],
     pub projects: &'a [(String, String, bool)],
+    pub tool_switches: &'a [(String, bool)],
+    /// 提示词附加段的可变草稿（输入框直接改它）。
+    pub prompt_append: &'a mut String,
 }
 
 /// 设置页点出来的动作。
@@ -79,6 +102,14 @@ pub enum SettingsAction {
     Approval(String),
     Effort(String),
     CleanMemory,
+    /// 切到某个模型。
+    SwitchModel(String),
+    /// 切到某个工作区。
+    SwitchWorkspace(String),
+    /// 翻一个工具开关。
+    ToggleTool { name: String, enabled: bool },
+    /// 保存提示词附加段。
+    SavePrompt,
 }
 
 /// 任务页点出来的动作。
@@ -165,8 +196,10 @@ pub fn sessions(
     action
 }
 
-/// 设置页：六个分栏，内容随分栏切换。
-pub fn settings(ui: &mut Ui<'_>, data: &SettingsData<'_>) -> SettingsAction {
+/// 设置页：分栏，内容随分栏切换。
+///
+/// 取 `&mut SettingsData` 是因为「提示词」栏要直接编辑附加段草稿。
+pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction {
     let theme = ui.theme();
     let mut action = SettingsAction::None;
     ui.column().fill().p(24).gap(12).children(|ui| {
@@ -241,21 +274,90 @@ pub fn settings(ui: &mut Ui<'_>, data: &SettingsData<'_>) -> SettingsAction {
                 text_box(ui, data.snapshot, 300.0);
             }
             SettingsTab::Models => {
-                ui.text("模型目录（当前模型在顶栏显示；切换请在 TUI 或配置文件里改）")
+                ui.text("点亮一个模型即切换：同网关下的模型沿用当前端点，配置过渠道的走渠道凭据。")
                     .text_sm()
                     .muted();
                 if data.models.is_empty() {
                     ui.empty("没有读到模型目录").icon(IconName::Sparkle);
                 }
-                for (id, name, provider) in data.models {
+                let mut sorted: Vec<&(String, String, String)> = data.models.iter().collect();
+                sorted.sort_by(|left, right| left.0.cmp(&right.0));
+                for (id, name, provider) in sorted {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        let current = id == data.model;
+                        ui.text(if current { "●" } else { "○" })
+                            .text_sm()
+                            .text_color(if current {
+                                theme.accent
+                            } else {
+                                theme.muted_foreground
+                            });
                         ui.text(name.as_str()).text_sm().truncate();
                         ui.spacer();
                         ui.text(provider.as_str()).text_sm().muted();
-                        ui.text(id.as_str()).mono().text_sm().muted();
+                        ui.text(id.as_str()).mono().text_sm().muted().truncate();
+                        if !current && ui.button("切换").small().clicked() {
+                            action = SettingsAction::SwitchModel(id.clone());
+                        }
                     });
                     ui.separator();
                 }
+            }
+            SettingsTab::Tools => {
+                let enabled = data.tool_switches.iter().filter(|(_, on)| *on).count();
+                ui.text(format_args!(
+                    "工具开关（{} 开 / {} 关）。翻一下即时重建工具表，不影响已进行的回合。",
+                    enabled,
+                    data.tool_switches.len().saturating_sub(enabled)
+                ))
+                .text_sm()
+                .muted();
+                if data.tool_switches.is_empty() {
+                    ui.empty("没有读到 [tools] 配置").icon(IconName::Settings);
+                }
+                for (name, on) in data.tool_switches {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        ui.text(if *on { "●" } else { "○" })
+                            .text_sm()
+                            .text_color(if *on {
+                                theme.success
+                            } else {
+                                theme.muted_foreground
+                            });
+                        ui.text(name.as_str()).mono().text_sm();
+                        ui.spacer();
+                        if ui
+                            .button(if *on { "关闭" } else { "开启" })
+                            .small()
+                            .clicked()
+                        {
+                            action = SettingsAction::ToggleTool {
+                                name: name.clone(),
+                                enabled: !*on,
+                            };
+                        }
+                    });
+                    ui.separator();
+                }
+            }
+            SettingsTab::Prompt => {
+                ui.text("提示词附加段：追加在装配好的 system prompt 之后，切会话、换工作区都会保留。")
+                    .text_sm()
+                    .muted();
+                let _ = ui
+                    .text_input(data.prompt_append)
+                    .placeholder("例如：回答一律用中文，先说结论。");
+                ui.row().gap(8).items_center().children(|ui| {
+                    if ui.button("保存").small().primary().clicked() {
+                        action = SettingsAction::SavePrompt;
+                    }
+                    ui.text(format_args!(
+                        "当前 {} 字",
+                        data.prompt_append.chars().count()
+                    ))
+                    .text_sm()
+                    .muted();
+                });
             }
             SettingsTab::Mcp => {
                 ui.text("MCP 状态").text_sm().muted();
@@ -280,7 +382,7 @@ pub fn settings(ui: &mut Ui<'_>, data: &SettingsData<'_>) -> SettingsAction {
                 }
             }
             SettingsTab::Projects => {
-                ui.text("项目（工作区）。当前工作区在底栏显示；切换请在 TUI 里做。")
+                ui.text("项目（工作区）。切换会按新根重起内核，会话不变。")
                     .text_sm()
                     .muted();
                 if data.projects.is_empty() {
@@ -298,6 +400,9 @@ pub fn settings(ui: &mut Ui<'_>, data: &SettingsData<'_>) -> SettingsAction {
                         ui.text(name.as_str()).text_sm().truncate();
                         ui.spacer();
                         ui.text(path.as_str()).mono().text_sm().muted().truncate();
+                        if !*current && ui.button("切到这里").small().clicked() {
+                            action = SettingsAction::SwitchWorkspace(path.clone());
+                        }
                     });
                     ui.separator();
                 }

@@ -57,6 +57,18 @@ pub const LIST: &[Item] = &[
         hint: "最近提交过的消息",
     },
     Item {
+        name: "/resume",
+        hint: "切到指定会话：/resume <id>",
+    },
+    Item {
+        name: "/plan",
+        hint: "进入计划模式（还有 /solve /programming）",
+    },
+    Item {
+        name: "/mode",
+        hint: "退出计划模式：/mode off",
+    },
+    Item {
         name: "/mcp",
         hint: "MCP 状态（设置页）",
     },
@@ -96,6 +108,12 @@ pub enum Action {
     CleanMemory,
     /// 列出最近提交过的消息。
     History,
+    /// 进入计划模式（`plan` / `solve` / `programming`）。
+    Mode(String),
+    /// 退出计划模式。
+    ExitMode,
+    /// 切到指定会话。
+    Resume(String),
     Clear,
     Help,
     Quit,
@@ -148,14 +166,26 @@ pub fn parse(input: &str) -> Action {
         "/diagnostics" => Action::OpenSettings(crate::views::SettingsTab::Diagnostics),
         "/memory:clean" => Action::CleanMemory,
         "/history" => Action::History,
+        "/plan" | "/solve" | "/programming" => {
+            Action::Mode(head.trim_start_matches('/').to_string())
+        }
+        "/mode" => match rest {
+            "" | "off" | "exit" | "none" => Action::ExitMode,
+            "plan" | "solve" | "programming" => Action::Mode(rest.to_string()),
+            _ => Action::Usage("/mode off"),
+        },
+        "/resume" => {
+            if rest.is_empty() {
+                Action::Usage("/resume <会话 id>")
+            } else {
+                Action::Resume(rest.to_string())
+            }
+        }
         "/clear" => Action::Clear,
         "/help" => Action::Help,
         "/quit" => Action::Quit,
-        "/plan" | "/solve" | "/programming" => {
-            Action::Blocked("计划模式还没搬到桌面端".to_string())
-        }
         "/sandbox" => Action::Blocked("/sandbox：沙盒设置页还没搬到桌面端".to_string()),
-        "/resume" | "/review" => Action::Blocked("该命令还没搬到桌面端".to_string()),
+        "/review" => Action::Blocked("/review：审查流程还没搬到桌面端".to_string()),
         other => Action::Blocked(format!("未知命令 {other}")),
     }
 }

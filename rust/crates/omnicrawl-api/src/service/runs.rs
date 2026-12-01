@@ -430,6 +430,35 @@ impl AgentService {
                     // 会话级控制流与回合内事件流看到同一份载荷（参数已脱敏）。
                     self.emit_subagent_event(run_id, &payload)
                 }
+                // 以下四条是「界面增量」，默认不下发（HTTP 契约不变）；嵌入方把
+                // `ServiceOptions::stream_partials` 置真后才出现在这条流里。
+                HostEvent::ReasoningDelta(payload) if self.options.stream_partials => (
+                    "assistant.reasoning".to_string(),
+                    json!({"delta": payload.text}),
+                ),
+                HostEvent::ToolCallStarted(payload) if self.options.stream_partials => (
+                    "tool.call_started".to_string(),
+                    json!({
+                        "tool_call_id": payload.call_id,
+                        "tool": payload.tool,
+                    }),
+                ),
+                HostEvent::ToolCallArguments(payload) if self.options.stream_partials => (
+                    "tool.call_arguments".to_string(),
+                    json!({
+                        "tool_call_id": payload.call_id,
+                        // 半截 JSON 原样给：界面只做展示，解析由 `tool.started` 的完整参数负责。
+                        "delta": payload.delta,
+                    }),
+                ),
+                HostEvent::ToolOutputUpdate(payload) if self.options.stream_partials => (
+                    "tool.output".to_string(),
+                    json!({
+                        "tool_call_id": payload.call.id,
+                        "ok": payload.result.ok,
+                        "output": payload.result.output,
+                    }),
+                ),
                 // 回合收尾由 `submit` 的返回值负责，通知本身不重复成事件。
                 HostEvent::TurnFinished(_) => return,
                 // 压缩计量与模型请求的两个观测点不进 SSE：它们只用于宿主侧计量，
