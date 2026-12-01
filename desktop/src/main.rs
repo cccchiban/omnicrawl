@@ -10,6 +10,7 @@ mod autostart;
 mod backend;
 mod chat;
 mod chatview;
+mod clipboard;
 mod commands;
 mod configview;
 mod demo;
@@ -30,6 +31,25 @@ use views::{SettingsTab, View};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 剪贴板自检：只读不写，报告这次粘进来的是什么（文件 / 位图 / 文本 / 空）。
+    if args.iter().any(|arg| arg == "--clipboard-probe") {
+        match clipboard::read() {
+            clipboard::Payload::Files(paths) => {
+                println!("剪贴板：{} 个文件", paths.len());
+                for path in paths {
+                    println!("  {}", path.display());
+                }
+            }
+            clipboard::Payload::Image(path) => println!("剪贴板：位图 → {}", path.display()),
+            clipboard::Payload::Text(text) => println!(
+                "剪贴板：文本 {} 字，首行「{}」",
+                text.chars().count(),
+                text.lines().next().unwrap_or("")
+            ),
+            clipboard::Payload::Empty => println!("剪贴板：空或读不到"),
+        }
+        return Ok(());
+    }
     // 托盘自检：真的挂一次图标再摘掉，退出码 0 表示挂上了。
     if args.iter().any(|arg| arg == "--tray-selftest") {
         tray::start();

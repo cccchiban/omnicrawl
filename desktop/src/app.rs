@@ -19,6 +19,10 @@ use crate::tray::{self, IconState, Level};
 use crate::ui;
 use crate::views::{self, SessionsAction, SettingsAction, SettingsTab, TasksAction, View};
 
+/// 剪贴板文本超过这个字数就折成占位符（TUI 的折叠阈值是 8 行，这里按字数更稳：
+/// 一行几万字的压缩后日志同样会把输入框顶爆）。
+const PASTE_FOLD_CHARS: usize = 400;
+
 /// 顶栏与侧栏要展示的固定信息。
 pub struct Meta {
     pub model: String,
@@ -133,6 +137,14 @@ pub struct Desktop {
     tray_attention: bool,
     /// 「已缩到托盘」这句气泡只提示一次，别每次关窗都烦人。
     tray_hinted: bool,
+    /// 长文本粘贴的原文（1 起编号）：输入框里只留 `[[粘贴 #n: 1.2k 字]]` 占位，
+    /// 提交时才展开——几万字的报错日志塞进输入框会把整个编辑区顶没。
+    pastes: Vec<String>,
+    /// 刚按过 Ctrl+V 且剪贴板是一大段文本：(原文, 还要等几帧)。
+    ///
+    /// 输入框里的粘贴是 cpui 自己办的，我们只能在**它落字之后**把那段换成占位符，
+    /// 所以这里留几帧重试，而不是当场改。
+    pending_paste: Option<(String, u8)>,
     /// 提交时间与起始输出量，用来算 token/s。
     run_started: Option<Instant>,
     output_at_start: u64,
@@ -196,6 +208,8 @@ impl Desktop {
             hide_after_tray: 0,
             tray_attention: false,
             tray_hinted: false,
+            pastes: Vec::new(),
+            pending_paste: None,
             run_started: None,
             output_at_start: 0,
             should_quit: false,
@@ -589,8 +603,68 @@ impl Desktop {
         legend
     }
 
+    /// 剪贴板里是文件/图片就直接挂成附件，是一大段文本就折成占位符。
+    ///
+    /// cpui 的输入框自己会处理 `Ctrl+V` 的文本粘贴，所以这里只「加料」不「拦截」：
+    /// 附件那一支它根本粘不出来（剪贴板里没有文本），文本那一支随后由 `settle_paste()` 折起来。
+    fn paste_from_clipboard(&mut self) {
+        match crate::clipboard::read() {
+            crate::clipboard::Payload::Files(paths) => {
+                for path in paths {
+                    self.push_attachment(path);
+                }
+            }
+            crate::clipboard::Payload::Image(path) => {
+                crate::log::line(&format!("剪贴板图片落盘：{}", path.display()));
+                self.push_attachment(path);
+            }
+            crate::clipboard::Payload::Text(text) if text.chars().count() >= PASTE_FOLD_CHARS => {
+                self.pending_paste = Some((text, 3));
+            }
+            _ => {}
+        }
+    }
+
+    /// 占位符：`[[粘贴 #2: 1200 字]]`。提交时按同一串还原。
+    fn paste_marker(&self, index: usize, text: &str) -> String {
+        paste_marker(index, text)
+    }
+
+    /// 输入框已经把粘贴落进来了？落进来就把那一段换成占位符。
+    ///
+    /// 每帧试一次、最多三帧：cpui 什么时候把文本塞进去不是我们能定的。
+    fn settle_paste(&mut self, ui: &mut Ui<'_>) {
+        let Some((text, tries)) = self.pending_paste.take() else {
+            return;
+        };
+        if let Some(at) = self.composer.rfind(text.as_str()) {
+            let marker = self.paste_marker(self.pastes.len() + 1, &text);
+            let length = text.chars().count();
+            self.composer.replace_range(at..at + text.len(), &marker);
+            self.pastes.push(text);
+            crate::log::line(&format!("长文本折叠：{length} 字"));
+            return;
+        }
+        if tries > 1 {
+            self.pending_paste = Some((text, tries - 1));
+            // 空闲时本来不画帧，等不到下一帧就永远折不上了。
+            ui.request_repaint();
+        }
+    }
+
+    /// 提交前把占位符展开回原文。
+    fn expand_pastes(&self, text: &str) -> String {
+        expand_pastes(text, &self.pastes)
+    }
+
     /// 提交输入框内容：命令直接执行，普通消息在生成期间进队列。
     fn submit(&mut self) {
+        // 先展开粘贴占位符，再按老规矩处理命令与附件图例。
+        if !self.pastes.is_empty() {
+            let expanded = self.expand_pastes(self.composer.trim());
+            self.composer = expanded;
+            self.pastes.clear();
+        }
         let mut text = self.composer.trim().to_string();
         if text.is_empty() {
             return;
@@ -964,6 +1038,22 @@ impl Desktop {
     }
 }
 
+/// 长文本占位符。同一段文本、同一个编号永远得到同一串，提交时才对得回去。
+fn paste_marker(index: usize, text: &str) -> String {
+    format!("[[粘贴 #{index}: {} 字]]", text.chars().count())
+}
+
+/// 把输入框里的占位符换回原文（按编号顺序展开，互不干扰）。
+fn expand_pastes(text: &str, pastes: &[String]) -> String {
+    let mut expanded = text.to_string();
+    for (index, body) in pastes.iter().enumerate() {
+        let marker = paste_marker(index + 1, body);
+        if expanded.contains(&marker) {
+            expanded = expanded.replace(&marker, body);
+        }
+    }
+    expanded
+}
 /// 气泡里塞不下整段错误：取第一行、掐到 120 字。
 fn brief(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
@@ -1087,6 +1177,11 @@ impl App for Desktop {
         // 拖进窗口的文件：cpui 每帧结束会清掉 `dropped`，这里拿到的就是这一帧新丢进来的。
         for path in ui.dropped_files().to_vec() {
             self.push_attachment(path);
+        }
+        // Ctrl+V：剪贴板里若是文件或位图，cpui 的输入框根本粘不出来（那里没有文本），
+        // 只有我们自己读 Win32 剪贴板才知道。文本仍交给输入框，长的那段稍后折叠。
+        if ui.shortcut_pressed(Shortcut::new('v').ctrl()) {
+            self.paste_from_clipboard();
         }
 
         if self.should_quit {
@@ -1400,6 +1495,9 @@ impl App for Desktop {
         // 弹层放在最后：它盖在整页之上，并且自己要吃键盘。
         self.dialogs(ui);
 
+        // 刚粘进来的长文本：输入框落字之后换成占位符。
+        self.settle_paste(ui);
+
         // 粘贴/敲进来的「一整条路径」：落到真实文件上就转成附件，输入框清空。
         // cpui 读不到剪贴板（只有 `copy_text` 单向写），所以「粘贴」只能按「粘贴的文本
         // 本身就是一个路径」来认出——资源管理器里的「复制为路径」正好是这种形态。
@@ -1435,5 +1533,40 @@ impl App for Desktop {
             );
         }
         allowed
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::{expand_pastes, paste_marker};
+
+    #[test]
+    fn marker_carries_index_and_length() {
+        assert_eq!(paste_marker(2, "abcde"), "[[粘贴 #2: 5 字]]");
+        // 按字符数而不是字节数：中文一段 3 字就是 3。
+        assert_eq!(paste_marker(1, "报错日志"), "[[粘贴 #1: 4 字]]");
+    }
+
+    #[test]
+    fn expansion_restores_every_paste_in_order() {
+        let first = "x".repeat(500);
+        let second = "y".repeat(700);
+        let pastes = vec![first.clone(), second.clone()];
+        let composed = format!(
+            "看看这两段：{} 和 {} 有什么区别",
+            paste_marker(1, &first),
+            paste_marker(2, &second)
+        );
+        let expanded = expand_pastes(&composed, &pastes);
+        assert!(expanded.contains(&first));
+        assert!(expanded.contains(&second));
+        assert!(expanded.starts_with("看看这两段："));
+    }
+
+    #[test]
+    fn deleted_marker_just_leaves_text_alone() {
+        let pastes = vec!["z".repeat(500)];
+        // 用户把占位符删了：展开时什么都不该发生，也不能 panic。
+        assert_eq!(expand_pastes("没有占位符", &pastes), "没有占位符");
     }
 }
