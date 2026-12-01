@@ -2,22 +2,9 @@
 //!
 //! 协议规格见 `rust/docs/protocol-v1.md`；宿主（启动器、TUI、过渡期的 Python 宿主）启动本进程，
 //! 用 NDJSON JSON-RPC 2.0 帧驱动它。
-
-mod approval_audit;
-mod compaction;
-mod compression;
-mod computer_use;
-mod connector;
-mod output_budget;
-mod native_compaction;
-mod session;
-mod settings;
-mod subagent;
-mod tool_events;
-mod turn_summary;
-mod undo;
-mod vision_proxy;
-mod worktree;
+//!
+//! 实现在 `omnicrawl_kernel` 库里（同一份源码也编成 lib，桌面端直接嵌进自己的进程）：
+//! 这里只剩参数解析，别再往这个文件里放业务逻辑。
 
 use std::process::ExitCode;
 
@@ -29,7 +16,7 @@ fn main() -> ExitCode {
             eprintln!("用法：omnicrawl --connector <telegram|feishu|qqbot>");
             return ExitCode::FAILURE;
         };
-        return match connector::run(name) {
+        return match omnicrawl_kernel::run_connector(name) {
             Ok(()) => ExitCode::SUCCESS,
             Err(detail) => {
                 eprintln!("[kernel] 连接器异常结束：{detail}");
@@ -52,7 +39,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    match session::run_stdio() {
+    match omnicrawl_kernel::run_stdio() {
         Ok(()) => ExitCode::SUCCESS,
         Err(detail) => {
             eprintln!("[kernel] 会话异常结束：{detail}");

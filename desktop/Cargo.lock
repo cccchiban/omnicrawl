@@ -3741,6 +3741,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnicrawl-cli"
+version = "0.5.1"
+dependencies = [
+ "chrono",
+ "omnicrawl-compaction",
+ "omnicrawl-config",
+ "omnicrawl-connectors",
+ "omnicrawl-controllers",
+ "omnicrawl-core",
+ "omnicrawl-ipc",
+ "omnicrawl-llm",
+ "omnicrawl-protocol",
+ "omnicrawl-session",
+ "omnicrawl-version",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "omnicrawl-commands"
 version = "0.5.1"
 dependencies = [
@@ -3751,6 +3770,18 @@ dependencies = [
  "omnicrawl-session",
  "regex",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "omnicrawl-compaction"
+version = "0.5.1"
+dependencies = [
+ "chrono",
+ "omnicrawl-controllers",
+ "omnicrawl-llm",
+ "omnicrawl-protocol",
+ "omnicrawl-session",
  "serde_json",
 ]
 
@@ -3817,12 +3848,13 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-desktop"
-version = "0.1.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "cpui",
  "image",
  "omnicrawl-api",
+ "omnicrawl-cli",
  "omnicrawl-config",
  "omnicrawl-host",
  "omnicrawl-ipc",

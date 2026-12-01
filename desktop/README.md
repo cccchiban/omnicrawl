@@ -4,6 +4,10 @@
 它和 `tui/` 是**两套独立实现**：共用宿主内核、工具表、提示词装配与审批策略，不共用任何界面
 代码，也不经过 TUI 的状态机。
 
+**内核就在这份二进制里**：`omnicrawl-cli` 同时编成 `omnicrawl`（进程形态）与 `omnicrawl_kernel`
+（lib 形态），桌面端用后者在本进程内起内核，交给它的是一对 `std::io::pipe()` 而不是子进程的
+stdin/stdout。所以发布物只有一个 `omnicrawl-desktop.exe`，不用再配一个内核 exe、也不用改 `PATH`。
+
 ## 为什么能少改东西
 
 桌面端不复用 TUI 的 `app/`、`state/`、`ui/`，而是直接接 `omnicrawl_api::AgentService`——
@@ -23,7 +27,7 @@
 | 启动期外部服务 | `autostart_services()`（决策接口 / 抓取接口 / OneJev 自部署，幂等）/ `onejev_status()` |
 | 子代理与监控 | `list_subagent_tasks` / `cancel_subagent_task` / `list_monitors` |
 | 沙盒联网审批 | `net_approvals()`（宿主 `ApprovalStation` 的只读快照） |
-| 装配与生命周期 | `AgentService::spawn(options, &kernel_program)`、`start_event_pump()`、`close()` |
+| 装配与生命周期 | `AgentService::spawn_embedded(options)`（内核在进程内）/ `spawn(options, &kernel_program)`（外置，排障用）、`start_event_pump()`、`close()` |
 
 也就是说：界面重写，后端零重写。事件名与 `docs/API.md` 的 SSE 清单完全一致。
 
@@ -36,7 +40,7 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `backend.rs` | `AgentService` 跑在工作线程；主线程用两条通道收发 `Command` / `Update`。事件 80ms 轮询，取到东西才用 `Waker` 请求重绘 |
+| `backend.rs` | `AgentService` 跑在工作线程；主线程用两条通道收发 `Command` / `Update`。事件 80ms 轮询，取到东西才用 `Waker` 请求重绘。内核也在这里嵌进本进程（`embedded_kernel()`：造管道 + 起内核线程 + 把内核通知转回 api） |
 | `chat.rs` | 事件流沉淀成对话块（用户/助手/提示/错误/工具卡），工具卡按 `call_id` 回填 |
 | `markdown.rs` / `render_md.rs` | Markdown 子集解析与渲染（标题、列表、引用、代码块、表格、分隔线） |
 | `highlight.rs` | 代码着色：把一行切成 `(文本, Kind)` 片段，注释/字符串/数字/关键字各一种颜色 |
@@ -63,10 +67,15 @@ cargo run -- --minimized   # 自启实例的形态：首帧直接藏进托盘
 cargo run -- --no-tray     # 不挂托盘：关窗就是关窗
 ```
 
-前提和 TUI 一样：本机要有可用的内核可执行文件，配置从 `omnicrawl-config` 读（`ConfigEnvironment`
-→ `options_from_process` → `resolve_kernel_program`），路径规则与 `omnicrawl-api` 的 `main.rs` 一致。
-`PATH` 里找不到 `omnicrawl` 时，会再看一眼桌面程序所在目录（`cargo` 编出来两者本来就在一起）。
+内核就编在这份二进制里：`omnicrawl-desktop.exe` 单独一个文件就能跑，旁边不需要
+`omnicrawl.exe`。配置从 `omnicrawl-config` 读（`ConfigEnvironment` → `options_from_process`），
+内核走「进程内管道」——`backend::embedded_kernel()` 造一对 `std::io::pipe()`，内核线程在另一头
+跑 `omnicrawl_kernel::run_streams`，宿主这头仍是一条标准的协议 v1 连接（`KernelClient`）。
 启动失败不会白屏，错误会以横幅和对话块的形式显示出来。
+
+排障时可以用 `OMNICRAWL_KERNEL` 临时换回外置内核进程：`external` 表示按
+`$OMNICRAWL_BINARY` → 同目录 `omnicrawl.exe` → `PATH` 找，写别的值则当成内核可执行文件路径。
+两条路共用同一段装配（握手 / 工具表 / 会话 ID 回填 / 审查基线），切换会话时的重起也走同一处。
 
 编译产物默认落在 `target/`；本机把 `CARGO_TARGET_DIR` 指到 `G:\compile\cargo-target`，
 所以仓库里不产生大文件。
@@ -89,9 +98,12 @@ cargo run -- --probe
 cargo run -- --tray-selftest        # 真挂一次托盘图标、刷四种图标状态、冒一条气泡，再摘掉
 cargo run -- --tray-icon icon.png   # 把图标五种状态 6× 放大拼成一张 PNG，肉眼验配色
 cargo run -- --autostart-selftest   # 注册表项读 → 写 → 回读 → 还原
+cargo run -- --kernel-selftest      # 进程内内核连起两次（切会话 = 重起内核）
 ```
 
-两条都不依赖窗口，也不会改用户原有设置（自启自检结束时把原状态写回去）。
+四条都不依赖窗口，也不会改用户原有设置（自启自检结束时把原状态写回去）。
+`--kernel-selftest` 是产品化之后新增的一条：内核跑在本进程里，「换会话 = 重起内核」要重新造
+一对管道、重新拿一次就绪回调，界面上不好复现，用退出码验更省事（0 = 两次都拿到了新会话）。
 
 ### 离屏快照
 

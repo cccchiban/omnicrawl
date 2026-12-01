@@ -199,15 +199,15 @@ impl AgentService {
 
             let ready = Arc::new(Mutex::new(String::new()));
             let slot = Arc::clone(&ready);
-            let client =
-                KernelClient::spawn_with_stderr(&spawner.program, move |line| {
-                    if let Some(found) = parse_session_ready(line) {
-                        if let Ok(mut guard) = slot.lock() {
-                            *guard = found;
-                        }
+            // 内核从哪来交给工厂决定（子进程 / 进程内），这里只关心「连上、握手、拿到会话 id」。
+            let client = (spawner.launch)(Box::new(move |line: &str| {
+                if let Some(found) = parse_session_ready(line) {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = found;
                     }
-                })
-                .map_err(|error| kernel_restart_failed(format!("启动内核进程失败：{error}")))?;
+                }
+            }))
+            .map_err(|error| kernel_restart_failed(format!("启动内核进程失败：{error}")))?;
             let mut runner = TurnRunner::new(client, spawner.runner.clone(), &spawner.registry_options)
                 .map_err(kernel_restart_failed)?;
             runner

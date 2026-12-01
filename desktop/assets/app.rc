@@ -4,14 +4,17 @@
 // 资源编号取 1：Windows 用它当「默认图标」，任务栏、Alt+Tab、资源管理器都读它。
 //
 // 本文件是 UTF-8：rc.exe 默认按本地代码页读，不声明就会把中文写坏。
+//
+// `@VERSION@` / `@VERSION4@` 由 `build.rs` 用 `CARGO_PKG_VERSION` 替换（`0.5.1` / `0,5,1,0`），
+// 版本号只在 `Cargo.toml` 里写一份——桌面端与内核现在同一个二进制，两处各写一遍必然写歪。
 
 #pragma code_page(65001)
 
 1 ICON "assets/omnicrawl.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION @VERSION4@
+PRODUCTVERSION @VERSION4@
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -23,12 +26,12 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "OmniCrawl"
-            VALUE "FileDescription", "OmniCrawl 桌面客户端"
-            VALUE "FileVersion", "0.1.0"
+            VALUE "FileDescription", "OmniCrawl 桌面客户端（内置内核）"
+            VALUE "FileVersion", "@VERSION@"
             VALUE "InternalName", "omnicrawl-desktop"
             VALUE "OriginalFilename", "omnicrawl-desktop.exe"
             VALUE "ProductName", "OmniCrawl"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "@VERSION@"
         END
     END
     BLOCK "VarFileInfo"

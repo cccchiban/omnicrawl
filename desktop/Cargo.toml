@@ -1,6 +1,8 @@
 [package]
 name = "omnicrawl-desktop"
-version = "0.1.0"
+# 与 `rust/` 工作区的产品版本同步：内核编进这份二进制之后，桌面端就是产品本身，
+# 两处版本号各写一份只会写歪（exe 的版本资源由 build.rs 从这里取）。
+version = "0.5.1"
 edition = "2021"
 rust-version = "1.91"
 publish = false
@@ -24,6 +26,10 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 omnicrawl-api = { path = "../rust/crates/omnicrawl-api" }
 omnicrawl-config = { path = "../rust/crates/omnicrawl-config" }
+# 内核本身：包名仍是 `omnicrawl-cli`（同一个 crate 同时编出 `omnicrawl` 二进制），
+# 这里要的是它的 lib 形态 `omnicrawl_kernel`——桌面端把内核嵌进自己的进程里跑，
+# 产品因此不再需要旁边那个 `omnicrawl.exe`。
+omnicrawl-kernel = { package = "omnicrawl-cli", path = "../rust/crates/omnicrawl-cli" }
 # 图片随消息上传要用协议里的 `TurnImageAttachment` 和 base64。
 omnicrawl-ipc = { path = "../rust/crates/omnicrawl-ipc" }
 omnicrawl-onejev = { path = "../rust/crates/omnicrawl-onejev" }

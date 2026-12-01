@@ -103,7 +103,10 @@ pub(super) fn dispatch(conn: &Rc<RefCell<Conn>>, frame: Frame) -> bool {
             if let Some(settings) = session {
                 match KernelSession::open(*settings) {
                     Ok(opened) => {
-                        eprintln!("[kernel] 会话已就绪：{}", opened.session_id);
+                        conn.borrow().notify_log(&format!(
+                            "[kernel] 会话已就绪：{}",
+                            opened.session_id
+                        ));
                         conn.borrow_mut().session = Some(opened);
                     }
                     Err(detail) => {
@@ -273,10 +276,9 @@ pub(super) fn protocol_version_of(params: Option<&Value>) -> String {
         .to_string()
 }
 
-pub(super) fn spawn_reader(sender: Sender<Inbound>) {
+pub(super) fn spawn_reader(reader: Box<dyn BufRead + Send>, sender: Sender<Inbound>) {
     thread::spawn(move || {
-        let stdin = std::io::stdin();
-        let mut reader = BufReader::new(stdin.lock());
+        let mut reader = reader;
         let mut line = String::new();
         loop {
             line.clear();
@@ -297,7 +299,7 @@ pub(super) fn spawn_reader(sender: Sender<Inbound>) {
                     }
                 }
                 Err(error) => {
-                    eprintln!("[kernel] 读取 stdin 失败：{error}");
+                    eprintln!("[kernel] 读取输入流失败：{error}");
                     break;
                 }
             }
@@ -306,18 +308,41 @@ pub(super) fn spawn_reader(sender: Sender<Inbound>) {
     });
 }
 
-/// 在 stdio 上跑完一个会话，直到 EOF、`shutdown` 或读取失败。
-pub fn run_stdio() -> Result<(), String> {
-    let (sender, receiver) = mpsc::channel::<Inbound>();
-    spawn_reader(sender.clone());
-    let conn = Rc::new(RefCell::new(Conn::new(
-        sender, receiver, Box::new(std::io::stdout()),
-    )));
+/// 内核通知（`[kernel] ...` 这类诊断行）的接收者。
+///
+/// 进程模式下就是 stderr（内核与宿主之间只有管道，日志一律走 stderr）；嵌入模式下
+/// `eprintln!` 写的是宿主自己的 stderr，宿主抓不到，所以由这个回调把同一行直接交出去
+/// ——「会话已就绪：<id>」正是靠它传达的。
+pub type Notice = Arc<dyn Fn(&str) + Send + Sync>;
 
-    eprintln!(
+/// 在进程自己的 stdin/stdout 上跑完一个会话（二进制入口）。
+pub fn run_stdio() -> Result<(), String> {
+    run_streams(
+        Box::new(BufReader::new(std::io::stdin())),
+        Box::new(std::io::stdout()),
+        Arc::new(|line: &str| eprintln!("{line}")),
+    )
+}
+
+/// 在任意一对输入输出流上跑完一个会话，直到 EOF、`shutdown` 或读取失败。
+///
+/// 宿主自己拥有这对流时可以把它嵌进本进程（桌面端就是这么做的）：读端要有 `Send`
+/// （读取在独立线程上），写端只在事件循环里用。
+pub fn run_streams(
+    reader: Box<dyn BufRead + Send>,
+    writer: Box<dyn Write + Send>,
+    notice: Notice,
+) -> Result<(), String> {
+    let (sender, receiver) = mpsc::channel::<Inbound>();
+    spawn_reader(reader, sender.clone());
+    let mut conn = Conn::new(sender, receiver, writer);
+    conn.notice = notice;
+    let conn = Rc::new(RefCell::new(conn));
+
+    conn.borrow().notify_log(&format!(
         "[kernel] omnicrawl {} 就绪（协议 v1，等待 initialize）。",
         env!("CARGO_PKG_VERSION")
-    );
+    ));
 
     loop {
         // 借用必须在本条语句内结束：dispatch 里还要可变借用同一条连接。

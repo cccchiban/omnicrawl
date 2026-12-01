@@ -1290,7 +1290,7 @@ fn brief(text: &str) -> String {
 ///
 /// 退出码：0 就绪、1 启动失败、2 超时。
 pub fn probe() -> i32 {
-    let backend = Backend::start();
+    let backend = Backend::start_ephemeral();
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut ready = false;
     while Instant::now() < deadline {
@@ -1383,6 +1383,77 @@ pub fn probe() -> i32 {
         eprintln!("10 秒内没有读到配置段");
         return 2;
     }
+    0
+}
+
+/// 进程内内核自检：起服务 → 连建两次会话（每次都要重起一次内核）→ 收尾。
+///
+/// 产品化之后内核不再是旁边的 `omnicrawl.exe`，而是本进程里的一条管道 + 一个线程；
+/// 「切换会话 / 换工作区 = 重起内核」这条路径最容易坏（管道要换新、就绪回调要再来一遍），
+/// 而这在界面上要点好几下才触发。这条自检不开窗口，退出码 0 表示两次重起都拿到了新会话。
+pub fn kernel_selftest() -> i32 {
+    let backend = Backend::start_ephemeral();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        for update in backend.drain() {
+            match update {
+                Update::Ready { model, .. } => {
+                    println!("内核就绪：模型 {model}");
+                    ready = true;
+                }
+                Update::Failed(detail) => {
+                    eprintln!("启动失败：{detail}");
+                    return 1;
+                }
+                _ => {}
+            }
+        }
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !ready {
+        eprintln!("60 秒内没有等到内核握手");
+        return 2;
+    }
+
+    let mut ids: Vec<String> = Vec::new();
+    for round in 1..=2 {
+        backend.send(Command::NewSession);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut created: Option<String> = None;
+        while Instant::now() < deadline && created.is_none() {
+            for update in backend.drain() {
+                // 成功与失败都走 Notice：失败的文案不是「已新建会话 …」那个前缀。
+                if let Update::Notice(text) = update {
+                    match text.strip_prefix("已新建会话 ") {
+                        Some(id) => created = Some(id.trim().to_string()),
+                        None => eprintln!("第 {round} 次新建会话报错：{text}"),
+                    }
+                }
+            }
+            if created.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        match created {
+            Some(id) => {
+                println!("第 {round} 次新建会话：{id}");
+                ids.push(id);
+            }
+            None => {
+                eprintln!("第 {round} 次新建会话没有拿到会话 ID（内核没能重起）");
+                return 3;
+            }
+        }
+    }
+    if ids[0] == ids[1] {
+        eprintln!("两次新建拿到同一个会话 {}：会话没有真的换", ids[0]);
+        return 4;
+    }
+    println!("内核重起正常：{} → {}", ids[0], ids[1]);
     0
 }
 

@@ -3,6 +3,8 @@
 //! 启动：`omnicrawl-desktop.exe`
 //! 出图：`omnicrawl-desktop.exe --snapshot out.bmp [chat|sessions|settings|tasks] [--dialog]`
 //! 自检：`omnicrawl-desktop.exe --probe`（起内核、等握手、打印结果后正常收尾）
+//!
+//! 内核（`omnicrawl_kernel`）编在这份二进制里：单文件即可运行，不需要旁边的 `omnicrawl.exe`。
 
 mod app;
 mod attach;
@@ -34,6 +36,13 @@ use views::{SettingsTab, View};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 崩溃也要留痕：内核线程与界面线程在同一个进程里，任何一个 panic 都只打到 stderr，
+    // 而从资源管理器/开机自启拉起来时 stderr 没人看。原始 hook 保留，控制台里照旧有输出。
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        crate::log::line(&format!("崩溃：{info}"));
+        hook(info);
+    }));
     // 剪贴板自检：只读不写，报告这次粘进来的是什么（文件 / 位图 / 文本 / 空）。
     if args.iter().any(|arg| arg == "--clipboard-probe") {
         match clipboard::read() {
@@ -52,6 +61,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             clipboard::Payload::Empty => println!("剪贴板：空或读不到"),
         }
         return Ok(());
+    }
+    // 版本：桌面端与内置内核现在是同一个产品，两行一起报，排查「内核是不是旧的那份」时有用。
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!(
+            "OmniCrawl Desktop {}（内置内核 omnicrawl {}）",
+            env!("CARGO_PKG_VERSION"),
+            omnicrawl_kernel::VERSION
+        );
+        return Ok(());
+    }
+    // 内核自检：进程内内核连起两次（切会话 = 重起内核），退出码 0 表示两次都拿到了新会话。
+    if args.iter().any(|arg| arg == "--kernel-selftest") {
+        std::process::exit(app::kernel_selftest());
     }
     // 托盘自检：真的挂一次图标再摘掉，退出码 0 表示挂上了。
     if args.iter().any(|arg| arg == "--tray-selftest") {

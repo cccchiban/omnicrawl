@@ -90,6 +90,17 @@ pub use options::{
     resolve_kernel_program,
 };
 
+/// 内核连接工厂：给一个「内核通知」接收器，返回一条已连上的协议连接。
+///
+/// 生产路径是「按路径拉子进程」（[`AgentService::spawn`]）；嵌入路径由宿主自己提供
+/// ——桌面端把内核编进本进程，给一对管道 + [`KernelClient::from_streams`] 即可，
+/// 于是产品不必再在旁边放一个 `omnicrawl.exe`（[`AgentService::spawn_embedded`]）。
+///
+/// 接收器收的就是内核原本写进 stderr 的那些行，「会话已就绪：<id>」也在里面：
+/// 进程内模式抓不到子进程 stderr，只能靠这条回调把会话 ID 送回来。
+pub type KernelLaunch =
+    Arc<dyn Fn(Box<dyn Fn(&str) + Send>) -> Result<KernelClient, String> + Send + Sync>;
+
 /// 审批与提问的等待上限（Python 的 `confirmation_timeout_seconds`）。
 pub const DEFAULT_CONFIRMATION_TIMEOUT_SECONDS: f64 = 300.0;
 /// 决策轮询粒度：HTTP 处理器只改状态，回合线程在这里醒来（Python 用 0.1s）。
@@ -166,6 +177,10 @@ pub struct ServiceOptions {
     pub discovery_cache: Arc<DiscoveryCache>,
     /// 内核可执行文件：运行期重起内核（切换会话 / 工作区）需要它；嵌入模式可以不给。
     pub kernel_program: Option<PathBuf>,
+    /// 内核连接工厂：嵌进本进程的宿主（桌面端）在这里交「起内核」的办法。
+    ///
+    /// 给了它就不再按路径拉子进程；切换会话 / 工作区的重起也走同一个工厂。
+    pub kernel_launch: Option<KernelLaunch>,
     /// 主 Agent 隔离区会话：`close()` 时 apply 变更 + 按策略清理（对映 Python `attach_isolation_session`）。
     /// 用 `Mutex` 承载是为了在 `&self` 的收尾路径里取走它，保证只收尾一次。
     pub isolation: Mutex<Option<IsolationSession>>,
@@ -204,6 +219,7 @@ impl ServiceOptions {
             skill_suggest: None,
             discovery_cache: Arc::new(DiscoveryCache::new()),
             kernel_program: None,
+            kernel_launch: None,
             isolation: Mutex::new(None),
             prompt: None,
             stream_partials: false,
@@ -269,9 +285,10 @@ struct SubagentFeedState {
     events: Vec<RunEvent>,
 }
 
-/// 重起内核的固定输入：可执行文件、运行器选项与工具表选项。
+/// 重起内核的固定输入：内核连接工厂、运行器选项与工具表选项。
 struct KernelSpawn {
-    program: PathBuf,
+    /// 起一条新内核连接：子进程或进程内，由工厂自己决定。
+    launch: KernelLaunch,
     runner: RunnerOptions,
     registry_options: RegistryOptions,
 }
@@ -364,17 +381,38 @@ impl AgentService {
         options: ServiceOptions,
         kernel_program: &std::path::Path,
     ) -> Result<Self, String> {
+        let program = kernel_program.to_path_buf();
+        let launch: KernelLaunch = Arc::new(move |sink| {
+            KernelClient::spawn_with_stderr(&program, move |line: &str| sink(line))
+                .map_err(|error| format!("启动内核进程失败：{error}"))
+        });
+        Self::start(options, launch)
+    }
+
+    /// 嵌入路径：内核跑在宿主自己的进程里，起法由 `options.kernel_launch` 提供。
+    ///
+    /// 与 [`Self::spawn`] 的差别只有「内核从哪来」：握手、工具表、会话 ID 回填、审查基线、
+    /// 临时目录、审批站全都走同一段装配。切换会话 / 工作区时用同一个工厂重起内核，
+    /// 所以嵌入方不失去「换会话」这件事。
+    pub fn spawn_embedded(options: ServiceOptions) -> Result<Self, String> {
+        let launch = options
+            .kernel_launch
+            .clone()
+            .ok_or_else(|| "嵌入模式缺少内核工厂（ServiceOptions::kernel_launch）。".to_string())?;
+        Self::start(options, launch)
+    }
+
+    /// 两种起法共用的装配：连上内核、握手、按会话 ID 绑记忆、留一份重起快照。
+    fn start(options: ServiceOptions, launch: KernelLaunch) -> Result<Self, String> {
         let ready = Arc::new(Mutex::new(String::new()));
         let slot = Arc::clone(&ready);
-        let client =
-            KernelClient::spawn_with_stderr(kernel_program, move |line| {
-                if let Some(session_id) = parse_session_ready(line) {
-                    if let Ok(mut guard) = slot.lock() {
-                        *guard = session_id;
-                    }
+        let client = launch(Box::new(move |line: &str| {
+            if let Some(session_id) = parse_session_ready(line) {
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = session_id;
                 }
-            })
-            .map_err(|error| format!("启动内核进程失败：{error}"))?;
+            }
+        }))?;
 
         let mut runner =
             TurnRunner::new(client, runner_options(&options), &options.registry_options)?;
@@ -391,7 +429,7 @@ impl AgentService {
             .rebuild_registry(&registry_options)
             .map_err(|error| format!("会话级记忆未接上：{error}"))?;
         let spawner = KernelSpawn {
-            program: kernel_program.to_path_buf(),
+            launch,
             runner: runner_options(&options),
             registry_options,
         };

@@ -6,14 +6,16 @@
 //! 设置、子代理与监控也都有现成方法。界面只消费它的结果，因此不需要照搬 TUI 的状态机。
 
 use std::collections::BTreeMap;
+use std::io::BufReader;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cpui::Waker;
-use omnicrawl_api::service::{options_from_process, resolve_kernel_program};
+use omnicrawl_api::service::{options_from_process, resolve_kernel_program, KernelLaunch};
 use omnicrawl_api::AgentService;
+use omnicrawl_host::kernel::KernelClient;
 use omnicrawl_ipc::bridge::TurnImageAttachment;
 use omnicrawl_config::core::runtime::ConfigEnvironment;
 use serde_json::Value;
@@ -238,11 +240,24 @@ pub struct Backend {
 
 impl Backend {
     pub fn start() -> Backend {
+        Self::start_with(SessionHome::User)
+    }
+
+    /// 自检专用：会话落在系统临时目录，不往用户的会话列表里塞空会话。
+    ///
+    /// `--probe` / `--kernel-selftest` 每跑一次都会建会话（内核必须真的开一个会话才算握手成功），
+    /// 用用户目录意味着跑几次自检就多几条「（未命名会话）」。自检不关心会话存在哪，换到临时目录
+    /// 并且每次先清空。
+    pub fn start_ephemeral() -> Backend {
+        Self::start_with(SessionHome::Temp)
+    }
+
+    fn start_with(home: SessionHome) -> Backend {
         let (commands, command_rx) = channel();
         let (update_tx, updates) = channel();
         let thread = thread::Builder::new()
             .name("omnicrawl-desktop-backend".into())
-            .spawn(move || worker(update_tx, command_rx))
+            .spawn(move || worker(update_tx, command_rx, home))
             .ok();
         Backend {
             commands,
@@ -278,8 +293,15 @@ struct ModelFetch {
     last_text: String,
 }
 
+/// 会话落在哪：用户目录（正常启动）还是系统临时目录（自检）。
+#[derive(Clone, Copy)]
+enum SessionHome {
+    User,
+    Temp,
+}
+
 /// 工作线程：起服务、跑一轮命令、把事件推回界面。
-fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
+fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHome) {
     /// 推一条更新，并把「本轮有变化」的标记置上（标记按参数传，避免宏卫生问题）。
     macro_rules! push {
         ($flag:ident, $update:expr) => {
@@ -300,13 +322,30 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
     let program = resolve_kernel_program(&environment, None);
     // 内核没在 PATH 里、但和桌面程序放在同一目录时就用它：免去用户改 PATH。
     let program = sibling_kernel(&program).unwrap_or(program);
-    options.kernel_program = Some(program.clone());
     // 桌面端是嵌入方：推理增量与工具流式三段要逐条拿到，否则思考区与「参数还在流里」的
     // 卡片都没有数据来源。HTTP 服务端不开这个开关，网络侧事件契约不受影响。
     options.stream_partials = true;
+    // 自检：会话换到临时目录，每次先清空，免得用户会话列表里多出一堆空会话。
+    if let SessionHome::Temp = home {
+        let root = std::env::temp_dir().join("omnicrawl-desktop-selftest");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::create_dir_all(&root);
+        options.session_root = Some(root);
+    }
     let model = options.model.model.clone();
     let workspace = options.workspace_root.display().to_string();
-    let service = match AgentService::spawn(options, &program) {
+    // 内核默认就在本进程里跑（见 `embedded_kernel`）；`OMNICRAWL_KERNEL` 只留给排障。
+    let service = match kernel_source(&environment, &program) {
+        KernelSource::Embedded => {
+            options.kernel_launch = Some(embedded_kernel());
+            AgentService::spawn_embedded(options)
+        }
+        KernelSource::Process(program) => {
+            options.kernel_program = Some(program.clone());
+            AgentService::spawn(options, &program)
+        }
+    };
+    let service = match service {
         Ok(service) => Arc::new(service),
         Err(detail) => {
             let _ = updates.send(Update::Failed(detail));
@@ -923,6 +962,82 @@ fn sessions_update(service: &AgentService) -> Update {    match service.list_ses
         }
         Err(error) => Update::Notice(error.message),
     }
+}
+
+/// 内核从哪来。
+enum KernelSource {
+    /// 进程内：内核编在同一份二进制里（发布形态，产品自带内核）。
+    Embedded,
+    /// 外置内核进程：排障与兼容用。
+    Process(std::path::PathBuf),
+}
+
+/// 决定内核来源：默认内嵌，`OMNICRAWL_KERNEL` 留一条外置的退路。
+///
+/// - 不设、或设成 `embedded` / `in-process`：进程内跑内核；
+/// - 设成 `external` / `process`：按 `$OMNICRAWL_BINARY` → 同目录 `omnicrawl.exe` → PATH 找进程；
+/// - 设成别的值：当成内核可执行文件的路径。
+///
+/// 为什么还留外置：内核与宿主是同一份源码的两个形态，出问题时「换个内核 exe 试一下」
+/// 是最快的二分手段；产品默认不该用到它。
+fn kernel_source(environment: &ConfigEnvironment, resolved: &std::path::Path) -> KernelSource {
+    match environment.get_trimmed("OMNICRAWL_KERNEL").as_str() {
+        "" | "embedded" | "in-process" => KernelSource::Embedded,
+        "external" | "process" => KernelSource::Process(resolved.to_path_buf()),
+        path => KernelSource::Process(std::path::PathBuf::from(path)),
+    }
+}
+
+/// 进程内内核的启动器：造一对管道，内核线程跑在管道另一头。
+///
+/// 内核原本是「stdin/stdout 上跑协议 v1 的子进程」；把它编成 lib 之后，这里的管道就是
+/// 它的 stdin/stdout——`KernelClient` 那头看到的仍是一条普通协议流，握手、回合、事件
+/// 全部照旧，只是不再有第二个 exe。
+///
+/// 会话 ID 照旧由内核报出：进程内模式拿不到子进程 stderr，内核会把 `[kernel] ...` 那些行
+/// 经 `notice` 回调交回来，这里再转给 api 的接收器（`parse_session_ready` 认的就是那一行）。
+fn embedded_kernel() -> KernelLaunch {
+    Arc::new(|sink: Box<dyn Fn(&str) + Send>| {
+        // 内核线程与宿主线程都可能碰这个接收器，用锁把它变成可共享的。
+        let sink = Arc::new(Mutex::new(sink));
+        let notice: omnicrawl_kernel::Notice = {
+            let sink = Arc::clone(&sink);
+            Arc::new(move |line: &str| {
+                // 内核日志以前落在子进程的 stderr 上，由 api 那条泵收走；嵌入之后它写的是
+                // 桌面进程自己的 stderr（GUI 启动时等于丢掉），所以这里补两份去向：控制台
+                // 留一份，产品日志 `logs/desktop.log` 也留一份——出问题要能对着时间线看。
+                eprintln!("{line}");
+                crate::log::line(line);
+                if let Ok(receiver) = sink.lock() {
+                    receiver(line);
+                }
+            })
+        };
+        // 两条单向管道（`pipe()` 先给读端、再给写端）：
+        // 宿主 → 内核走「请求」，内核 → 宿主走「响应与事件」。
+        let (kernel_in, requests) =
+            std::io::pipe().map_err(|error| format!("建内核管道失败：{error}"))?;
+        let (replies, kernel_out) =
+            std::io::pipe().map_err(|error| format!("建内核管道失败：{error}"))?;
+        thread::Builder::new()
+            .name("kernel".to_string())
+            .spawn(move || {
+                let result = omnicrawl_kernel::run_streams(
+                    Box::new(BufReader::new(kernel_in)),
+                    Box::new(kernel_out),
+                    notice,
+                );
+                if let Err(detail) = result {
+                    eprintln!("[kernel] 会话异常结束：{detail}");
+                }
+            })
+            .map_err(|error| format!("启动内核线程失败：{error}"))?;
+        // 宿主侧拿着另外两头：读响应、写请求。
+        Ok(KernelClient::from_streams(
+            Box::new(BufReader::new(replies)),
+            Box::new(requests),
+        ))
+    })
 }
 
 /// 解析出来的内核路径若不存在，就看桌面程序同目录下有没有 `omnicrawl`。

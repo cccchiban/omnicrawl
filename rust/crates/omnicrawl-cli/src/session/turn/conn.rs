@@ -67,6 +67,11 @@ pub(crate) struct Conn {
     /// 连接池全部清零，模型请求要重做 TCP + TLS 握手——这些都落在「回车 → 首字」区间。
     /// 只保留一份：同一时刻只有一条模型配置在生效，换渠道/换 Key 时构建键变化即重建。
     pub(crate) runtime_cache: Option<Rc<KernelModelRuntime>>,
+    /// 内核通知的出口：进程模式打到 stderr，嵌入模式转给宿主（见 `Notice`）。
+    ///
+    /// `Conn::new` 给的是空实现，`run_streams` 起来之后才换成真的那份——子连接
+    /// （`child_connection`）与单测不需要往外报什么。
+    pub(crate) notice: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Conn {
@@ -89,7 +94,15 @@ impl Conn {
             tool_compaction_batches: 0,
             tasks: None,
             runtime_cache: None,
+            notice: Arc::new(|_: &str| {}),
         }
+    }
+
+    /// 报一行内核通知：进程模式是 stderr，嵌入模式经宿主给的回调原样出去。
+    ///
+    /// 名字带 `log`：`notify` 已经是「往宿主发 Notice 事件」，两者别混。
+    pub(crate) fn notify_log(&self, line: &str) {
+        (self.notice)(line);
     }
 
     pub(crate) fn send(&mut self, frame: &Frame) -> Result<(), String> {

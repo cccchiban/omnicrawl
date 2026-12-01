@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+# 同一份源码编两次：`omnicrawl` 是可执行的进程形态，lib 形态给嵌入方（桌面端）用。
+# lib 名不用 crate 名：`omnicrawl_cli` 听起来像命令行工具，嵌入的是「内核」。
+[lib]
+name = "omnicrawl_kernel"
+path = "src/lib.rs"
+
 [[bin]]
 name = "omnicrawl"
 path = "src/main.rs"

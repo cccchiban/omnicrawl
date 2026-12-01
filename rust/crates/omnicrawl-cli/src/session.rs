@@ -109,7 +109,7 @@ use crate::compaction::{
 
 pub(crate) use model_port::build_model_runtime_with_key;
 pub(crate) use model_port::parse_options;
-pub(crate) use protocol::run_stdio;
+pub use protocol::{run_stdio, run_streams, Notice};
 
 mod model_port;
 mod tools;

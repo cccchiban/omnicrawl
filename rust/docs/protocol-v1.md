@@ -3,6 +3,12 @@
 内核（Rust）与宿主（Node/TS 启动器、TUI、过渡期的 Python 宿主）是两个进程，只用一条
 NDJSON 流通信：一行一个 JSON-RPC 2.0 帧。
 
+「两个进程」不是硬约束：`omnicrawl-cli` 同时编成 lib（`omnicrawl_kernel`），宿主可以在自己的
+进程里跑内核，给它一对 `std::io::pipe()`（`run_streams(reader, writer, notice)`）。桌面端走的就是
+这条路——协议、帧序、方法表一概不变，只是流换成了进程内管道。唯一需要注意的差别是 stderr：
+进程内没有「子进程 stderr」可抓，内核把那些行同时交给 `notice` 回调（`[kernel] 会话已就绪：<id>`
+就在里面，嵌入方靠它拿会话 ID）。
+
 实现与类型定义：`rust/crates/omnicrawl-ipc`（`frame` / `version` / `bridge`）。
 
 ## 传输

@@ -6,7 +6,7 @@
 
 | | TUI | 桌面 |
 | --- | --- | --- |
-| 源码 | 52,024 行（`src/`） | 11,148 行（26 个文件，另有 `build.rs`） |
+| 源码 | 52,024 行（`src/`） | 11,306 行（26 个文件，另有 `build.rs`） |
 | 斜杠命令 | 20 个 + `/skill:<名>` | 25 条可用 |
 | 设置页 | 24 页 | 8 个拼装栏 + 6 栏对象清单 + 25 个配置段 |
 | 会话管理 | 列表/切换/改名/归档/删除/回看 | 列表/新建/切换/改名/归档/删除/回看 |
@@ -291,6 +291,39 @@ DeleteEntity / ActivateEntity / FetchModel / BootServices …`），没有落到
 改完的连带影响：`SettingsData.tab` 只读给内容栏用，页签/下拉改的是本地副本，动作回到
 `app` 后才落到 `tab` 上——否则会出现「新标题 + 旧数据」的一帧。
 
+## 产品化：把内核装进桌面端（跨 crate）
+
+到上一轮为止，桌面端仍然只是「宿主的另一张脸」：`AgentService` 内部按路径拉起
+`omnicrawl.exe`，发布时得把两个 exe 摆在一起，还得指望 `PATH` 或同目录能找到内核。这一轮把它
+改成单文件产品——内核编进同一份二进制，靠一对进程内管道通信。
+
+改动分三层，每层只动「内核从哪来」这一件事，回合循环、协议、工具表一概不动：
+
+| crate | 改动 |
+| --- | --- |
+| `omnicrawl-cli` | 加 `src/lib.rs`（`[lib] name = "omnicrawl_kernel"`），把 15 个 `mod` 从 `main.rs` 挪过去；`run_stdio()` 拆成 `run_stdio()`（薄壳）+ `run_streams(reader, writer, notice)`；`spawn_reader` 收一个读端；`main.rs` 只剩参数解析 |
+| `omnicrawl-api` | 新增 `KernelLaunch`（`Arc<dyn Fn(sink) -> Result<KernelClient, String>>`）与 `ServiceOptions::kernel_launch`；`KernelSpawn.program: PathBuf` 换成 `launch`；`AgentService::spawn` 内部自造「按路径拉进程」的工厂，新入口 `spawn_embedded(options)` 用调用方给的工厂，两者共用 `start()` |
+| `desktop` | `backend::embedded_kernel()`：两条 `std::io::pipe()` + 一个名为 `kernel` 的线程跑 `run_streams`，宿主侧 `KernelClient::from_streams`；`kernel_source()` 决定内嵌还是外置（`OMNICRAWL_KERNEL`）；`Cargo.toml` 加 `omnicrawl-kernel = { package = "omnicrawl-cli", … }` |
+
+三处最容易踩的地方：
+
+1. **会话 ID 本来只经 stderr 报出**。子进程模式下 api 用 `spawn_with_stderr` 抓
+   `[kernel] 会话已就绪：<id>`；进程内没有「子进程 stderr」这回事。所以内核多了一条
+   `Notice` 回调（`Conn::notice`），进程模式的实现就是 `eprintln!`（行为不变），嵌入模式由宿主
+   接住再转给 api 的同一个 `parse_session_ready`。启动横幅也走这条路，控制台里一行不少。
+2. **重起内核有两处**：`AgentService::start` 与 `service/sessions.rs::switch_session`。后者原来直接
+   `KernelClient::spawn_with_stderr(&spawner.program, …)`，现在改成 `(spawner.launch)(sink)`，
+   否则「切换会话 / 换工作区」在嵌入模式下会悄悄退回找 exe。`--kernel-selftest` 就是钉这条：
+   连建两次会话，每次都要新起一个内核线程。
+3. **`std::io::pipe()` 先给读端再给写端**（`(PipeReader, PipeWriter)`）。第一次写反了，编译器直接
+   指出 `PipeWriter: Read` 不成立——这类错按类型走比按记忆走快。
+
+内嵌的副作用与取舍：内核日志以前落在子进程 stderr（api 的泵收走），现在写的是桌面进程自己的
+stderr，GUI 启动时等于丢掉，所以 `notice` 里额外补一份到 `logs/desktop.log`；进程内省掉一次
+进程创建与两跳管道继承，启动快一截，exe 体积则要装下整个内核（这是产品化的代价，换来的是
+「一个文件能用」）。外置路径保留为 `OMNICRAWL_KERNEL=external`（或直接写内核 exe 路径），
+它是「内核坏了还是接线坏了」最快的二分手段。
+
 ## cpui 的坑（踩过，记下来）
 
 1. **`Style::overflow_hidden()` 会把容器压扁**：多行文本套上它只剩一行。代码块、diff 预览、
@@ -346,6 +379,7 @@ cargo test
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\settings_light.bmp settings --light
 .\omnicrawl-desktop.exe --icon-ico assets\omnicrawl.ico
 .\omnicrawl-desktop.exe --probe
+.\omnicrawl-desktop.exe --kernel-selftest
 .\omnicrawl-desktop.exe --tray-selftest
 .\omnicrawl-desktop.exe --autostart-selftest
 ```
@@ -377,3 +411,4 @@ cargo test
 
 `OMNI_DEBUG_LAYOUT=1` 会把对话区高度、预算、可见块区间、估算/实测块高和正文列的
 顶边/高度/底边打到 stderr，用来查「一屏取几块、末尾有没有被切」这类排版问题。
+
