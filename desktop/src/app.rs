@@ -191,6 +191,8 @@ pub struct Desktop {
     entity_busy: bool,
     /// 写入成功后是否关掉表单（失败时留着好改）。
     entity_close: bool,
+    /// 已经点过一次「删」、等第二次确认的那一条（清单键）。
+    entity_pending: Option<String>,
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)。
     net: Option<(u64, String, u64)>,
     /// 正在等第二次点击的删除目标（会话 id）。
@@ -282,6 +284,7 @@ impl Desktop {
             entity_error: String::new(),
             entity_busy: false,
             entity_close: false,
+            entity_pending: None,
             net: None,
             pending_delete: None,
             undo: Vec::new(),
@@ -1458,6 +1461,7 @@ impl App for Desktop {
                 entity_draft,
                 entity_error,
                 entity_busy,
+                entity_pending,
                 pending_delete,
                 chat,
                 attach,
@@ -1559,6 +1563,7 @@ impl App for Desktop {
                                     entity_draft,
                                     entity_error: entity_error.as_str(),
                                     entity_busy: *entity_busy,
+                                    entity_pending,
                                     tray: if !crate::tray::enabled() {
                                         "已关闭（--no-tray）"
                                     } else {
@@ -1649,6 +1654,7 @@ impl App for Desktop {
         match settings_action {
             SettingsAction::None => {}
             SettingsAction::Tab(tab) => {
+                self.entity_pending = None;
                 self.settings_tab = tab;
                 self.load_settings_tab(tab);
             }
@@ -1702,10 +1708,12 @@ impl App for Desktop {
             }
             SettingsAction::ConfigCancel => self.config_edit = None,
             SettingsAction::EntityRefresh(collection) => {
+                self.entity_pending = None;
                 self.entity_error.clear();
                 self.backend.send(Command::LoadEntity(collection.to_string()));
             }
             SettingsAction::EntityNew(collection) => {
+                self.entity_pending = None;
                 if let Some(pane) = self
                     .entities
                     .iter()
@@ -1716,6 +1724,7 @@ impl App for Desktop {
                 }
             }
             SettingsAction::EntityEdit { collection, key } => {
+                self.entity_pending = None;
                 if let Some(pane) = self
                     .entities
                     .iter()
@@ -1768,7 +1777,13 @@ impl App for Desktop {
                 self.entity_busy = false;
                 self.entity_close = false;
             }
+            SettingsAction::EntityArmDelete { key } => {
+                // 第一次点：只记住，按钮变成「确认删除」；换个对象或刷新清单就作废。
+                self.entity_pending = Some(key.clone());
+                self.entity_error.clear();
+            }
             SettingsAction::EntityDelete { collection, key } => {
+                self.entity_pending = None;
                 self.entity_error.clear();
                 self.backend.send(Command::DeleteEntity {
                     collection: collection.to_string(),

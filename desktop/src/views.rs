@@ -142,6 +142,8 @@ pub struct SettingsData<'a> {
     pub entity_draft: &'a mut Option<entityview::Draft>,
     /// 上一次写清单的错误（成功时清空）。
     pub entity_error: &'a str,
+    /// 已经点过一次「删」、等第二次确认的那一条（清单键）。
+    pub entity_pending: &'a mut Option<String>,
     /// 正在提交（按钮显示「保存中…」）。
     pub entity_busy: bool,
     /// 托盘状态一行（已挂上 / 启动中 / 失败 / 该平台没有）。
@@ -192,6 +194,8 @@ pub enum SettingsAction {
     EntityCancel,
     /// 清单：删某一条。
     EntityDelete { collection: &'static str, key: String },
+    /// 清单：第一次点删，只挂起等确认。
+    EntityArmDelete { key: String },
     /// 清单：把某一条设成当前。
     EntityActivate { collection: &'static str, key: String },
     /// 系统集成：翻开机自启。
@@ -394,7 +398,7 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 text_box(ui, data.snapshot, 300.0);
             }
             SettingsTab::Models => {
-                ui.text("点亮一个模型即切换：同网关下的模型沿用当前端点，配置过渠道的走渠道凭据。")
+                ui.text("点「切换」换模型：同网关下的模型沿用当前端点，配置过渠道的走渠道凭据。")
                     .text_sm()
                     .muted();
                 if data.models.is_empty() {
@@ -437,23 +441,14 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 }
                 for (name, on) in data.tool_switches {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        ui.text(if *on { "●" } else { "○" })
-                            .text_sm()
-                            .text_color(if *on {
-                                theme.success
-                            } else {
-                                theme.muted_foreground
-                            });
                         ui.text(name.as_str()).mono().text_sm();
                         ui.spacer();
-                        if ui
-                            .button(if *on { "关闭" } else { "开启" })
-                            .small()
-                            .clicked()
-                        {
+                        // 开关本身就是状态：不再另画一个 ●/○，也不再有「关闭/开启」两种读法。
+                        let mut enabled = *on;
+                        if ui.switch(&mut enabled, "").changed() {
                             action = SettingsAction::ToggleTool {
                                 name: name.clone(),
-                                enabled: !*on,
+                                enabled,
                             };
                         }
                     });
@@ -464,9 +459,11 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 ui.text("提示词附加段：追加在装配好的 system prompt 之后，切会话、换工作区都会保留。")
                     .text_sm()
                     .muted();
+                // 多行：这里是「一份附加段」，单行输入框一长就只剩半句，看不到自己写了什么。
                 let _ = ui
-                    .text_input(data.prompt_append)
-                    .placeholder("例如：回答一律用中文，先说结论。");
+                    .textarea(data.prompt_append)
+                    .placeholder("例如：回答一律用中文，先说结论。")
+                    .multiline(5);
                 ui.row().gap(8).items_center().children(|ui| {
                     if ui.button("保存").small().primary().clicked() {
                         action = SettingsAction::SavePrompt;
@@ -553,8 +550,13 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                     })
                     .text_sm()
                     .muted();
+                    // 文案说明「按下去会发生什么」，别只写「关闭」——那会被读成关掉这一行。
                     if ui
-                        .button(if data.autostart { "关闭" } else { "打开" })
+                        .button(if data.autostart {
+                            "取消自启"
+                        } else {
+                            "开启自启"
+                        })
                         .small()
                         .clicked()
                     {
@@ -611,12 +613,14 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
             SettingsTab::Entities(collection) => {
                 match data.entities.iter().find(|item| item.collection == collection) {
                     Some(pane) => {
+                        let pending = data.entity_pending.clone();
                         let picked = entityview::pane(
                             ui,
                             pane,
                             data.entity_draft.as_mut(),
                             data.entity_error,
                             data.entity_busy,
+                            pending.as_deref(),
                         );
                         match picked {
                             entityview::Action::None => {}
@@ -631,6 +635,9 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                             entityview::Action::Cancel => action = SettingsAction::EntityCancel,
                             entityview::Action::Delete(key) => {
                                 action = SettingsAction::EntityDelete { collection, key }
+                            }
+                            entityview::Action::ArmDelete(key) => {
+                                action = SettingsAction::EntityArmDelete { key }
                             }
                             entityview::Action::Activate(key) => {
                                 action = SettingsAction::EntityActivate { collection, key }
@@ -670,7 +677,7 @@ fn text_box(ui: &mut Ui<'_>, text: &str, max_h: f32) {
 
 /// 配置栏：把 `config.toml` 的一个段逐键铺开。
 ///
-/// 布尔值点一下就翻；其余类型点「改」之后在顶部输入框里改，回车/保存才落盘——
+/// 布尔值用开关拨；其余类型点「改」之后在顶部输入框里改，回车/保存才落盘——
 /// 每行一个输入框会让 cpui 的焦点管理失控，而且一段里常有二十来行。
 fn config_pane(ui: &mut Ui<'_>, section: &'static str, data: &mut SettingsData<'_>) -> SettingsAction {
     let theme = ui.theme();
@@ -685,14 +692,18 @@ fn config_pane(ui: &mut Ui<'_>, section: &'static str, data: &mut SettingsData<'
     if !note.is_empty() {
         ui.text(note).text_sm().muted();
     }
-    ui.text("布尔值点一下即翻；其余类型点「改」后编辑。凭据只会显示是否已配置。")
+    ui.text("布尔值直接拨开关；其余类型点「改」后编辑（回车即存）。凭据只会显示是否已配置。")
         .text_sm()
         .muted();
 
     if let Some((active_key, draft)) = edit.as_mut() {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text(active_key.as_str()).mono().text_sm();
-            let _ = ui.text_input(draft).placeholder("新值，回车保存");
+            let _ = ui.text_input(draft).placeholder("新值，回车或点保存");
+            // 输入框是单行的，回车不会换行，就直接当提交。
+            if ui.key_pressed(cpui::Key::Enter) {
+                action = SettingsAction::ConfigSave;
+            }
             if ui.button("保存").small().primary().clicked() {
                 action = SettingsAction::ConfigSave;
             }
@@ -733,12 +744,13 @@ fn config_pane(ui: &mut Ui<'_>, section: &'static str, data: &mut SettingsData<'
             }
             match row.kind.as_str() {
                 "bool" => {
-                    let on = row.value == "开";
-                    if ui.button(if on { "关闭" } else { "开启" }).small().clicked() {
+                    // 开关控件比「开启/关闭」按钮少一层歧义：拨到哪边就是哪边的状态。
+                    let mut on = row.value == "开";
+                    if ui.switch(&mut on, "").changed() {
                         action = SettingsAction::ConfigToggle {
                             section,
                             key: row.key.clone(),
-                            value: !on,
+                            value: on,
                         };
                     }
                 }

@@ -47,6 +47,8 @@ pub struct Demo {
     /// 对象栏的示例清单（截图用；没有就是「还没读到」那一态）。
     entities: Vec<crate::entityview::Pane>,
     entity_draft: Option<crate::entityview::Draft>,
+    /// 演示页里已经点过一次「删」的那一条（截图看二次确认样式）。
+    entity_pending: Option<String>,
     /// 截图用：打开网络审批弹层时填 (目标, 剩余秒数)。
     net: Option<(String, u64)>,
     /// 输入区的示例附件（拖入文件 / 粘贴路径后的样子）。
@@ -60,17 +62,24 @@ pub struct Demo {
 impl Demo {
     /// `empty` 为真时不给示例对话，用来拍欢迎页。
     pub fn new(view: View, dialog: bool, tab: SettingsTab, empty: bool) -> Demo {
-        // 对象栏 + `--dialog`：把「改一条」的表单也打开，截图能一次看全列表与表单。
-        let (entities, entity_draft) = {
+        // 对象栏 + `--dialog`：把「改一条」的表单也打开，截图能一次看全列表与表单；
+        // 同时把第一行按成「确认删除」，顺带看得见二次确认的样式。
+        let (entities, entity_draft, entity_pending) = {
             let panes = demo_entities();
-            let draft = match (dialog, tab) {
-                (true, SettingsTab::Entities(collection)) => panes
+            let (draft, pending) = match (dialog, tab) {
+                (true, SettingsTab::Entities(collection)) => match panes
                     .iter()
                     .find(|pane| pane.collection == collection)
-                    .and_then(|pane| pane.rows.first().map(|row| pane.draft_of(row))),
-                _ => None,
+                {
+                    Some(pane) => (
+                        pane.rows.first().map(|row| pane.draft_of(row)),
+                        pane.rows.first().map(|row| row.key.clone()),
+                    ),
+                    None => (None, None),
+                },
+                _ => (None, None),
             };
-            (panes, draft)
+            (panes, draft, pending)
         };
         let mut chat = Chat::new();
         let mut attach: Vec<Attachment> = Vec::new();
@@ -275,6 +284,7 @@ impl Demo {
             config_edit: None,
             entities,
             entity_draft,
+            entity_pending,
             net: None,
             attach,
             autostart: true,
@@ -360,6 +370,7 @@ impl App for Demo {
                                 entity_draft: &mut self.entity_draft,
                                 entity_error: "",
                                 entity_busy: false,
+                                entity_pending: &mut self.entity_pending,
                                 tray: "已挂到通知区（左键显隐 · 右键直达新会话 · 气泡提醒）",
                                 autostart: self.autostart,
                                 onejev: self.onejev.as_str(),
@@ -410,7 +421,8 @@ impl App for Demo {
                 });
         }
 
-        if self.dialog {
+        // 审批弹层只在对话页开：设置页（尤其对象栏表单）被它盖住就什么都看不见了。
+        if self.dialog && self.view == View::Chat {
             if !ui.is_dialog_open("confirm") {
                 ui.open_dialog("confirm");
             }

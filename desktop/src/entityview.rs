@@ -74,6 +74,8 @@ pub enum Action {
     Cancel,
     /// 删某一行。
     Delete(String),
+    /// 第一次点「删」：先变成「确认删除」，再点才真删（与会话页同一个规矩）。
+    ArmDelete(String),
     /// 把某一行设成当前。
     Activate(String),
 }
@@ -204,6 +206,7 @@ pub fn pane(
     draft: Option<&mut Draft>,
     error: &str,
     busy: bool,
+    pending_delete: Option<&str>,
 ) -> Action {
     let theme = ui.theme();
     let mut action = Action::None;
@@ -285,15 +288,24 @@ pub fn pane(
                 if ui.button("改").small().clicked() {
                     action = Action::Edit(row.key.clone());
                 }
-                if data.allows_delete
-                    && ui
-                        .button("删")
+                if data.allows_delete {
+                    // 删是一次性动作，代价却是改一份配置：先变成「确认删除」再点才算数。
+                    let arming = pending_delete == Some(row.key.as_str());
+                    let mut button = ui
+                        .button(if arming { "确认删除" } else { "删" })
                         .small()
                         .danger()
-                        .icon(IconName::Trash)
-                        .clicked()
-                {
-                    action = Action::Delete(row.key.clone());
+                        .icon(IconName::Trash);
+                    if !arming {
+                        button = button.outline();
+                    }
+                    if button.clicked() {
+                        action = if arming {
+                            Action::Delete(row.key.clone())
+                        } else {
+                            Action::ArmDelete(row.key.clone())
+                        };
+                    }
                 }
             });
             let summary = data.summary(row);
@@ -327,7 +339,25 @@ fn draw_form(ui: &mut Ui<'_>, data: &Pane, draft: &mut Draft, busy: bool) -> Act
             .bg(theme.muted),
     )
     .children(|ui| {
-        ui.text(title.as_str()).text_sm().font_bold();
+        // 保存/取消放在表头：一屏十几个字段，按钮压在最底下就得先滚一段才点得到。
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text(title.as_str()).text_sm().font_bold();
+            ui.spacer();
+            // 提交中：按钮转圈，顺带挡住连点（后端也会挡，但别让它发两遍）。
+            if ui
+                .button(if busy { "保存中…" } else { "保存" })
+                .small()
+                .primary()
+                .loading(busy)
+                .clicked()
+                && !busy
+            {
+                result = Action::Save;
+            }
+            if ui.button("取消").small().clicked() {
+                result = Action::Cancel;
+            }
+        });
         for (index, field) in data.fields.iter().enumerate() {
             if index >= draft.values.len() {
                 break;
@@ -339,9 +369,10 @@ fn draw_form(ui: &mut Ui<'_>, data: &Pane, draft: &mut Draft, busy: bool) -> Act
                 });
                 match field.kind.as_str() {
                     "bool" => {
-                        let on = slot == "true";
-                        if ui.button(if on { "开" } else { "关" }).small().clicked() {
-                            slot = if on { "false".to_string() } else { "true".to_string() };
+                        // 拨到哪边就是哪边的值：比「开/关」按钮少猜一次当前状态。
+                        let mut on = slot == "true";
+                        if ui.switch(&mut on, "").changed() {
+                            slot = if on { "true" } else { "false" }.to_string();
                         }
                     }
                     "choice" => {
@@ -365,7 +396,14 @@ fn draw_form(ui: &mut Ui<'_>, data: &Pane, draft: &mut Draft, busy: bool) -> Act
                         }
                     }
                     "secret" => {
-                        let _ = ui.text_input(&mut slot).small().w(320.0);
+                        // 值本身已经是 `******` 掩码，输入框再按密码样式显示一遍：
+                        // 眼睛图标点开才看得见自己敲了什么，不会把凭据明晃晃摆在屏幕上。
+                        let _ = ui
+                            .text_input(&mut slot)
+                            .small()
+                            .w(320.0)
+                            .password()
+                            .revealable();
                     }
                     _ => {
                         let _ = ui.text_input(&mut slot).small();
@@ -377,22 +415,9 @@ fn draw_form(ui: &mut Ui<'_>, data: &Pane, draft: &mut Draft, busy: bool) -> Act
             }
             draft.values[index] = slot;
         }
-        ui.row().gap(8).items_center().children(|ui| {
-            if ui
-                .button(if busy { "保存中…" } else { "保存" })
-                .small()
-                .primary()
-                .clicked()
-            {
-                result = Action::Save;
-            }
-            if ui.button("取消").small().clicked() {
-                result = Action::Cancel;
-            }
-            ui.text("凭据显示 ****** 表示已配置；留着不动就是不改。")
-                .text_sm()
-                .muted();
-        });
+        ui.text("凭据显示 ****** 表示已配置；留着不动就是不改。")
+            .text_sm()
+            .muted();
     });
     result
 }
