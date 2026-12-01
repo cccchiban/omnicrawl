@@ -6,8 +6,9 @@
 //! * 窗口图标：`rgba(...)` → `Bitmap::from_rgba(...)`；
 //! * 托盘图标：`rgba(...)` → `CreateDIBSection` 拷贝 → `CreateIconIndirect` 成 `HICON`。
 //!
-//! 图案是一块圆角深色底 + 一个环：空闲时整环常亮，生成中是一段绕圈扫掠的亮点，
-//! 有事等人时换成琥珀色满环。32 像素上画不下字，所以状态只用形状与颜色表达。
+//! 图案是一块圆角深色底 + 中间那枚薯片（直接采样 `assets/omnicrawl.png`，与窗口、
+//! 任务栏、exe 资源同一份像素）：空闲时只留薯片，生成中外面点一圈扫掠亮点，有事等人
+//! 时薯片与环一起转琥珀色。32 像素上画不下字，所以状态只用颜色与环表达。
 
 /// 图标边长（像素）。通知区会按 DPI 缩到 16/20/24，32 是通用起点。
 pub const SIZE: u32 = 32;
@@ -25,11 +26,11 @@ pub enum State {
     Progress,
 }
 
-/// 环的半径与半宽。
-const RING_RADIUS: f32 = 10.6;
-const RING_HALF: f32 = 1.75;
-/// 中心圆点半径。
-const DOT_RADIUS: f32 = 2.9;
+/// 环的半径与半宽。环只做状态指示，细一圈，别和薯片抢地方。
+const RING_RADIUS: f32 = 13.4;
+const RING_HALF: f32 = 1.05;
+/// 薯片在方块里占的边长比例（相对整张图像素）。
+const CHIP_SPAN: f32 = 0.78;
 /// 扫掠尾巴占整圈的比例（忙时）。
 const TAIL: f32 = 0.34;
 
@@ -41,6 +42,31 @@ const AMBER: [f32; 3] = [0.961, 0.620, 0.043];
 
 /// 每个像素 3×3 超采样，边缘才不锯齿。
 const SAMPLES: u32 = 3;
+
+/// `assets/omnicrawl.png` 的原图。整份仓库只有一个薯片，别在这儿另画一枚。
+static CHIP: std::sync::OnceLock<Option<Chip>> = std::sync::OnceLock::new();
+
+struct Chip {
+    width: f32,
+    height: f32,
+    /// 直通 alpha 的 RGBA，`width * height * 4`。
+    data: Vec<u8>,
+}
+
+/// 取薯片原图；解码失败就退化成「只有底色方块」，托盘不至于空着。
+fn chip() -> Option<&'static Chip> {
+    CHIP.get_or_init(|| {
+        let bytes = include_bytes!("../../assets/omnicrawl.png");
+        let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (width, height) = image.dimensions();
+        Some(Chip {
+            width: width as f32,
+            height: height as f32,
+            data: image.into_raw(),
+        })
+    })
+    .as_ref()
+}
 
 /// 算出整张图标的 RGBA（`SIZE × SIZE × 4`，直通 alpha）。
 ///
@@ -63,7 +89,7 @@ pub fn rgba_at(size: u32, state: State, phase: f32) -> Vec<u8> {
                 for sx in 0..SAMPLES {
                     let px = x as f32 + (sx as f32 + 0.5) * step;
                     let py = y as f32 + (sy as f32 + 0.5) * step;
-                    let pixel = shade(px, py, size as f32, scale, state, phase);
+                    let pixel = shade(px, py, size as f32, scale, state, phase, chip());
                     for channel in 0..3 {
                         premul[channel] += pixel[channel] * pixel[3];
                     }
@@ -74,7 +100,9 @@ pub fn rgba_at(size: u32, state: State, phase: f32) -> Vec<u8> {
             let count = (SAMPLES * SAMPLES) as f32;
             if alpha > 0.0 {
                 for channel in 0..3 {
-                    out[index + channel] = ((premul[channel] / alpha) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    out[index + channel] = ((premul[channel] / alpha) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
                 }
             }
             out[index + 3] = ((alpha / count) * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -86,11 +114,18 @@ pub fn rgba_at(size: u32, state: State, phase: f32) -> Vec<u8> {
 /// 单个采样点的颜色（直通 alpha），逐层「over」叠上去。
 ///
 /// `size` 是画布边长，`scale` 是相对 32 像素的比例（半径、圆角都按它缩）。
-fn shade(x: f32, y: f32, size: f32, scale: f32, state: State, phase: f32) -> [f32; 4] {
+fn shade(
+    x: f32,
+    y: f32,
+    size: f32,
+    scale: f32,
+    state: State,
+    phase: f32,
+    chip: Option<&Chip>,
+) -> [f32; 4] {
     let mut out = [0.0_f32; 4];
     let ring_radius = RING_RADIUS * scale;
     let ring_half = (RING_HALF * scale).max(0.6);
-    let dot_radius = DOT_RADIUS * scale;
 
     // 底：圆角方块，自带上浅下深的渐变，放到深色任务栏上才有边界。
     let cover = coverage(sd_round_rect(
@@ -108,15 +143,39 @@ fn shade(x: f32, y: f32, size: f32, scale: f32, state: State, phase: f32) -> [f3
     let t = ((y - 0.5 * scale) / (size - scale).max(1.0)).clamp(0.0, 1.0);
     over(&mut out, mix(BG_TOP, BG_BOTTOM, t), cover);
 
+    // 薯片：直接采样 assets 里那张原图，缩到方块正中，和窗口图标长得一模一样。
+    if let Some(chip) = chip {
+        let span = size * CHIP_SPAN;
+        let corner = (size - span) / 2.0;
+        if x >= corner && x < corner + span && y >= corner && y < corner + span {
+            let pixel = sample(
+                chip,
+                (x - corner) / span * chip.width,
+                (y - corner) / span * chip.height,
+            );
+            if pixel[3] > 0.0 {
+                // 有事等人时整枚薯片转琥珀：只换颜色，亮的更亮、暗的仍暗，纹理不丢。
+                let color = if state == State::Attention {
+                    let lum = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(0.3);
+                    [AMBER[0] * lum, AMBER[1] * lum, AMBER[2] * lum]
+                } else {
+                    [pixel[0], pixel[1], pixel[2]]
+                };
+                over(&mut out, color, pixel[3]);
+            }
+        }
+    }
+
     let dx = x - size / 2.0;
     let dy = y - size / 2.0;
     let distance = (dx * dx + dy * dy).sqrt();
 
-    // 环：三段状态共用同一圈，只是配色与「亮多少角度」不同。
+    // 环：只在有状态时出现，空闲就只剩薯片本身。
     let band = coverage((distance - ring_radius).abs() - ring_half);
     if band > 0.0 {
         match state {
-            State::Idle => over(&mut out, ACCENT, band * 0.92),
+            // 空闲：不画环，薯片自己就是 logo。
+            State::Idle => {}
             State::Attention => over(&mut out, AMBER, band * 0.96),
             State::Progress => {
                 over(&mut out, RING_BASE, band);
@@ -131,7 +190,8 @@ fn shade(x: f32, y: f32, size: f32, scale: f32, state: State, phase: f32) -> [f3
             State::Busy => {
                 over(&mut out, RING_BASE, band);
                 // 从正上方顺时针走：尾巴越靠后越淡，像一颗划过去的亮点。
-                let angle = (dy.atan2(dx) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU)
+                let angle = (dy.atan2(dx) + std::f32::consts::FRAC_PI_2)
+                    .rem_euclid(std::f32::consts::TAU)
                     / std::f32::consts::TAU;
                 let head = (angle - phase).rem_euclid(1.0);
                 if head < TAIL {
@@ -142,13 +202,38 @@ fn shade(x: f32, y: f32, size: f32, scale: f32, state: State, phase: f32) -> [f3
         }
     }
 
-    // 中心点：给环一个落脚处，缩到 16 像素时也不至于只剩一个空圈。
-    let dot = coverage(distance - dot_radius);
-    if dot > 0.0 {
-        let color = if state == State::Attention { AMBER } else { ACCENT };
-        over(&mut out, color, dot * 0.95);
-    }
+    out
+}
 
+/// 双线性采样原图，返回直通 alpha 的 RGBA（0..1）。`x`/`y` 是原图像素坐标。
+fn sample(chip: &Chip, x: f32, y: f32) -> [f32; 4] {
+    let max_x = (chip.width - 1.0).max(0.0);
+    let max_y = (chip.height - 1.0).max(0.0);
+    let x = x.clamp(0.0, max_x);
+    let y = y.clamp(0.0, max_y);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let stride = chip.width as usize;
+    let x1 = (x0 + 1).min(stride.saturating_sub(1));
+    let y1 = (y0 + 1).min((chip.height as usize).saturating_sub(1));
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let at = |xi: usize, yi: usize| -> [f32; 4] {
+        let index = (yi * stride + xi) * 4;
+        [
+            chip.data[index] as f32 / 255.0,
+            chip.data[index + 1] as f32 / 255.0,
+            chip.data[index + 2] as f32 / 255.0,
+            chip.data[index + 3] as f32 / 255.0,
+        ]
+    };
+    let (p00, p10, p01, p11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+    let mut out = [0.0_f32; 4];
+    for channel in 0..4 {
+        let top = p00[channel] + (p10[channel] - p00[channel]) * fx;
+        let bottom = p01[channel] + (p11[channel] - p01[channel]) * fx;
+        out[channel] = top + (bottom - top) * fy;
+    }
     out
 }
 
@@ -205,9 +290,7 @@ mod win {
         CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, ICONINFO, HICON,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 
     use super::{rgba, State, SIZE};
 
@@ -259,7 +342,13 @@ mod win {
 
             // 单色掩码每行按 2 字节对齐：32 像素 = 4 字节一行，全零即可。
             let mask_bits = vec![0_u8; 4 * SIZE as usize];
-            let mask = CreateBitmap(SIZE as i32, SIZE as i32, 1, 1, mask_bits.as_ptr() as *const c_void);
+            let mask = CreateBitmap(
+                SIZE as i32,
+                SIZE as i32,
+                1,
+                1,
+                mask_bits.as_ptr() as *const c_void,
+            );
             if mask.is_null() {
                 DeleteObject(color);
                 return null_mut();

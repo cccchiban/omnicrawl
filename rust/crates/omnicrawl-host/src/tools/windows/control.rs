@@ -7,6 +7,7 @@
 //! 也比逐节点 JSON 省得多。其余动作在结果里带 `state`（值、勾选态、可用 pattern），
 //! 核对效果读它即可，截图改为 `screenshot: true` 显式索取。
 
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -27,6 +28,9 @@ use super::screenshot::{snapshot_attachments, DesktopOutcome};
 const MAX_CONTROL_RESULTS: i64 = 100;
 const MAX_CONTROL_TEXT_CHARS: i64 = 8_192;
 const UI_AUTOMATION_TIMEOUT_SECONDS: u64 = 30;
+
+/// 子进程运行时不新开控制台窗口（本模块整体只在 Windows 编译）。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 控件树的节点上限：默认 200 已能覆盖绝大多数窗口，上限留给大表格/长列表。
 const DEFAULT_TREE_NODES: i64 = 200;
@@ -381,6 +385,9 @@ fn run_ui_automation(request: Value) -> Result<Value, ToolError> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // PowerShell 是控制台程序：桌面端是 GUI 子系统，不加这个标志每做一次
+        // 窗口自动化就弹一个控制台窗口。
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|error| ToolError::new(format!("启动 Windows UI Automation 失败：{error}")))?;
 

@@ -142,7 +142,18 @@ impl AgentService {
 /// 那里要一个 `CommandAgent`，API 侧没有那层抽象，直接用 `git` 走同样的两条判定。
 fn review_precondition(workspace: &Path, scope: &str) -> Option<String> {
     let run_git = |args: &[&str]| -> Option<(i32, String)> {
-        let output = ProcessCommand::new("git")
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            /// `git` 是控制台程序；宿主由托盘/桌面拉起时没有控制台，不加标志会弹黑框。
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut command = ProcessCommand::new("git");
+            command.creation_flags(CREATE_NO_WINDOW);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = ProcessCommand::new("git");
+        let output = command
             .args(args)
             .current_dir(workspace)
             .output()

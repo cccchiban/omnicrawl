@@ -85,7 +85,6 @@ fn version_quad(version: &str) -> String {
     format!("{},{},{},{}", parts[0], parts[1], parts[2], parts[3])
 }
 
-
 /// 找资源编译器：先看 PATH，再按 Windows SDK 的版本目录从高到低找 x64 那份。
 fn find_tool(name: &str) -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {

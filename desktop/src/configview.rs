@@ -89,10 +89,7 @@ pub fn sections_from_json(snapshot: &Value) -> Vec<ConfigSection> {
                                     .unwrap_or("string")
                                     .to_string(),
                                 value: render_value(row.get("value")),
-                                secret: row
-                                    .get("secret")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
+                                secret: row.get("secret").and_then(Value::as_bool).unwrap_or(false),
                             })
                         })
                         .collect()

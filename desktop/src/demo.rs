@@ -22,11 +22,22 @@ pub struct Demo {
     pub dialog: bool,
     chat: Chat,
     composer: String,
+    /// 命令候选菜单的翻页位置（出图要看翻页后的样子就改它）。
+    palette: chatview::PaletteState,
+    /// 是否把 `/model` 的选择器打开（`--models` 出图用）。
+    model_picker: bool,
+    /// 点开的大图（`--lightbox` 出图用）。
+    lightbox: Option<crate::lightbox::Lightbox>,
     todo: Vec<(String, bool)>,
     queue: Vec<String>,
     meta: Meta,
     usage: Usage,
     sessions: Vec<(String, String, String, u64, bool)>,
+    /// 顶部标签栏的演示数据（多开的会话 + 一格子代理）。
+    tabs: Vec<crate::tabs::Tab>,
+    active_tab: usize,
+    /// 子代理标签那页的只读正文（`--snapshot subagent` 出图用）。
+    sub_chat: Chat,
     tasks: Vec<(String, String, String, String, bool)>,
     approval: String,
     effort: String,
@@ -59,7 +70,20 @@ pub struct Demo {
     boot: Vec<String>,
     /// 截图用的外观：`None` 表示不动（沿用 `Context` 建帧时的主题）。
     appearance: Option<Appearance>,
+    /// `--git` 出图：塞一份假状态，把右侧 Git 面板撑起来。
+    git: Option<crate::git::Panel>,
 }
+
+/// 中英混排的思考样张：中文行、纯英文行、中英混排行各来一条，用来看行距是否一致
+/// （`--snapshot think` 用）。
+const REASONING_SAMPLE: &str = "\
+用户想搜索终末地 (Arknights: Endfield, 明日方舟: 终末地) 最新版本相关资讯。这是公开资料搜索，用 web_search。
+先看看当前时间背景？不知道具体日期，但可以直接搜索。
+我应该先调用 web_search。注意可能有多个渠道。先搜一次中文关键词。
+There's some inconsistency: 1.7 vs 2.0 for \"Meeting You in the World o'Shrooms\". Let me fetch official page.
+Let me fetch the official version update notes and the version briefing page.
+Let me fetch:
+";
 
 /// Markdown 样张：一段回复里把能画的块都排一遍（`--snapshot md` 用）。
 ///
@@ -111,6 +135,40 @@ $$
 $$
 ";
 
+/// 压测样张里每轮都重复的那段回复：长度接近一条正常的长答案（几百字 + 代码 + 表格），
+/// 这样块高不是「96 的估算值」，量出来的帧耗时才有意义。
+const STRESS_REPLY: &str = "\
+## 这一轮的结论
+
+按 crate 分组数完，**27 处** `unsafe` 调用点里有 14 处在内核程序的 FFI 边界上，
+9 处在连接器的 Windows 句柄封装里，剩下 4 处是测试用的临时桩。计数用 grep 交叉核对过，
+每个调用点都记了文件与行号，逐条点开能对上。
+
+- 内核程序的 FFI 边界：`rust/crates/omnicrawl-host/src/sandbox/windows/`
+- 连接器的句柄封装：`rust/crates/omnicrawl-connectors/src/platform/`
+- 测试桩：`rust/crates/*/tests/`
+
+```rust
+// 把句柄封装收进一个安全类型，调用点不再裸传指针
+pub struct Handle(*mut c_void);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+```
+
+| crate | unsafe | 说明 |
+| --- | --- | --- |
+| omnicrawl-host | 14 | FFI 边界 |
+| omnicrawl-connectors | 9 | 句柄封装 |
+| 其余 | 4 | 测试桩 |
+
+下一步打算把这批封装进去，再跑一遍全量测试确认没有回归。目录占用那边，
+`desktop` 自己不到 2MB，真正占地方的是 G 盘的编译产物与 node_modules。
+";
+
 impl Demo {
     /// 指定出图用的外观（`--light` / `--dark`）：既记在页面上，也真的切一次主题。
     pub fn appearance(mut self, mode: Appearance) -> Demo {
@@ -131,6 +189,57 @@ impl Demo {
         self
     }
 
+    /// 把示例对话换成一段中英混排的思考块（只留一屏，用来看中英文行距）。
+    pub fn reasoning_only(mut self) -> Demo {
+        let mut chat = Chat::new();
+        chat.push_user("查一下终末地最新版本。");
+        chat.begin_run();
+        chat.append_reasoning(REASONING_SAMPLE);
+        chat.finish("");
+        self.chat = chat;
+        self.attach.clear();
+        self.queue.clear();
+        self.todo.clear();
+        self
+    }
+
+    /// 造一段长对话：反复叠「提问 + 长回复 + 工具卡」。
+    ///
+    /// 存在的意义是量滚动：对话区是「只画盖住视窗的那几块」，块一多、块一长，
+    /// 滚动到底卡不卡就全靠这个样张看得出来（`--snapshot chat --stress=40`）。
+    pub fn stress(mut self, rounds: usize) -> Demo {
+        let mut chat = Chat::new();
+        for round in 0..rounds {
+            chat.push_user(&format!(
+                "第 {round} 轮：把 rust/crates 下这一批调用点整理出来，顺带看下 desktop 目录多大。"
+            ));
+            chat.begin_run();
+            // 每轮都标上轮次：样张里的块长得一模一样，不编号就分不清滚到了哪一块。
+            chat.append_delta(&STRESS_REPLY.replace("这一轮的结论", &format!("第 {round} 轮结论")));
+            chat.finish("");
+            chat.tool_started(
+                &format!("stress-{round}"),
+                "worklog_search_rerank",
+                json!({ "query": format!("unsafe 用法 {round}"), "limit": 5 }),
+            );
+            chat.tool_finished(
+                &format!("stress-{round}"),
+                true,
+                "命中 3 条工作日志：rust/crates/omnicrawl-host/src/sandbox/windows/handle.rs 等。",
+            );
+        }
+        self.chat = chat;
+        self.attach.clear();
+        self.queue.clear();
+        self
+    }
+
+    /// 把对话区钉在某个滚动位置（`scroll` 是「视窗下沿离内容末尾多远」）。
+    pub fn scrolled(mut self, scroll: f32) -> Demo {
+        self.chat.scroll = scroll;
+        self
+    }
+
     /// `empty` 为真时不给示例对话，用来拍欢迎页。
     pub fn new(view: View, dialog: bool, tab: SettingsTab, empty: bool) -> Demo {
         // 对象栏 + `--dialog`：把「改一条」的表单也打开，截图能一次看全列表与表单；
@@ -138,16 +247,15 @@ impl Demo {
         let (entities, entity_draft, entity_pending) = {
             let panes = demo_entities();
             let (draft, pending) = match (dialog, tab) {
-                (true, SettingsTab::Entities(collection)) => match panes
-                    .iter()
-                    .find(|pane| pane.collection == collection)
-                {
-                    Some(pane) => (
-                        pane.rows.first().map(|row| pane.draft_of(row)),
-                        pane.rows.first().map(|row| row.key.clone()),
-                    ),
-                    None => (None, None),
-                },
+                (true, SettingsTab::Entities(collection)) => {
+                    match panes.iter().find(|pane| pane.collection == collection) {
+                        Some(pane) => (
+                            pane.rows.first().map(|row| pane.draft_of(row)),
+                            pane.rows.first().map(|row| row.key.clone()),
+                        ),
+                        None => (None, None),
+                    }
+                }
                 _ => (None, None),
             };
             (panes, draft, pending)
@@ -235,6 +343,9 @@ impl Demo {
             dialog,
             chat,
             composer: String::new(),
+            palette: chatview::PaletteState::default(),
+            model_picker: false,
+            lightbox: None,
             todo: vec![
                 ("扫描 rust/crates 的 unsafe".to_string(), true),
                 ("统计 desktop 目录占用".to_string(), true),
@@ -279,8 +390,17 @@ impl Demo {
                     false,
                 ),
             ],
-            tasks: vec![
-                (
+            tabs: vec![
+                crate::tabs::Tab::session("20261201-093012-7f3a", "unsafe 用法盘点"),
+                crate::tabs::Tab::session("20261130-221144-1c02", "G 盘编译目录迁移"),
+                crate::tabs::Tab::subagent(
+                    "batch-7f31",
+                    "batch-7f31",
+                    "子代理 · 扫描 unsafe",
+                ),
+            ],
+            active_tab: 0,
+            tasks: vec![                (
                     "batch-7f31".to_string(),
                     "扫描 30 个 crate 的 unsafe 调用点".to_string(),
                     "运行中".to_string(),
@@ -353,6 +473,7 @@ impl Demo {
             config: demo_config(),
             config_note: String::new(),
             config_edit: None,
+            sub_chat: Chat::new(),
             entities,
             entity_draft,
             entity_pending,
@@ -367,12 +488,50 @@ impl Demo {
                 "本地决策服务：已就绪，复用本机那一份（pid 31284）。".to_string(),
             ],
             appearance: None,
+            git: None,
         }
+    }
+
+    /// 截图用：切到子代理那格标签，正文填成「跑了一半」的样子。
+    pub fn subagent_tab(mut self) -> Demo {
+        self.active_tab = 2;
+        self.sub_chat.push_notice("review 子代理开始执行。");
+        self.sub_chat
+            .push_user("审一下 desktop/src/app.rs 里标签栏那条路径");
+        self.sub_chat.append_delta(
+            "先看切换这一条：`select_tab` 只在会话 id 真的变了才请内核重起，\n同一格重复点不会白等一次回放。",
+        );
+        self.sub_chat.finish("");
+        self.sub_chat
+            .tool_started("call-1", "grep", json!({ "pattern": "SwitchSession" }));
+        self.sub_chat
+            .tool_finished("call-1", true, "app.rs:1141  Command::SwitchSession(id)");
+        self.sub_chat.push_notice("子代理完成。");
+        self
     }
 
     /// 截图用：把网络审批弹层支起来。
     pub fn open_net_dialog(&mut self, target: &str, remaining: u64) {
         self.net = Some((target.to_string(), remaining));
+    }
+
+    /// 截图用：把 `/model` 的选择器支起来。
+    pub fn open_model_picker(mut self) -> Demo {
+        self.model_picker = true;
+        self
+    }
+
+    /// 截图用：把示例图摊成大图预览（拖动 / 缩放 / 复制那一层）。
+    ///
+    /// `zoom` 给 `--lightbox=3` 这种「放大到超出窗口」的取景用，默认 1 表示「适合窗口」。
+    pub fn open_lightbox(mut self, zoom: f32) -> Demo {
+        if let Some(path) = sample_image() {
+            self.lightbox = crate::lightbox::Lightbox::open(&path);
+            if let Some(light) = &mut self.lightbox {
+                light.set_zoom(zoom);
+            }
+        }
+        self
     }
 
     /// 截图用：给输入区挂一个附件（拖入文件 / 粘贴路径之后的样子）。
@@ -381,6 +540,61 @@ impl Demo {
         item.open = open;
         self.attach.push(item);
         self
+    }
+
+    /// 截图用：把右侧 Git 面板撑开（`--git`）。
+    pub fn with_git(mut self) -> Demo {
+        self.git = Some(crate::git::Panel::preview(sample_git()));
+        self
+    }
+}
+
+/// 出图用的假 git 状态：分支、同步数、文件形状都与真数据一致，只是内容写死。
+fn sample_git() -> crate::git::Status {
+    use crate::git::{Change, Mark, Status};
+
+    fn change(mark: Mark, path: &str, staged: bool) -> Change {
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((dir, name)) => (dir.to_string(), name.to_string()),
+            None => (String::new(), path.to_string()),
+        };
+        Change {
+            mark,
+            name,
+            dir,
+            path: path.to_string(),
+            staged,
+        }
+    }
+
+    Status {
+        branch: "main".to_string(),
+        ahead: 1,
+        behind: 0,
+        changes: vec![
+            change(Mark::Modified, "desktop/src/app.rs", true),
+            change(Mark::Modified, "desktop/src/ui.rs", false),
+            change(Mark::Added, "desktop/src/git.rs", true),
+            change(Mark::Modified, "desktop/src/tabs.rs", false),
+            change(Mark::Deleted, "desktop/src/layout_old.rs", false),
+            change(Mark::Renamed, "desktop/src/chrome.rs", false),
+        ],
+        untracked: vec![
+            change(Mark::Untracked, "desktop/assets/omnicrawl.ico", false),
+            change(Mark::Untracked, "desktop/installer/build.ps1", false),
+            change(
+                Mark::Untracked,
+                "rust/crates/omnicrawl-cli/tests/legacy.rs",
+                false,
+            ),
+        ],
+        insertions: 3187,
+        deletions: 524,
+        branches: vec![
+            "main".to_string(),
+            "dev".to_string(),
+            "feature/git-panel".to_string(),
+        ],
     }
 }
 
@@ -392,29 +606,49 @@ impl App for Demo {
         let theme = ui.theme();
         let mut next_view = None;
         ui.column().fill().bg(theme.background).children(|ui| {
+            // 与真窗口同一层外壳：出图里能看见自绘标题栏，改版才不用靠想象。
+            let _ = ui::titlebar(ui, false);
             ui.row().fill().children(|ui| {
-                if let Some(target) =
-                    ui::sidebar(ui, &self.meta, &self.usage, &self.todo, false, self.view)
-                {
+                if let Some(ui::SidebarAction::Go(target)) = ui::sidebar(
+                    ui,
+                    &self.meta,
+                    &self.usage,
+                    &self.todo,
+                    "就绪",
+                    &self.approval,
+                    false,
+                    self.view,
+                ) {
                     next_view = Some(target);
                 }
                 ui.column().fill().children(|ui| {
-                    let _ = ui::header(ui, &self.meta, "就绪", false, self.approval.as_str());
+                    // 标签栏与真窗口同一处：多开的会话与子代理各占一格。
+                    let _ = crate::tabs::bar(ui, &self.tabs, self.active_tab, self.git.is_some());
                     match self.view {
                         View::Chat => {
-                            chatview::transcript(ui, &mut self.chat, false);
-                            let palette = commands::candidates(self.composer.as_str())
-                                .into_iter()
-                                .map(|item| (item.name, item.hint))
-                                .collect::<Vec<_>>();
-                            let _ = chatview::composer(
-                                ui,
-                                &mut self.composer,
-                                false,
-                                &self.queue,
-                                &palette,
-                                &mut self.attach,
-                            );
+                            // 子代理那格只有正文，和真窗口一样不画输入区。
+                            let on_subagent = self.tabs.get(self.active_tab).is_some_and(|tab| {
+                                matches!(tab.target, crate::tabs::TabTarget::Subagent { .. })
+                            });
+                            if on_subagent {
+                                chatview::transcript(ui, &mut self.sub_chat, false);
+                                chatview::readonly_footer(ui, false);
+                            } else {
+                                chatview::transcript(ui, &mut self.chat, false);
+                                let palette = commands::candidates(self.composer.as_str())
+                                    .into_iter()
+                                    .map(|item| (item.name, item.hint))
+                                    .collect::<Vec<_>>();
+                                let _ = chatview::composer(
+                                    ui,
+                                    &mut self.composer,
+                                    false,
+                                    &self.queue,
+                                    &palette,
+                                    &mut self.attach,
+                                    &mut self.palette,
+                                );
+                            }
                         }
                         View::Sessions => {
                             let rows = self.sessions.clone();
@@ -436,6 +670,7 @@ impl App for Demo {
                                 skills: &self.skills,
                                 projects: &self.projects,
                                 tool_switches: &self.tool_switches,
+                                tool_error: "",
                                 prompt_append: &mut self.prompt_append,
                                 config: &self.config,
                                 config_note: self.config_note.as_str(),
@@ -450,7 +685,10 @@ impl App for Demo {
                                 autostart: self.autostart,
                                 onejev: self.onejev.as_str(),
                                 // 演示页给一帧「下载到 42%」，看一眼进度条与托盘环。
-                                download: Some((Some(0.42), "aoci 9B · 4.6 GB / 11.0 GB".to_string())),
+                                download: Some((
+                                    Some(0.42),
+                                    "aoci 9B · 4.6 GB / 11.0 GB".to_string(),
+                                )),
                                 boot: &self.boot,
                                 // 设置页那一行按钮要显示当前外观；没指定就按深色（截图默认）。
                                 appearance: self.appearance.unwrap_or(Appearance::Dark),
@@ -468,8 +706,11 @@ impl App for Demo {
                             }
                         }
                     }
-                    ui::footer(ui, &self.meta, &self.usage);
                 });
+                // 与真窗口同一处：Git 面板贴在正文右侧。
+                if let Some(panel) = self.git.as_mut() {
+                    let _ = ui::git_panel(ui, panel);
+                }
             });
         });
         if let Some(target) = next_view {
@@ -480,22 +721,34 @@ impl App for Demo {
             if !ui.is_dialog_open("net") {
                 ui.open_dialog("net");
             }
-            let _ = ui
-                .dialog("net")
-                .title("沙盒内程序要联网")
-                .children(|ui| {
-                    ui.text(target).mono().text_sm();
-                    ui.text(format_args!("还有 {remaining} 秒，超时按拒绝处理。"))
-                        .text_sm()
-                        .muted();
-                    ui.text("这条连接来自沙盒里跑的命令，放行只影响这一次请求。")
-                        .text_sm()
-                        .muted();
-                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                        ui.button("拒绝");
-                        ui.button("放行").primary();
-                    });
+            let _ = ui.dialog("net").title("沙盒内程序要联网").children(|ui| {
+                ui.text(target).mono().text_sm();
+                ui.text(format_args!("还有 {remaining} 秒，超时按拒绝处理。"))
+                    .text_sm()
+                    .muted();
+                ui.text("这条连接来自沙盒里跑的命令，放行只影响这一次请求。")
+                    .text_sm()
+                    .muted();
+                ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    ui.button("拒绝");
+                    ui.button("放行").primary();
                 });
+            });
+        }
+
+        // `/model` 的选择器：壳子与真窗口一致，内容直接复用 `views::model_picker`。
+        if self.model_picker {
+            if !ui.is_dialog_open("models") {
+                ui.open_dialog("models");
+            }
+            let rows = self.models.clone();
+            let current = self.meta.model.clone();
+            let _ = ui.dialog("models").title("切换模型").children(|ui| {
+                let _ = views::model_picker(ui, &rows, &current);
+                ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    ui.button("关闭");
+                });
+            });
         }
 
         // 审批弹层只在对话页开：设置页（尤其对象栏表单）被它盖住就什么都看不见了。
@@ -516,6 +769,11 @@ impl App for Demo {
                     ui.button("允许").primary();
                 });
             });
+        }
+
+        // 点开的大图（`--lightbox` 出图用）：与真窗口同一份实现。
+        if let Some(light) = &mut self.lightbox {
+            crate::lightbox::show(ui, light);
         }
     }
 }
@@ -559,7 +817,11 @@ fn demo_config() -> Vec<crate::configview::ConfigSection> {
             key: "worklog".to_string(),
             rows: vec![
                 row("enabled", "bool", "开"),
-                row("base_dir", "string", "C:\\Users\\Administrator\\.OmniCrawl\\worklog"),
+                row(
+                    "base_dir",
+                    "string",
+                    "C:\\Users\\Administrator\\.OmniCrawl\\worklog",
+                ),
                 row("flush_seconds", "int", "30"),
             ],
         },
@@ -598,7 +860,11 @@ fn demo_entities() -> Vec<crate::entityview::Pane> {
             options: if kind == "bool" {
                 vec!["true".to_string(), "false".to_string()]
             } else if kind == "choice" {
-                vec!["openai".to_string(), "anthropic".to_string(), "gemini".to_string()]
+                vec![
+                    "openai".to_string(),
+                    "anthropic".to_string(),
+                    "gemini".to_string(),
+                ]
             } else {
                 Vec::new()
             },
@@ -620,20 +886,38 @@ fn demo_entities() -> Vec<crate::entityview::Pane> {
             group: String::new(),
             title: "DeepSeek 主力".to_string(),
             active: true,
-            values: ["deepseek", "DeepSeek 主力", "deepseek", "openai", "https://api.deepseek.com", "******", "deepseek-v4.1-flash", "true"]
-                .iter()
-                .map(|item| (*item).to_string())
-                .collect(),
+            values: [
+                "deepseek",
+                "DeepSeek 主力",
+                "deepseek",
+                "openai",
+                "https://api.deepseek.com",
+                "******",
+                "deepseek-v4.1-flash",
+                "true",
+            ]
+            .iter()
+            .map(|item| (*item).to_string())
+            .collect(),
         },
         Row {
             key: "openai".to_string(),
             group: String::new(),
             title: "OpenAI 备用".to_string(),
             active: false,
-            values: ["openai", "OpenAI 备用", "openai", "openai", "https://api.openai.com/v1", "******", "gpt-4o-mini", "true"]
-                .iter()
-                .map(|item| (*item).to_string())
-                .collect(),
+            values: [
+                "openai",
+                "OpenAI 备用",
+                "openai",
+                "openai",
+                "https://api.openai.com/v1",
+                "******",
+                "gpt-4o-mini",
+                "true",
+            ]
+            .iter()
+            .map(|item| (*item).to_string())
+            .collect(),
         },
     ];
     vec![Pane {

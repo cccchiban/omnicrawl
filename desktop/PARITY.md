@@ -126,7 +126,7 @@
 | 长文本粘贴折叠 | `app.rs`：超过 400 字折成 `[[粘贴 #2: 1200 字]]`，原文存 `pastes`，提交时 `expand_pastes` 按编号还原。因为输入框自己会落字，所以是「留几帧等它落完再替换」（`settle_paste`），不是拦粘贴事件 |
 | 图片随消息上传 | `TurnRunner::submit_with_images` → `AgentService::start_run_with_images` → 桌面 `Command::Submit(text, images)`；附件的图片按 `TurnImageAttachment` 编码（png/jpeg/webp 原样，bmp/gif 转 PNG，>8 MB 只留路径）。排队消息也带着图片一起走 |
 | 公式二维排版 | `math.rs`：自写 TeX 子集解析（`\frac` `\sqrt[n]` `^` `_` `\text` 希腊字母与运算符），先量后排再画——`Painter::measure` 量宽、`Painter::text` 按基线摆、线段画分式横线与根号。`$$...$$` 走它；多行环境退回源码 |
-| 任务独立窗口 | 「任务」页「独立窗口」按钮 → 另起本进程 `--tasks-window`（cpui 一进程一窗口）。独立窗口不挂托盘、不重复准备外部服务，只当第二个视图 |
+| 任务独立窗口 | 原先是「任务」页「独立窗口」按钮 → 另起本进程 `--tasks-window`（cpui 一进程一窗口）。**现在改成同窗口标签页**：`tabs.rs` + `TasksAction::Open`，每行「查看会话」开一格只读标签；`--tasks-window` 命令行入口保留排障用，界面不再有按钮 |
 | 托盘进度环 | `tray/icon.rs` 加 `State::Progress`（环按比例点亮，2% 一格），`tray::set_progress(fraction)`；数据源是桌面自己的 OneJev 下载 |
 | 权重下载入口 | `bootstrap::fetch_onejev_model` + `Command::FetchModel`：后台线程跑 `download_model`，后端每轮取 `ProgressHandle` 快照，变了才推 `Update::ModelProgress`。设置·诊断页有进度条，托盘图标同步画环 |
 | 旧键回读 | `omnicrawl-config`：`[knowledge]` → `[worklog]` 改名后，新段没写开关时回落读旧段，老配置里显式关掉的不会被当成开启 |
@@ -186,6 +186,12 @@ DeleteEntity / ActivateEntity / FetchModel / BootServices …`），没有落到
 **弹层核对**：审批（工具执行）、沙盒联网、提问三类都走 `ui.dialog`，cpui 的模态面板自带滚动，
 超长 diff 预览与长选项列表不会被裁；三个弹层的按钮都右对齐、主操作是 primary，拒绝是普通按钮。
 沙盒联网那条没有取消键——它的语义就是「不放行就一直等」，Esc 关掉下一帧会重新弹出。
+
+**输入区**：底部会话输入框的外框是自绘的（底色 + 1px 描边 + 半径 22px），编辑仍由 cpui 的
+`ui.textarea`（3 行多行文本框）承担：外框内边距留 0，让组件那圈 6px 圆角的细边与外框重合，
+组件多出来的下边框再用一条 1px 底色盖掉，看着就是无边框输入区（cpui 0.1 没有给单个输入框
+去掉外框的公开接口）。底行左边是键位提示、右边是发送圆钮，圆钮生成中换成停止。排队提示与
+附件行仍在输入框上方，命令候选菜单仍在下方展开。
 
 
 ## 还剩的边界（不是功能缺口）
@@ -248,6 +254,20 @@ DeleteEntity / ActivateEntity / FetchModel / BootServices …`），没有落到
 - 表单页用「字段表 + 字符串值」的通用形态：界面不写死任何字段，代价是数字/布尔也要过一次
   字符串解析，好处是六份清单共用一套表单、一套校验、一套错误文案。
 
+## 推理强度补齐六档
+
+| 问题 | 原因 | 处理 |
+| --- | --- | --- |
+| 设置页与 `/effort` 最高只到 `high` | 两处档位都是手写的 `low / medium / high`，比内核的 `VALID_REASONING_EFFORTS` 少了 `xhigh` / `max` | 面板按 `EFFORT_LEVELS` 补齐六档（关闭 / 低 / 中 / 高 / 超高 / 最大，文案同 TUI 设置页），`/effort none / low / medium / high / xhigh / max` 同步放开；`disabled` / 空串在面板上折到「关闭」，否则一整排一个都不点亮 |
+| 选完档位切走再切回来就跳回旧档 | `SetEffort` 只下发内核、不写盘，而 `reasoning_effort()` 是从 `config.toml` 读的 | 按 TUI `/reasoning` 的顺序走：先下发内核，成功再写 `config.toml`；两边都做完后回读一次设置，界面那排档位与磁盘/运行期同源 |
+
+折算走 `omnicrawl_config::models::llm::normalize_reasoning_effort`，别名表只在配置域维护
+一份；桌面这边的 `effort_level()` 只负责把折算结果对到六个候选上，单测钉住六档与
+`X-High` / `maximum` / `disabled` / 空串的落点。
+
+写盘失败（例如 `config.toml` 只读）只回一句「已临时设为 …，但写入 config.toml 失败」，
+不假装设置成功——与 TUI 同一套文案口径。
+
 ## 组件化体检：把「自己搭的控件」换回 cpui 的
 
 判断标准只有一条：**这个位置表达的是一件事，还是一次选择。**
@@ -265,7 +285,7 @@ DeleteEntity / ActivateEntity / FetchModel / BootServices …`），没有落到
 | 会话/模型/项目/对象清单的 `●/○` + 「切换」按钮 | `radio` | 同一个意思写了两遍；`●/○` 是字体字符，换字体就歪 |
 | 「当前」靠 `●/○` 之外再写一个「当前」字 | 只留 radio 的实心圆 | 同上，冗余 |
 | 外观三选一用互斥按钮 | `select` | cpui 自己的文档例子就是用 `select` 选外观 |
-| 审批模式 / 推理强度用互斥按钮 | `toggle_group().small()` | 就两三个、要一直看得见当前档，这是 `toggle_group` 的用途 |
+| 审批模式 / 推理强度用互斥按钮 | `toggle_group().small()` | 档位少（3 档 / 6 档）、要一直看得见当前档；六档并排约 200px，设置页装得下 |
 | 「开启自启 / 取消自启」按钮 | `switch` | 按钮只说得清动作，说不清现在是什么状态 |
 | 对象表单的 120px 标签列 + 手写提示行 | `form` + `field().description()` | 标签宽度按最长的那一行自动对齐，点标签能聚焦，提示语挂在控件下面 |
 | 选项字段是「一排按钮」 | `select` | 选项一多就横向溢出表单 |

@@ -75,7 +75,12 @@ fn dib(size: u32, rgba: &[u8]) -> Vec<u8> {
     for y in (0..side).rev() {
         for x in 0..side {
             let index = (y * side + x) * 4;
-            let (r, g, b, a) = (rgba[index], rgba[index + 1], rgba[index + 2], rgba[index + 3]);
+            let (r, g, b, a) = (
+                rgba[index],
+                rgba[index + 1],
+                rgba[index + 2],
+                rgba[index + 3],
+            );
             if a == 0 {
                 out.extend_from_slice(&[0, 0, 0, 0]);
             } else {

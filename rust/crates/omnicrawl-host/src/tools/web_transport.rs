@@ -497,8 +497,13 @@ pub fn detect_windows_proxy() -> Option<String> {
 
 #[cfg(windows)]
 fn registry_value(name: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    /// `reg.exe` 是控制台程序，宿主是 GUI 进程时不加这个标志就会弹一个控制台窗口。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = Command::new("reg")
         .args(["query", PROXY_REGISTRY_PATH, "/v", name])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
     if !output.status.success() {

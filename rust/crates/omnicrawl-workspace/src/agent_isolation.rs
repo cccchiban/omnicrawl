@@ -182,7 +182,18 @@ impl GitOutput {
 }
 
 fn run_git(args: &[&str], cwd: &Path, check: bool) -> Result<GitOutput, AgentIsolationError> {
-    let output = Command::new("git")
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        /// `git` 是控制台程序，宿主（托盘/桌面）没有控制台，不加标志会弹一个黑框。
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = Command::new("git");
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = Command::new("git");
+    let output = command
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())

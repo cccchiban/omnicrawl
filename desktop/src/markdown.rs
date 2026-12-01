@@ -354,7 +354,9 @@ fn ordered(line: &str) -> Option<(usize, usize, &str)> {
     // 先点是，再是空格：原来先 strip 空格，导致 `1. 文本` 永远匹配不上，
     // 整段有序列表被当成一个段落，序号和正文挤成一行。
     let after = rest[digits.len()..].strip_prefix('.')?;
-    let after = after.strip_prefix(' ').or_else(|| after.strip_prefix('\t'))?;
+    let after = after
+        .strip_prefix(' ')
+        .or_else(|| after.strip_prefix('\t'))?;
     Some((indent / 2, digits.parse().unwrap_or(1), after.trim()))
 }
 

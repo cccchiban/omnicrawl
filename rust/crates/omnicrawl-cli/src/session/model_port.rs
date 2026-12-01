@@ -724,7 +724,25 @@ pub(super) fn remember_active_assistant(slot: &ActiveAssistantSlot, reply: &Agen
     if reply.tool_calls.is_empty() || !reply.message.is_object() {
         return;
     }
-    *slot.borrow_mut() = Some(reply.message.clone());
+    // 流式归并出来的协议消息里 `reasoning` 是空的（那是发往 Provider 的形状，思考剥离在
+    // `reasoning` 字段上），照原样落盘会让转录里没有这段思考——重开对话时「思考」整段
+    // 消失。这里只给**落盘用**的副本补上思考，回给模型的那条消息保持原样。
+    let mut message = reply.message.clone();
+    let empty = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    if empty && !reply.reasoning.trim().is_empty() {
+        if let Some(object) = message.as_object_mut() {
+            object.insert(
+                "reasoning_content".to_string(),
+                Value::from(reply.reasoning.trim()),
+            );
+        }
+    }
+    *slot.borrow_mut() = Some(message);
 }
 
 /// 从 `initialize` 参数里取会话配置；给了就给，缺字段或形状不对按「没给」处理。
@@ -781,4 +799,58 @@ pub(super) fn prune_candidate_of(observation: &AgentLoopObservation) -> PruneCan
         observation.result.ok,
         &observation.result.output,
     )
+}
+
+#[cfg(test)]
+mod active_assistant_tests {
+    use super::*;
+
+    fn reply(reasoning: &str) -> AgentModelReply {
+        AgentModelReply {
+            message: json!({
+                "role": "assistant",
+                "content": "看看目录。",
+                // 流式归并出来的形状：思考不在协议消息里（那一段在 `reasoning` 上）。
+                "reasoning_content": "",
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "list", "arguments": "{}"},
+                }],
+            }),
+            content: "看看目录。".to_string(),
+            tool_calls: vec![ToolCall {
+                name: "list".to_string(),
+                arguments: Map::new(),
+                id: "call-1".to_string(),
+                function_name: "list".to_string(),
+            }],
+            reasoning: reasoning.to_string(),
+            content_streamed: true,
+        }
+    }
+
+    /// 落盘副本要带上思考（否则重开对话时「思考」整段消失），回给模型的那条保持原样。
+    #[test]
+    fn persisted_copy_carries_reasoning_only() {
+        let reply = reply("先列目录再回答。");
+        let slot: ActiveAssistantSlot = Rc::new(RefCell::new(None));
+        remember_active_assistant(&slot, &reply);
+        let stored = slot.borrow().clone().expect("带工具调用的回复应当被暂存");
+        assert_eq!(stored["reasoning_content"], "先列目录再回答。");
+        assert_eq!(
+            reply.message["reasoning_content"], "",
+            "回给模型的协议消息不能被改写"
+        );
+    }
+
+    /// 没有工具调用的回复不进暂存格；空参数也一样，别把上一批的原文留下。
+    #[test]
+    fn plain_reply_is_not_stashed() {
+        let mut plain = reply("想了下。");
+        plain.tool_calls.clear();
+        let slot: ActiveAssistantSlot = Rc::new(RefCell::new(None));
+        remember_active_assistant(&slot, &plain);
+        assert!(slot.borrow().is_none());
+    }
 }

@@ -41,8 +41,9 @@ const IMAGE_EXT: &[&str] = &[
 ];
 const TEXT_EXT: &[&str] = &["txt", "md", "log", "csv", "tsv", "jsonl"];
 const CODE_EXT: &[&str] = &[
-    "rs", "py", "js", "ts", "tsx", "jsx", "go", "c", "h", "cc", "cpp", "hpp", "java", "kt", "swift",
-    "sh", "ps1", "bat", "html", "css", "scss", "sql", "lua", "toml", "yaml", "yml", "json", "ini",
+    "rs", "py", "js", "ts", "tsx", "jsx", "go", "c", "h", "cc", "cpp", "hpp", "java", "kt",
+    "swift", "sh", "ps1", "bat", "html", "css", "scss", "sql", "lua", "toml", "yaml", "yml",
+    "json", "ini",
 ];
 
 /// 输入框里挂着的附件：只描述「哪个文件」，正文仍然留在输入框里（模型拿到的就是路径）。
@@ -196,17 +197,20 @@ pub fn find_image_paths(text: &str) -> Vec<PathBuf> {
         }
     }
     for token in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '“' | '”' | ',' | ';' | '(' | ')' | '[' | ']')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '“' | '”' | ',' | ';' | '(' | ')' | '[' | ']'
+            )
     }) {
         let token = token.trim_end_matches(|c: char| matches!(c, '。' | '，' | '.' | ':' | '：'));
         if token.len() < 5 || token.len() > 512 {
             continue;
         }
-        if !IMAGE_EXT.iter().any(|ext| {
-            token
-                .to_ascii_lowercase()
-                .ends_with(&format!(".{ext}"))
-        }) {
+        if !IMAGE_EXT
+            .iter()
+            .any(|ext| token.to_ascii_lowercase().ends_with(&format!(".{ext}")))
+        {
             continue;
         }
         let path = PathBuf::from(token);
@@ -286,8 +290,13 @@ fn decode(path: &Path, max_w: u32, max_h: u32) -> Option<Bitmap> {
         return None;
     }
     let image = image::open(path).ok()?;
-    // `thumbnail` 等比缩略，不会把宽高拉变形。
-    let thumb = image.thumbnail(max_w.max(1), max_h.max(1));
+    // `thumbnail` 是「缩到上限以内」，但上限比原图大的时候它会插值放大——小图预览糊成一片
+    // 就是这么来的。先把上限压回原尺寸，只缩不放。
+    let target = (
+        max_w.min(image.width()).max(1),
+        max_h.min(image.height()).max(1),
+    );
+    let thumb = image.thumbnail(target.0, target.1);
     let rgba = thumb.to_rgba8();
     let (w, h) = rgba.dimensions();
     Bitmap::from_rgba(w, h, rgba.into_raw())
@@ -328,9 +337,34 @@ pub fn preview(ui: &mut Ui<'_>, path: &Path, max_w: f32, max_h: f32, header: boo
                 let (w, h) = bitmap.size();
                 // 只缩不放：小图按原尺寸画，放大只会糊。
                 let scale = (width / w as f32).min(max_h / h as f32).min(1.0);
-                ui.image(&bitmap)
+                let shot = ui
+                    .image(&bitmap)
                     .w((w as f32 * scale).max(48.0))
-                    .h((h as f32 * scale).max(32.0));
+                    .h((h as f32 * scale).max(32.0))
+                    .response();
+                // 点一下就放大看：拖动、缩放、复制在 `lightbox` 那一层里做。
+                // 图片控件在 cpui 里不吃指针，所以命中按它自己的矩形算，不靠 `clicked()`。
+                // 大图正开着时整页被盖住，这时指针压在这张图上也不该算「点图」——否则在图上
+                // 一拖就又重开一张，缩放和位移全被冲掉。
+                let rect = shot.rect();
+                let over = !crate::lightbox::is_open()
+                    && ui
+                        .input()
+                        .pointer
+                        .map(|(x, y)| {
+                            x >= rect.x
+                                && x <= rect.x + rect.w
+                                && y >= rect.y
+                                && y <= rect.y + rect.h
+                        })
+                        .unwrap_or(false);
+                if over {
+                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                    ui.tooltip(&shot, "点开看大图（可拖动、缩放、复制）");
+                    if ui.input().pressed {
+                        crate::lightbox::request(path);
+                    }
+                }
             }
             None => {
                 ui.text("无法预览（格式不支持或文件过大）")

@@ -42,11 +42,15 @@ pub const LIST: &[Item] = &[
     },
     Item {
         name: "/effort",
-        hint: "推理强度：low / medium / high",
+        hint: "推理强度：none / low / medium / high / xhigh / max",
     },
     Item {
         name: "/tasks",
         hint: "子代理与后台任务",
+    },
+    Item {
+        name: "/model",
+        hint: "所有渠道的模型：选中即切换",
     },
     Item {
         name: "/settings",
@@ -110,6 +114,8 @@ pub enum Action {
     Effort(String),
     Tasks,
     Settings,
+    /// `/model`：所有渠道的模型清单，选一条直接切换（对话页弹层，不进设置页）。
+    Models,
     /// 直接打开设置页的某一栏（`/mcp`、`/skills`、`/diagnostics`）。
     OpenSettings(crate::views::SettingsTab),
     /// 清理记忆。
@@ -165,12 +171,18 @@ pub fn parse(input: &str) -> Action {
                 _ => Action::Usage("/approval auto|manual|review"),
             }
         }
+        // 六档与内核 `VALID_REASONING_EFFORTS` 一致。白名单只认规范写法，
+        // 输错（`/effort ultra`）就把可选值列出来，别让它变成一条发给模型的提问。
         "/effort" => match rest {
-            "low" | "medium" | "high" => Action::Effort(rest.to_string()),
-            _ => Action::Usage("/effort low|medium|high"),
+            "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
+                Action::Effort(rest.to_string())
+            }
+            _ => Action::Usage("/effort none|low|medium|high|xhigh|max"),
         },
         "/tasks" => Action::Tasks,
-        "/settings" => Action::Settings,
+        // 别名收着点：手快打少一个字母（`/seting`、`/setting`）不该变成一条发给模型的提问。
+        "/settings" | "/setting" | "/seting" | "/设置" => Action::Settings,
+        "/model" | "/models" | "/模型" => Action::Models,
         "/mcp" => Action::OpenSettings(crate::views::SettingsTab::Mcp),
         "/skills" => Action::OpenSettings(crate::views::SettingsTab::Skills),
         "/diagnostics" => Action::OpenSettings(crate::views::SettingsTab::Diagnostics),
@@ -225,6 +237,17 @@ mod tests {
         assert!(matches!(parse("/rename 新标题"), Action::Rename(title) if title == "新标题"));
         assert!(matches!(parse("/rename"), Action::Usage(_)));
         assert!(matches!(parse("/effort high"), Action::Effort(level) if level == "high"));
+        // 六档全通：原先只有 low / medium / high，`xhigh` 与 `max` 在命令里也用不了。
+        assert!(matches!(parse("/effort none"), Action::Effort(level) if level == "none"));
+        assert!(matches!(parse("/effort xhigh"), Action::Effort(level) if level == "xhigh"));
+        assert!(matches!(parse("/effort max"), Action::Effort(level) if level == "max"));
+        assert!(matches!(parse("/effort ultra"), Action::Usage(_)));
+        assert!(matches!(parse("/model"), Action::Models));
+        assert!(matches!(parse("/models"), Action::Models));
+        // 少打一个字母的 `/settings` 也认，别落到「未知命令」。
+        assert!(matches!(parse("/seting"), Action::Settings));
+        assert!(matches!(parse("/setting"), Action::Settings));
+        assert!(matches!(parse("/settings"), Action::Settings));
     }
 
     #[test]
@@ -235,11 +258,14 @@ mod tests {
         assert!(matches!(parse("/skills"), Action::OpenSettings(_)));
         assert!(matches!(parse("/memory:clean"), Action::CleanMemory));
         assert!(matches!(parse("/history"), Action::History));
-        assert!(
-            matches!(parse("/sandbox"), Action::OpenSettings(SettingsTab::Config("sandbox")))
-        );
+        assert!(matches!(
+            parse("/sandbox"),
+            Action::OpenSettings(SettingsTab::Config("sandbox"))
+        ));
         assert!(matches!(parse("/review"), Action::Review(scope) if scope.is_empty()));
-        assert!(matches!(parse("/review HEAD~3..HEAD"), Action::Review(scope) if scope == "HEAD~3..HEAD"));
+        assert!(
+            matches!(parse("/review HEAD~3..HEAD"), Action::Review(scope) if scope == "HEAD~3..HEAD")
+        );
     }
 
     #[test]

@@ -290,6 +290,14 @@ fn run_git(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // `git` 是控制台程序：宿主没有控制台时（托盘/桌面拉起的会话）不设这个标志，
+    // 每跑一条 git 就会新建一个可见的控制台窗口。输出全走管道，不受影响。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     if let Some(directory) = cwd {
         command.current_dir(directory);
     }

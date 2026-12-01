@@ -70,7 +70,10 @@ mod tests {
         let dark = Theme::dark();
         assert_eq!(on(&dark, dark.background, dark.success), dark.success);
         let light = Theme::light();
-        assert_eq!(on(&light, light.background, light.foreground), light.foreground);
+        assert_eq!(
+            on(&light, light.background, light.foreground),
+            light.foreground
+        );
     }
 
     #[test]

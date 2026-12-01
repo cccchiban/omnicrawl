@@ -13,9 +13,9 @@
 //!
 //! 非 Windows 平台整块退化成空实现：`ready()` 永远是假，关窗就是关窗。
 
-pub mod icon;
 /// exe 资源里那份 `.ico` 的打包（`--icon-ico` 生成，`build.rs` 编进可执行文件）。
 pub mod ico;
+pub mod icon;
 
 /// cpui 的主窗口标题，找窗口时按它匹配。
 pub const WINDOW_TITLE: &str = "OmniCrawl Desktop";
@@ -57,7 +57,7 @@ pub use stub::*;
 
 #[cfg(not(windows))]
 mod stub {
-    use cpui::{Window, Waker};
+    use cpui::{Waker, Window};
 
     use super::{Action, IconState, Level};
 
@@ -129,8 +129,8 @@ mod imp {
         IsWindowVisible, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
         SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TrackPopupMenu, TranslateMessage,
         IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+        WM_RBUTTONUP, WNDCLASSW,
     };
 
     use super::icon::{self, State as IconState};
@@ -354,8 +354,7 @@ mod imp {
         }
         let fraction = fraction.clamp(0.0, 1.0);
         let bucket = (fraction * 50.0).round() as u32;
-        if ICON_STATE.load(Ordering::Relaxed) == 3
-            && ICON_BUCKET.load(Ordering::Relaxed) == bucket
+        if ICON_STATE.load(Ordering::Relaxed) == 3 && ICON_BUCKET.load(Ordering::Relaxed) == bucket
         {
             return true;
         }

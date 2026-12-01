@@ -25,6 +25,12 @@ impl AgentService {
             limit: usize,
             archived: bool,
         ) -> Result<Vec<SessionIndexEntry>, ApiError> {
+            let store = self.session_store()?;
+            // 盘上被删掉的会话（清磁盘、手动删 sessions/*.jsonl）在索引里还留着记录：
+            // 先按「转录是否还在」清一遍，列表与索引此后就都是可打开的那些。
+            store
+                .prune_missing_sessions(utc_now())
+                .map_err(session_store_error)?;
             let query = SessionListQuery {
                 workspace_root: None,
                 project_path: None,
@@ -34,7 +40,7 @@ impl AgentService {
                 exclude_empty_placeholders: true,
                 keep_empty_placeholder: None,
             };
-            self.session_store()?
+            store
                 .list_sessions_filtered(&query)
                 .map_err(session_store_error)
         }
@@ -128,6 +134,35 @@ impl AgentService {
             session_id: &str,
             workspace_root: Option<&Path>,
         ) -> Result<String, ApiError> {
+            // 目标会话的转录可能已经被删掉（清磁盘、手动删文件），索引里却还留着 id。
+            // 先清一遍幽灵记录；目标本身是幽灵就当场报「已清理」，别把内核重起一遍再失败——
+            // 那条路在界面上只表现为「加载失败」，用户既看不出原因也不知道记录已经没用了。
+            let target = session_id.trim().to_string();
+            if !target.is_empty() {
+                let store = self.session_store()?;
+                let dropped = store
+                    .prune_missing_sessions(utc_now())
+                    .map_err(session_store_error)?;
+                if dropped.iter().any(|id| id.trim() == target) {
+                    return Err(ApiError::new(
+                        "SESSION_NOT_FOUND",
+                        format!("会话 {target} 的转录文件已不存在，这条记录已从列表里清除。"),
+                        StatusCode::NOT_FOUND,
+                        None,
+                    ));
+                }
+                // 索引里根本没有这条（0 条的空占位在切走时被内核丢弃、或记录已被删除）：
+                // 同样当场拒绝。拿它去重起内核时，旧内核已经被收掉、新内核又在握手里回
+                // 「未找到会话」，服务会停在「没有内核」的状态，界面上则是一条关不掉的标签。
+                if !store.has_session(&target).map_err(session_store_error)? {
+                    return Err(ApiError::new(
+                        "SESSION_NOT_FOUND",
+                        format!("未找到会话：{target}（这条记录已经不存在，标签可以关掉）"),
+                        StatusCode::NOT_FOUND,
+                        None,
+                    ));
+                }
+            }
             let mut runner_guard = self
                 .runner
                 .try_lock()

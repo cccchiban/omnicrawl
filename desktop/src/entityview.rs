@@ -217,10 +217,22 @@ pub fn pane(
             .text_sm()
             .muted();
         ui.spacer();
-        if data.allows_new && ui.button("新建").small().primary().icon(IconName::Plus).clicked() {
+        if data.allows_new
+            && ui
+                .button("新建")
+                .small()
+                .primary()
+                .icon(IconName::Plus)
+                .clicked()
+        {
             action = Action::New;
         }
-        if ui.button("重新读取").small().icon(IconName::Refresh).clicked() {
+        if ui
+            .button("重新读取")
+            .small()
+            .icon(IconName::Refresh)
+            .clicked()
+        {
             action = Action::Refresh;
         }
     });
@@ -291,7 +303,11 @@ pub fn pane(
                 if changed {
                     action = Action::Activate(row.key.clone());
                 }
-                ui.text(row.key.as_str()).mono().text_sm().muted().truncate();
+                ui.text(row.key.as_str())
+                    .mono()
+                    .text_sm()
+                    .muted()
+                    .truncate();
                 ui.spacer();
                 if ui.button("改").small().clicked() {
                     action = Action::Edit(row.key.clone());

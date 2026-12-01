@@ -5,7 +5,7 @@
 //! `start_run` / `events_after` / `decide_confirmation` / `decide_question`，会话、运行期
 //! 设置、子代理与监控也都有现成方法。界面只消费它的结果，因此不需要照搬 TUI 的状态机。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::BufReader;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -15,10 +15,10 @@ use std::time::Duration;
 use cpui::Waker;
 use omnicrawl_api::service::{options_from_process, resolve_kernel_program, KernelLaunch};
 use omnicrawl_api::AgentService;
+use omnicrawl_config::core::runtime::ConfigEnvironment;
 use omnicrawl_host::kernel::KernelClient;
 use omnicrawl_ipc::bridge::TurnImageAttachment;
-use omnicrawl_config::core::runtime::ConfigEnvironment;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::configview::{sections_from_json, ConfigSection};
 use crate::entityview::Pane as EntityPane;
@@ -46,7 +46,10 @@ pub enum Command {
         answer: String,
     },
     /// 回答沙盒内的网络连接审批。
-    AnswerNet { id: u64, approved: bool },
+    AnswerNet {
+        id: u64,
+        approved: bool,
+    },
     /// 登记重绘唤醒器（每帧更新一次，界面重建后仍然有效）。
     Waker(Waker),
     /// 拉会话列表。
@@ -65,11 +68,13 @@ pub enum Command {
     Archive,
     /// 切换审批模式（auto / manual / review）。
     SetApproval(String),
-    /// 设置推理强度（low / medium / high）。
+    /// 设置推理强度（none / low / medium / high / xhigh / max），并写回 `config.toml`。
     SetEffort(String),
     /// 拉运行期设置与子代理、后台任务。
     LoadSettings,
     LoadTasks,
+    /// 去一个子代理任务已经跑过的过程（打开它的标签页时补历史）。
+    ReplaySubagent(String),
     /// 取消一个子代理任务。
     CancelTask(String),
     /// 删除一个会话（界面上要连按两次）。
@@ -89,7 +94,10 @@ pub enum Command {
     /// 设置页「工具」栏：读开关表。
     LoadToolSwitches,
     /// 翻一个工具开关。
-    SetToolSwitch { name: String, enabled: bool },
+    SetToolSwitch {
+        name: String,
+        enabled: bool,
+    },
     /// 提示词附加段：读 / 写。
     LoadPromptAppend,
     SetPromptAppend(String),
@@ -113,9 +121,15 @@ pub enum Command {
         values: Vec<(String, String)>,
     },
     /// 结构化清单：删一条。
-    DeleteEntity { collection: String, key: String },
+    DeleteEntity {
+        collection: String,
+        key: String,
+    },
     /// 结构化清单：把某一条设成当前。
-    ActivateEntity { collection: String, key: String },
+    ActivateEntity {
+        collection: String,
+        key: String,
+    },
     /// 沙盒状态一行字（`/sandbox` 用它说明「配置说想要什么、本机真能做到什么」）。
     LoadSandbox,
     /// `/review [范围]`：派生评审子代理，报告进对话流。
@@ -154,11 +168,19 @@ pub struct TaskRow {
 /// 历史消息（切换会话时回放）。
 pub enum HistoryItem {
     User(String),
+    /// 一段隐藏推理（转录里的 `reasoning_content`）：回放成弱化的「思考」块。
+    ///
+    /// 实时那一份来自推理增量，存档这一份只在转录里——不带回来，重开对话就只剩正文与
+    /// 工具卡，「思考」整段消失。
+    Thinking(String),
     Assistant(String),
     Tool {
         id: String,
         name: String,
-        ok: bool,
+        /// 公开投影过的参数（`tool_call_requested.arguments`）。
+        arguments: Value,
+        /// `None` 表示转录里只有请求、没有结果（回合被中断、或结果被清理过）。
+        ok: Option<bool>,
         output: String,
     },
 }
@@ -184,6 +206,20 @@ pub enum Update {
     },
     /// 切换会话后的历史。
     History(Vec<HistoryItem>),
+    /// 换会话失败。
+    ///
+    /// `missing` 为真：目标会话在内核里已经不存在（空占位被丢弃、转录被删、记录被清理）。
+    /// 界面要据此把那一格标签摘掉——留着它只会点一次报一次，关掉还可能被列表刷新补回来。
+    SwitchFailed {
+        session_id: String,
+        message: String,
+        missing: bool,
+    },
+    /// 切换会话成功：界面收到才把视图切到对话页。
+    ///
+    /// 与 `History` 分开是因为「切到哪条会话」这件事可能失败——目标会话的转录
+    /// 被删掉时只会来一条 `Notice` 和一份新列表，此时不该把用户扔到一个空对话页。
+    Switched,
     /// 运行期设置。
     Settings {
         approval: String,
@@ -207,6 +243,12 @@ pub enum Update {
     Diagnostics(String),
     /// `[tools]` 开关表（名称, 是否启用，按名称排序）。
     ToolSwitches(Vec<(String, bool)>),
+    /// `[tools]` 整段读不出来：原样带上原因，工具页显示它而不是只说「没有读到」。
+    ///
+    /// 这一栏最容易出现「界面空白、配置明明写着」的错觉——段里有一个不认识的键
+    /// （旧版本的 `subagent`、或者打错的键名）就会整段失败。只发一条 `Notice` 的话，
+    /// 人站在设置页上根本看不到原因。
+    ToolSwitchesFailed(String),
     /// 提示词附加段。
     PromptAppend(String),
     /// 计划模式当前值（空串表示没进模式）。
@@ -370,11 +412,16 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     let mut net_seen: Option<(u64, String, u64)> = None;
     // 在途的权重下载：有就每轮取一次进度，变了才推。
     let mut model_fetch: Option<ModelFetch> = None;
+    // 子代理事件的游标：和主回合的事件流分开算（那边是 per-run 的序号）。
+    let mut subagent_cursor: u64 = 0;
+    // 空闲时不必每 80ms 都去存储里问一次「最近一次 Run」：隔几拍看一次就够。
+    let mut subagent_tick: u32 = 0;
 
     loop {
         match commands.recv_timeout(POLL) {
             Ok(Command::Waker(next)) => waker = Some(next),
-            Ok(Command::Submit(text, images)) => match service.start_run_with_images(&text, images) {
+            Ok(Command::Submit(text, images)) => match service.start_run_with_images(&text, images)
+            {
                 Ok(record) => {
                     push!(
                         dirty,
@@ -410,6 +457,8 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             Ok(Command::ListSessions) => push!(dirty, sessions_update(&service)),
             Ok(Command::NewSession) => match service.switch_session("", None) {
                 Ok(id) => {
+                    // 换会话 = 换一条子代理事件流，游标得从头算。
+                    subagent_cursor = 0;
                     push!(dirty, Update::Notice(format!("已新建会话 {id}")));
                     push!(dirty, Update::History(Vec::new()));
                 }
@@ -417,11 +466,28 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             },
             Ok(Command::SwitchSession(id)) => match service.switch_session(&id, None) {
                 Ok(switched) => {
+                    subagent_cursor = 0;
                     let history = replay(&service, &switched);
                     push!(dirty, Update::Notice(format!("已切换到会话 {switched}")));
                     push!(dirty, Update::History(history));
+                    push!(dirty, Update::Switched);
                 }
-                Err(error) => push!(dirty, Update::Notice(error.message)),
+                Err(error) => {
+                    // 目标会话已不存在（转录被删、空占位被丢弃、记录被清理）：刷新列表把那一行
+                    // 摘掉，否则它会一直留在页面上，点一次报一次。
+                    let missing = error.code == "SESSION_NOT_FOUND"
+                        || error.code == "NOT_FOUND"
+                        || error.message.contains("未找到会话");
+                    push!(
+                        dirty,
+                        Update::SwitchFailed {
+                            session_id: id,
+                            message: error.message,
+                            missing,
+                        }
+                    );
+                    push!(dirty, sessions_update(&service));
+                }
             },
             Ok(Command::Rename(title)) => match service.rename_current_session(&title) {
                 Ok(entry) => push!(dirty, Update::Renamed(entry.title)),
@@ -456,21 +522,60 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                     None => push!(dirty, Update::Notice(format!("未知审批模式 {mode}。"))),
                 }
             }
-            Ok(Command::SetEffort(level)) => match service.apply_reasoning_effort(&level) {
-                Ok(()) => push!(dirty, Update::Notice(format!("推理强度已设为 {level}。"))),
-                Err(error) => push!(dirty, Update::Notice(error.message)),
-            },
-            Ok(Command::LoadSettings) => {
-                let snapshot = service.runtime_snapshot();
-                push!(
-                    dirty,
-                    Update::Settings {
-                        approval: service.approval_mode(),
-                        effort: service.reasoning_effort(),
-                        model: service.current_model(),
-                        snapshot: serde_json::to_string_pretty(&snapshot).unwrap_or_default(),
+            Ok(Command::SetEffort(level)) => {
+                // 与 TUI 的 `/reasoning` 同一条顺序：先切运行期，再写回 `config.toml`。
+                // 只切运行期的话，切走再切回「运行期」栏（会重新读一次设置）就跳回磁盘上的
+                // 旧档；反过来先写盘的话，回合在途被内核拒绝时会留下「磁盘改了、内核没改」。
+                match service.apply_reasoning_effort(&level) {
+                    Ok(()) => {
+                        match omnicrawl_config::models::llm::save_reasoning_effort(
+                            service.environment(),
+                            &level,
+                            None,
+                        ) {
+                            Ok(_) => push!(
+                                dirty,
+                                Update::Notice(format!(
+                                    "推理强度已设为 {level}，并已写入 config.toml。"
+                                ))
+                            ),
+                            Err(error) => push!(
+                                dirty,
+                                Update::Notice(format!(
+                                    "推理强度已临时设为 {level}，但写入 config.toml 失败：{}",
+                                    error.message()
+                                ))
+                            ),
+                        }
                     }
-                );
+                    Err(error) => push!(dirty, Update::Notice(error.message)),
+                }
+                // 不论成没成，都按磁盘/运行期的实际值回读一次那一排档位。
+                push!(dirty, settings_update(&service));
+            }
+            Ok(Command::LoadSettings) => push!(dirty, settings_update(&service)),
+            Ok(Command::ReplaySubagent(task)) => {
+                // 打开一格子代理会话时补历史：从 0 号游标捞一遍这条任务的事件，
+                // 只放这一条的（别的任务已经在各自的标签里了，再来一遍就是重复）。
+                let session = service.current_subagent_session_id();
+                for event in service.subagent_events_after(&session, 0) {
+                    let belongs = |key: &str| {
+                        event
+                            .data
+                            .get(key)
+                            .and_then(|value| value.as_str())
+                            .is_some_and(|value| value == task)
+                    };
+                    if belongs("task_id") || belongs("batch_id") {
+                        push!(
+                            dirty,
+                            Update::Event {
+                                name: event.event,
+                                data: event.data,
+                            }
+                        );
+                    }
+                }
             }
             Ok(Command::LoadTasks) => {
                 let mut rows: Vec<TaskRow> = Vec::new();
@@ -556,9 +661,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                         let history = replay(&service, &switched);
                         push!(
                             dirty,
-                            Update::Notice(format!(
-                                "已切换到工作区 {path}（内核已按新根重起）"
-                            ))
+                            Update::Notice(format!("已切换到工作区 {path}（内核已按新根重起）"))
                         );
                         push!(dirty, Update::Projects(project_rows(&service)));
                         push!(dirty, Update::History(history));
@@ -588,11 +691,8 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
             Ok(Command::LoadToolSwitches) => match service.tool_switches() {
-                Ok(switches) => push!(
-                    dirty,
-                    Update::ToolSwitches(switches.into_iter().collect())
-                ),
-                Err(error) => push!(dirty, Update::Notice(error.message)),
+                Ok(switches) => push!(dirty, Update::ToolSwitches(switches.into_iter().collect())),
+                Err(error) => push!(dirty, Update::ToolSwitchesFailed(error.message)),
             },
             Ok(Command::SetToolSwitch { name, enabled }) => {
                 match service.set_tool_switch(&name, enabled) {
@@ -602,12 +702,9 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                             dirty,
                             Update::Notice(format!("已{state}工具 {name}，工具表已重建"))
                         );
-                        push!(
-                            dirty,
-                            Update::ToolSwitches(switches.into_iter().collect())
-                        );
+                        push!(dirty, Update::ToolSwitches(switches.into_iter().collect()));
                     }
-                    Err(error) => push!(dirty, Update::Notice(error.message)),
+                    Err(error) => push!(dirty, Update::ToolSwitchesFailed(error.message)),
                 }
             }
             Ok(Command::LoadPromptAppend) => {
@@ -655,23 +752,24 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                         push!(dirty, Update::Notice(format!("已写入 {section}.{key}。")));
                         push!(dirty, Update::Config(config_sections(&service)));
                         if section == "tools" {
-                            if let Ok(switches) = service.tool_switches() {
-                                push!(
+                            match service.tool_switches() {
+                                Ok(switches) => push!(
                                     dirty,
                                     Update::ToolSwitches(switches.into_iter().collect())
-                                );
+                                ),
+                                Err(error) => {
+                                    push!(dirty, Update::ToolSwitchesFailed(error.message))
+                                }
                             }
                         }
                     }
                     Err(error) => push!(dirty, Update::Notice(error.message)),
                 }
             }
-            Ok(Command::LoadSandbox) => {
-                match service.sandbox_status() {
-                    Ok(note) => push!(dirty, Update::SandboxNote(note)),
-                    Err(error) => push!(dirty, Update::SandboxNote(error.message)),
-                }
-            }
+            Ok(Command::LoadSandbox) => match service.sandbox_status() {
+                Ok(note) => push!(dirty, Update::SandboxNote(note)),
+                Err(error) => push!(dirty, Update::SandboxNote(error.message)),
+            },
             Ok(Command::LoadEntity(collection)) => match service.entity_view(&collection) {
                 Ok(value) => match EntityPane::from_json(&value) {
                     Some(pane) => push!(dirty, Update::Entity(pane)),
@@ -742,7 +840,10 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             }
             Ok(Command::FetchModel) => {
                 if model_fetch.is_some() {
-                    push!(dirty, Update::Notice("已经在下载权重了，等这一轮跑完。".to_string()));
+                    push!(
+                        dirty,
+                        Update::Notice("已经在下载权重了，等这一轮跑完。".to_string())
+                    );
                 } else {
                     // 下载放在自己的线程里：权重是分钟级，后端循环不能陪着等。
                     let progress = omnicrawl_onejev::ProgressHandle::new();
@@ -825,6 +926,24 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             }
         }
 
+        // 子代理的过程不进主会话事件流（那是 `subagent.*` 另一条），按会话游标单独拉。
+        // 标签栏里那些只读页就是靠这几条事件拼出来的。回合在跑时每拍都看；闲着时隔几拍看一次，
+        // 收尾那几条也能捞到，又不至于每 80ms 查一次库。
+        subagent_tick = subagent_tick.wrapping_add(1);
+        if active.is_some() || subagent_tick % 6 == 0 {
+            let subagent_session = service.current_subagent_session_id();
+            for event in service.subagent_events_after(&subagent_session, subagent_cursor) {
+                subagent_cursor = event.id;
+                push!(
+                    dirty,
+                    Update::Event {
+                        name: event.event,
+                        data: event.data,
+                    }
+                );
+            }
+        }
+
         // 网络审批：轮询队列第一条。变了才推（剩余秒数算在内，面板上的倒计时才会走）。
         if let Some(station) = net_station.as_ref() {
             let now = std::time::Instant::now();
@@ -833,13 +952,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 .into_iter()
                 .next()
                 .filter(|pending| pending.remaining_seconds(now) > 0)
-                .map(|pending| {
-                    (
-                        pending.id,
-                        pending.target(),
-                        pending.remaining_seconds(now),
-                    )
-                });
+                .map(|pending| (pending.id, pending.target(), pending.remaining_seconds(now)));
             if next != net_seen {
                 net_seen = next.clone();
                 push!(dirty, Update::NetApproval(next));
@@ -864,11 +977,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 fetch.last_text = text.clone();
                 push!(dirty, Update::ModelProgress { ratio, text });
             }
-            finished = fetch
-                .result
-                .lock()
-                .ok()
-                .and_then(|guard| guard.clone());
+            finished = fetch.result.lock().ok().and_then(|guard| guard.clone());
         }
         if let Some(outcome) = finished {
             model_fetch = None;
@@ -939,8 +1048,23 @@ fn project_rows(service: &AgentService) -> Vec<(String, String, bool)> {
     }
 }
 
+/// 运行期设置 → 设置页的数据包（`LoadSettings` 与推理强度切换后回读共用）。
+///
+/// 切换后必须回读一次：推理强度是从 `config.toml` 读的，界面先乐观改了那一格，
+/// 写盘失败（或回合在途被内核拒绝）时只有回读才能把它拨回去。
+fn settings_update(service: &AgentService) -> Update {
+    let snapshot = service.runtime_snapshot();
+    Update::Settings {
+        approval: service.approval_mode(),
+        effort: service.reasoning_effort(),
+        model: service.current_model(),
+        snapshot: serde_json::to_string_pretty(&snapshot).unwrap_or_default(),
+    }
+}
+
 /// 拉一次会话列表（`ListSessions` 与删除后刷新共用）。
-fn sessions_update(service: &AgentService) -> Update {    match service.list_sessions(50, false) {
+fn sessions_update(service: &AgentService) -> Update {
+    match service.list_sessions(50, false) {
         Ok(entries) => {
             let current = service.current_session_id();
             let rows = entries
@@ -1061,53 +1185,124 @@ fn sibling_kernel(resolved: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// 把一条会话事件流还原成对话历史。
 ///
-/// 事件类型沿用会话存储的写法（`user_message` / `assistant_message` / `tool_call` /
+/// 事件类型沿用会话存储的写法（`user_message` / `assistant_message` / `tool_call_requested` /
 /// `tool_result`），字段名按几种常见键兜底取，读不出来就跳过——回放失败不该影响切换会话。
+///
+/// 三段推理各自挂在事件上：`assistant_message.reasoning_content`（回合终态）与
+/// `tool_call_requested.assistant_reasoning_content`（每一批发往模型前的思考）。同一批的
+/// 多条调用会带同一条思考与同一段正文，这里按「和上一条相同就跳过」去重，否则一次批量
+/// 搜索会刷出一排一模一样的「思考」与助手段落。
 fn replay(service: &AgentService, session_id: &str) -> Vec<HistoryItem> {
     let Ok(events) = service.session_events(session_id) else {
         return Vec::new();
     };
+    fold_events(
+        events
+            .iter()
+            .map(|event| (event.event_type.as_str(), &event.payload)),
+    )
+}
+
+/// 事件流 → 回放条目（纯函数，`replay` 只负责取事件）。
+fn fold_events<'a>(
+    events: impl IntoIterator<Item = (&'a str, &'a Map<String, Value>)>,
+) -> Vec<HistoryItem> {
     let mut items = Vec::new();
-    for event in events {
-        let payload = Value::Object(event.payload.clone());
+    // 同一次调用的「请求」与「结果」折成一张卡：结果回来时按 id 回填，不再新起一块。
+    let mut cards: HashMap<String, usize> = HashMap::new();
+    // 去重用的「上一条」：新用户消息进来时清空，免得跨回合把真重复的正文吃掉。
+    let mut last_reasoning = String::new();
+    let mut last_assistant = String::new();
+    for (event_type, payload) in events {
+        let payload = Value::Object(payload.clone());
         let text = pick(&payload, &["content", "text", "message"]).unwrap_or_default();
-        match event.event_type.as_str() {
+        match event_type {
             "user_message" => {
+                last_reasoning.clear();
+                last_assistant.clear();
                 if !text.is_empty() {
                     items.push(HistoryItem::User(text));
                 }
             }
             "assistant_message" => {
-                if !text.is_empty() {
+                push_reasoning(&mut items, &payload, &mut last_reasoning);
+                if !text.is_empty() && text != last_assistant {
+                    last_assistant = text.clone();
                     items.push(HistoryItem::Assistant(text));
                 }
             }
-            "tool_call" => {
+            "tool_call_requested" => {
                 let id = pick(&payload, &["tool_call_id", "call_id", "id"]).unwrap_or_default();
-                let name = pick(&payload, &["name", "tool"]).unwrap_or_else(|| "tool".to_string());
-                let output = pick(&payload, &["arguments"]).unwrap_or_default();
+                // 这一批发往 Provider 的 assistant 原文与思考，先于卡片出现。
+                push_reasoning(&mut items, &payload, &mut last_reasoning);
+                let said = pick(&payload, &["assistant_content"]).unwrap_or_default();
+                if !said.is_empty() && said != last_assistant {
+                    last_assistant = said.clone();
+                    items.push(HistoryItem::Assistant(said));
+                }
+                let name = pick(&payload, &["function_name", "name", "tool"])
+                    .unwrap_or_else(|| "tool".to_string());
+                let arguments = payload
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Default::default()));
+                cards.insert(id.clone(), items.len());
                 items.push(HistoryItem::Tool {
                     id,
                     name,
-                    ok: true,
-                    output,
+                    arguments,
+                    ok: None,
+                    output: String::new(),
                 });
             }
             "tool_result" => {
                 let id = pick(&payload, &["tool_call_id", "call_id", "id"]).unwrap_or_default();
                 let output = pick(&payload, &["output", "content", "result"]).unwrap_or_default();
                 let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                items.push(HistoryItem::Tool {
-                    id,
-                    name: String::new(),
-                    ok,
-                    output,
-                });
+                match cards.get(&id).copied() {
+                    Some(index) => {
+                        if let HistoryItem::Tool {
+                            ok: slot,
+                            output: body,
+                            ..
+                        } = &mut items[index]
+                        {
+                            *slot = Some(ok);
+                            *body = output;
+                        }
+                    }
+                    // 请求那半条没读进来（旧转录、被裁剪）：照样把结果画成一张卡。
+                    None => {
+                        let name =
+                            pick(&payload, &["tool", "name"]).unwrap_or_else(|| "tool".to_string());
+                        items.push(HistoryItem::Tool {
+                            id,
+                            name,
+                            arguments: Value::Object(Default::default()),
+                            ok: Some(ok),
+                            output,
+                        });
+                    }
+                }
             }
             _ => {}
         }
     }
     items
+}
+
+/// 从事件载荷里取思考，与上一条相同就不重复记。
+fn push_reasoning(items: &mut Vec<HistoryItem>, payload: &Value, last: &mut String) {
+    let reasoning = pick(
+        payload,
+        &["assistant_reasoning_content", "reasoning_content"],
+    )
+    .unwrap_or_default();
+    if reasoning.trim().is_empty() || reasoning == *last {
+        return;
+    }
+    *last = reasoning.clone();
+    items.push(HistoryItem::Thinking(reasoning));
 }
 
 fn pick(value: &Value, keys: &[&str]) -> Option<String> {
@@ -1135,5 +1330,106 @@ fn task_row(value: &Value, cancellable: bool) -> TaskRow {
         state: pick(value, &["status", "state", "phase"]).unwrap_or_else(|| "运行中".to_string()),
         detail: pick(value, &["detail", "progress", "message", "last_event"]).unwrap_or_default(),
         cancellable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 事件表 → `fold_events` 要的 `(类型, 载荷)` 视图；载荷先落成 `Value` 好一起借用。
+    fn fold(raw: &[(&str, Value)]) -> Vec<HistoryItem> {
+        let events: Vec<(&str, &Map<String, Value>)> = raw
+            .iter()
+            .map(|(kind, payload)| (*kind, payload.as_object().expect("事件载荷必须是对象")))
+            .collect();
+        fold_events(events)
+    }
+
+    fn tool_name(item: &HistoryItem) -> (&str, Option<bool>) {
+        match item {
+            HistoryItem::Tool { name, ok, .. } => (name.as_str(), *ok),
+            _ => ("<不是工具卡>", None),
+        }
+    }
+
+    /// 重开对话时「思考」不能掉：后端落盘在两处（每批请求 / 回合终态），回放都要认。
+    #[test]
+    fn replay_keeps_reasoning_and_tool_names() {
+        let raw = vec![
+            ("user_message", json!({"content": "搜索一下"})),
+            // 一批两次调用：同一段正文与思考逐条重复，回放只该各留一份。
+            (
+                "tool_call_requested",
+                json!({
+                    "tool": "web_search",
+                    "arguments": {"query": "a"},
+                    "tool_call_id": "call-1",
+                    "function_name": "web_search",
+                    "assistant_content": "我来搜索。",
+                    "assistant_reasoning_content": "先想清楚搜什么。",
+                }),
+            ),
+            (
+                "tool_call_requested",
+                json!({
+                    "tool": "web_search",
+                    "arguments": {"query": "b"},
+                    "tool_call_id": "call-2",
+                    "function_name": "web_search",
+                    "assistant_content": "我来搜索。",
+                    "assistant_reasoning_content": "先想清楚搜什么。",
+                }),
+            ),
+            (
+                "tool_result",
+                json!({"tool": "web_search", "tool_call_id": "call-1", "ok": true, "output": "结果一"}),
+            ),
+            (
+                "tool_result",
+                json!({"tool": "web_search", "tool_call_id": "call-2", "ok": false, "output": "结果二"}),
+            ),
+            (
+                "assistant_message",
+                json!({"content": "搜到了。", "reasoning_content": "汇总一下。"}),
+            ),
+        ];
+        let items = fold(&raw);
+        let kinds: Vec<&str> = items
+            .iter()
+            .map(|item| match item {
+                HistoryItem::User(_) => "用户",
+                HistoryItem::Thinking(_) => "思考",
+                HistoryItem::Assistant(_) => "正文",
+                HistoryItem::Tool { .. } => "工具",
+            })
+            .collect();
+        // 顺序与实时流一致：思考 → 正文 → 两张卡 → 终态思考 → 终态正文。
+        assert_eq!(
+            kinds,
+            vec!["用户", "思考", "正文", "工具", "工具", "思考", "正文"],
+            "回放顺序：{kinds:?}"
+        );
+        assert_eq!(tool_name(&items[3]), ("web_search", Some(true)));
+        assert_eq!(tool_name(&items[4]), ("web_search", Some(false)));
+        match &items[3] {
+            HistoryItem::Tool {
+                arguments, output, ..
+            } => {
+                assert_eq!(arguments["query"], "a", "请求那半条的参数要带回来");
+                assert_eq!(output, "结果一", "结果按 call_id 回填到同一张卡");
+            }
+            _ => panic!("第 4 条应当是工具卡"),
+        }
+    }
+
+    /// 没有思考的旧转录照旧回放，不能凭空多出「思考」空壳。
+    #[test]
+    fn replay_without_reasoning_stays_plain() {
+        let raw = vec![("assistant_message", json!({"content": "答"}))];
+        let items = fold(&raw);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0], HistoryItem::Assistant(_)));
     }
 }

@@ -434,7 +434,7 @@ impl SessionStore {
     /// 这是给内核内部扫描用的「全量视图」；要 Python `list_sessions()` 的语义
     /// （默认隐藏归档、上限 10 条）用 `list_sessions_filtered`。
     pub fn list_sessions(&self) -> Result<Vec<SessionIndexEntry>, SessionStoreError> {
-        let mut entries = self.load_entries()?;
+        let mut entries = self.keep_existing(self.load_entries()?);
         entries.sort_by(|left, right| {
             right
                 .updated_at
@@ -453,7 +453,7 @@ impl SessionStore {
         query: &SessionListQuery<'_>,
     ) -> Result<Vec<SessionIndexEntry>, SessionStoreError> {
         self.ensure()?;
-        let mut entries = self.load_entries()?;
+        let mut entries = self.keep_existing(self.load_entries()?);
         let filter_path = query.project_path.or(query.workspace_root);
         if let Some(raw) = filter_path {
             let workspace = resolve_path_text(raw);
@@ -668,6 +668,51 @@ impl SessionStore {
         Ok(())
     }
 
+    /// 清理幽灵会话：索引里指向的转录文件已经不在了，就把这条记录删掉。
+    ///
+    /// 索引与转录是两份文件，用户清理磁盘、杀进程删目录、手动删 `sessions/*.jsonl`
+    /// 之后，`index.json` 仍会留着这些 id——列表里看得见，点进去只会「加载失败」。
+    /// 这里按「转录是否还在」判定，没有幽灵条目时不碰磁盘；有则先备份索引再写回。
+    ///
+    /// 返回被清掉的会话 id（按索引顺序）。
+    pub fn prune_missing_sessions(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, SessionStoreError> {
+        let _access = self.exclusive_write()?;
+        self.ensure()?;
+        let entries = self.load_entries()?;
+        let (keep, dropped): (Vec<SessionIndexEntry>, Vec<SessionIndexEntry>) = entries
+            .into_iter()
+            .partition(|entry| self.transcript_exists(entry));
+        if dropped.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 与 `rebuild_index` 同口径：改索引前先在同目录留一份带时间戳的备份。
+        write_index_backup(&self.index_path, now)?;
+        self.save_entries(&keep)?;
+        Ok(dropped.into_iter().map(|entry| entry.session_id).collect())
+    }
+
+    /// 索引条目指向的转录文件是否还在（路径越界按「不存在」处理）。
+    fn transcript_exists(&self, entry: &SessionIndexEntry) -> bool {
+        match self.session_path(&entry.path) {
+            Ok(path) => path.is_file(),
+            Err(_) => false,
+        }
+    }
+
+    /// 滤掉转录已被删掉的索引条目，只留真正能打开的会话。
+    ///
+    /// 列表路径上做这件事，是让「幽灵条目」连露面的机会都没有；要把索引里的记录
+    /// 真正删掉用 `prune_missing_sessions`。这里只读不写：列表调用频繁，不该带副作用。
+    fn keep_existing(&self, entries: Vec<SessionIndexEntry>) -> Vec<SessionIndexEntry> {
+        entries
+            .into_iter()
+            .filter(|entry| self.transcript_exists(entry))
+            .collect()
+    }
+
     /// 删除还没有真实聊天内容的空会话，返回是否真的删掉。
     ///
     /// 只有「索引计数为 0、未归档、且事件流全部属于空会话事件类型」才删：占位会话不该出现在历史里，
@@ -852,6 +897,18 @@ impl SessionStore {
         self.entry_index(&entries, &session_id)?;
         self.artifact_store()
             .write_tool_result_artifact(&session_id, output)
+    }
+
+    /// 索引里是否有这条会话（含归档），不报错。
+    ///
+    /// 给「按 id 打开会话」前做存在性检查用：索引里根本没有的 id 拿去重起内核，
+    /// 内核只会在握手里回「未找到会话」，宿主却已经把手上那个内核收掉了。
+    pub fn has_session(&self, session_id: &str) -> Result<bool, SessionStoreError> {
+        let session_id = normalize_session_id(session_id)?;
+        let entries = self.load_entries()?;
+        Ok(entries
+            .iter()
+            .any(|entry| entry.session_id == session_id))
     }
 
     /// 按会话 id 取索引条目；不存在时报「未找到会话」。
@@ -1326,6 +1383,75 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// 转录被删掉的会话不出现在列表里，并且能被真正清出索引。
+    ///
+    /// 复现的是「清理电脑把历史会话删了、索引还留着记录」那种情形：列表里点一条
+    /// 已不存在的会话只能加载失败，所以列表先把它藏掉，`prune_missing_sessions`
+    /// 再把记录从索引里删干净（删之前备份索引）。
+    #[test]
+    fn missing_transcripts_are_hidden_and_pruned() {
+        let root = std::env::temp_dir().join(format!(
+            "omnicrawl-session-prune-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = SessionStore::open(&root);
+        store.ensure().expect("会话根应当就绪");
+
+        let kept = store
+            .start_session("D:/work", "还在", Utc::now())
+            .expect("应当能建会话");
+        let gone = store
+            .start_session("D:/work", "被删了", Utc::now())
+            .expect("应当能建会话");
+        for (session, text) in [(&kept.session_id, "问题"), (&gone.session_id, "问题")] {
+            store
+                .append_event(
+                    session,
+                    "user_message",
+                    json!({"content": text}).as_object().cloned().unwrap(),
+                    None,
+                    Utc::now(),
+                )
+                .expect("应当能追加用户消息");
+        }
+        // 模拟用户在磁盘上删掉其中一条会话的转录。
+        fs::remove_file(root.join("sessions").join(format!("{}.jsonl", gone.session_id)))
+            .expect("应当能删转录");
+
+        let listed = store
+            .list_sessions_filtered(&SessionListQuery::default())
+            .expect("应当能列会话");
+        let ids: Vec<&str> = listed
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec![kept.session_id.as_str()], "被删掉的会话不该列出来");
+        // 列表只读：索引此时还是两条，清理要显式调用。
+        assert_eq!(
+            store.load_entries().expect("应当能读索引").len(),
+            2,
+            "列会话不改索引"
+        );
+
+        let dropped = store
+            .prune_missing_sessions(Utc::now())
+            .expect("应当能清理幽灵会话");
+        assert_eq!(dropped, vec![gone.session_id.clone()], "只清掉文件不在的那条");
+        assert_eq!(
+            store.load_entries().expect("应当能读索引").len(),
+            1,
+            "索引里只剩还在的那条"
+        );
+        assert!(
+            !store.prune_missing_sessions(Utc::now()).expect("再清一次应当为空").len()
+                > 0,
+            "没有幽灵条目时不该再动索引"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// 0 条的空占位不是会话：列表默认不列它，但确实有内容的会话照列。
     #[test]
     fn empty_placeholders_are_hidden_from_the_session_list() {
@@ -1398,6 +1524,77 @@ mod tests {
             "只有 session_started 与 session_started+session_closed 算占位：{placeholders:?}"
         );
         assert!(!placeholders.contains(&talked.session_id.as_str()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 换会话前的存在性检查：建过的在，被丢弃的空占位与从没建过的 id 都不在。
+    ///
+    /// 「不在」这一档很要紧：拿这种 id 去重起内核，内核只会在握手里回「未找到会话」，
+    /// 宿主却已经把手上那个内核收掉了，界面就只剩一条关不掉的标签。
+    #[test]
+    fn has_session_sees_created_and_discarded_sessions() {
+        let root = std::env::temp_dir().join(format!(
+            "omnicrawl-session-has-session-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = SessionStore::open(&root);
+        store.ensure().expect("会话根应当就绪");
+
+        let talked = store
+            .start_session("D:/work", "有内容", Utc::now())
+            .expect("应当能建会话");
+        store
+            .append_event(
+                &talked.session_id,
+                "user_message",
+                json!({"content": "问"}).as_object().cloned().unwrap(),
+                None,
+                Utc::now(),
+            )
+            .expect("应当能追加用户消息");
+        let placeholder = store
+            .start_session("D:/work", "", Utc::now())
+            .expect("应当能建会话");
+
+        assert!(
+            store
+                .has_session(&talked.session_id)
+                .expect("应当能查会话"),
+            "有内容的会话必须在索引里"
+        );
+        assert!(
+            store
+                .has_session(&placeholder.session_id)
+                .expect("应当能查会话"),
+            "还没说话的空占位也是可以切回去的会话"
+        );
+
+        assert!(
+            store
+                .discard_empty_session(&placeholder.session_id)
+                .expect("应当能丢空占位"),
+            "0 条的空占位应当被丢掉"
+        );
+        assert!(
+            !store
+                .has_session(&placeholder.session_id)
+                .expect("应当能查会话"),
+            "占位被丢之后不该再被当成可打开的会话"
+        );
+        assert!(
+            !store
+                .has_session("20260101-000000-abcdef")
+                .expect("应当能查会话"),
+            "从没建过的 id 不算存在"
+        );
+        assert!(
+            store
+                .has_session(&talked.session_id)
+                .expect("应当能查会话"),
+            "丢掉占位不该波及别的会话"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -59,135 +59,133 @@ fn block_ui(ui: &mut Ui<'_>, block: Md) {
                 }
             }
         }
-            Md::Para(body) => {
-                inline(ui, body.as_str());
-            }
-            Md::Bullets(items) => {
-                for (indent, task, body) in items {
-                    let pad = "  ".repeat(indent.min(4));
-                    // 任务项画成 cpui 的图标（方框勾 / 空圈），不再把 `[x]` 或 `▣` 原样
-                    // 留在句首：字形由图标集给，缩放与基线不跟着字体走。
-                    let done = task == Some(true);
-                    ui.row().w_fill().gap(4).children(|ui| {
-                        if !pad.is_empty() {
-                            ui.text(pad.clone()).selectable();
-                        }
-                        match task {
-                            Some(_) => {
-                                // 图标压 3px 才和第一行正文的基线齐平（行高比图标高）。
-                                ui.container(Style::column().pt(3.0)).children(|ui| {
-                                    ui.icon(if done {
-                                        IconName::SquareCheck
-                                    } else {
-                                        IconName::Circle
-                                    })
-                                    .size(14.0)
-                                    .text_color(if done {
-                                        ink::on(&theme, theme.background, theme.success)
-                                    } else {
-                                        theme.muted_foreground
-                                    });
+        Md::Para(body) => {
+            inline(ui, body.as_str());
+        }
+        Md::Bullets(items) => {
+            for (indent, task, body) in items {
+                let pad = "  ".repeat(indent.min(4));
+                // 任务项画成 cpui 的图标（方框勾 / 空圈），不再把 `[x]` 或 `▣` 原样
+                // 留在句首：字形由图标集给，缩放与基线不跟着字体走。
+                let done = task == Some(true);
+                ui.row().w_fill().gap(4).children(|ui| {
+                    if !pad.is_empty() {
+                        ui.text(pad.clone()).selectable();
+                    }
+                    match task {
+                        Some(_) => {
+                            // 图标压 3px 才和第一行正文的基线齐平（行高比图标高）。
+                            ui.container(Style::column().pt(3.0)).children(|ui| {
+                                ui.icon(if done {
+                                    IconName::SquareCheck
+                                } else {
+                                    IconName::Circle
+                                })
+                                .size(14.0)
+                                .text_color(if done {
+                                    ink::on(&theme, theme.background, theme.success)
+                                } else {
+                                    theme.muted_foreground
                                 });
-                                ui.text(" ").text_sm();
-                            }
-                            None => {
-                                ui.text("• ").text_sm().muted();
-                            }
+                            });
+                            ui.text(" ").text_sm();
                         }
-                        inline(ui, body.as_str());
-                    });
-                }
-            }
-            Md::Ordered(items) => {
-                for (indent, number, body) in items {
-                    let pad = "  ".repeat(indent.min(4));
-                    ui.row().w_fill().gap(0).children(|ui| {
-                        ui.text(format_args!("{pad}{number}. ")).selectable();
-                        inline(ui, body.as_str());
-                    });
-                }
-            }
-            Md::Quote(body) => {
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .p(8)
-                        .bg(theme.muted)
-                        .rounded(theme.radius_sm),
-                )
-                .children(|ui| {
-                    ui.text(body).text_sm().muted().selectable();
-                });
-            }
-            Md::Code { lang, lines } => {
-                let shown = lines.len().min(CODE_LIMIT);
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .p(10)
-                        .gap(2)
-                        .bg(theme.muted)
-                        .rounded(theme.radius_sm),
-                )
-                .children(|ui| {
-                    if !lang.is_empty() {
-                        ui.text(lang.as_str()).text_sm().muted();
-                    }
-                    for line in lines.iter().take(shown) {
-                        code_line(ui, line);
-                    }
-                    if lines.len() > shown {
-                        ui.text(format_args!("… 还有 {} 行", lines.len() - shown))
-                            .text_sm()
-                            .muted();
-                    }
-                });
-            }
-            Md::Table { head, rows } => {
-                // 真表格（`table`）：列头、行分隔、列宽都交给组件，不再手工补空格对齐。
-                // 列数取表头与各行里最宽的那一行：`table` 在 debug 下会因为「行里的格子
-                // 数与列数不等」直接断言，所以两边都补齐。
-                let columns = head
-                    .len()
-                    .max(rows.iter().map(Vec::len).max().unwrap_or(0))
-                    .max(1);
-                let mut titles = head.clone();
-                titles.resize(columns, String::new());
-                let columns_spec: Vec<cpui::TableColumn> = titles
-                    .iter()
-                    .map(|title| cpui::TableColumn::new(title.as_str()).w_fill())
-                    .collect();
-                let _ = ui.table(&columns_spec, rows.len()).show(|row, index| {
-                    for column in 0..columns {
-                        row.text(rows[index].get(column).map(String::as_str).unwrap_or(""));
-                    }
-                });
-            }
-            Md::Rule => {
-                ui.separator();
-            }
-            Md::Math(body) => {
-                // 真的排出来：分式、根号、上下标都是自己画的位置，不再是等宽源码。
-                // 只留一条左侧的细竖线当「这是公式」的记号，不套背景框。
-                ui.row().w_fill().gap(10).children(|ui| {
-                    ui.container(
-                        Style::column().w(2.0).h_fill().bg(theme.accent.alpha(0.45)),
-                    );
-                    ui.container(Style::column().gap(4)).children(|ui| {
-                        if crate::math::is_typesettable(body.as_str()) {
-                            crate::math::block(ui, body.as_str());
-                        } else {
-                            // 认不出的环境（坐标图、自定义宏…）仍按源码贴出来，别丢内容。
-                            for line in body.lines() {
-                                ui.text(format_args!("  {line}"))
-                                    .mono()
-                                    .text_sm()
-                                    .text_color(theme.accent);
-                            }
+                        None => {
+                            ui.text("• ").text_sm().muted();
                         }
-                    });
+                    }
+                    inline(ui, body.as_str());
                 });
             }
+        }
+        Md::Ordered(items) => {
+            for (indent, number, body) in items {
+                let pad = "  ".repeat(indent.min(4));
+                ui.row().w_fill().gap(0).children(|ui| {
+                    ui.text(format_args!("{pad}{number}. ")).selectable();
+                    inline(ui, body.as_str());
+                });
+            }
+        }
+        Md::Quote(body) => {
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .p(8)
+                    .bg(theme.muted)
+                    .rounded(theme.radius_sm),
+            )
+            .children(|ui| {
+                ui.text(body).text_sm().muted().selectable();
+            });
+        }
+        Md::Code { lang, lines } => {
+            let shown = lines.len().min(CODE_LIMIT);
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .p(10)
+                    .gap(2)
+                    .bg(theme.muted)
+                    .rounded(theme.radius_sm),
+            )
+            .children(|ui| {
+                if !lang.is_empty() {
+                    ui.text(lang.as_str()).text_sm().muted();
+                }
+                for line in lines.iter().take(shown) {
+                    code_line(ui, line);
+                }
+                if lines.len() > shown {
+                    ui.text(format_args!("… 还有 {} 行", lines.len() - shown))
+                        .text_sm()
+                        .muted();
+                }
+            });
+        }
+        Md::Table { head, rows } => {
+            // 真表格（`table`）：列头、行分隔、列宽都交给组件，不再手工补空格对齐。
+            // 列数取表头与各行里最宽的那一行：`table` 在 debug 下会因为「行里的格子
+            // 数与列数不等」直接断言，所以两边都补齐。
+            let columns = head
+                .len()
+                .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+                .max(1);
+            let mut titles = head.clone();
+            titles.resize(columns, String::new());
+            let columns_spec: Vec<cpui::TableColumn> = titles
+                .iter()
+                .map(|title| cpui::TableColumn::new(title.as_str()).w_fill())
+                .collect();
+            let _ = ui.table(&columns_spec, rows.len()).show(|row, index| {
+                for column in 0..columns {
+                    row.text(rows[index].get(column).map(String::as_str).unwrap_or(""));
+                }
+            });
+        }
+        Md::Rule => {
+            ui.separator();
+        }
+        Md::Math(body) => {
+            // 真的排出来：分式、根号、上下标都是自己画的位置，不再是等宽源码。
+            // 只留一条左侧的细竖线当「这是公式」的记号，不套背景框。
+            ui.row().w_fill().gap(10).children(|ui| {
+                ui.container(Style::column().w(2.0).h_fill().bg(theme.accent.alpha(0.45)));
+                ui.container(Style::column().gap(4)).children(|ui| {
+                    if crate::math::is_typesettable(body.as_str()) {
+                        crate::math::block(ui, body.as_str());
+                    } else {
+                        // 认不出的环境（坐标图、自定义宏…）仍按源码贴出来，别丢内容。
+                        for line in body.lines() {
+                            ui.text(format_args!("  {line}"))
+                                .mono()
+                                .text_sm()
+                                .text_color(theme.accent);
+                        }
+                    }
+                });
+            });
+        }
     }
 }
 
@@ -206,7 +204,9 @@ fn inline(ui: &mut Ui<'_>, text: &str) {
     // 只有真值得排的公式才走画布；纯线性的 `$a+b$` 保持等宽着色。
     let typeset: Vec<bool> = segments
         .iter()
-        .map(|(part, math)| *math && crate::math::is_typesettable(part) && crate::math::has_2d(part))
+        .map(|(part, math)| {
+            *math && crate::math::is_typesettable(part) && crate::math::has_2d(part)
+        })
         .collect();
     if !typeset.iter().any(|flag| *flag) {
         ui.row().w_fill().gap(0).children(|ui| {

@@ -333,9 +333,20 @@ pub fn read_session_events_with_diagnostics(
     let display_path = relative_path
         .map(str::to_string)
         .unwrap_or_else(|| path.to_string_lossy().to_string());
-    let text = fs::read(path).map_err(|error| {
-        SessionStoreError::new(format!("读取会话转录失败：{}，{error}", path.display()))
-    })?;
+    let text = match fs::read(path) {
+        Ok(text) => text,
+        // 文件在 `exists()` 与读取之间被删掉（多实例、会话清理、用户手动删除都会这样）：
+        // 按空转录处理。一条会话丢了不该让整次握手失败、把界面卡在「内核起不来」。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SessionEventReadResult::default());
+        }
+        Err(error) => {
+            return Err(SessionStoreError::new(format!(
+                "读取会话转录失败：{}，{error}",
+                path.display()
+            )));
+        }
+    };
     let text = String::from_utf8(text).map_err(|_| {
         SessionStoreError::new(format!("会话转录不是 UTF-8 文本：{}", path.display()))
     })?;

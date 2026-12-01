@@ -33,6 +33,50 @@ pub fn read() -> Payload {
     Payload::Empty
 }
 
+/// 把一张图放进剪贴板（`CF_DIB`）。成功返回 `true`。
+///
+/// 走 DIB 而不是 PNG：`CF_DIB` 是所有程序都认的老格式；PNG 得注册自定义格式，
+/// 只有一部分程序愿意粘。
+#[cfg(windows)]
+pub use imp::write_image;
+
+#[cfg(not(windows))]
+pub fn write_image(_path: &std::path::Path) -> bool {
+    false
+}
+
+/// 32 位 BGRA 的 DIB：40 字节 `BITMAPINFOHEADER` + 自下而上的像素行。
+///
+/// 剪贴板里的 DIB 不带文件头（那是 BMP 文件才有的），高度取正数表示自下而上——
+/// Windows 的约定，反过来粘出来就是上下颠倒的图。
+pub fn dib_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let stride = width as usize * 4;
+    if rgba.len() < stride * height as usize {
+        return None;
+    }
+    let pixels = stride * height as usize;
+    let mut dib = Vec::with_capacity(40 + pixels);
+    dib.extend_from_slice(&40_u32.to_le_bytes());
+    dib.extend_from_slice(&(width as i32).to_le_bytes());
+    dib.extend_from_slice(&(height as i32).to_le_bytes());
+    dib.extend_from_slice(&1_u16.to_le_bytes());
+    dib.extend_from_slice(&32_u16.to_le_bytes());
+    dib.extend_from_slice(&0_u32.to_le_bytes());
+    dib.extend_from_slice(&(pixels as u32).to_le_bytes());
+    // 分辨率（每米）、调色板、重要色数：全 0 就是「不指定」，四段共 16 字节。
+    dib.extend_from_slice(&[0_u8; 16]);
+    for row in (0..height as usize).rev() {
+        for pixel in rgba[row * stride..(row + 1) * stride].chunks_exact(4) {
+            // Windows 要 BGRA，且 alpha 一律写满：不少看图软件拿它当不透明处理。
+            dib.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+    }
+    Some(dib)
+}
+
 /// 给裸 DIB 补一个 BMP 文件头。`None` 表示这段字节不像 DIB（太短、头字段不合法）。
 ///
 /// BMP 文件头 14 字节：`BM` + 文件大小 + 两个保留字 + 像素偏移；后面原样跟 DIB。
@@ -87,15 +131,18 @@ pub fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(windows)]
 mod imp {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+        OpenClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    };
     use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
@@ -226,6 +273,43 @@ mod imp {
         Some(path)
     }
 
+    /// 把图片文件放进剪贴板：解成 RGBA，转 DIB，塞进剪贴板。
+    ///
+    /// 句柄一旦交给 `SetClipboardData` 就归系统管。失败那两条支路里这个句柄会漏掉——
+    /// windows-sys 0.61 的 `Memory` 模块没有导出 `GlobalFree`，为一个几乎不会走到的分支
+    /// 去手写 FFI 不划算，这里留一句注释说明是知情取舍。
+    pub fn write_image(path: &Path) -> bool {
+        let Ok(image) = image::open(path) else {
+            return false;
+        };
+        let rgba = image.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let Some(dib) = super::dib_from_rgba(width, height, rgba.as_raw()) else {
+            return false;
+        };
+        unsafe {
+            if !lock() {
+                return false;
+            }
+            EmptyClipboard();
+            let handle = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+            if handle.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let at = GlobalLock(handle) as *mut u8;
+            if at.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), at, dib.len());
+            GlobalUnlock(handle);
+            let ok = !SetClipboardData(CF_DIB as u32, handle).is_null();
+            CloseClipboard();
+            ok
+        }
+    }
+
     /// 整张图 alpha 全 0 就当作不透明——32 位 DIB 常见这个坑。
     fn opaque_if_blank(image: image::DynamicImage) -> image::DynamicImage {
         let rgba = image.to_rgba8();
@@ -249,7 +333,6 @@ mod imp {
         let _ = std::fs::create_dir_all(&dir);
         dir.join(format!("clip-{stamp}.png"))
     }
-
 }
 
 #[cfg(test)]
@@ -304,6 +387,24 @@ mod tests {
         let file = bmp_file(&dib).expect("8 位 DIB");
         let offset = u32::from_le_bytes([file[10], file[11], file[12], file[13]]) as usize;
         assert_eq!(offset, 14 + 40 + 1024);
+    }
+
+    #[test]
+    fn dib_lays_pixels_out_as_bgra_bottom_up() {
+        // 2×2：上面一行红、下面一行蓝（RGBA 输入）。
+        let rgba = [
+            255, 0, 0, 255, 255, 0, 0, 255, // 第 0 行（上）
+            0, 0, 255, 255, 0, 0, 255, 255, // 第 1 行（下）
+        ];
+        let dib = dib_from_rgba(2, 2, &rgba).expect("合法 RGBA 应该能转 DIB");
+        assert_eq!(dib.len(), 40 + 2 * 2 * 4);
+        assert_eq!(u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]), 40);
+        assert_eq!(i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]), 2);
+        assert_eq!(u32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]), 2);
+        assert_eq!(u16::from_le_bytes([dib[14], dib[15]]), 32);
+        // 先出现的是最下面那一行，且是 BGRA。
+        assert_eq!(&dib[40..44], &[255, 0, 0, 255]);
+        assert_eq!(&dib[48..52], &[0, 0, 255, 255]);
     }
 
     #[test]

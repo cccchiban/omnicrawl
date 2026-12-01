@@ -128,6 +128,8 @@ pub struct SettingsData<'a> {
     pub skills: &'a [(String, String)],
     pub projects: &'a [(String, String, bool)],
     pub tool_switches: &'a [(String, bool)],
+    /// `[tools]` 读不出来的原因（空串表示没问题）。
+    pub tool_error: &'a str,
     /// 提示词附加段的可变草稿（输入框直接改它）。
     pub prompt_append: &'a mut String,
     /// `config.toml` 的段快照（配置栏用）。
@@ -175,13 +177,23 @@ pub enum SettingsAction {
     /// 切到某个工作区。
     SwitchWorkspace(String),
     /// 翻一个工具开关。
-    ToggleTool { name: String, enabled: bool },
+    ToggleTool {
+        name: String,
+        enabled: bool,
+    },
     /// 保存提示词附加段。
     SavePrompt,
     /// 配置栏：翻一个布尔值。
-    ConfigToggle { section: &'static str, key: String, value: bool },
+    ConfigToggle {
+        section: &'static str,
+        key: String,
+        value: bool,
+    },
     /// 配置栏：开始编辑一行（非布尔）。
-    ConfigEdit { key: String, value: String },
+    ConfigEdit {
+        key: String,
+        value: String,
+    },
     /// 配置栏：提交编辑。
     ConfigSave,
     /// 配置栏：放弃编辑。
@@ -191,17 +203,28 @@ pub enum SettingsAction {
     /// 清单：新开一张表单。
     EntityNew(&'static str),
     /// 清单：改某一条。
-    EntityEdit { collection: &'static str, key: String },
+    EntityEdit {
+        collection: &'static str,
+        key: String,
+    },
     /// 清单：提交表单。
     EntitySave,
     /// 清单：丢弃表单。
     EntityCancel,
     /// 清单：删某一条。
-    EntityDelete { collection: &'static str, key: String },
+    EntityDelete {
+        collection: &'static str,
+        key: String,
+    },
     /// 清单：第一次点删，只挂起等确认。
-    EntityArmDelete { key: String },
+    EntityArmDelete {
+        key: String,
+    },
     /// 清单：把某一条设成当前。
-    EntityActivate { collection: &'static str, key: String },
+    EntityActivate {
+        collection: &'static str,
+        key: String,
+    },
     /// 系统集成：翻开机自启。
     ToggleAutostart,
     /// 系统集成：下载当前那一档的 OneJev 权重。
@@ -215,8 +238,11 @@ pub enum TasksAction {
     None,
     Refresh,
     Cancel(String),
-    /// 另开一个独立窗口（对齐 TUI 「子代理独立控制台」那条路）。
-    OpenWindow,
+    /// 把这一条子代理会话开成一格标签（同窗口多开，不再另起窗口）。
+    Open {
+        task: String,
+        title: String,
+    },
 }
 
 /// 会话页：列表 + 新建 + 重命名 + 删除（删除要连按两次）。
@@ -226,10 +252,68 @@ pub enum TasksAction {
 ///
 /// `radio` 自带的标签文字既不换行也不截断（长标题会顶到右边的时间与按钮上），所以
 /// 圆点交给 `radio`、标题自己画一份能截断的；鼠标悬停能看到完整标题。
-fn pick(ui: &mut Ui<'_>, current: &mut String, key: &str, title: &str) -> bool {
+fn pick(ui: &mut Ui<'_>, current: &mut String, key: &str, title: &str, reserved: f32) -> bool {
     let changed = ui.radio(current, key.to_string(), "").changed();
-    ui.text(title).truncate().tooltip(title);
+    // 标题必须先定宽再截断：只挂 `truncate()` 的话，长标题（「修复以下问题 “…API_KEY…”」
+    // 这类）会把整行撑宽，整列跟着变宽，页头的「刷新 / 新建」和每行右边的「删除」
+    // 就被顶到窗口外——按钮看得见点不到，等于没有。
+    let room = (ui.available_width() - reserved).max(60.0);
+    ui.text(title).w(room).truncate().tooltip(title);
     changed
+}
+
+/// `/model` 的清单：所有渠道的模型按渠道分组铺开，点一条就切过去。
+///
+/// 与设置页「模型」栏的区别只在容器：那边是整页翻着看配置，这里是弹层里就地换一个接着干，
+/// 所以一屏要尽量多的行——渠道名只在换组时画一次，行内只留圆点 + 模型名 + id。
+/// 返回被点中的模型 id。
+pub fn model_picker(
+    ui: &mut Ui<'_>,
+    rows: &[(String, String, String)],
+    current: &str,
+) -> Option<String> {
+    let mut chosen = None;
+    // 宽度必须定死：cpui 的对话框是 512，而滚动区里的 `available_width` 不是可视宽度
+    // （按它排的列会被推到框外看不见），所以这里给容器一个确定的宽度。
+    ui.container(Style::column().w(440.0).gap(6.0))
+        .children(|ui| {
+            if rows.is_empty() {
+                ui.text("正在读取模型目录…").text_sm().muted();
+                return;
+            }
+            let mut providers: Vec<&str> = rows.iter().map(|row| row.2.as_str()).collect();
+            providers.sort_unstable();
+            providers.dedup();
+            ui.text(format_args!(
+                "{} 个模型 · {} 个渠道 · 点一条直接切换",
+                rows.len(),
+                providers.len()
+            ))
+            .text_sm()
+            .muted();
+            // 渠道优先、模型名其次：同一个渠道下的模型挨在一起，找起来不用来回扫。
+            let mut sorted: Vec<&(String, String, String)> = rows.iter().collect();
+            sorted.sort_by(|left, right| {
+                (left.2.as_str(), left.0.as_str()).cmp(&(right.2.as_str(), right.0.as_str()))
+            });
+            // 一行一条：名字 + 下面一行「渠道 · 模型 id」，当前那个打勾；整行可点。
+            // 渠道多的机器（十几家）一屏装不下，清单自己滚，最高 400。
+            ui.scroll()
+                .style(Style::column().w(430.0).max_h(400.0).gap(2.0))
+                .children(|ui| {
+                    for (id, name, provider) in sorted {
+                        if ui
+                            .menu_item(name.as_str())
+                            .description(format_args!("{provider} · {id}"))
+                            .checked(id == current)
+                            .clicked()
+                        {
+                            chosen = Some(id.clone());
+                        }
+                    }
+                });
+        });
+    chosen
 }
 
 pub fn sessions(
@@ -285,7 +369,8 @@ pub fn sessions(
         for (id, title, updated, messages, _) in rows {
             let confirming = pending_delete == Some(id.as_str());
             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                if pick(ui, &mut current, id, title) {
+                // 右边那两截（时间 · 条数 + 删除）大约占 230px，再留 20px 给间距。
+                if pick(ui, &mut current, id, title, 250.0) {
                     action = SessionsAction::Switch(id.clone());
                 }
                 ui.spacer();
@@ -306,6 +391,32 @@ pub fn sessions(
         }
     });
     action
+}
+
+/// 推理强度的六档：取值与内核的 `VALID_REASONING_EFFORTS` 对齐（`none` 也算一档），
+/// 文案与 TUI 设置页一致。原先这里只列到 `high`，`xhigh` / `max` 在界面上根本点不到。
+const EFFORT_LEVELS: [(&str, &str); 6] = [
+    ("none", "关闭"),
+    ("low", "低"),
+    ("medium", "中"),
+    ("high", "高"),
+    ("xhigh", "超高"),
+    ("max", "最大"),
+];
+
+/// 把配置里的值折算到面板上的六档。
+///
+/// `disabled` / `off` 是 `none` 的别名，空串表示没配过（运行期也按 `none` 回显）；
+/// 三者都落到「关闭」，否则 `toggle_group` 一个都不点亮，看着像控件坏了。
+fn effort_level(raw: &str) -> &'static str {
+    match omnicrawl_config::models::llm::normalize_reasoning_effort(raw) {
+        Ok("low") => "low",
+        Ok("medium") => "medium",
+        Ok("high") => "high",
+        Ok("xhigh") => "xhigh",
+        Ok("max") => "max",
+        _ => "none",
+    }
 }
 
 /// 设置页：分栏，内容随分栏切换。
@@ -337,18 +448,18 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
             .iter()
             .map(|tab| (*tab, tab.label()))
             .collect();
-        let _ = ui.tabs(&mut picked, &base);
+        let base_bar = ui.tabs(&mut picked, &base).response();
         let collections: Vec<(SettingsTab, &str)> = entityview::COLLECTIONS
             .iter()
             .map(|(key, label)| (SettingsTab::Entities(key), *label))
             .collect();
-        let _ = ui.tabs(&mut picked, &collections);
+        let collections_bar = ui.tabs(&mut picked, &collections).response();
         let mut section = data.tab;
         let sections: Vec<(SettingsTab, String)> = configview::SECTIONS
             .iter()
             .map(|(key, label)| (SettingsTab::Config(key), (*label).to_string()))
             .collect();
-        ui.row().w_fill().items_center().gap(8).children(|ui| {
+        let combo = ui.row().w_fill().items_center().gap(8).children_with_response(|ui| {
             ui.text("配置段").text_sm().muted();
             let _ = ui
                 .combobox(&mut section, &sections)
@@ -356,6 +467,34 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 .small()
                 .w(220.0);
         });
+        // 排查「选完就切不动」：`OMNI_UI_TRACE` 打开时把这条链上的每个值都记一行。
+        // 只在内容变的那一帧写：每帧一行会把日志按帧刷满，反而看不清点击落在哪一帧。
+        {
+            use std::sync::Mutex;
+            static LAST: Mutex<String> = Mutex::new(String::new());
+            let line = format!(
+                "设置页 tab={} picked={} section={} 页签栏=({:.0},{:.0}) {:.0}×{:.0} 清单栏=({:.0},{:.0}) {:.0}×{:.0} 下拉=({:.0},{:.0})",
+                data.tab.label(),
+                picked.label(),
+                section.label(),
+                base_bar.rect().x,
+                base_bar.rect().y,
+                base_bar.rect().w,
+                base_bar.rect().h,
+                collections_bar.rect().x,
+                collections_bar.rect().y,
+                collections_bar.rect().w,
+                collections_bar.rect().h,
+                combo.1.rect().x,
+                combo.1.rect().y,
+            );
+            if let Ok(mut last) = LAST.lock() {
+                if *last != line {
+                    *last = line.clone();
+                    crate::log::trace(&line);
+                }
+            }
+        }
         // 页签与下拉都只改本地副本，动作回到 `app` 之后才落到 `data.tab`：这样这一帧
         // 画出来的仍是旧栏的内容与旧栏的数据，不会出现「新标题 + 旧数据」的一帧。
         if picked != data.tab {
@@ -406,19 +545,26 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 }
 
                 ui.text("推理强度").text_sm().muted();
-                let mut effort = Some(data.effort.to_string());
+                // 六档与内核一致：关闭 / 低 / 中 / 高 / 超高 / 最大。当前值先折算到其中一档，
+                // 别名（`disabled`、空串）不会让整排一个都不点亮。
+                let current = effort_level(data.effort);
+                let mut effort = Some(current.to_string());
                 let changed = ui.toggle_group(&mut effort).small().children(|group| {
-                    for level in ["low", "medium", "high"] {
-                        group.item(level.to_string(), level);
+                    for (value, label) in EFFORT_LEVELS {
+                        group.item(value.to_string(), label);
                     }
                 });
                 if changed {
                     if let Some(level) = effort {
-                        if level != data.effort {
+                        // 再点一下当前档会松开（`Option` 变 `None`），松开就当没点，仍停在原档。
+                        if level != current {
                             action = SettingsAction::Effort(level);
                         }
                     }
                 }
+                ui.text("关闭 = 不要求推理；超高 / 最大是否生效，取决于模型与网关。")
+                    .text_sm()
+                    .muted();
 
                 ui.row().gap(8).items_center().children(|ui| {
                     if ui.button("清理记忆").small().clicked() {
@@ -446,27 +592,35 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 let mut current = data.model.to_string();
                 for (id, name, provider) in sorted {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        if pick(ui, &mut current, id, name) {
+                        if pick(ui, &mut current, id, name, 320.0) {
                             action = SettingsAction::SwitchModel(id.clone());
                         }
                         ui.spacer();
                         ui.text(provider.as_str()).text_sm().muted();
-                        ui.text(id.as_str()).mono().text_sm().muted().truncate();
+                        // 同样要定宽：模型 id 有的很长，撑出去会把整列顶宽。
+                        ui.text(id.as_str()).w(180.0).mono().text_sm().muted().truncate();
                     });
                     ui.separator();
                 }
             }
             SettingsTab::Tools => {
+                // 空表分两种：真没读到（配置里没有这一段）和读失败（段里有不认识的键）。
+                // 后者必须把原因摆出来，否则「没有读到」会被当成「我明明写了」。
                 let enabled = data.tool_switches.iter().filter(|(_, on)| *on).count();
-                ui.text(format_args!(
-                    "工具开关（{} 开 / {} 关）。翻一下即时重建工具表，不影响已进行的回合。",
-                    enabled,
-                    data.tool_switches.len().saturating_sub(enabled)
-                ))
-                .text_sm()
-                .muted();
-                if data.tool_switches.is_empty() {
+                if !data.tool_switches.is_empty() {
+                    ui.text(format_args!(
+                        "工具开关（{} 开 / {} 关）。翻一下即时重建工具表，不影响已进行的回合。",
+                        enabled,
+                        data.tool_switches.len().saturating_sub(enabled)
+                    ))
+                    .text_sm()
+                    .muted();
+                } else if data.tool_error.is_empty() {
                     ui.empty("没有读到 [tools] 配置").icon(IconName::Settings);
+                } else {
+                    ui.empty("[tools] 配置读不出来")
+                        .description(data.tool_error)
+                        .icon(IconName::Settings);
                 }
                 for (name, on) in data.tool_switches {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
@@ -542,11 +696,17 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                     .unwrap_or_default();
                 for (name, path, _) in data.projects {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        if pick(ui, &mut current, path, name) {
+                        if pick(ui, &mut current, path, name, 340.0) {
                             action = SettingsAction::SwitchWorkspace(path.clone());
                         }
                         ui.spacer();
-                        ui.text(path.as_str()).mono().text_sm().muted().truncate();
+                        // 路径一律按定宽截断：仓库路径能长到把「重新读取」顶出窗口。
+                        ui.text(path.as_str())
+                            .w(320.0)
+                            .mono()
+                            .text_sm()
+                            .muted()
+                            .truncate();
                     });
                     ui.separator();
                 }
@@ -627,7 +787,13 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 });
             }
             SettingsTab::Config(section) => {
-                action = config_pane(ui, section, data);
+                // 只接一手 `config_pane` 的动作，不能直接赋值：上面页签栏与配置段下拉
+                // 刚发出的 `Tab(..)` 就在 `action` 里，而配置栏绝大多数帧都返回 `None`，
+                // 一赋值就把切栏的请求抹掉了——「选了配置段就再也切不出去」正是这么来的。
+                let pane = config_pane(ui, section, data);
+                if !matches!(pane, SettingsAction::None) {
+                    action = pane;
+                }
             }
             SettingsTab::Entities(collection) => {
                 match data.entities.iter().find(|item| item.collection == collection) {
@@ -676,29 +842,38 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
     action
 }
 
-/// 一块等宽的只读文本（上限 `max_h`）。
+/// 一块等宽的只读文本：高度封顶，超出在框里滚。
 ///
-/// 注意：不加 `overflow_hidden`——cpui 里它会把容器高度压扁，多行只剩一行。
+/// 原来是 `max_h`（只是「最高不超过」）：文本照样整体排出来，多出来的部分溢出到框外，
+/// 而页面滚动区按框高算总高——溢出那段既看不见、也滚不到，MCP 页那份工具清单的尾巴
+/// 就是这么丢的。现在按行数算一个不超过 `max_h` 的固定高度，里面套滚动区：
+/// 短文本框就矮，长文本在框内上下滑。
 fn text_box(ui: &mut Ui<'_>, text: &str, max_h: f32) {
     let theme = ui.theme();
-    ui.container(
-        Style::column()
-            .w_fill()
-            .p(10)
-            .max_h(max_h)
-            .bg(theme.muted)
-            .rounded(theme.radius_sm),
-    )
-    .children(|ui| {
-        ui.text(text).mono().text_sm();
-    });
+    // 12px 等宽小字一行约 18.5px（含行距），上下内边距合计 20px。
+    let lines = text.lines().count().max(1) as f32;
+    let height = (lines * 18.5 + 20.0).min(max_h);
+    ui.scroll()
+        .w_fill()
+        .h(height)
+        .p(10)
+        .gap(2)
+        .bg(theme.muted)
+        .rounded(theme.radius_sm)
+        .children(|ui| {
+            ui.text(text).mono().text_sm();
+        });
 }
 
 /// 配置栏：把 `config.toml` 的一个段逐键铺开。
 ///
 /// 布尔值用开关拨；其余类型点「改」之后在顶部输入框里改，回车/保存才落盘——
 /// 每行一个输入框会让 cpui 的焦点管理失控，而且一段里常有二十来行。
-fn config_pane(ui: &mut Ui<'_>, section: &'static str, data: &mut SettingsData<'_>) -> SettingsAction {
+fn config_pane(
+    ui: &mut Ui<'_>,
+    section: &'static str,
+    data: &mut SettingsData<'_>,
+) -> SettingsAction {
     let theme = ui.theme();
     let mut action = SettingsAction::None;
     let rows = configview::section(data.config, section)
@@ -798,14 +973,6 @@ pub fn tasks(ui: &mut Ui<'_>, rows: &[(String, String, String, String, bool)]) -
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             ui.heading("子代理与后台任务");
             ui.spacer();
-            if ui
-                .button("独立窗口")
-                .small()
-                .icon(IconName::ExternalLink)
-                .clicked()
-            {
-                action = TasksAction::OpenWindow;
-            }
             if ui.button("刷新").small().icon(IconName::Refresh).clicked() {
                 action = TasksAction::Refresh;
             }
@@ -820,6 +987,20 @@ pub fn tasks(ui: &mut Ui<'_>, rows: &[(String, String, String, String, bool)]) -
                 ui.text(title.as_str()).text_sm().truncate();
                 ui.spacer();
                 ui.text(state.as_str()).text_sm().text_color(theme.accent);
+                // 子代理的会话开成一格标签：和主会话并排，不再另起一个窗口。
+                if *cancellable
+                    && ui
+                        .button("查看会话")
+                        .small()
+                        .ghost()
+                        .icon(IconName::MessageSquare)
+                        .clicked()
+                {
+                    action = TasksAction::Open {
+                        task: id.clone(),
+                        title: title.clone(),
+                    };
+                }
                 if *cancellable && ui.button("取消").small().danger().clicked() {
                     action = TasksAction::Cancel(id.clone());
                 }
@@ -831,4 +1012,25 @@ pub fn tasks(ui: &mut Ui<'_>, rows: &[(String, String, String, String, bool)]) -
         }
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effort_level;
+
+    #[test]
+    fn effort_levels_cover_all_six_and_fold_aliases() {
+        // 六档原样通过，别名（大小写 / 连字符 / disabled / 空串）折到对应档，
+        // 认不出的落到「关闭」——否则设置面板一个档位都点不亮。
+        assert_eq!(effort_level("low"), "low");
+        assert_eq!(effort_level(" Medium "), "medium");
+        assert_eq!(effort_level("high"), "high");
+        assert_eq!(effort_level("xhigh"), "xhigh");
+        assert_eq!(effort_level("X-High"), "xhigh");
+        assert_eq!(effort_level("max"), "max");
+        assert_eq!(effort_level("maximum"), "max");
+        assert_eq!(effort_level("disabled"), "none");
+        assert_eq!(effort_level(""), "none");
+        assert_eq!(effort_level("ultra"), "none");
+    }
 }

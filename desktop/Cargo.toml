@@ -46,8 +46,18 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_Graphics_Gdi",
+    # 关掉 DWM 画的非客户区边框：`WS_THICKFRAME` 还在时，Windows 会拿系统边框色
+    # 把客户区外圈描一圈，失焦后那圈是近白色（见 chrome.rs 的白边说明）。
+    "Win32_Graphics_Dwm",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    # 启动期：接管父控制台（AttachConsole / SetStdHandle）与单实例互斥体。
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    # 自绘标题栏：拖动时释放鼠标捕获（ReleaseCapture）。
+    "Win32_UI_Input_KeyboardAndMouse",
+    # 建窗时按系统 DPI 把默认尺寸折回逻辑像素，免得窗口比屏幕还高、底部落到屏外。
+    "Win32_UI_HiDpi",
 ] }

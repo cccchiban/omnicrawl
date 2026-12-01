@@ -105,10 +105,19 @@ mod platform {
         }
     }
 
-    /// 让子进程独立成一个进程组（Windows 下只影响控制台事件传播）。
+    /// 让子进程独立成一个进程组（Windows 下只影响控制台事件传播），且不新开控制台窗口。
+    ///
+    /// `CREATE_NO_WINDOW` 是这里不可省的一半：`cmd` / `powershell` / `git` / 监控命令
+    /// 都是控制台子系统程序，而宿主侧往往是 GUI 子系统（桌面端）或本身已无控制台，
+    /// 不带这个标志时 Windows 会为**每个**子进程新建一个可见的控制台窗口——一次工具
+    /// 调用闪一个黑框，一串工具调用就是「满屏疯狂弹窗」。
+    ///
+    /// 工具命令的 stdin/stdout/stderr 全部由调用方接管成管道，标志只是不给窗口，
+    /// 不会吞掉输出（与 `kernel.rs` 里 `hide_console` 的取舍不同：那里的判定取决于
+    /// stderr 是否被接管，这里恒为接管）。
     pub fn configure_process_group(command: &mut Command) {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 
     /// 拉起一个**独立于宿主生命周期**的子进程：宿主退出（含崩溃）都不回收它。
@@ -318,6 +327,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         false
+    }
+
+    /// 工具子进程不能再拿到控制台窗口。
+    ///
+    /// 桌面端是 GUI 子系统进程，没有控制台：`configure_process_group` 一旦漏掉
+    /// `CREATE_NO_WINDOW`，每个 shell / git / 监控命令都会在屏幕上新建一个黑框。
+    /// 用子进程自报 `GetConsoleWindow()` 判定，而不是看输出能不能拿回来。
+    #[test]
+    #[cfg(windows)]
+    fn tool_commands_do_not_show_a_console_window() {
+        let script = r#"Add-Type -Name W -Namespace P -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();'; if ([P.W]::GetConsoleWindow() -eq [IntPtr]::Zero) { 'NOCONSOLE' } else { 'CONSOLE' }"#;
+        let mut command = Command::new("powershell");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_process_group(&mut command);
+        let output = command.output().expect("拉起探测子进程");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("NOCONSOLE"),
+            "工具子进程仍拿到了控制台窗口，实际：{stdout}"
+        );
     }
 
     /// 关闭 Job 句柄必须真正终止其中已纳入的进程——这是「宿主崩溃也不留孤儿」的依据。

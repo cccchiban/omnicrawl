@@ -82,7 +82,6 @@ pub enum ColumnAlign {
     Left,
 }
 
-
 /// 一条绘制指令（坐标相对画布左上角）。
 #[derive(Clone, Debug, PartialEq)]
 enum Prim {
@@ -110,9 +109,7 @@ enum Prim {
 /// 公式能不能排：认不出的环境（`\begin{...}`）排出来只会错位，交给调用方退回源码；
 /// 认识的几种（对齐、矩阵、`cases`）已经能排了。
 pub fn is_typesettable(expr: &str) -> bool {
-    env_names(expr)
-        .iter()
-        .all(|name| env_style(name).is_some())
+    env_names(expr).iter().all(|name| env_style(name).is_some())
 }
 
 /// 公式里出现的环境名，按出现顺序（`\begin{aligned}` → `aligned`）。
@@ -171,19 +168,17 @@ pub fn block(ui: &mut Ui<'_>, expr: &str) {
     // 真画布上先按真实字体宽度摊开，再一起发出去。
     let pad_y = BASE_SIZE * 0.55;
     let height = ext.height() + pad_y * 2.0;
-    ui.canvas(ext.width.ceil(), height.ceil())
-        .paint(|painter| {
-            let mut prims = Vec::new();
-            {
-                // 量宽度只要不可变借用，和下面的绘制借用分开作用域就不会打架。
-                let probe = &*painter;
-                let width_of = |size: f32, text: &str| {
-                    probe.measure(Font::new(FontKind::Math, size), text)
-                };
-                layout_with(&node, BASE_SIZE, 0.0, ext.ascent, &width_of, &mut prims);
-            }
-            emit(painter, &prims, 0.0, pad_y, color);
-        });
+    ui.canvas(ext.width.ceil(), height.ceil()).paint(|painter| {
+        let mut prims = Vec::new();
+        {
+            // 量宽度只要不可变借用，和下面的绘制借用分开作用域就不会打架。
+            let probe = &*painter;
+            let width_of =
+                |size: f32, text: &str| probe.measure(Font::new(FontKind::Math, size), text);
+            layout_with(&node, BASE_SIZE, 0.0, ext.ascent, &width_of, &mut prims);
+        }
+        emit(painter, &prims, 0.0, pad_y, color);
+    });
 }
 
 /// 量一块公式：宽度与基线上下的高度。排不出来（空公式）返回 `None`。
@@ -229,32 +224,25 @@ pub fn inline(ui: &mut Ui<'_>, expr: &str, size: f32, ascent: f32, height: f32) 
     let Some(ext) = ext_of(ui, &node, size) else {
         return;
     };
-    ui.canvas(ext.width.ceil(), height.ceil())
-        .paint(|painter| {
-            let mut prims = Vec::new();
-            {
-                let probe = &*painter;
-                let width_of = |size: f32, text: &str| {
-                    probe.measure(Font::new(FontKind::Math, size), text)
-                };
-                // 基线要落在 `ascent`：整块往上/下挪 (ascent - ext.ascent)。
-                let baseline = ascent;
-                layout_with(&node, size, 0.0, baseline, &width_of, &mut prims);
-            }
-            emit(painter, &prims, 0.0, 0.0, color);
-        });
+    ui.canvas(ext.width.ceil(), height.ceil()).paint(|painter| {
+        let mut prims = Vec::new();
+        {
+            let probe = &*painter;
+            let width_of =
+                |size: f32, text: &str| probe.measure(Font::new(FontKind::Math, size), text);
+            // 基线要落在 `ascent`：整块往上/下挪 (ascent - ext.ascent)。
+            let baseline = ascent;
+            layout_with(&node, size, 0.0, baseline, &width_of, &mut prims);
+        }
+        emit(painter, &prims, 0.0, 0.0, color);
+    });
 }
 
 /// 把一堆绘制指令交给画布（`dy` 是整体纵向偏移）。
 fn emit(painter: &mut Painter<'_>, prims: &[Prim], dx: f32, dy: f32, color: cpui::Color) {
     for prim in prims {
         match prim {
-            Prim::Text {
-                x,
-                top,
-                size,
-                text,
-            } => {
+            Prim::Text { x, top, size, text } => {
                 painter.text(
                     Font::new(FontKind::Math, *size),
                     (x + dx, top + dy),
@@ -269,12 +257,7 @@ fn emit(painter: &mut Painter<'_>, prims: &[Prim], dx: f32, dy: f32, color: cpui
                 y2,
                 width,
             } => {
-                painter.line(
-                    (*x1 + dx, y1 + dy),
-                    (*x2 + dx, y2 + dy),
-                    *width,
-                    color,
-                );
+                painter.line((*x1 + dx, y1 + dy), (*x2 + dx, y2 + dy), *width, color);
             }
             Prim::Rect { x, y, w, h } => {
                 painter.rect(Rect::new(*x + dx, *y + dy, *w, *h), color);
@@ -344,16 +327,12 @@ fn measure(node: &Node, size: f32, width_of: &dyn Fn(f32, &str) -> f32) -> Ext {
                 .max(sub_ext.map(|ext| ext.width).unwrap_or(0.0));
             Ext {
                 width: body.width + script_width,
-                ascent: body.ascent.max(
-                    sup_ext
-                        .map(|ext| ext.height() + size * 0.36)
-                        .unwrap_or(0.0),
-                ),
-                descent: body.descent.max(
-                    sub_ext
-                        .map(|ext| ext.height() + size * 0.18)
-                        .unwrap_or(0.0),
-                ),
+                ascent: body
+                    .ascent
+                    .max(sup_ext.map(|ext| ext.height() + size * 0.36).unwrap_or(0.0)),
+                descent: body
+                    .descent
+                    .max(sub_ext.map(|ext| ext.height() + size * 0.18).unwrap_or(0.0)),
             }
         }
         Node::Grid(grid) => {
@@ -411,8 +390,8 @@ fn grid_metrics(grid: &Grid, size: f32, width_of: &dyn Fn(f32, &str) -> f32) -> 
     };
     let inner = col_w.iter().sum::<f32>() + gap * cols.saturating_sub(1) as f32;
     let width = inner + delim_w * 2.0 + if delim_w > 0.0 { size * 0.18 } else { 0.0 };
-    let height = rows.iter().map(Ext::height).sum::<f32>()
-        + row_gap * rows.len().saturating_sub(1) as f32;
+    let height =
+        rows.iter().map(Ext::height).sum::<f32>() + row_gap * rows.len().saturating_sub(1) as f32;
     let last_descent = rows.last().map(|ext| ext.descent).unwrap_or(0.0);
     GridMetrics {
         col_w,
@@ -427,7 +406,14 @@ fn grid_metrics(grid: &Grid, size: f32, width_of: &dyn Fn(f32, &str) -> f32) -> 
 }
 
 /// 网格两侧的定界符：自己画线，不指望字体里有那么高的括号。
-fn draw_delim(out: &mut Vec<Prim>, delim: Delim, x: f32, baseline: f32, m: &GridMetrics, size: f32) {
+fn draw_delim(
+    out: &mut Vec<Prim>,
+    delim: Delim,
+    x: f32,
+    baseline: f32,
+    m: &GridMetrics,
+    size: f32,
+) {
     if delim == Delim::None {
         return;
     }
@@ -547,7 +533,6 @@ fn draw_delim(out: &mut Vec<Prim>, delim: Delim, x: f32, baseline: f32, m: &Grid
         }
     }
 }
-
 
 /// 真正的排版：`width_of` 由画布提供，文字宽度按真实字体量。
 fn layout_with(
@@ -687,13 +672,27 @@ fn layout_with(
                 let ext = measure(sup.as_ref(), small, width_of);
                 // 上标：底边抬到「基线 - 0.36 主字号」之上。
                 let sup_baseline = baseline - size * 0.36 - ext.descent;
-                layout_with(sup.as_ref(), small, x + body.width, sup_baseline, width_of, out);
+                layout_with(
+                    sup.as_ref(),
+                    small,
+                    x + body.width,
+                    sup_baseline,
+                    width_of,
+                    out,
+                );
                 width = width.max(body.width + ext.width);
             }
             if let Some(sub) = sub {
                 let ext = measure(sub.as_ref(), small, width_of);
                 let sub_baseline = baseline + size * 0.18 + ext.ascent;
-                layout_with(sub.as_ref(), small, x + body.width, sub_baseline, width_of, out);
+                layout_with(
+                    sub.as_ref(),
+                    small,
+                    x + body.width,
+                    sub_baseline,
+                    width_of,
+                    out,
+                );
                 width = width.max(body.width + ext.width);
             }
             Ext {
@@ -727,11 +726,7 @@ fn layout_with(
                 let mut cursor = left;
                 for (column, cell) in row.iter().enumerate() {
                     let cell_ext = measure(cell, size, width_of);
-                    let col_w = metrics
-                        .col_w
-                        .get(column)
-                        .copied()
-                        .unwrap_or(cell_ext.width);
+                    let col_w = metrics.col_w.get(column).copied().unwrap_or(cell_ext.width);
                     let offset = match grid.align {
                         // 对齐环境：第 0 列靠右、第 1 列靠左，之后交替。
                         ColumnAlign::Alternate => {
@@ -869,7 +864,9 @@ fn parse_row(tokens: &[Tok], cursor: &mut usize, stop: Stop) -> Vec<Node> {
                 let space = *factor;
                 *cursor += 1;
                 if space > 0.0 {
-                    items.push(Node::Text("\u{2009}".repeat((space * 4.0).round().max(1.0) as usize)));
+                    items.push(Node::Text(
+                        "\u{2009}".repeat((space * 4.0).round().max(1.0) as usize),
+                    ));
                 }
             }
             Tok::Cmd(name) => {
@@ -962,11 +959,7 @@ fn parse_env(tokens: &[Tok], cursor: &mut usize, env: &str) -> Node {
     {
         rows.pop();
     }
-    Node::Grid(Grid {
-        rows,
-        delim,
-        align,
-    })
+    Node::Grid(Grid { rows, delim, align })
 }
 
 /// 去掉一格两端的空白（`a & b` 里的空格是分隔符的呼吸，不该算进列宽）。
@@ -1260,7 +1253,10 @@ mod tests {
 
     #[test]
     fn unknown_commands_survive_verbatim() {
-        assert_eq!(parse(r"\foobar"), Node::Row(vec![Node::Text("\\foobar".into())]));
+        assert_eq!(
+            parse(r"\foobar"),
+            Node::Row(vec![Node::Text("\\foobar".into())])
+        );
         // 落单的右括号按字面留着，不能整段吞掉。
         assert_eq!(parse("a}b"), Node::Row(vec![Node::Text("a}b".into())]));
     }
@@ -1309,7 +1305,10 @@ mod tests {
         assert_eq!(grid.align, ColumnAlign::Alternate);
         assert_eq!(grid.delim, Delim::None);
         // 结尾没有 `\\` 时不该多留一行空的。
-        let (ext, prims) = flat(&parse(r"\begin{aligned} a &= b + c \\ d &= e \end{aligned}"), BASE_SIZE);
+        let (ext, prims) = flat(
+            &parse(r"\begin{aligned} a &= b + c \\ d &= e \end{aligned}"),
+            BASE_SIZE,
+        );
         assert!(ext.width > 0.0 && ext.ascent > 0.0);
         let tops: Vec<f32> = prims
             .iter()
@@ -1328,7 +1327,10 @@ mod tests {
         let grid = grid_of(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}");
         assert_eq!(grid.delim, Delim::Paren);
         assert_eq!(grid.rows.len(), 2);
-        let (ext, prims) = flat(&parse(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}"), BASE_SIZE);
+        let (ext, prims) = flat(
+            &parse(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}"),
+            BASE_SIZE,
+        );
         // 括号是两段折线一条边：左右各两条。
         let lines = prims
             .iter()
@@ -1343,7 +1345,10 @@ mod tests {
         let grid = grid_of(r"\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}");
         assert_eq!(grid.delim, Delim::Brace);
         assert_eq!(grid.align, ColumnAlign::Left);
-        let (_, prims) = flat(&parse(r"\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}"), BASE_SIZE);
+        let (_, prims) = flat(
+            &parse(r"\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}"),
+            BASE_SIZE,
+        );
         // 花括号是六段折线，只画左边。
         assert_eq!(
             prims

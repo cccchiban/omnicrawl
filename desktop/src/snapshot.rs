@@ -18,13 +18,10 @@ pub fn render<A: App>(
     light: bool,
     path: &str,
 ) -> io::Result<()> {
-    let mut target = Offscreen::new(width as f32, height as f32, 1.0)
+    // 出图要和真窗口同一套字体，否则截图里看不出换了字体之后的字距与灰度。
+    let mut target = Offscreen::with_fonts(width as f32, height as f32, 1.0, &crate::font_set())
         .map_err(|error| io::Error::other(error.to_string()))?;
-    let mut context = Context::new(if light {
-        Theme::light()
-    } else {
-        Theme::dark()
-    });
+    let mut context = Context::new(if light { Theme::light() } else { Theme::dark() });
     // 一帧之内 cpui 会自己重算到稳定，这里多跑几帧是为了让「实测块高 → 取一屏」收敛。
     for _ in 0..frames.max(1) {
         context.frame(&mut target, app);
