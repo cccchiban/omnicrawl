@@ -44,6 +44,9 @@ pub struct Demo {
     config: Vec<ConfigSection>,
     config_note: String,
     config_edit: Option<(String, String)>,
+    /// 对象栏的示例清单（截图用；没有就是「还没读到」那一态）。
+    entities: Vec<crate::entityview::Pane>,
+    entity_draft: Option<crate::entityview::Draft>,
     /// 截图用：打开网络审批弹层时填 (目标, 剩余秒数)。
     net: Option<(String, u64)>,
     /// 输入区的示例附件（拖入文件 / 粘贴路径后的样子）。
@@ -57,6 +60,18 @@ pub struct Demo {
 impl Demo {
     /// `empty` 为真时不给示例对话，用来拍欢迎页。
     pub fn new(view: View, dialog: bool, tab: SettingsTab, empty: bool) -> Demo {
+        // 对象栏 + `--dialog`：把「改一条」的表单也打开，截图能一次看全列表与表单。
+        let (entities, entity_draft) = {
+            let panes = demo_entities();
+            let draft = match (dialog, tab) {
+                (true, SettingsTab::Entities(collection)) => panes
+                    .iter()
+                    .find(|pane| pane.collection == collection)
+                    .and_then(|pane| pane.rows.first().map(|row| pane.draft_of(row))),
+                _ => None,
+            };
+            (panes, draft)
+        };
         let mut chat = Chat::new();
         let mut attach: Vec<Attachment> = Vec::new();
         if !empty {
@@ -127,7 +142,10 @@ impl Demo {
             chat.begin_run();
             chat.append_delta(
                 "$$\\int_{0}^{1} \\frac{x^{2} + 1}{\\sqrt{1 - x^{2}}}\\, dx = \\frac{\\pi}{2}$$\n\n\
-                 $$a_{n+1} = \\frac{1}{2}\\left(a_n + \\frac{2}{a_n}\\right), \\quad \\lim_{n \\to \\infty} a_n = \\sqrt{2}$$\n",
+                 $$a_{n+1} = \\frac{1}{2}\\left(a_n + \\frac{2}{a_n}\\right), \\quad \\lim_{n \\to \\infty} a_n = \\sqrt{2}$$\n\n\
+                 $$\\begin{aligned} (a+b)^2 &= a^2 + 2ab + b^2 \\\\ (a-b)^2 &= a^2 - 2ab + b^2 \\end{aligned}$$\n\n\
+                 $$A = \\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}, \\quad |x| = \\begin{cases} x & x \\ge 0 \\\\ -x & x < 0 \\end{cases}$$\n\n\
+                 行内也验一遍：设 $x_i^2 + \\frac{1}{2}y$ 是第 $i$ 项，则 $\\sum_{i=1}^{n} x_i$ 收敛。\n",
             );
             chat.finish("");
         }
@@ -255,6 +273,8 @@ impl Demo {
             config: demo_config(),
             config_note: String::new(),
             config_edit: None,
+            entities,
+            entity_draft,
             net: None,
             attach,
             autostart: true,
@@ -335,6 +355,11 @@ impl App for Demo {
                                 config: &self.config,
                                 config_note: self.config_note.as_str(),
                                 config_edit: &mut self.config_edit,
+                                // 演示页不拉真清单：对象栏只画「没有读到」那一态。
+                                entities: &self.entities,
+                                entity_draft: &mut self.entity_draft,
+                                entity_error: "",
+                                entity_busy: false,
                                 tray: "已挂到通知区（左键显隐 · 右键直达新会话 · 气泡提醒）",
                                 autostart: self.autostart,
                                 onejev: self.onejev.as_str(),
@@ -470,4 +495,66 @@ fn sample_image() -> Option<std::path::PathBuf> {
     }
     buffer.save(&path).ok()?;
     Some(path)
+}
+
+/// 对象栏的示例清单：截图用，字段与 `/settings/entities/channels` 回来的那份同形。
+fn demo_entities() -> Vec<crate::entityview::Pane> {
+    use crate::entityview::{Field, Pane, Row};
+    fn field(key: &str, label: &str, kind: &str, hint: &str) -> Field {
+        Field {
+            key: key.to_string(),
+            label: label.to_string(),
+            kind: kind.to_string(),
+            hint: hint.to_string(),
+            options: if kind == "bool" {
+                vec!["true".to_string(), "false".to_string()]
+            } else if kind == "choice" {
+                vec!["openai".to_string(), "anthropic".to_string(), "gemini".to_string()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+    let fields = vec![
+        field("key", "键", "text", "渠道 key，也是模型条目的键"),
+        field("name", "名称", "text", "显示名"),
+        field("profile_id", "Profile", "text", "留空与键相同"),
+        field("provider", "Provider", "choice", ""),
+        field("base_url", "接口地址", "text", "https://…"),
+        field("api_key", "API Key", "secret", "只显示是否已配置"),
+        field("model_id", "模型 ID", "text", "发给服务端的 model 名"),
+        field("enabled", "启用", "bool", ""),
+    ];
+    let rows = vec![
+        Row {
+            key: "deepseek".to_string(),
+            group: String::new(),
+            title: "DeepSeek 主力".to_string(),
+            active: true,
+            values: ["deepseek", "DeepSeek 主力", "deepseek", "openai", "https://api.deepseek.com", "******", "deepseek-v4.1-flash", "true"]
+                .iter()
+                .map(|item| (*item).to_string())
+                .collect(),
+        },
+        Row {
+            key: "openai".to_string(),
+            group: String::new(),
+            title: "OpenAI 备用".to_string(),
+            active: false,
+            values: ["openai", "OpenAI 备用", "openai", "openai", "https://api.openai.com/v1", "******", "gpt-4o-mini", "true"]
+                .iter()
+                .map(|item| (*item).to_string())
+                .collect(),
+        },
+    ];
+    vec![Pane {
+        collection: "channels".to_string(),
+        label: "渠道".to_string(),
+        note: "渠道 = config.toml 的 profile + models.toml 的模型条目，写回时两侧一起更新（凭据只落在 config.toml）。"
+            .to_string(),
+        allows_new: true,
+        allows_delete: true,
+        fields,
+        rows,
+    }]
 }

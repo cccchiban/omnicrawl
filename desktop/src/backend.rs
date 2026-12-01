@@ -5,6 +5,7 @@
 //! `start_run` / `events_after` / `decide_confirmation` / `decide_question`，会话、运行期
 //! 设置、子代理与监控也都有现成方法。界面只消费它的结果，因此不需要照搬 TUI 的状态机。
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -18,6 +19,7 @@ use omnicrawl_config::core::runtime::ConfigEnvironment;
 use serde_json::Value;
 
 use crate::configview::{sections_from_json, ConfigSection};
+use crate::entityview::Pane as EntityPane;
 
 /// 事件轮询间隔：与 API 服务的事件泵同量级，肉眼看不出延迟，也不空转 CPU。
 const POLL: Duration = Duration::from_millis(80);
@@ -100,6 +102,18 @@ pub enum Command {
         key: String,
         value: String,
     },
+    /// 结构化清单：读一份（模型库 / 渠道 / 向量 / 重排序 / 决策 / TTS）。
+    LoadEntity(String),
+    /// 结构化清单：写一条（`original` 为空就是新增）。
+    SaveEntity {
+        collection: String,
+        original: Option<String>,
+        values: Vec<(String, String)>,
+    },
+    /// 结构化清单：删一条。
+    DeleteEntity { collection: String, key: String },
+    /// 结构化清单：把某一条设成当前。
+    ActivateEntity { collection: String, key: String },
     /// 沙盒状态一行字（`/sandbox` 用它说明「配置说想要什么、本机真能做到什么」）。
     LoadSandbox,
     /// `/review [范围]`：派生评审子代理，报告进对话流。
@@ -199,6 +213,10 @@ pub enum Update {
     NetApproval(Option<(u64, String, u64)>),
     /// `config.toml` 的段快照（设置页配置栏）。
     Config(Vec<ConfigSection>),
+    /// 一份结构化清单（读成功 / 写成功之后回推最新内容）。
+    Entity(EntityPane),
+    /// 结构化清单写失败：文案给人看，界面把表单留着好改。
+    EntityFailed(String),
     /// 沙盒状态说明（配置意图 + 本机实际能力）。
     SandboxNote(String),
     /// 自检输出：评审前置检查的结论。
@@ -613,6 +631,57 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
                 match service.sandbox_status() {
                     Ok(note) => push!(dirty, Update::SandboxNote(note)),
                     Err(error) => push!(dirty, Update::SandboxNote(error.message)),
+                }
+            }
+            Ok(Command::LoadEntity(collection)) => match service.entity_view(&collection) {
+                Ok(value) => match EntityPane::from_json(&value) {
+                    Some(pane) => push!(dirty, Update::Entity(pane)),
+                    None => push!(
+                        dirty,
+                        Update::EntityFailed(format!("清单 {collection} 的载荷读不懂。"))
+                    ),
+                },
+                Err(error) => push!(dirty, Update::EntityFailed(error.message)),
+            },
+            Ok(Command::SaveEntity {
+                collection,
+                original,
+                values,
+            }) => {
+                let fields: BTreeMap<String, String> = values.into_iter().collect();
+                match service.save_entity(&collection, original.as_deref(), fields) {
+                    Ok(value) => match EntityPane::from_json(&value) {
+                        Some(pane) => push!(dirty, Update::Entity(pane)),
+                        None => push!(
+                            dirty,
+                            Update::EntityFailed(format!("清单 {collection} 的载荷读不懂。"))
+                        ),
+                    },
+                    Err(error) => push!(dirty, Update::EntityFailed(error.message)),
+                }
+            }
+            Ok(Command::DeleteEntity { collection, key }) => {
+                match service.delete_entity(&collection, &key) {
+                    Ok(value) => match EntityPane::from_json(&value) {
+                        Some(pane) => push!(dirty, Update::Entity(pane)),
+                        None => push!(
+                            dirty,
+                            Update::EntityFailed(format!("清单 {collection} 的载荷读不懂。"))
+                        ),
+                    },
+                    Err(error) => push!(dirty, Update::EntityFailed(error.message)),
+                }
+            }
+            Ok(Command::ActivateEntity { collection, key }) => {
+                match service.activate_entity(&collection, &key) {
+                    Ok(value) => match EntityPane::from_json(&value) {
+                        Some(pane) => push!(dirty, Update::Entity(pane)),
+                        None => push!(
+                            dirty,
+                            Update::EntityFailed(format!("清单 {collection} 的载荷读不懂。"))
+                        ),
+                    },
+                    Err(error) => push!(dirty, Update::EntityFailed(error.message)),
                 }
             }
             Ok(Command::ProbeReview) => {

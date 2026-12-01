@@ -6,9 +6,9 @@
 
 | | TUI | 桌面 |
 | --- | --- | --- |
-| 源码 | 52,024 行（`src/`） | 5,400 行（18 个文件） |
+| 源码 | 52,024 行（`src/`） | 10,743 行（23 个文件） |
 | 斜杠命令 | 20 个 + `/skill:<名>` | 25 条可用 |
-| 设置页 | 24 页 | 8 个拼装栏 + 25 个配置段（覆盖全部纯配置页） |
+| 设置页 | 24 页 | 8 个拼装栏 + 6 栏对象清单 + 25 个配置段 |
 | 会话管理 | 列表/切换/改名/归档/删除/回看 | 列表/新建/切换/改名/归档/删除/回看 |
 
 行数不是对齐指标：TUI 的体量大头是字符网格上的排版算法（latex、highlight、image_preview），
@@ -132,31 +132,41 @@
 | 旧键回读 | `omnicrawl-config`：`[knowledge]` → `[worklog]` 改名后，新段没写开关时回落读旧段，老配置里显式关掉的不会被当成开启 |
 | 自检 | `--clipboard-probe`（打印剪贴板里取到了什么）、`--fetch-selftest`（跑一遍下载路径）、`--tray-icon`（拼图现在含 5 帧进度环） |
 
-## 仍然缺（TUI 有、桌面没有）
+## 第九轮补齐：把「仍然缺」清空
 
-### 表达力
+上一版列的三项（多行环境、行内二维公式、结构化表单页）这一轮一起做了，两处在 `desktop`，
+一处在 `omnicrawl-config` + `omnicrawl-api`。
 
-1. **公式里的多行环境**：`\begin{aligned}`、矩阵、`&` 对齐这些不在自制排版器的子集里，
-   遇到就退回「等宽源码 + 强调色」（`math::is_typesettable` 判定）。要补得上对齐与矩阵的
-   竖向排版规则，属于另一件事。
-2. **行内公式不进二维排版**：`$x^2$` 仍在正文行里按等宽着色（cpui 一行只有一种字号，
-   行内混排要拆成多段 + 基线对齐，收益不如整块公式大）。
+| 能力 | 实现位置 |
+| --- | --- |
+| 公式多行环境 | `math.rs`：`\begin{aligned│align│gathered│split}`、`matrix` 家族、`cases` 先按 `\\` 切行、`&` 切列再排；对齐环境右左交替、矩阵居中、`cases` 左对齐；括号／方括号／花括号／竖线都是自己画的线（字体里没有那么高的括号）。`is_typesettable` 改成「只认认识的环境」——认不出就整段退回源码 |
+| 行内公式二维排版 | `render_md::inline` + `math::inline`：先把要排的公式量一遍，取「正文基线」与公式较高一侧定出这一行共用的基线；文字段用上内边距下沉、公式段画在自己的画布上，两边才坐得住。纯线性 `$a+b$` 仍走等宽着色，不为一行拆出好几个画布 |
+| 对象清单接口 | `omnicrawl-config::entities`：字段表（`FieldSpec`）+ 读清单（`EntityRow`：值按字段顺序、凭据只回 `******`）+ `upsert`（改键=改名）/`remove`/`activate`，覆盖六份清单：模型库、渠道、向量、重排序、决策、TTS。凭据写回时还是 `******` 就沿用原值 |
+| 对象清单端点 | `routes/settings.rs`：`GET/PUT /settings/entities/{集合}`、`DELETE /settings/entities/{集合}/{键}`、`POST …/activate`；服务层 `AgentService::entity_view / save_entity / delete_entity / activate_entity`（写操作同样过 `ensure_mutation_allowed`） |
+| 对象栏界面 | `entityview.rs` + `SettingsTab::Entities`：一栏一份清单，点「改」在顶部开表单（布尔点开关、选项点标签、其余输入框、凭据提示已配置），「设为当前」「删」直接可用；「新建」按名字派生键，改键即改名 |
+| 示例与出图 | `demo.rs::demo_entities`（渠道两条）+ `--dialog` 顺手打开表单，`settings:entities:<集合>` 直接可截 |
+| 单测 | `omnicrawl-config`：字段表唯一性与选项非空、模型增改删（含改名）、TTS 切服务商与改字段、渠道写入后凭据脱敏且最后一条不许删 |
 
-### 会话、工作区与子代理
 
-3. **结构化表单页**（模型管理、向量模型、决策模型、渠道与 TTS 渠道增删改）：这些不是
-   `config.toml` 的键值，而是 `models.toml` / 决策模型清单里的对象，需要「列表 + 增删 +
-   多字段编辑」，配置栏那种一格一改的形态装不下。目前只有「模型」栏能做切换。
 
-## 为什么这些没补
+## 还剩的边界（不是功能缺口）
 
-- 第 1 项缺的是数学排版器，不是「接一下就有」。
-- 第 2、3、4 项都卡在同一处：cpui 不暴露「粘贴事件」，也不给读剪贴板；图片上传则要先改
-  服务端的 `start_run` 参数，属于契约变更，得单独一轮。
-- 第 6 项不是「多写几页」的事：要先把这些清单文件抽象成可增删的实体接口，再配一套
-  对象编辑界面；现在的通用配置栏刻意只做单叶子写入，硬塞会把类型校验冲垮。
-- 第 7 项缺的是「谁来推进度」，不是画法：`tray::icon` 已经能画任意比例的环，缺的是桌面端
-  的 OneJev 下载入口（要接 `omnicrawl_onejev::download_model` 的进度回调，再喂给托盘）。
+- **认不出的 TeX 环境仍退回源码**：`array`、`tikz`、自定义宏这些没进子集；`Vmatrix` 的双竖线
+  画成单竖线。判定在 `math::is_typesettable`，退的是「难看」，不是「吞字」。
+- **行内公式不分行**：固定 15px，超长会顺着正文折行（`$...$` 里不含换行时不会自己断）；
+  表格单元格里的公式仍按源码贴出。
+- **对象栏一次存一条**：没有字段级差异与撤销；`models.toml` 的 `tags`、`provider_options`
+  这类自由表不渲染（改别的字段时原样保留）。
+- **TTS 是固定的三家**：只能改参数与「当前用哪家」，不能新增第四家——与 TUI 同构。
+
+## 这一轮的取舍
+
+- 没重写 TeX：只补 `\\` / `&` 两条切分规则加一套网格量排（列宽取各行最大、行按基线堆叠），
+  复杂环境一律退回源码，省得排出一个「看起来对、其实错位」的公式。
+- 行内混排只对「含二维构造」的公式开画布：每个公式一个 canvas，数量一多行距就散，纯线性
+  的 `$a+b$` 交给等宽反而更稳。
+- 表单页用「字段表 + 字符串值」的通用形态：界面不写死任何字段，代价是数字/布尔也要过一次
+  字符串解析，好处是六份清单共用一套表单、一套校验、一套错误文案。
 
 ## cpui 的坑（踩过，记下来）
 
@@ -192,6 +202,9 @@ cargo test
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\cfg_llm.bmp settings:config:llm
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\attach.bmp chat --attach <某个图片路径>
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\diag.bmp settings:diagnostics
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\entities.bmp settings:entities:channels
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\entities_form.bmp settings:entities:channels --dialog
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\entities_tts.bmp settings:entities:tts
 .\omnicrawl-desktop.exe --probe
 .\omnicrawl-desktop.exe --tray-selftest
 .\omnicrawl-desktop.exe --autostart-selftest
@@ -200,12 +213,20 @@ cargo test
 `--tall` 拍 1280×1400 的高图：一屏装得多，能看见平时滚出视野的上半段（思考块等）。
 
 `settings:config:<段名>` 拍任意配置栏，段名即 `configview::SECTIONS` 里的键。
+`settings:entities:<集合>` 拍任意对象栏，集合名取 `entityview::COLLECTIONS`
+（`models` / `channels` / `embeddings` / `rerank` / `decisions` / `tts`）；加 `--dialog`
+顺手把「改一条」的表单打开。
+
+`--snapshot chat` 的样张里现在带三段公式：分式/根号/上下标、`aligned` 两行对齐、
+`pmatrix` 矩阵与 `cases` 分段函数，末尾还有一行行内公式（`$x_i^2 + \frac{1}{2}y$`）。
 
 `--tray-selftest` 与 `--autostart-selftest` 是系统集成那两条的自检：前者真挂一次托盘图标
 再摘掉（退出码 0 = 挂上），后者把注册表项读→写→回读→还原走一遍（不改用户原有设置）。
 
 跨 crate 部分另有验证：
-`cd rust; cargo test -p omnicrawl-api`（42 项）、`cargo test -p omnicrawl-config`（含配置叶子写入的三条用例）。
+`cd rust; cargo test -p omnicrawl-api`（含实体端点所在的 settings 路由组）、
+`cargo test -p omnicrawl-config entities`（字段表、模型增改删、TTS 切服务商、渠道凭据脱敏
+四条用例，全部在临时目录里跑，不碰真实配置）。
 `--probe` 在握手之后还会走过配置段快照、沙盒状态、评审前置检查这三条真实读路径。
 
 `OMNI_DEBUG_LAYOUT=1` 会把对话区高度、可见块区间与每块实测高度打到 stderr，

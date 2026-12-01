@@ -12,6 +12,7 @@
 //! 逐项边界见 `README.md`。
 
 pub mod core;
+pub mod entities;
 pub mod error;
 pub mod features;
 pub mod models;

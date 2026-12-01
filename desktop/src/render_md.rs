@@ -123,7 +123,7 @@ pub fn draw(ui: &mut Ui<'_>, text: &str) {
                         if crate::math::is_typesettable(body.as_str()) {
                             crate::math::block(ui, body.as_str());
                         } else {
-                            // 认不出的写法（多行对齐、矩阵环境…）仍按源码贴出来，别丢内容。
+                            // 认不出的环境（坐标图、自定义宏…）仍按源码贴出来，别丢内容。
                             for line in body.lines() {
                                 ui.text(format_args!("  {line}"))
                                     .mono()
@@ -138,9 +138,11 @@ pub fn draw(ui: &mut Ui<'_>, text: &str) {
     }
 }
 
-/// 一行文字：把行内公式（`$...$`）拆出来单独着色，其余照旧。
+/// 一行文字：把行内公式（`$...$`）拆出来，二维的（分式/根号/上下标）真排一遍，
+/// 其余的仍按等宽 + 强调色拼在同一行里。
 ///
-/// cpui 没有富文本，所以只能按片段拼：公式用等宽 + 强调色，普通文字正常字号。
+/// cpui 没有富文本，行内混排只能「拆段 + 对齐基线」：文字段用上内边距往下压，
+/// 公式段画在自己的小画布上，两边共用一个基线，看起来才是一行。
 fn inline(ui: &mut Ui<'_>, text: &str) {
     let theme = ui.theme();
     let segments = split_inline_math(text);
@@ -148,16 +150,64 @@ fn inline(ui: &mut Ui<'_>, text: &str) {
         ui.text(text).selectable();
         return;
     }
+    // 只有真值得排的公式才走画布；纯线性的 `$a+b$` 保持等宽着色。
+    let typeset: Vec<bool> = segments
+        .iter()
+        .map(|(part, math)| *math && crate::math::is_typesettable(part) && crate::math::has_2d(part))
+        .collect();
+    if !typeset.iter().any(|flag| *flag) {
+        ui.row().w_fill().gap(0).children(|ui| {
+            for (part, math) in segments {
+                if math {
+                    ui.text(part).mono().text_sm().text_color(theme.accent);
+                } else {
+                    ui.text(part).selectable();
+                }
+            }
+        });
+        return;
+    }
+    // 先量一遍：取「文字基线」与所有公式里较高的一侧，定出这一行共用的基线。
+    let mut ascent = TEXT_BASELINE;
+    let mut descent = TEXT_SIZE * 0.30;
+    for ((part, _), flag) in segments.iter().zip(&typeset) {
+        if *flag {
+            if let Some(ext) = crate::math::inline_ext(ui, part.as_str(), INLINE_MATH) {
+                ascent = ascent.max(ext.ascent + 1.0);
+                descent = descent.max(ext.descent + 1.0);
+            }
+        }
+    }
+    let height = (ascent + descent).ceil();
     ui.row().w_fill().gap(0).children(|ui| {
-        for (part, math) in segments {
-            if math {
-                ui.text(part).mono().text_sm().text_color(theme.accent);
+        for ((part, math), flag) in segments.into_iter().zip(typeset) {
+            if flag {
+                crate::math::inline(ui, part.as_str(), INLINE_MATH, ascent, height);
+            } else if math {
+                // 认不出的写法（多行环境之外的东西）：仍按源码贴出来，别丢内容。
+                ui.container(Style::column().pt((ascent - TEXT_BASELINE).max(0.0)))
+                    .children(|ui| {
+                        ui.text(part).mono().text_sm().text_color(theme.accent);
+                    });
             } else {
-                ui.text(part).selectable();
+                let pad = ascent - TEXT_BASELINE;
+                if pad > 0.5 {
+                    ui.container(Style::column().pt(pad)).children(|ui| {
+                        ui.text(part).selectable();
+                    });
+                } else {
+                    ui.text(part).selectable();
+                }
             }
         }
     });
 }
+
+/// 正文的字号与基线（cpui 的 `TOP_TO_BASELINE` 是 0.85，与 `math` 同口径）。
+const TEXT_SIZE: f32 = 14.0;
+const TEXT_BASELINE: f32 = TEXT_SIZE * 0.85;
+/// 行内公式的字号：比正文略大一点点，上下标才看得清，又不至于把行撑开。
+const INLINE_MATH: f32 = 15.0;
 
 /// 按 `$` 切段：`(文本, 是否是公式)`。落单的 `$`（没有配对）不当公式，原样留在文本里。
 fn split_inline_math(text: &str) -> Vec<(String, bool)> {

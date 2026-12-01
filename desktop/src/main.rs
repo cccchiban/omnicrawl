@@ -15,6 +15,7 @@ mod math;
 mod commands;
 mod configview;
 mod demo;
+mod entityview;
 mod diff;
 mod highlight;
 mod log;

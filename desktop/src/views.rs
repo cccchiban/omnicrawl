@@ -6,6 +6,7 @@
 use cpui::{IconName, Style, Ui};
 
 use crate::configview::{self, ConfigSection};
+use crate::entityview;
 
 /// 整页视图由侧栏切换。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,8 @@ pub enum SettingsTab {
     Projects,
     Diagnostics,
     Config(&'static str),
+    /// 结构化清单（模型库 / 渠道 / 向量 / 重排序 / 决策 / TTS）。
+    Entities(&'static str),
 }
 
 impl SettingsTab {
@@ -67,6 +70,11 @@ impl SettingsTab {
             SettingsTab::Projects => "项目".to_string(),
             SettingsTab::Diagnostics => "诊断".to_string(),
             SettingsTab::Config(key) => format!("配置·{}", configview::section_label(key)),
+            SettingsTab::Entities(key) => entityview::COLLECTIONS
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, label)| (*label).to_string())
+                .unwrap_or_else(|| key.to_string()),
         }
     }
 
@@ -82,6 +90,7 @@ impl SettingsTab {
             SettingsTab::Projects => "projects".to_string(),
             SettingsTab::Diagnostics => "diagnostics".to_string(),
             SettingsTab::Config(key) => format!("config:{key}"),
+            SettingsTab::Entities(key) => format!("entities:{key}"),
         }
     }
 
@@ -92,6 +101,12 @@ impl SettingsTab {
                 .iter()
                 .find(|(key, _)| *key == section)
                 .map(|(key, _)| SettingsTab::Config(key));
+        }
+        if let Some(collection) = name.strip_prefix("entities:") {
+            return entityview::COLLECTIONS
+                .iter()
+                .find(|(key, _)| *key == collection)
+                .map(|(key, _)| SettingsTab::Entities(key));
         }
         SettingsTab::BASE
             .iter()
@@ -121,6 +136,14 @@ pub struct SettingsData<'a> {
     pub config_note: &'a str,
     /// 正在编辑的那一行：(点分键, 草稿)。
     pub config_edit: &'a mut Option<(String, String)>,
+    /// 六份结构化清单（模型库 / 渠道 / 向量 / 重排序 / 决策 / TTS），拉的哪份是哪份。
+    pub entities: &'a [entityview::Pane],
+    /// 正在编辑的对象表单。
+    pub entity_draft: &'a mut Option<entityview::Draft>,
+    /// 上一次写清单的错误（成功时清空）。
+    pub entity_error: &'a str,
+    /// 正在提交（按钮显示「保存中…」）。
+    pub entity_busy: bool,
     /// 托盘状态一行（已挂上 / 启动中 / 失败 / 该平台没有）。
     pub tray: &'a str,
     /// 是否已登记开机自启（读注册表现状，不读本实例记忆）。
@@ -157,6 +180,20 @@ pub enum SettingsAction {
     ConfigSave,
     /// 配置栏：放弃编辑。
     ConfigCancel,
+    /// 清单：重新读这份清单。
+    EntityRefresh(&'static str),
+    /// 清单：新开一张表单。
+    EntityNew(&'static str),
+    /// 清单：改某一条。
+    EntityEdit { collection: &'static str, key: String },
+    /// 清单：提交表单。
+    EntitySave,
+    /// 清单：丢弃表单。
+    EntityCancel,
+    /// 清单：删某一条。
+    EntityDelete { collection: &'static str, key: String },
+    /// 清单：把某一条设成当前。
+    EntityActivate { collection: &'static str, key: String },
     /// 系统集成：翻开机自启。
     ToggleAutostart,
     /// 系统集成：下载当前那一档的 OneJev 权重。
@@ -279,6 +316,18 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 }
                 if button.clicked() {
                     action = SettingsAction::Tab(tab);
+                }
+            }
+        });
+        // 结构化清单单独一行：和「配置·段」不是一类东西（那边是叶子，这边是对象）。
+        ui.row().w_fill().gap(6).children(|ui| {
+            for (collection, label) in entityview::COLLECTIONS {
+                let mut button = ui.button(label).small();
+                if matches!(data.tab, SettingsTab::Entities(current) if current == collection) {
+                    button = button.primary();
+                }
+                if button.clicked() {
+                    action = SettingsAction::Tab(SettingsTab::Entities(collection));
                 }
             }
         });
@@ -556,6 +605,43 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
             }
             SettingsTab::Config(section) => {
                 action = config_pane(ui, section, data);
+            }
+            SettingsTab::Entities(collection) => {
+                match data.entities.iter().find(|item| item.collection == collection) {
+                    Some(pane) => {
+                        let picked = entityview::pane(
+                            ui,
+                            pane,
+                            data.entity_draft.as_mut(),
+                            data.entity_error,
+                            data.entity_busy,
+                        );
+                        match picked {
+                            entityview::Action::None => {}
+                            entityview::Action::Refresh => {
+                                action = SettingsAction::EntityRefresh(collection)
+                            }
+                            entityview::Action::New => action = SettingsAction::EntityNew(collection),
+                            entityview::Action::Edit(key) => {
+                                action = SettingsAction::EntityEdit { collection, key }
+                            }
+                            entityview::Action::Save => action = SettingsAction::EntitySave,
+                            entityview::Action::Cancel => action = SettingsAction::EntityCancel,
+                            entityview::Action::Delete(key) => {
+                                action = SettingsAction::EntityDelete { collection, key }
+                            }
+                            entityview::Action::Activate(key) => {
+                                action = SettingsAction::EntityActivate { collection, key }
+                            }
+                        }
+                    }
+                    None => {
+                        ui.text("还没有读到这份清单").text_sm().muted();
+                        if ui.button("读取").small().clicked() {
+                            action = SettingsAction::EntityRefresh(collection);
+                        }
+                    }
+                }
             }
         }
     });

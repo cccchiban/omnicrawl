@@ -11,9 +11,9 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
@@ -92,6 +92,19 @@ pub fn router() -> Router<ApiState> {
         .route("/settings/tts", put(put_tts))
         .route("/settings/tools", put(put_tools))
         .route("/settings/mcp", put(put_mcp))
+        // 结构化清单（模型 / 渠道 / 向量 / 重排序 / 决策 / TTS）：读一份、写一条、删一条、设当前。
+        .route(
+            "/settings/entities/{collection}",
+            get(get_entity).put(put_entity),
+        )
+        .route(
+            "/settings/entities/{collection}/{key}",
+            delete(delete_entity),
+        )
+        .route(
+            "/settings/entities/{collection}/{key}/activate",
+            post(activate_entity),
+        )
 }
 
 // ---------- GET /settings ----------
@@ -1299,3 +1312,75 @@ const MEMORY_TOOL_NAMES: [&str; 5] = [
     "memory_write",
     "memory_delete",
 ];
+
+// ---------- /settings/entities ----------
+//
+// 模型 / 渠道 / 向量 / 重排序 / 决策 / TTS 是「对象」而不是键值叶子：一条记录十来个字段、
+// 能增能删、还能指定当前用哪条。上面那些 `PUT /settings/<域>` 只做单叶子写入，装不下，
+// 所以单独开这一组：`GET` 拿字段表 + 清单，`PUT` 写一条，`DELETE` 删一条，
+// `POST .../activate` 设成当前。值一律用字符串传，解析与校验在 config 侧按字段类型做。
+
+async fn get_entity(
+    State(state): State<ApiState>,
+    Path(collection): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let service = state.service()?;
+    Ok(Json(service.entity_view(&collection)?))
+}
+
+async fn put_entity(
+    State(state): State<ApiState>,
+    Path(collection): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let service = state.service()?;
+    let Some(Value::Object(values)) = body.get("values") else {
+        return Err(ApiError::bad_request(
+            "INVALID_SETTING",
+            "实体更新需要 {values: {字段: 值}, original?: 键}。",
+        ));
+    };
+    let original = body
+        .get("original")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    for (name, raw) in values {
+        let text = match raw {
+            Value::String(text) => text.clone(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Number(number) => number.to_string(),
+            Value::Null => String::new(),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "INVALID_SETTING",
+                    format!("字段 {name} 只接受字符串、数字或布尔值。"),
+                ))
+            }
+        };
+        fields.insert(name.clone(), text);
+    }
+    Ok(Json(service.save_entity(
+        &collection,
+        original.as_deref(),
+        fields,
+    )?))
+}
+
+async fn delete_entity(
+    State(state): State<ApiState>,
+    Path((collection, key)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let service = state.service()?;
+    Ok(Json(service.delete_entity(&collection, &key)?))
+}
+
+async fn activate_entity(
+    State(state): State<ApiState>,
+    Path((collection, key)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let service = state.service()?;
+    Ok(Json(service.activate_entity(&collection, &key)?))
+}

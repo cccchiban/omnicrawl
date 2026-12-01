@@ -452,6 +452,49 @@ impl AgentService {
         Ok(lines.join("\n"))
     }
 
+    /// 结构化清单：字段表 + 一份清单的当前内容（模型 / 渠道 / 向量 / 重排序 / 决策 / TTS）。
+    ///
+    /// 这几样是「对象」而不是键值叶子：一条十来个字段、能增能删、能指定当前用哪条。
+    /// 界面拿这份载荷画表单即可，不必为每一样单独开一组字段定义。
+    pub fn entity_view(&self, collection: &str) -> Result<Value, ApiError> {
+        let collection = parse_collection(collection)?;
+        let view = omnicrawl_config::entities::load(&self.options.env, collection)
+            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        Ok(entity_payload(collection, view))
+    }
+
+    /// 新增或改一条实体，返回写回后的整份清单。
+    pub fn save_entity(
+        &self,
+        collection: &str,
+        original: Option<&str>,
+        values: BTreeMap<String, String>,
+    ) -> Result<Value, ApiError> {
+        let collection = parse_collection(collection)?;
+        self.ensure_mutation_allowed()?;
+        omnicrawl_config::entities::upsert(&self.options.env, collection, original, &values)
+            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        self.entity_view(collection.key())
+    }
+
+    /// 删一条实体（TTS 服务商固定三家，不允许删）。
+    pub fn delete_entity(&self, collection: &str, key: &str) -> Result<Value, ApiError> {
+        let collection = parse_collection(collection)?;
+        self.ensure_mutation_allowed()?;
+        omnicrawl_config::entities::remove(&self.options.env, collection, key)
+            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        self.entity_view(collection.key())
+    }
+
+    /// 把某一条设成当前（默认渠道 / 当前模型 / 当前 TTS 服务商）。
+    pub fn activate_entity(&self, collection: &str, key: &str) -> Result<Value, ApiError> {
+        let collection = parse_collection(collection)?;
+        self.ensure_mutation_allowed()?;
+        omnicrawl_config::entities::activate(&self.options.env, collection, key)
+            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        self.entity_view(collection.key())
+    }
+
 }
 
 /// 设置页认为值得单独列出的配置段（顺序就是界面顺序）。
@@ -628,4 +671,68 @@ impl SecretPlaceholder for TomlValue {
     fn is_secret_placeholder(&self) -> bool {
         matches!(self, TomlValue::String(text) if text == "******")
     }
+}
+
+/// 清单名 → 枚举；认不出就当请求写错。
+fn parse_collection(name: &str) -> Result<omnicrawl_config::entities::Collection, ApiError> {
+    omnicrawl_config::entities::Collection::parse(name).ok_or_else(|| {
+        ApiError::bad_request(
+            "INVALID_COLLECTION",
+            format!("没有名为 {name} 的清单：models / channels / embeddings / rerank / decisions / tts。"),
+        )
+    })
+}
+
+/// 一份清单 → 载荷：字段表（给界面画表单）+ 行（按字段顺序给值）。
+fn entity_payload(
+    collection: omnicrawl_config::entities::Collection,
+    view: omnicrawl_config::entities::EntityView,
+) -> Value {
+    use omnicrawl_config::entities::FieldKind;
+    let fields: Vec<Value> = collection
+        .fields()
+        .iter()
+        .map(|spec| {
+            let (kind, options) = match spec.kind {
+                FieldKind::Text => ("text", Vec::new()),
+                FieldKind::Secret => ("secret", Vec::new()),
+                FieldKind::Bool => ("bool", vec!["true".to_string(), "false".to_string()]),
+                FieldKind::Int => ("int", Vec::new()),
+                FieldKind::Float => ("float", Vec::new()),
+                FieldKind::Choice(options) => (
+                    "choice",
+                    options.iter().map(|item| (*item).to_string()).collect(),
+                ),
+            };
+            json!({
+                "key": spec.key,
+                "label": spec.label,
+                "kind": kind,
+                "hint": spec.hint,
+                "options": options,
+            })
+        })
+        .collect();
+    let rows: Vec<Value> = view
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "key": row.key,
+                "group": row.group,
+                "title": row.title,
+                "active": row.active,
+                "values": row.values,
+            })
+        })
+        .collect();
+    json!({
+        "collection": collection.key(),
+        "label": collection.label(),
+        "note": view.note,
+        "allows_new": collection.allows_new(),
+        "allows_delete": collection.allows_delete(),
+        "fields": fields,
+        "rows": rows,
+    })
 }

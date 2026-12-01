@@ -16,6 +16,7 @@ use crate::chat::Chat;
 use crate::chatview;
 use crate::commands::{self, Action};
 use crate::configview::ConfigSection;
+use crate::entityview::{self, Pane as EntityPane};
 use crate::tray::{self, IconState, Level};
 use crate::ui;
 use crate::views::{self, SessionsAction, SettingsAction, SettingsTab, TasksAction, View};
@@ -180,6 +181,16 @@ pub struct Desktop {
     config_note: String,
     /// 正在编辑的配置行：(点分键, 草稿)。
     config_edit: Option<(String, String)>,
+    /// 六份结构化清单里已经拉回来的那几份（按集合名存，切栏不重复拉）。
+    entities: Vec<EntityPane>,
+    /// 正在编辑的对象表单（同一时刻只开一份）。
+    entity_draft: Option<entityview::Draft>,
+    /// 上一次写清单的报错（成功时清空）。
+    entity_error: String,
+    /// 是否有一条清单写入在路上（按钮显示「保存中…」）。
+    entity_busy: bool,
+    /// 写入成功后是否关掉表单（失败时留着好改）。
+    entity_close: bool,
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)。
     net: Option<(u64, String, u64)>,
     /// 正在等第二次点击的删除目标（会话 id）。
@@ -266,6 +277,11 @@ impl Desktop {
             config: Vec::new(),
             config_note: String::new(),
             config_edit: None,
+            entities: Vec::new(),
+            entity_draft: None,
+            entity_error: String::new(),
+            entity_busy: false,
+            entity_close: false,
             net: None,
             pending_delete: None,
             undo: Vec::new(),
@@ -481,6 +497,28 @@ impl Desktop {
                 Update::NetApproval(pending) => self.net = pending,
                 Update::Config(sections) => self.config = sections,
                 Update::SandboxNote(note) => self.config_note = note,
+                Update::Entity(pane) => {
+                    // 同集合的旧快照直接换掉：清单是一整份，不做增量合并。
+                    match self
+                        .entities
+                        .iter_mut()
+                        .find(|item| item.collection == pane.collection)
+                    {
+                        Some(slot) => *slot = pane,
+                        None => self.entities.push(pane),
+                    }
+                    self.entity_busy = false;
+                    self.entity_error.clear();
+                    if self.entity_close {
+                        self.entity_draft = None;
+                        self.entity_close = false;
+                    }
+                }
+                Update::EntityFailed(message) => {
+                    self.entity_busy = false;
+                    self.entity_close = false;
+                    self.entity_error = message;
+                }
                 // 只有 `--probe` 会发这条；正常运行期不该有界面消费它。
                 Update::ReviewProbe(line) => eprintln!("{line}"),
             }
@@ -978,6 +1016,8 @@ impl Desktop {
             SettingsTab::Diagnostics => Command::LoadDiagnostics,
             // 配置栏一律先要整份快照，再按需补一段状态说明（沙盒才有）。
             SettingsTab::Config(_) => Command::LoadConfig,
+            // 对象栏：一份清单一次读完（字段表随清单一起回来）。
+            SettingsTab::Entities(collection) => Command::LoadEntity(collection.to_string()),
         });
         if let SettingsTab::Config("sandbox") = tab {
             self.backend.send(Command::LoadSandbox);
@@ -1271,6 +1311,10 @@ pub fn probe() -> i32 {
     backend.send(Command::LoadConfig);
     backend.send(Command::LoadSandbox);
     backend.send(Command::ProbeReview);
+    // 对象栏：六份清单各读一遍（字段表与行一起回来），验「清单 → 载荷 → 界面」这条链。
+    for collection in ["models", "channels", "embeddings", "rerank", "decisions", "tts"] {
+        backend.send(Command::LoadEntity(collection.to_string()));
+    }
     // 启动期外部服务（决策接口 / 抓取接口 / OneJev）：没启用就静默，启用即真拉起。
     backend.send(Command::BootServices);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1278,7 +1322,8 @@ pub fn probe() -> i32 {
     let mut sandbox = false;
     let mut review = false;
     let mut boot = false;
-    while Instant::now() < deadline && (sections.is_none() || !sandbox || !review || !boot) {
+    let mut entities = 0usize;
+    while Instant::now() < deadline && (sections.is_none() || !sandbox || !review || !boot || entities < 6) {
         for update in backend.drain() {
             match update {
                 Update::Config(rows) => {
@@ -1300,6 +1345,19 @@ pub fn probe() -> i32 {
                     }
                     println!("自部署：{onejev}");
                     boot = true;
+                }
+                Update::Entity(pane) => {
+                    println!(
+                        "清单 {}：{} 条，{} 个字段",
+                        pane.collection,
+                        pane.rows.len(),
+                        pane.fields.len()
+                    );
+                    entities += 1;
+                }
+                Update::EntityFailed(detail) => {
+                    eprintln!("读清单失败：{detail}");
+                    entities += 1;
                 }
                 Update::Failed(detail) => {
                     eprintln!("启动失败：{detail}");
@@ -1396,6 +1454,10 @@ impl App for Desktop {
                 config,
                 config_note,
                 config_edit,
+                entities,
+                entity_draft,
+                entity_error,
+                entity_busy,
                 pending_delete,
                 chat,
                 attach,
@@ -1493,6 +1555,10 @@ impl App for Desktop {
                                     config,
                                     config_note: config_note.as_str(),
                                     config_edit,
+                                    entities: entities.as_slice(),
+                                    entity_draft,
+                                    entity_error: entity_error.as_str(),
+                                    entity_busy: *entity_busy,
                                     tray: if !crate::tray::enabled() {
                                         "已关闭（--no-tray）"
                                     } else {
@@ -1635,6 +1701,87 @@ impl App for Desktop {
                 self.config_edit = None;
             }
             SettingsAction::ConfigCancel => self.config_edit = None,
+            SettingsAction::EntityRefresh(collection) => {
+                self.entity_error.clear();
+                self.backend.send(Command::LoadEntity(collection.to_string()));
+            }
+            SettingsAction::EntityNew(collection) => {
+                if let Some(pane) = self
+                    .entities
+                    .iter()
+                    .find(|item| item.collection == collection)
+                {
+                    self.entity_draft = Some(pane.blank_draft());
+                    self.entity_error.clear();
+                }
+            }
+            SettingsAction::EntityEdit { collection, key } => {
+                if let Some(pane) = self
+                    .entities
+                    .iter()
+                    .find(|item| item.collection == collection)
+                {
+                    if let Some(row) = pane.rows.iter().find(|item| item.key == key) {
+                        self.entity_draft = Some(pane.draft_of(row));
+                        self.entity_error.clear();
+                    }
+                }
+            }
+            SettingsAction::EntitySave => {
+                // 先把表单摊成 (集合, 原键, 值)，再动别的字段——借着一份 draft 赋值会打架。
+                let payload = self.entity_draft.as_ref().map(|draft| {
+                    let fields = self
+                        .entities
+                        .iter()
+                        .find(|pane| pane.collection == draft.collection)
+                        .map(|pane| &pane.fields);
+                    let values = draft
+                        .values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            (
+                                fields
+                                    .and_then(|fields| fields.get(index))
+                                    .map(|field| field.key.clone())
+                                    .unwrap_or_else(|| index.to_string()),
+                                value.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    (draft.collection.clone(), draft.original.clone(), values)
+                });
+                if let Some((collection, original, values)) = payload {
+                    self.entity_busy = true;
+                    self.entity_close = true;
+                    self.entity_error.clear();
+                    self.backend.send(Command::SaveEntity {
+                        collection,
+                        original,
+                        values,
+                    });
+                }
+            }
+            SettingsAction::EntityCancel => {
+                self.entity_draft = None;
+                self.entity_error.clear();
+                self.entity_busy = false;
+                self.entity_close = false;
+            }
+            SettingsAction::EntityDelete { collection, key } => {
+                self.entity_error.clear();
+                self.backend.send(Command::DeleteEntity {
+                    collection: collection.to_string(),
+                    key,
+                });
+            }
+            SettingsAction::EntityActivate { collection, key } => {
+                self.entity_error.clear();
+                self.backend.send(Command::ActivateEntity {
+                    collection: collection.to_string(),
+                    key,
+                });
+            }
             SettingsAction::ToggleAutostart => {
                 // 注册表是唯一真相：写完立刻回读，界面显示的是「现在到底有没有」。
                 let target = !self.autostart;
