@@ -6,7 +6,7 @@
 use cpui::{IconName, Style, Ui};
 
 use crate::attach::{self, Attachment, Kind};
-use crate::chat::{Chat, GAP};
+use crate::chat::{BODY_PAD, Chat, GAP};
 use crate::toolcard;
 
 /// 对话区：按实测块高从底部取一屏。`starting` 为真时画启动画面而不是欢迎页。
@@ -16,6 +16,7 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
     let mut toggle: Option<u64> = None;
     let mut page_up = false;
     let mut page_down = false;
+    let mut body_box = (0.0f32, 0.0f32);
 
     let pane = ui
         .container(Style::column().fill().overflow_hidden())
@@ -32,37 +33,36 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
                     });
                 return;
             }
-            // 全部装得下才贴底（新消息紧挨输入框）；翻上去看历史时改成顶对齐，
-            // 否则上面被切掉的部分会变成一大片空白。
-            let used = chat.used_height(start, end) + 40.0;
-            let pad = if start == 0 {
-                (chat.pane_h - used).max(0.0)
-            } else {
-                0.0
-            };
-            let body = Style::column().w_fill().p(20).gap(GAP);
-            ui.container(body).children(|ui| {
-                if pad > 1.0 {
-                    ui.container(Style::column().h(pad));
-                }
-                if !chat.follow {
-                    ui.row().w_fill().justify_center().children(|ui| {
-                        if ui.button("↓ 回到最新").small().primary().clicked() {
-                            page_down = true;
-                        }
-                    });
-                } else if start > 0 {
-                    ui.row().w_fill().justify_center().children(|ui| {
-                        if ui
-                            .button(format_args!("↑ 更早的 {start} 块"))
-                            .small()
-                            .clicked()
-                        {
-                            page_up = true;
-                        }
-                    });
-                }
-
+            // 翻页按钮固定在视窗顶部，不跟着正文滚：正文贴底后超出的部分会被切在
+            // 上沿，按钮要是也在正文里就会被一起切掉，翻不回去。
+            if !chat.follow {
+                ui.row().w_fill().justify_center().children(|ui| {
+                    if ui.button("↓ 回到最新").small().primary().clicked() {
+                        page_down = true;
+                    }
+                });
+            } else if start > 0 {
+                ui.row().w_fill().justify_center().children(|ui| {
+                    if ui
+                        .button(format_args!("↑ 更早的 {start} 块"))
+                        .small()
+                        .clicked()
+                    {
+                        page_up = true;
+                    }
+                });
+            }
+            // 跟随时把整列内容压到底（`justify_end`）：块是按整块取的，取不满时留白落在
+            // 上面；万一块高估算偏小，被切掉的也是最上面那块的头，末尾那块永远完整。
+            // 翻上去看历史时改成顶对齐。
+            let body = Style::column()
+                .w_fill()
+                .fill()
+                .p(BODY_PAD)
+                .gap(GAP)
+                .justify_end();
+            let body = if chat.follow { body } else { body.justify_start() };
+            let (_, body_resp) = ui.container(body).children_with_response(|ui| {
                 for block in &chat.blocks()[start..end] {
                     let (_, response) = ui
                         .container(Style::column().w_fill())
@@ -74,15 +74,25 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
                     measured.push((block.id, response.rect().h));
                 }
             });
+            let rect = body_resp.rect();
+            body_box = (rect.y, rect.h);
         });
 
+    // 视窗高度按外层容器算：正文列是 `.fill()` 的，拿它自己的高度当预算会互相追着涨。
     chat.pane_h = pane.1.rect().h;
+    let bottom = body_box.0 + body_box.1;
     if std::env::var_os("OMNI_DEBUG_LAYOUT").is_some() {
         eprintln!(
-            "对话区 {:.0}px，可见块 {:?}，实测 {:?}",
+            "对话区 {:.0}px，预算 {:.0}，可见块 {:?}，估算 {:.0}，实测 {:?}，正文顶 {:.0} 高 {:.0} 底 {:.0}，窗底 {:.0}",
             chat.pane_h,
+            chat.pane_h - 8.0,
             (start, end),
-            measured
+            chat.used_height(start, end),
+            measured,
+            body_box.0,
+            body_box.1,
+            body_box.0 + body_box.1,
+            bottom,
         );
     }
     for (id, height) in measured {

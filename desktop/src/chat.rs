@@ -64,6 +64,9 @@ pub struct Chat {
 const DEFAULT_H: f32 = 96.0;
 /// 块间距，与渲染时的 `gap` 保持一致。
 pub const GAP: f32 = 12.0;
+/// 正文列的内边距（上下各一），取一屏时要一起扣掉：只算块高的话，
+/// 末尾那块会正好被这圈内边距顶出可视区，尾巴看不见。
+pub const BODY_PAD: f32 = 20.0;
 
 impl Chat {
     pub fn new() -> Chat {
@@ -324,8 +327,7 @@ impl Chat {
     }
 
     /// 一屏可见范围：跟随时从末尾反向累加块高，否则以 `page_end` 为准。
-    pub fn range(&self) -> (usize, usize) {
-        let len = self.blocks.len();
+    pub fn range(&self) -> (usize, usize) {        let len = self.blocks.len();
         if len == 0 {
             return (0, 0);
         }
@@ -334,6 +336,7 @@ impl Chat {
         } else {
             self.page_end.clamp(1, len)
         };
+        // 预算 = 视窗 - 正文内边距 - 顶部翻页按钮那一行 - 余量。
         let budget = (self.pane_h - 8.0).max(DEFAULT_H);
         let mut used = 0.0;
         let mut start = end;

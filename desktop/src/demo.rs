@@ -141,11 +141,11 @@ impl Demo {
             chat.push_user("这两段也排一下，我要看分式、根号、上下标跟运算符对不对齐。");
             chat.begin_run();
             chat.append_delta(
-                "$$\\int_{0}^{1} \\frac{x^{2} + 1}{\\sqrt{1 - x^{2}}}\\, dx = \\frac{\\pi}{2}$$\n\n\
+                "行内也验一遍：设 $x_i^2 + \\frac{1}{2}y$ 是第 $i$ 项，则 $\\sum_{i=1}^{n} x_i$ 收敛。\n\n\
+                 $$\\int_{0}^{1} \\frac{x^{2} + 1}{\\sqrt{1 - x^{2}}}\\, dx = \\frac{\\pi}{2}$$\n\n\
                  $$a_{n+1} = \\frac{1}{2}\\left(a_n + \\frac{2}{a_n}\\right), \\quad \\lim_{n \\to \\infty} a_n = \\sqrt{2}$$\n\n\
                  $$\\begin{aligned} (a+b)^2 &= a^2 + 2ab + b^2 \\\\ (a-b)^2 &= a^2 - 2ab + b^2 \\end{aligned}$$\n\n\
-                 $$A = \\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}, \\quad |x| = \\begin{cases} x & x \\ge 0 \\\\ -x & x < 0 \\end{cases}$$\n\n\
-                 行内也验一遍：设 $x_i^2 + \\frac{1}{2}y$ 是第 $i$ 项，则 $\\sum_{i=1}^{n} x_i$ 收敛。\n",
+                 $$A = \\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}, \\quad |x| = \\begin{cases} x & x \\ge 0 \\\\ -x & x < 0 \\end{cases}$$\n",
             );
             chat.finish("");
         }
