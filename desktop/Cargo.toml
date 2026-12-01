@@ -26,3 +26,13 @@ omnicrawl-api = { path = "../rust/crates/omnicrawl-api" }
 omnicrawl-config = { path = "../rust/crates/omnicrawl-config" }
 omnicrawl-host = { path = "../rust/crates/omnicrawl-host" }
 serde_json = "1"
+
+# 托盘与开机自启都要直接调 Win32（cpui 不暴露窗口句柄，也没有托盘能力）。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+] }

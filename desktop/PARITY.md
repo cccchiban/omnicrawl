@@ -91,6 +91,19 @@
 | 图例随消息发出 | `Desktop::submit()`：正文保持原样，附件追加 `\n#1 = C:\...` 图例；命令不吃图例（`/review src` 不能被路径串味） |
 | 出图入口 | `--attach <文件>`：给 `--snapshot chat` 挂一个附件，截图里能直接看预览链路 |
 
+## 第六轮补齐（跨 crate）：托盘、开机自启、OneJev 自启动
+
+| 能力 | 实现位置 |
+| --- | --- |
+| 系统托盘 | `tray.rs`：后台线程自建隐藏窗口挂 `Shell_NotifyIconW`，左键显隐、右键菜单（显示 / 隐藏 / 退出）。cpui 不给窗口句柄，主窗口靠「进程号 + 标题」枚举找到 |
+| 关闭即入托盘 | `App::close_requested` → `tray::close_allowed`：托盘在就 `ShowWindow(SW_HIDE)` 并留住窗口；托盘没挂上就按老规矩关。真正退出走托盘菜单「退出」或 `Ctrl+Q` |
+| 开机自启 | `autostart.rs`：写 `HKCU\...\CurrentVersion\Run` 的 `OmniCrawl Desktop`，命令行带 `--minimized`；写完立刻回读，界面显示的是注册表现状 |
+| 自启进托盘 | `--minimized`：第一帧把窗口藏起来（cpui 没有「以隐藏状态建窗」的开关，首帧隐藏会闪一下） |
+| 托盘/自启开关位 | 设置页「诊断」栏的「系统集成」块：托盘状态、自启开/关、自部署现状、启动日志、「立即准备外部服务」 |
+| 外部服务自启动 | `omnicrawl-api::service::bootstrap`：决策接口（`omnicrawl-decision`）、抓取接口（`omnicrawl-fetch`）、OneJev 自部署（`omnicrawl-onejev`）三条各准备一次，`AgentService::autostart_services()` / `onejev_status()` 对外。口径与 TUI 的 `autostart_*` 一致：已在跑就复用，多实例共用一份 |
+| 自启时机 | 内核握手后自动跑一次（`Update::Ready` → `Command::BootServices`），结果进对话流与诊断页；`--probe` 也走这条，自检能看见自部署现状 |
+| 自检入口 | `--tray-selftest`（真挂一次图标再摘，退出码 0 表示挂上）、`--autostart-selftest`（读 → 写 → 回读 → 还原） |
+
 ## 仍然缺（TUI 有、桌面没有）
 
 ### 表达力
@@ -117,8 +130,9 @@
 6. **结构化表单页**（模型管理、向量模型、决策模型、渠道与 TTS 渠道增删改）：这些不是
    `config.toml` 的键值，而是 `models.toml` / 决策模型清单里的对象，需要「列表 + 增删 +
    多字段编辑」，配置栏那种一格一改的形态装不下。目前只有「模型」栏能做切换。
-7. **常驻托盘 / 开机自启 / OneJev 自启动**：cpui 没有托盘与原位启动项能力，得走 Win32 或
-   另起一个壳进程。
+7. **托盘的富交互**（气泡通知、进度条图标、右键菜单直达「新会话」）：现在只有显示/隐藏/退出
+   三项与静态图标；要加得往 `tray.rs` 里挂 `NIM_MODIFY` 与 `szInfo`。OneJev 的下载进度因此
+   只落在界面里，不冒泡到通知区。
 
 ## 为什么这些没补
 
@@ -127,7 +141,8 @@
   服务端的 `start_run` 参数，属于契约变更，得单独一轮。
 - 第 6 项不是「多写几页」的事：要先把这些清单文件抽象成可增删的实体接口，再配一套
   对象编辑界面；现在的通用配置栏刻意只做单叶子写入，硬塞会把类型校验冲垮。
-- 第 7 项是操作系统集成，与界面框架无关，属于单独一条线。
+- 第 7 项不是「再加几行」：托盘气泡要走 `NIM_MODIFY` + `szInfo`，进度图标还得自己画
+  `HICON`，这一轮只把「常驻 + 显隐 + 退出」这条主路打通。
 
 ## cpui 的坑（踩过，记下来）
 
@@ -161,12 +176,19 @@ cargo test
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\net.bmp chat --net
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\cfg_sandbox.bmp settings:config:sandbox
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\cfg_llm.bmp settings:config:llm
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\attach.bmp chat --attach <某个图片路径>
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\diag.bmp settings:diagnostics
 .\omnicrawl-desktop.exe --probe
+.\omnicrawl-desktop.exe --tray-selftest
+.\omnicrawl-desktop.exe --autostart-selftest
 ```
 
 `--tall` 拍 1280×1400 的高图：一屏装得多，能看见平时滚出视野的上半段（思考块等）。
 
 `settings:config:<段名>` 拍任意配置栏，段名即 `configview::SECTIONS` 里的键。
+
+`--tray-selftest` 与 `--autostart-selftest` 是系统集成那两条的自检：前者真挂一次托盘图标
+再摘掉（退出码 0 = 挂上），后者把注册表项读→写→回读→还原走一遍（不改用户原有设置）。
 
 跨 crate 部分另有验证：
 `cd rust; cargo test -p omnicrawl-api`（42 项）、`cargo test -p omnicrawl-config`（含配置叶子写入的三条用例）。

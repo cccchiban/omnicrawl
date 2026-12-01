@@ -32,6 +32,13 @@ MCP 由宿主进程内的管理器持有，模型目录走注入式网络端口�
 凭据交付：**明文随帧**——起内核（及运行期重起内核）时把 `config.toml` 解析出的 `api_key`
 直接放进 `initialize` / `session.settings` 的 `model` 块，内核发请求时原样使用，不再读环境变量。
 
+**`service::bootstrap`（启动期外部服务）**：`autostart_services()` 按配置把三条外部服务各准备
+一次——结构化决策接口（`omnicrawl-decision`）、抓取接口（`omnicrawl-fetch`）、OneJev 自部署
+（`omnicrawl-onejev`），返回逐条启动日志；`onejev_status()` 读磁盘与端口给出自部署现状一行。
+三条都与 TUI 的 `autostart_*` 同口径：端口/PID 记录上已就绪就复用，多实例共用一份，
+实例退出不回收；全部非阻塞（只拉起进程，不等健康检查）。给桌面端启动与任何需要
+「宿主准备好外部服务」的前端用，不新增 HTTP 端点。
+
 **`shared_store`**：`api/` 的跨进程运行状态存储。Python 用 SQLite；Rust 侧改成**单文件 JSON
 快照 + 跨进程文件锁**（workspace 没有 SQLite crate，引入 `rusqlite` 要新增依赖并编译 C 源）。
 每次操作在锁内完成「读 → 改 → 原子写回」，语义与内存后端逐条对齐；`api.workers > 1` 时由

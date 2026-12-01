@@ -6,6 +6,7 @@
 
 mod app;
 mod attach;
+mod autostart;
 mod backend;
 mod chat;
 mod chatview;
@@ -19,6 +20,7 @@ mod markdown;
 mod render_md;
 mod snapshot;
 mod toolcard;
+mod tray;
 mod ui;
 mod views;
 
@@ -28,6 +30,38 @@ use views::{SettingsTab, View};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 托盘自检：真的挂一次图标再摘掉，退出码 0 表示挂上了。
+    if args.iter().any(|arg| arg == "--tray-selftest") {
+        tray::start();
+        let mut state = tray::state();
+        for _ in 0..80 {
+            if state != tray::STATE_STARTING {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            state = tray::state();
+        }
+        println!("托盘状态 {state}（1=已挂载，2=失败）");
+        tray::stop();
+        std::process::exit(if state == tray::STATE_READY { 0 } else { 3 });
+    }
+    // 开机自启自检：读 → 写 → 回读 → 还原，报告三段的真实结果。
+    if args.iter().any(|arg| arg == "--autostart-selftest") {
+        let before = autostart::enabled();
+        println!("原先：{before} {}", autostart::registered_command());
+        if let Err(error) = autostart::set_enabled(true) {
+            println!("写入失败：{error}");
+            std::process::exit(4);
+        }
+        let written = autostart::enabled();
+        println!("写入后：{written} {}", autostart::registered_command());
+        if let Err(error) = autostart::set_enabled(before) {
+            println!("还原失败：{error}");
+            std::process::exit(5);
+        }
+        println!("还原后：{}", autostart::enabled());
+        std::process::exit(if written { 0 } else { 4 });
+    }
     if args.iter().any(|arg| arg == "--probe") {
         // 无窗口自检：这条路径能证明「界面 → 后端 → 内核」这段接得上，出问题能直接看退出码。
         let code = app::probe();
@@ -80,10 +114,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let desktop = app::Desktop::new();
-    let options = Options::new("OmniCrawl Desktop")
+    let mut desktop = app::Desktop::new();
+    // 自启的实例用 `--minimized`：窗口建出来之后第一帧就藏进托盘。
+    desktop.set_start_hidden(args.iter().any(|arg| arg == "--minimized"));
+    // `--no-tray` 不挂托盘：关窗就是关窗，适合排查或脚本化场景。
+    if !args.iter().any(|arg| arg == "--no-tray") {
+        tray::start();
+    }
+    let options = Options::new(tray::WINDOW_TITLE)
         .size(1280.0, 860.0)
         .min_size(960.0, 640.0);
-    cpui::run(options, desktop)?;
+    let result = cpui::run(options, desktop);
+    // 主循环退出后把托盘图标摘掉，否则通知区会留一个点不开的灰图标。
+    tray::stop();
+    result?;
     Ok(())
 }

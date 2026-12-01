@@ -3714,11 +3714,14 @@ dependencies = [
  "omnicrawl-config",
  "omnicrawl-connectors",
  "omnicrawl-controllers",
+ "omnicrawl-decision",
  "omnicrawl-extensions",
+ "omnicrawl-fetch",
  "omnicrawl-host",
  "omnicrawl-ipc",
  "omnicrawl-llm",
  "omnicrawl-mcp",
+ "omnicrawl-onejev",
  "omnicrawl-protocol",
  "omnicrawl-session",
  "omnicrawl-version",
@@ -3795,6 +3798,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnicrawl-decision"
+version = "0.5.1"
+dependencies = [
+ "axum",
+ "omnicrawl-config",
+ "omnicrawl-host",
+ "serde_json",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
 name = "omnicrawl-desktop"
 version = "0.1.0"
 dependencies = [
@@ -3804,6 +3819,7 @@ dependencies = [
  "omnicrawl-config",
  "omnicrawl-host",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3811,6 +3827,17 @@ name = "omnicrawl-extensions"
 version = "0.5.1"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "omnicrawl-fetch"
+version = "0.5.1"
+dependencies = [
+ "axum",
+ "omnicrawl-config",
+ "omnicrawl-host",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3892,6 +3919,16 @@ dependencies = [
  "omnicrawl-controllers",
  "regex",
  "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "omnicrawl-onejev"
+version = "0.5.1"
+dependencies = [
+ "omnicrawl-config",
+ "omnicrawl-host",
  "serde_json",
  "ureq",
 ]

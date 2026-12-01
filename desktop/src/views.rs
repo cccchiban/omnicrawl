@@ -121,6 +121,14 @@ pub struct SettingsData<'a> {
     pub config_note: &'a str,
     /// 正在编辑的那一行：(点分键, 草稿)。
     pub config_edit: &'a mut Option<(String, String)>,
+    /// 托盘状态一行（已挂上 / 启动中 / 失败 / 该平台没有）。
+    pub tray: &'a str,
+    /// 是否已登记开机自启（读注册表现状，不读本实例记忆）。
+    pub autostart: bool,
+    /// 自部署决策服务现状一行。
+    pub onejev: &'a str,
+    /// 启动期外部服务的日志（逐条）。
+    pub boot: &'a [String],
 }
 
 /// 设置页点出来的动作。
@@ -147,6 +155,10 @@ pub enum SettingsAction {
     ConfigSave,
     /// 配置栏：放弃编辑。
     ConfigCancel,
+    /// 系统集成：翻开机自启。
+    ToggleAutostart,
+    /// 系统集成：立刻把三条外部服务准备一次。
+    RunBoot,
 }
 
 /// 任务页点出来的动作。
@@ -464,6 +476,48 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                     ui.empty("还没有读到诊断信息").icon(IconName::FileText);
                 }
                 text_box(ui, data.diagnostics, 420.0);
+                ui.separator();
+
+                // 系统集成：托盘、开机自启、本地决策服务。三者都读真实系统状态
+                // （托盘线程的状态位、注册表、进程与磁盘），不是本实例自己的记忆。
+                ui.text("系统集成").text_sm().muted();
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text("系统托盘").text_sm();
+                    ui.spacer();
+                    ui.text(data.tray).text_sm().muted();
+                });
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text("开机自启").text_sm();
+                    ui.spacer();
+                    ui.text(if data.autostart {
+                        "已登记（自启时 --minimized 直接进托盘）"
+                    } else {
+                        "未登记"
+                    })
+                    .text_sm()
+                    .muted();
+                    if ui
+                        .button(if data.autostart { "关闭" } else { "打开" })
+                        .small()
+                        .clicked()
+                    {
+                        action = SettingsAction::ToggleAutostart;
+                    }
+                });
+                ui.text("本地决策服务").text_sm();
+                // 这行带绝对路径，别跟标题挤一行：单独铺一行再截断。
+                ui.text(data.onejev).text_sm().mono().muted().truncate();
+                for line in data.boot {
+                    ui.text(line.as_str()).text_sm().muted();
+                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ui.button("立即准备外部服务").small().clicked() {
+                        action = SettingsAction::RunBoot;
+                    }
+                    ui.text("决策接口 / 抓取接口 / OneJev 自部署：已在跑就复用，不会起第二份")
+                        .text_sm()
+                        .muted();
+                });
             }
             SettingsTab::Config(section) => {
                 action = config_pane(ui, section, data);

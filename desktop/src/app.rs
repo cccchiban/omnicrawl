@@ -120,6 +120,14 @@ pub struct Desktop {
     last_composer: String,
     /// 输入区挂着的附件：拖进来的文件、识别成路径的粘贴内容。
     attach: Vec<Attachment>,
+    /// 开机自启是否已登记（读注册表现状）。
+    autostart: bool,
+    /// 自部署决策服务现状一行（后端给）。
+    onejev: String,
+    /// 启动期外部服务的日志。
+    boot: Vec<String>,
+    /// 带 `--minimized` 启动：等托盘挂上就把窗口藏起来（最多等这么多帧）。
+    hide_after_tray: u8,
     /// 提交时间与起始输出量，用来算 token/s。
     run_started: Option<Instant>,
     output_at_start: u64,
@@ -127,6 +135,11 @@ pub struct Desktop {
 }
 
 impl Desktop {
+    /// `--minimized`：等托盘挂上再藏窗口；托盘起不来就保持可见，别让人打不开。
+    pub fn set_start_hidden(&mut self, hidden: bool) {
+        self.hide_after_tray = if hidden { 120 } else { 0 };
+    }
+
     pub fn new() -> Desktop {
         Desktop {
             backend: Backend::start(),
@@ -172,6 +185,10 @@ impl Desktop {
             undo: Vec::new(),
             last_composer: String::new(),
             attach: Vec::new(),
+            autostart: crate::autostart::enabled(),
+            onejev: String::new(),
+            boot: Vec::new(),
+            hide_after_tray: 0,
             run_started: None,
             output_at_start: 0,
             should_quit: false,
@@ -188,6 +205,16 @@ impl Desktop {
                     self.status = "就绪".to_string();
                     crate::log::line(&format!("内核就绪：模型 {model}，工作区 {workspace}"));
                     self.backend.send(Command::LoadSettings);
+                    // 启动期外部服务（决策接口 / 抓取接口 / OneJev 自部署）：幂等，已在跑就复用。
+                    self.backend.send(Command::BootServices);
+                }
+                Update::Boot { lines, onejev } => {
+                    self.onejev = onejev.clone();
+                    for line in &lines {
+                        crate::log::line(&format!("启动服务 {line}"));
+                        self.chat.push_notice(line);
+                    }
+                    self.boot = lines;
                 }
                 Update::Failed(detail) => {
                     crate::log::line(&format!("失败：{detail}"));
@@ -446,6 +473,12 @@ impl Desktop {
 
     /// 键盘快捷键：Ctrl+Enter 发送、Ctrl+Z 撤回输入、Esc 取消 / 返回、空输入框里上下键翻历史。
     fn shortcuts(&mut self, ui: &mut Ui<'_>) {
+        // 关窗被托盘截住了，键盘上得留一条真正退出的路。
+        if ui.shortcut_pressed(Shortcut::new('q').ctrl()) {
+            crate::tray::request_quit();
+            self.should_quit = true;
+            return;
+        }
         if ui.shortcut_pressed(Shortcut::new(Key::Enter).ctrl()) {
             self.submit();
         }
@@ -870,11 +903,14 @@ pub fn probe() -> i32 {
     backend.send(Command::LoadConfig);
     backend.send(Command::LoadSandbox);
     backend.send(Command::ProbeReview);
+    // 启动期外部服务（决策接口 / 抓取接口 / OneJev）：没启用就静默，启用即真拉起。
+    backend.send(Command::BootServices);
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut sections: Option<usize> = None;
     let mut sandbox = false;
     let mut review = false;
-    while Instant::now() < deadline && (sections.is_none() || !sandbox || !review) {
+    let mut boot = false;
+    while Instant::now() < deadline && (sections.is_none() || !sandbox || !review || !boot) {
         for update in backend.drain() {
             match update {
                 Update::Config(rows) => {
@@ -889,6 +925,13 @@ pub fn probe() -> i32 {
                 Update::ReviewProbe(line) => {
                     println!("{line}");
                     review = true;
+                }
+                Update::Boot { lines, onejev } => {
+                    for line in lines {
+                        println!("启动服务 {line}");
+                    }
+                    println!("自部署：{onejev}");
+                    boot = true;
                 }
                 Update::Failed(detail) => {
                     eprintln!("启动失败：{detail}");
@@ -910,6 +953,18 @@ impl App for Desktop {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         // 每帧登记唤醒器：后台线程推完事件就请求一帧，空闲时一帧都不画。
         self.backend.send(Command::Waker(ui.waker()));
+        // 自启的实例（`--minimized`）：cpui 没有「以隐藏状态创建窗口」的开关，只能等窗口
+        // 与托盘都真的就绪再藏。托盘迟迟起不来就放弃隐藏——宁可多一个窗口，也别让人打不开。
+        if self.hide_after_tray > 0 {
+            if crate::tray::ready() {
+                crate::tray::hide_main();
+                self.hide_after_tray = 0;
+            } else {
+                // 空闲时本来一帧都不画，倒计时会卡住：主动要一帧。
+                ui.request_repaint();
+                self.hide_after_tray -= 1;
+            }
+        }
         self.pump();
         self.shortcuts(ui);
 
@@ -963,6 +1018,9 @@ impl App for Desktop {
                 pending_delete,
                 chat,
                 attach,
+                autostart,
+                onejev,
+                boot,
                 ..
             } = self;
 
@@ -1053,6 +1111,21 @@ impl App for Desktop {
                                     config,
                                     config_note: config_note.as_str(),
                                     config_edit,
+                                    tray: if !crate::tray::enabled() {
+                                        "已关闭（--no-tray）"
+                                    } else {
+                                        match crate::tray::state() {
+                                            crate::tray::STATE_READY => {
+                                                "已挂到通知区（左键显隐、右键菜单）"
+                                            }
+                                            crate::tray::STATE_STARTING => "正在挂载…",
+                                            crate::tray::STATE_FAILED => "挂载失败（窗口照常可用）",
+                                            _ => "已退出",
+                                        }
+                                    },
+                                    autostart: *autostart,
+                                    onejev: onejev.as_str(),
+                                    boot: boot.as_slice(),
                                 };
                                 settings_action = views::settings(ui, &mut data);
                             }
@@ -1179,6 +1252,27 @@ impl App for Desktop {
                 self.config_edit = None;
             }
             SettingsAction::ConfigCancel => self.config_edit = None,
+            SettingsAction::ToggleAutostart => {
+                // 注册表是唯一真相：写完立刻回读，界面显示的是「现在到底有没有」。
+                let target = !self.autostart;
+                match crate::autostart::set_enabled(target) {
+                    Ok(()) => {
+                        self.autostart = crate::autostart::enabled();
+                        let note = if self.autostart {
+                            format!(
+                                "已登记开机自启：{}",
+                                crate::autostart::registered_command()
+                            )
+                        } else {
+                            "已取消开机自启".to_string()
+                        };
+                        crate::log::line(&note);
+                        self.chat.push_notice(&note);
+                    }
+                    Err(error) => self.chat.push_error(&error),
+                }
+            }
+            SettingsAction::RunBoot => self.backend.send(Command::BootServices),
         }
 
         match tasks_action {
@@ -1208,5 +1302,11 @@ impl App for Desktop {
             }
             self.last_composer = self.composer.clone();
         }
+    }
+
+    /// 关窗：有托盘就藏进托盘（`Ctrl+Q` 或托盘菜单「退出」才是真退出），
+    /// 托盘没挂上就按老规矩关掉。判定在 `tray` 里，这里只转发。
+    fn close_requested(&mut self, window: cpui::Window) -> bool {
+        crate::tray::close_allowed(window)
     }
 }

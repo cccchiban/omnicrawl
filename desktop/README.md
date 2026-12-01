@@ -20,6 +20,7 @@
 | 设置页数据 | `model_options` / `switch_model` / `tool_switches` / `set_tool_switch` / `prompt_append` / `set_prompt_append` / `mcp_status` / `skills` / `list_projects` / `session_diagnostics` / `clean_memory` |
 | 通用配置读写 | `settings_sections()`（整份 `config.toml` 按段摊平，凭据脱敏）/ `set_setting_leaf(段, 键, 值)` |
 | 沙盒与评审 | `sandbox_status()` / `start_review(scope)` / `review_precheck(scope)` |
+| 启动期外部服务 | `autostart_services()`（决策接口 / 抓取接口 / OneJev 自部署，幂等）/ `onejev_status()` |
 | 子代理与监控 | `list_subagent_tasks` / `cancel_subagent_task` / `list_monitors` |
 | 沙盒联网审批 | `net_approvals()`（宿主 `ApprovalStation` 的只读快照） |
 | 装配与生命周期 | `AgentService::spawn(options, &kernel_program)`、`start_event_pump()`、`close()` |
@@ -46,6 +47,8 @@
 | `views.rs` | 整页视图：会话（含删除）、设置（8 个拼装栏 + 配置栏）、任务 |
 | `configview.rs` | 配置栏的数据形态：段 → 键 → 值，段的中文名与顺序 |
 | `attach.rs` | 「路径即附件」：拖入文件/粘贴路径的识别与分类、图片解码缓存、手搓的图片预览控件（`ui.image(&Bitmap)`） |
+| `tray.rs` | 系统托盘：后台线程 + 隐藏窗口 + `Shell_NotifyIconW`，左键显隐、右键菜单；顺带负责按进程号找主窗口 |
+| `autostart.rs` | 开机自启：读写 `HKCU\...\CurrentVersion\Run`（只动当前用户，不需要管理员权限） |
 | `app.rs` | 接线层：`Update` → 界面状态，用户动作 → `Command`，含快捷键、撤回栈与弹层 |
 | `log.rs` | 日志落地：`logs/desktop.log` 追加写，超过 4MB 重写 |
 | `demo.rs` / `snapshot.rs` | 示例数据与离屏渲染 |
@@ -55,6 +58,8 @@
 ```powershell
 cd desktop
 cargo run
+cargo run -- --minimized   # 自启实例的形态：首帧直接藏进托盘
+cargo run -- --no-tray     # 不挂托盘：关窗就是关窗
 ```
 
 前提和 TUI 一样：本机要有可用的内核可执行文件，配置从 `omnicrawl-config` 读（`ConfigEnvironment`
@@ -75,6 +80,16 @@ cargo run -- --probe
 退出码 0 = 就绪、1 = 启动失败（会打印原因）、2 = 超时。用来确认「界面 → 后端 → 内核」这段没断。
 握手成功后还会额外走三条真实读路径：配置段快照（打印段数与行数）、沙盒状态一行、
 评审前置检查——这三条读的都是真实 `config.toml` 与 git 工作区，握手成功不代表它们能用。
+最后再按配置把外部服务准备一次（决策接口 / 抓取接口 / OneJev 自部署），并打印自部署现状。
+
+### 系统集成自检
+
+```powershell
+cargo run -- --tray-selftest        # 真挂一次托盘图标再摘掉，退出码 0 = 挂上
+cargo run -- --autostart-selftest   # 注册表项读 → 写 → 回读 → 还原
+```
+
+两条都不依赖窗口，也不会改用户原有设置（自启自检结束时把原状态写回去）。
 
 ### 离屏快照
 
@@ -121,12 +136,33 @@ cpui 没有图片控件，也没有「读剪贴板」的接口，所以这一块
 
 「拖选复制」走 `Ui::copy_text()`，复制的是完整路径 + 文件名（读剪贴板仍然没有接口）。
 
+## 托盘、开机自启与 OneJev 自启动
+
+三条系统集成，全部走真实系统接口，界面只显示现状：
+
+1. **托盘**（`tray.rs`）：cpui 不给窗口句柄，所以后台线程自建一个隐藏窗口挂
+   `Shell_NotifyIconW`，主窗口按「进程号 + 标题 `OmniCrawl Desktop`」枚举找到。
+   左键单击切换显隐，右键菜单是「显示主窗口 / 隐藏到托盘 / 退出 OmniCrawl」。
+2. **关窗即入托盘**：`App::close_requested` 交给我们判断——托盘挂上了就 `SW_HIDE` 并留住
+   窗口；托盘没挂上（`--no-tray`、挂载失败、非 Windows）就按老规矩关。真正退出走托盘菜单
+   的「退出」或 `Ctrl+Q`。
+3. **开机自启**（`autostart.rs`）：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+   的 `OmniCrawl Desktop = "<exe 绝对路径>" --minimized`，写完立刻回读，开关状态以注册表
+   为准。`--minimized` 的实例在首帧把窗口藏进托盘（cpui 没有「以隐藏状态建窗」的开关）。
+4. **OneJev / 外部服务自启动**：内核握手后自动调一次 `AgentService::autostart_services()`，
+   把决策接口、抓取接口、OneJev 自部署各准备一次（与 TUI 的 `autostart_*` 同一套口径：
+   端口上已有就复用，多实例共用一份）。结果显示在「诊断」页的「系统集成」块里。
+
+`--probe` 也会走这条，所以无窗口自检就能看见自部署现状与启动日志；`--tray-selftest`
+真挂一次图标，`--autostart-selftest` 把注册表项读→写→回读→还原走一遍。
+
 ## 快捷键
 
 | 键 | 作用 |
 | --- | --- |
 | `Ctrl+Enter` | 发送；生成期间入队 |
 | `Ctrl+Z` | 撤回输入框内容（逐帧快照，最多 120 步） |
+| `Ctrl+Q` | 真正退出（关窗只是藏进托盘） |
 | `Esc` | 关弹层 → 取消当前回合 → 回对话页（按此优先级） |
 | `↑` / `↓` | 输入框空着时翻已发送历史 |
 | 输入 `/` | 出命令候选，点一条回填 |

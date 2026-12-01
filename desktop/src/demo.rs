@@ -48,6 +48,10 @@ pub struct Demo {
     net: Option<(String, u64)>,
     /// 输入区的示例附件（拖入文件 / 粘贴路径后的样子）。
     attach: Vec<Attachment>,
+    /// 诊断页的系统块：开机自启开关、自部署现状、启动期服务日志。
+    autostart: bool,
+    onejev: String,
+    boot: Vec<String>,
 }
 
 impl Demo {
@@ -242,6 +246,14 @@ impl Demo {
             config_edit: None,
             net: None,
             attach,
+            autostart: true,
+            onejev: "运行环境就绪 · 服务未运行，9B 权重已就绪 · C:\\Users\\Administrator\\.omnicrawl\\onejev"
+                .to_string(),
+            boot: vec![
+                "决策接口：已就绪 127.0.0.1:8791，本实例直接复用。".to_string(),
+                "抓取接口：未启用。".to_string(),
+                "本地决策服务：已就绪，复用本机那一份（pid 31284）。".to_string(),
+            ],
         }
     }
 
@@ -312,6 +324,10 @@ impl App for Demo {
                                 config: &self.config,
                                 config_note: self.config_note.as_str(),
                                 config_edit: &mut self.config_edit,
+                                tray: "已挂到通知区（左键显隐、右键菜单）",
+                                autostart: self.autostart,
+                                onejev: self.onejev.as_str(),
+                                boot: &self.boot,
                             };
                             match views::settings(ui, &mut data) {
                                 SettingsAction::None => {}

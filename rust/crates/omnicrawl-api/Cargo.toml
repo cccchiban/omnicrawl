@@ -21,6 +21,10 @@ omnicrawl-commands = { path = "../omnicrawl-commands" }
 omnicrawl-config = { path = "../omnicrawl-config" }
 omnicrawl-connectors = { path = "../omnicrawl-connectors" }
 omnicrawl-controllers = { path = "../omnicrawl-controllers" }
+# 启动期外部服务：结构化决策接口、抓取接口、OneJev 自部署（三条与 TUI 同一套口径）。
+omnicrawl-decision = { path = "../omnicrawl-decision" }
+omnicrawl-fetch = { path = "../omnicrawl-fetch" }
+omnicrawl-onejev = { path = "../omnicrawl-onejev" }
 omnicrawl-extensions = { path = "../omnicrawl-extensions" }
 omnicrawl-host = { path = "../omnicrawl-host" }
 omnicrawl-ipc = { path = "../omnicrawl-ipc" }

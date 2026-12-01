@@ -585,6 +585,7 @@ impl AgentService {
 
 mod catalog;
 mod mcp;
+mod bootstrap;
 mod monitors;
 mod review;
 mod runs;

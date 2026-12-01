@@ -104,6 +104,8 @@ pub enum Command {
     Review(String),
     /// 自检用：只跑评审前置检查，不真起评审（真跑会调用模型并有费用）。
     ProbeReview,
+    /// 启动期外部服务：决策接口、抓取接口、OneJev 自部署（幂等，已在跑就复用）。
+    BootServices,
     /// 退出：收尾隔离工作区并按策略清理。
     Shutdown,
 }
@@ -197,6 +199,8 @@ pub enum Update {
     SandboxNote(String),
     /// 自检输出：评审前置检查的结论。
     ReviewProbe(String),
+    /// 启动期外部服务的结果：逐条日志 + 自部署现状一行。
+    Boot { lines: Vec<String>, onejev: String },
 }
 
 /// 后端句柄：工作线程的生命周期跟着它走。
@@ -599,6 +603,16 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
                     Some(reason) => format!("评审前置检查：{reason}"),
                 };
                 push!(dirty, Update::ReviewProbe(verdict));
+            }
+            Ok(Command::BootServices) => {
+                // 三条外部服务都幂等：已在跑就复用，不会起第二份进程。
+                let lines = service
+                    .autostart_services()
+                    .into_iter()
+                    .map(|line| line.text())
+                    .collect::<Vec<_>>();
+                let onejev = service.onejev_status();
+                push!(dirty, Update::Boot { lines, onejev });
             }
             Ok(Command::Review(scope)) => {
                 // 前置检查先问一次：不满足时说人话，别起一个必然失败的后台回合。
