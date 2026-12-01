@@ -53,6 +53,18 @@ pub const LIST: &[Item] = &[
         hint: "设置面板",
     },
     Item {
+        name: "/history",
+        hint: "最近提交过的消息",
+    },
+    Item {
+        name: "/mcp",
+        hint: "MCP 状态（设置页）",
+    },
+    Item {
+        name: "/skills",
+        hint: "Skills 列表（设置页）",
+    },
+    Item {
         name: "/clear",
         hint: "清空当前对话视图",
     },
@@ -78,6 +90,12 @@ pub enum Action {
     Effort(String),
     Tasks,
     Settings,
+    /// 直接打开设置页的某一栏（`/mcp`、`/skills`、`/diagnostics`）。
+    OpenSettings(crate::views::SettingsTab),
+    /// 清理记忆。
+    CleanMemory,
+    /// 列出最近提交过的消息。
+    History,
     Clear,
     Help,
     Quit,
@@ -125,17 +143,19 @@ pub fn parse(input: &str) -> Action {
         },
         "/tasks" => Action::Tasks,
         "/settings" => Action::Settings,
+        "/mcp" => Action::OpenSettings(crate::views::SettingsTab::Mcp),
+        "/skills" => Action::OpenSettings(crate::views::SettingsTab::Skills),
+        "/diagnostics" => Action::OpenSettings(crate::views::SettingsTab::Diagnostics),
+        "/memory:clean" => Action::CleanMemory,
+        "/history" => Action::History,
         "/clear" => Action::Clear,
         "/help" => Action::Help,
         "/quit" => Action::Quit,
-        "/mcp" => Action::Blocked("/mcp：MCP 设置页还没搬到桌面端".to_string()),
-        "/skills" => Action::Blocked("/skills：Skills 列表还没搬到桌面端".to_string()),
-        "/memory:clean" => Action::Blocked("/memory:clean：记忆清理还没搬到桌面端".to_string()),
         "/plan" | "/solve" | "/programming" => {
             Action::Blocked("计划模式还没搬到桌面端".to_string())
         }
         "/sandbox" => Action::Blocked("/sandbox：沙盒设置页还没搬到桌面端".to_string()),
-        "/history" | "/resume" | "/review" => Action::Blocked("该命令还没搬到桌面端".to_string()),
+        "/resume" | "/review" => Action::Blocked("该命令还没搬到桌面端".to_string()),
         other => Action::Blocked(format!("未知命令 {other}")),
     }
 }
@@ -167,8 +187,13 @@ mod tests {
 
     #[test]
     fn unknown_and_blocked_commands_are_explicit() {
-        assert!(matches!(parse("/mcp"), Action::Blocked(_)));
+        assert!(matches!(parse("/sandbox"), Action::Blocked(_)));
         assert!(matches!(parse("/nope"), Action::Blocked(_)));
+        // 已经接上的（MCP / Skills / 记忆 / 历史）不再是 Blocked。
+        assert!(matches!(parse("/mcp"), Action::OpenSettings(_)));
+        assert!(matches!(parse("/skills"), Action::OpenSettings(_)));
+        assert!(matches!(parse("/memory:clean"), Action::CleanMemory));
+        assert!(matches!(parse("/history"), Action::History));
     }
 
     #[test]

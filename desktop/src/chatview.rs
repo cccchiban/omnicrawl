@@ -8,8 +8,8 @@ use cpui::{IconName, Style, Ui};
 use crate::chat::{Chat, GAP};
 use crate::toolcard;
 
-/// 对话区：按实测块高从底部取一屏。
-pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat) {
+/// 对话区：按实测块高从底部取一屏。`starting` 为真时画启动画面而不是欢迎页。
+pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
     let (start, end) = chat.range();
     let mut measured: Vec<(u64, f32)> = Vec::new();
     let mut toggle: Option<u64> = None;
@@ -19,6 +19,18 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat) {
     let pane = ui
         .container(Style::column().fill().overflow_hidden())
         .children_with_response(|ui| {
+            // 空对话直接铺满整块：欢迎页/启动画面要居中，别被下面的贴底算盘挤成 0 高。
+            if chat.is_empty() {
+                ui.container(Style::column().fill().items_center().justify_center())
+                    .children(|ui| {
+                        if starting {
+                            splash(ui);
+                        } else {
+                            welcome(ui);
+                        }
+                    });
+                return;
+            }
             // 全部装得下才贴底（新消息紧挨输入框）；翻上去看历史时改成顶对齐，
             // 否则上面被切掉的部分会变成一大片空白。
             let used = chat.used_height(start, end) + 40.0;
@@ -48,16 +60,6 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat) {
                             page_up = true;
                         }
                     });
-                }
-
-                if chat.is_empty() {
-                    ui.container(Style::column().fill().items_center().justify_center())
-                        .children(|ui| {
-                            ui.empty("还没有对话").icon(IconName::MessageSquare);
-                            ui.text("输入第一条消息，Ctrl+Enter 发送，/ 打开命令。")
-                                .text_sm()
-                                .muted();
-                        });
                 }
 
                 for block in &chat.blocks()[start..end] {
@@ -94,6 +96,45 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat) {
     if let Some(id) = toggle {
         chat.toggle_tool(id);
     }
+}
+
+/// 空会话的欢迎页：标题 + 三条上手提示。
+///
+/// 这里不用 ASCII 艺术字：cpui 的等宽字体缺方块字与制表符字形，回退后会被拉歪。
+fn welcome(ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    ui.row().gap(10).items_center().children(|ui| {
+        ui.icon(IconName::Terminal);
+        ui.heading("OmniCrawl");
+    });
+    ui.text("Desktop Client").text_sm().text_color(theme.accent);
+    ui.text("与 TUI 共用内核与工具表，界面独立实现。")
+        .text_sm()
+        .muted();
+    ui.separator();
+    for (key, hint) in [
+        ("输入消息", "Ctrl+Enter 发送，过程中可继续输入排队"),
+        ("/ 命令", "输入斜杠出候选：会话、审批、任务、设置都在里面"),
+        ("Esc", "关弹层 → 取消当前回合 → 回对话页"),
+    ] {
+        ui.row().gap(8).items_center().children(|ui| {
+            ui.text(key).text_sm().text_color(theme.accent);
+            ui.text(hint).text_sm().muted();
+        });
+    }
+}
+
+/// 内核还没握手时的启动画面。
+fn splash(ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    ui.row().gap(10).items_center().children(|ui| {
+        ui.icon(IconName::Loader);
+        ui.heading("OmniCrawl");
+    });
+    ui.text("正在连接内核…").text_sm().text_color(theme.accent);
+    ui.text("依次装配配置、工具表与 MCP，就绪后这里换成欢迎页。")
+        .text_sm()
+        .muted();
 }
 
 /// 输入区：排队 / 命令菜单 / 输入框共用一个方框。

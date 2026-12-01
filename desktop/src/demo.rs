@@ -10,7 +10,7 @@ use crate::chat::Chat;
 use crate::chatview;
 use crate::commands;
 use crate::ui;
-use crate::views::{self, SessionsAction, SettingsAction, TasksAction, View};
+use crate::views::{self, SessionsAction, SettingsAction, SettingsTab, TasksAction, View};
 
 /// 演示用的整页集合。
 pub struct Demo {
@@ -29,43 +29,52 @@ pub struct Demo {
     effort: String,
     snapshot: String,
     rename: String,
+    tab: SettingsTab,
+    mcp: String,
+    diagnostics: String,
+    models: Vec<(String, String, String)>,
+    skills: Vec<(String, String)>,
+    projects: Vec<(String, String, bool)>,
 }
 
 impl Demo {
-    pub fn new(view: View, dialog: bool) -> Demo {
+    /// `empty` 为真时不给示例对话，用来拍欢迎页。
+    pub fn new(view: View, dialog: bool, tab: SettingsTab, empty: bool) -> Demo {
         let mut chat = Chat::new();
-        chat.push_user("把 rust/crates 下的 unsafe 用法列出来，顺便看下 desktop 目录多大。");
-        chat.begin_run();
-        chat.append_delta(
-            "## 结论：27 处 `unsafe`\n\n\
-             - 内核程序的 FFI 边界（14 处）\n\
-             - 连接器的 Windows 句柄封装（9 处）\n\n\
-             ```rust\n\
-             // 把句柄封装收进一个安全类型\n\
-             pub struct Handle(*mut c_void);\n\
-             ```\n\n\
-             | crate | unsafe | 说明 |\n\
-             | --- | --- | --- |\n\
-             | omnicrawl-host | 14 | FFI 边界 |\n\
-             | omnicrawl-connectors | 9 | 句柄封装 |\n",
-        );
-        chat.tool_started(
-            "call-1",
-            "worklog_search_rerank",
-            json!({ "query": "unsafe 用法", "limit": 5 }),
-        );
-        chat.tool_finished("call-1", true, "命中 3 条工作日志。");
-        chat.tool_started(
-            "call-2",
-            "edit_file",
-            json!({
-                "path": "rust/crates/omnicrawl-host/src/sandbox/windows/handle.rs",
-                "old_string": "pub fn close(h: *mut c_void) {\n    unsafe { CloseHandle(h) };\n}\n",
-                "new_string": "pub fn close(h: *mut c_void) {\n    // 句柄由 Handle 独占，调用点不再裸传指针\n    unsafe { CloseHandle(h) };\n}\n"
-            }),
-        );
-        chat.tool_finished("call-2", true, "已替换 1 处。");
-        chat.finish("");
+        if !empty {
+            chat.push_user("把 rust/crates 下的 unsafe 用法列出来，顺便看下 desktop 目录多大。");
+            chat.begin_run();
+            chat.append_delta(
+                "## 结论：27 处 `unsafe`\n\n\
+                 - 内核程序的 FFI 边界（14 处）\n\
+                 - 连接器的 Windows 句柄封装（9 处）\n\n\
+                 ```rust\n\
+                 // 把句柄封装收进一个安全类型\n\
+                 pub struct Handle(*mut c_void);\n\
+                 ```\n\n\
+                 | crate | unsafe | 说明 |\n\
+                 | --- | --- | --- |\n\
+                 | omnicrawl-host | 14 | FFI 边界 |\n\
+                 | omnicrawl-connectors | 9 | 句柄封装 |\n",
+            );
+            chat.tool_started(
+                "call-1",
+                "worklog_search_rerank",
+                json!({ "query": "unsafe 用法", "limit": 5 }),
+            );
+            chat.tool_finished("call-1", true, "命中 3 条工作日志。");
+            chat.tool_started(
+                "call-2",
+                "edit_file",
+                json!({
+                    "path": "rust/crates/omnicrawl-host/src/sandbox/windows/handle.rs",
+                    "old_string": "pub fn close(h: *mut c_void) {\n    unsafe { CloseHandle(h) };\n}\n",
+                    "new_string": "pub fn close(h: *mut c_void) {\n    // 句柄由 Handle 独占，调用点不再裸传指针\n    unsafe { CloseHandle(h) };\n}\n"
+                }),
+            );
+            chat.tool_finished("call-2", true, "已替换 1 处。");
+            chat.finish("");
+        }
 
         Demo {
             view,
@@ -77,7 +86,11 @@ impl Demo {
                 ("统计 desktop 目录占用".to_string(), true),
                 ("整理成 Markdown 表格".to_string(), false),
             ],
-            queue: vec!["再按 crate 排个序".to_string()],
+            queue: if empty {
+                Vec::new()
+            } else {
+                vec!["再按 crate 排个序".to_string()]
+            },
             meta: Meta {
                 model: "claude-sonnet-4.5".to_string(),
                 workspace: "D:\\PythonProject\\Python程序设计\\omnicrawl仓库".to_string(),
@@ -129,8 +142,50 @@ impl Demo {
             ],
             approval: "review".to_string(),
             effort: "medium".to_string(),
-            snapshot: "{\n  \"approval\": \"review\",\n  \"reasoning_effort\": \"medium\",\n  \"model\": \"claude-sonnet-4.5\",\n  \"mcp\": \"已连接 2 个 Server\",\n  \"worklog\": \"开启\"\n}".to_string(),
+            snapshot: "{\n  \"workspace_root\": \"D:\\\\PythonProject\\\\Python程序设计\\\\omnicrawl仓库\",\n  \"session_id\": \"20261201-093012-7f3a\",\n  \"model\": \"claude-sonnet-4.5\",\n  \"reasoning_effort\": \"medium\",\n  \"approval_mode\": \"review\",\n  \"active_run_id\": null\n}".to_string(),
             rename: "unsafe 用法盘点".to_string(),
+            tab,
+            mcp: "已连接 2 个 Server：worklog（12 个工具）、filesystem（4 个工具）。\n最近一次重载：12-01 09:31，耗时 840ms。".to_string(),
+            diagnostics: "{\n  \"session_id\": \"20261201-093012-7f3a\",\n  \"events\": 128,\n  \"tool_calls\": 9,\n  \"tokens\": { \"input\": 18240, \"output\": 1362 },\n  \"compactions\": 0\n}".to_string(),
+            models: vec![
+                (
+                    "deepseek-v4.1-flash".to_string(),
+                    "DeepSeek V4.1 Flash".to_string(),
+                    "deepseek".to_string(),
+                ),
+                (
+                    "claude-sonnet-4.5".to_string(),
+                    "Claude Sonnet 4.5".to_string(),
+                    "anthropic".to_string(),
+                ),
+                (
+                    "gpt-5.1".to_string(),
+                    "GPT-5.1".to_string(),
+                    "openai".to_string(),
+                ),
+            ],
+            skills: vec![
+                (
+                    "worklog".to_string(),
+                    "工作日志检索与整理".to_string(),
+                ),
+                (
+                    "sandbox".to_string(),
+                    "隔离工作区里执行工具".to_string(),
+                ),
+                (
+                    "subagent".to_string(),
+                    "并行子代理批次".to_string(),
+                ),
+            ],
+            projects: vec![
+                (
+                    "omnicrawl".to_string(),
+                    "D:\\PythonProject\\Python程序设计\\omnicrawl仓库".to_string(),
+                    true,
+                ),
+                ("scratch".to_string(), "D:\\scratch".to_string(), false),
+            ],
         }
     }
 }
@@ -150,7 +205,7 @@ impl App for Demo {
                     let _ = ui::header(ui, &self.meta, "就绪", false, self.approval.as_str());
                     match self.view {
                         View::Chat => {
-                            chatview::transcript(ui, &mut self.chat);
+                            chatview::transcript(ui, &mut self.chat, false);
                             let palette = commands::candidates(self.composer.as_str())
                                 .into_iter()
                                 .map(|item| (item.name, item.hint))
@@ -165,19 +220,25 @@ impl App for Demo {
                         }
                         View::Sessions => {
                             let rows = self.sessions.clone();
-                            match views::sessions(ui, &rows, &mut self.rename) {
+                            match views::sessions(ui, &rows, &mut self.rename, None) {
                                 SessionsAction::None => {}
                                 _ => {}
                             }
                         }
                         View::Settings => {
-                            match views::settings(
-                                ui,
-                                self.approval.as_str(),
-                                self.effort.as_str(),
-                                self.meta.model.as_str(),
-                                self.snapshot.as_str(),
-                            ) {
+                            let data = views::SettingsData {
+                                tab: self.tab,
+                                approval: self.approval.as_str(),
+                                effort: self.effort.as_str(),
+                                model: self.meta.model.as_str(),
+                                snapshot: self.snapshot.as_str(),
+                                mcp: self.mcp.as_str(),
+                                diagnostics: self.diagnostics.as_str(),
+                                models: &self.models,
+                                skills: &self.skills,
+                                projects: &self.projects,
+                            };
+                            match views::settings(ui, &data) {
                                 SettingsAction::None => {}
                                 _ => {}
                             }

@@ -13,7 +13,7 @@ use crate::chat::Chat;
 use crate::chatview;
 use crate::commands::{self, Action};
 use crate::ui;
-use crate::views::{self, SessionsAction, SettingsAction, TasksAction, View};
+use crate::views::{self, SessionsAction, SettingsAction, SettingsTab, TasksAction, View};
 
 /// 顶栏与侧栏要展示的固定信息。
 pub struct Meta {
@@ -85,6 +85,20 @@ pub struct Desktop {
     effort: String,
     snapshot: String,
     rename_draft: String,
+    /// 设置页当前那一栏。
+    settings_tab: SettingsTab,
+    /// 设置页其它几栏的数据。
+    models: Vec<(String, String, String)>,
+    mcp: String,
+    skills: Vec<(String, String)>,
+    projects: Vec<(String, String, bool)>,
+    diagnostics: String,
+    /// 正在等第二次点击的删除目标（会话 id）。
+    pending_delete: Option<String>,
+    /// 输入框的历史快照，Ctrl+Z 用。
+    undo: Vec<String>,
+    /// 上一帧的输入框内容，用来判断这一帧有没有改过（改了才记快照）。
+    last_composer: String,
     /// 提交时间与起始输出量，用来算 token/s。
     run_started: Option<Instant>,
     output_at_start: u64,
@@ -119,6 +133,15 @@ impl Desktop {
             effort: "—".to_string(),
             snapshot: String::new(),
             rename_draft: String::new(),
+            settings_tab: SettingsTab::Runtime,
+            models: Vec::new(),
+            mcp: String::new(),
+            skills: Vec::new(),
+            projects: Vec::new(),
+            diagnostics: String::new(),
+            pending_delete: None,
+            undo: Vec::new(),
+            last_composer: String::new(),
             run_started: None,
             output_at_start: 0,
             should_quit: false,
@@ -130,12 +153,14 @@ impl Desktop {
         for update in self.backend.drain() {
             match update {
                 Update::Ready { model, workspace } => {
-                    self.meta.model = model;
-                    self.meta.workspace = workspace;
+                    self.meta.model = model.clone();
+                    self.meta.workspace = workspace.clone();
                     self.status = "就绪".to_string();
+                    crate::log::line(&format!("内核就绪：模型 {model}，工作区 {workspace}"));
                     self.backend.send(Command::LoadSettings);
                 }
                 Update::Failed(detail) => {
+                    crate::log::line(&format!("失败：{detail}"));
                     self.chat.push_error(&detail);
                     if self.banner.is_none() {
                         self.banner = Some(detail);
@@ -227,6 +252,11 @@ impl Desktop {
                         .push_notice(&format!("会话已重命名为「{title}」。"));
                     self.backend.send(Command::ListSessions);
                 }
+                Update::Models(rows) => self.models = rows,
+                Update::Mcp(text) => self.mcp = text,
+                Update::Skills(rows) => self.skills = rows,
+                Update::Projects(rows) => self.projects = rows,
+                Update::Diagnostics(text) => self.diagnostics = text,
             }
         }
     }
@@ -283,6 +313,7 @@ impl Desktop {
                     other => other,
                 };
                 self.chat.push_error(message);
+                crate::log::line(&format!("回合失败：{message}"));
                 self.status = "出错".to_string();
             }
             "run.cancelled" => {
@@ -361,10 +392,16 @@ impl Desktop {
         }
     }
 
-    /// 键盘快捷键：Ctrl+Enter 发送、Esc 取消 / 返回、空输入框里上下键翻历史。
+    /// 键盘快捷键：Ctrl+Enter 发送、Ctrl+Z 撤回输入、Esc 取消 / 返回、空输入框里上下键翻历史。
     fn shortcuts(&mut self, ui: &mut Ui<'_>) {
         if ui.shortcut_pressed(Shortcut::new(Key::Enter).ctrl()) {
             self.submit();
+        }
+        if ui.shortcut_pressed(Shortcut::new('z').ctrl()) {
+            if let Some(previous) = self.undo.pop() {
+                self.composer = previous;
+                self.last_composer = self.composer.clone();
+            }
         }
         if ui.key_pressed(Key::Escape) {
             if self.pending.is_some() {
@@ -411,6 +448,7 @@ impl Desktop {
         }
         self.composer.clear();
         self.history_cursor = None;
+        crate::log::line(&format!("提交 {} 字", text.chars().count()));
         if text.starts_with('/') {
             self.run_command(&text);
             return;
@@ -465,8 +503,40 @@ impl Desktop {
                 self.view = View::Tasks;
             }
             Action::Settings => {
+                self.settings_tab = SettingsTab::Runtime;
                 self.backend.send(Command::LoadSettings);
                 self.view = View::Settings;
+            }
+            Action::OpenSettings(tab) => {
+                self.settings_tab = tab;
+                self.backend
+                    .send(match tab {
+                        SettingsTab::Runtime => Command::LoadSettings,
+                        SettingsTab::Models => Command::LoadModels,
+                        SettingsTab::Mcp => Command::LoadMcp,
+                        SettingsTab::Skills => Command::LoadSkills,
+                        SettingsTab::Projects => Command::LoadProjects,
+                        SettingsTab::Diagnostics => Command::LoadDiagnostics,
+                    });
+                self.view = View::Settings;
+            }
+            Action::CleanMemory => self.backend.send(Command::CleanMemory),
+            Action::History => {
+                if self.history.is_empty() {
+                    self.chat.push_notice("还没有提交过消息。");
+                } else {
+                    let mut lines = String::from("最近提交：\n");
+                    for (index, item) in self
+                        .history
+                        .iter()
+                        .rev()
+                        .take(10)
+                        .enumerate()
+                    {
+                        lines.push_str(&format!("{}. {item}\n", index + 1));
+                    }
+                    self.chat.push_notice(lines.trim_end());
+                }
             }
             Action::Clear => {
                 self.chat.clear();
@@ -677,6 +747,13 @@ impl App for Desktop {
                 effort,
                 snapshot,
                 rename_draft,
+                settings_tab,
+                models,
+                mcp,
+                skills,
+                projects,
+                diagnostics,
+                pending_delete,
                 chat,
                 ..
             } = self;
@@ -714,7 +791,7 @@ impl App for Desktop {
                         }
                         match *view {
                             View::Chat => {
-                                chatview::transcript(ui, chat);
+                                chatview::transcript(ui, chat, *status == "正在启动内核…");
                                 let palette = commands::candidates(composer.as_str())
                                     .into_iter()
                                     .map(|item| (item.name, item.hint))
@@ -743,16 +820,27 @@ impl App for Desktop {
                                         )
                                     })
                                     .collect::<Vec<_>>();
-                                sessions_action = views::sessions(ui, &rows, rename_draft);
+                                sessions_action = views::sessions(
+                                    ui,
+                                    &rows,
+                                    rename_draft,
+                                    pending_delete.as_deref(),
+                                );
                             }
                             View::Settings => {
-                                settings_action = views::settings(
-                                    ui,
-                                    approval.as_str(),
-                                    effort.as_str(),
-                                    meta.model.as_str(),
-                                    snapshot.as_str(),
-                                );
+                                let data = views::SettingsData {
+                                    tab: *settings_tab,
+                                    approval: approval.as_str(),
+                                    effort: effort.as_str(),
+                                    model: meta.model.as_str(),
+                                    snapshot: snapshot.as_str(),
+                                    mcp: mcp.as_str(),
+                                    diagnostics: diagnostics.as_str(),
+                                    models,
+                                    skills,
+                                    projects,
+                                };
+                                settings_action = views::settings(ui, &data);
                             }
                             View::Tasks => {
                                 let rows = tasks
@@ -785,7 +873,14 @@ impl App for Desktop {
             self.view = target;
             match target {
                 View::Sessions => self.backend.send(Command::ListSessions),
-                View::Settings => self.backend.send(Command::LoadSettings),
+                View::Settings => self.backend.send(match self.settings_tab {
+                    SettingsTab::Runtime => Command::LoadSettings,
+                    SettingsTab::Models => Command::LoadModels,
+                    SettingsTab::Mcp => Command::LoadMcp,
+                    SettingsTab::Skills => Command::LoadSkills,
+                    SettingsTab::Projects => Command::LoadProjects,
+                    SettingsTab::Diagnostics => Command::LoadDiagnostics,
+                }),
                 View::Tasks => self.backend.send(Command::LoadTasks),
                 View::Chat => {}
             }
@@ -803,14 +898,46 @@ impl App for Desktop {
             SessionsAction::New => self.backend.send(Command::NewSession),
             SessionsAction::Switch(id) => {
                 self.backend.send(Command::SwitchSession(id));
+                self.pending_delete = None;
                 self.view = View::Chat;
             }
             SessionsAction::Rename(title) => self.backend.send(Command::Rename(title)),
+            SessionsAction::Delete(id) => {
+                // 第一次点只挂牌，第二次才真删；点别的行会把牌子摘掉。
+                if self.pending_delete.as_deref() == Some(id.as_str()) {
+                    self.pending_delete = None;
+                    self.backend.send(Command::DeleteSession(id));
+                } else {
+                    self.pending_delete = Some(id);
+                }
+            }
+        }
+
+        if self.pending_delete.is_some() && self.view != View::Sessions {
+            self.pending_delete = None;
         }
 
         match settings_action {
             SettingsAction::None => {}
-            SettingsAction::Refresh => self.backend.send(Command::LoadSettings),
+            SettingsAction::Tab(tab) => {
+                self.settings_tab = tab;
+                match tab {
+                    SettingsTab::Runtime => self.backend.send(Command::LoadSettings),
+                    SettingsTab::Models => self.backend.send(Command::LoadModels),
+                    SettingsTab::Mcp => self.backend.send(Command::LoadMcp),
+                    SettingsTab::Skills => self.backend.send(Command::LoadSkills),
+                    SettingsTab::Projects => self.backend.send(Command::LoadProjects),
+                    SettingsTab::Diagnostics => self.backend.send(Command::LoadDiagnostics),
+                }
+            }
+            SettingsAction::Refresh => match self.settings_tab {
+                SettingsTab::Runtime => self.backend.send(Command::LoadSettings),
+                SettingsTab::Models => self.backend.send(Command::LoadModels),
+                SettingsTab::Mcp => self.backend.send(Command::LoadMcp),
+                SettingsTab::Skills => self.backend.send(Command::LoadSkills),
+                SettingsTab::Projects => self.backend.send(Command::LoadProjects),
+                SettingsTab::Diagnostics => self.backend.send(Command::LoadDiagnostics),
+            },
             SettingsAction::Approval(mode) => {
                 self.approval = mode.clone();
                 self.backend.send(Command::SetApproval(mode));
@@ -819,6 +946,7 @@ impl App for Desktop {
                 self.effort = level.clone();
                 self.backend.send(Command::SetEffort(level));
             }
+            SettingsAction::CleanMemory => self.backend.send(Command::CleanMemory),
         }
 
         match tasks_action {
@@ -829,5 +957,14 @@ impl App for Desktop {
 
         // 弹层放在最后：它盖在整页之上，并且自己要吃键盘。
         self.dialogs(ui);
+
+        // 这一帧输入框改过就记一份快照，Ctrl+Z 才有东西可退。
+        if self.composer != self.last_composer {
+            self.undo.push(self.last_composer.clone());
+            if self.undo.len() > 120 {
+                self.undo.remove(0);
+            }
+            self.last_composer = self.composer.clone();
+        }
     }
 }

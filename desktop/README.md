@@ -15,8 +15,9 @@
 | 增量收事件 | `events_after(run_id, cursor) -> Vec<RunEvent>` |
 | 停掉当前回合 | `cancel_run(run_id)` |
 | 审批 / 提问 | `decide_confirmation(..)` / `decide_question(..)` |
-| 会话 | `list_sessions` / `switch_session` / `rename_current_session` / `session_events` |
+| 会话 | `list_sessions` / `switch_session` / `rename_current_session` / `delete_session` / `session_events` |
 | 运行期设置 | `set_runtime_approval_mode` / `apply_reasoning_effort` / `runtime_snapshot` |
+| 设置页数据 | `model_options` / `mcp_status` / `skills` / `list_projects` / `session_diagnostics` / `clean_memory` |
 | 子代理与监控 | `list_subagent_tasks` / `cancel_subagent_task` / `list_monitors` |
 | 装配与生命周期 | `AgentService::spawn(options, &kernel_program)`、`start_event_pump()`、`close()` |
 
@@ -29,12 +30,14 @@
 | `backend.rs` | `AgentService` 跑在工作线程；主线程用两条通道收发 `Command` / `Update`。事件 80ms 轮询，取到东西才用 `Waker` 请求重绘 |
 | `chat.rs` | 事件流沉淀成对话块（用户/助手/提示/错误/工具卡），工具卡按 `call_id` 回填 |
 | `markdown.rs` / `render_md.rs` | Markdown 子集解析与渲染（标题、列表、引用、代码块、表格、分隔线） |
+| `highlight.rs` | 代码着色：把一行切成 `(文本, Kind)` 片段，注释/字符串/数字/关键字各一种颜色 |
 | `diff.rs` / `toolcard.rs` | 工具卡的 diff 还原（LCS 行级）与整块绘制 |
 | `commands.rs` | 斜杠命令表：解析、筛选出候选、未接的命令给出说明 |
-| `chatview.rs` | 对话区（按实测块高取一屏）+ 输入区（排队/命令菜单/输入框） |
+| `chatview.rs` | 对话区（按实测块高取一屏；空对话时铺欢迎页/启动画面）+ 输入区（排队/命令菜单/输入框） |
 | `ui.rs` | 外壳：侧栏（四入口 + 工作区/模型/会话/用量/任务清单）、顶栏、底栏 |
-| `views.rs` | 整页视图：会话、设置、任务 |
-| `app.rs` | 接线层：`Update` → 界面状态，用户动作 → `Command`，含快捷键与弹层 |
+| `views.rs` | 整页视图：会话（含删除）、设置（六栏）、任务 |
+| `app.rs` | 接线层：`Update` → 界面状态，用户动作 → `Command`，含快捷键、撤回栈与弹层 |
+| `log.rs` | 日志落地：`logs/desktop.log` 追加写，超过 4MB 重写 |
 | `demo.rs` / `snapshot.rs` | 示例数据与离屏渲染 |
 
 ## 运行
@@ -65,11 +68,17 @@ cargo run -- --probe
 
 ```powershell
 cargo run -- --snapshot G:\compile\shots\chat.bmp chat
+cargo run -- --snapshot G:\compile\shots\welcome.bmp welcome
 cargo run -- --snapshot G:\compile\shots\sessions.bmp sessions
 cargo run -- --snapshot G:\compile\shots\settings.bmp settings
+cargo run -- --snapshot G:\compile\shots\projects.bmp settings:projects
+cargo run -- --snapshot G:\compile\shots\skills.bmp settings:skills
 cargo run -- --snapshot G:\compile\shots\tasks.bmp tasks
 cargo run -- --snapshot G:\compile\shots\approval.bmp chat --dialog
 ```
+
+`settings:<栏名>` 里的栏名就是设置页的六个标签：`runtime`（默认）、`models`、`mcp`、
+`skills`、`projects`、`diagnostics`。
 
 不开窗口，用 `cpui::Offscreen` 把界面画进 32 位 BMP。数据来自 `demo.rs` 里写死的一段对话，
 因此没有显示器、没有内核也能检查排版。`OMNI_DEBUG_LAYOUT=1` 会打印对话区高度、可见块范围与
@@ -80,9 +89,12 @@ cargo run -- --snapshot G:\compile\shots\approval.bmp chat --dialog
 | 键 | 作用 |
 | --- | --- |
 | `Ctrl+Enter` | 发送；生成期间入队 |
+| `Ctrl+Z` | 撤回输入框内容（逐帧快照，最多 120 步） |
 | `Esc` | 关弹层 → 取消当前回合 → 回对话页（按此优先级） |
 | `↑` / `↓` | 输入框空着时翻已发送历史 |
 | 输入 `/` | 出命令候选，点一条回填 |
+
+会话页删除是两下：点「删除」变「确认删除」，再点才真删；切到别的页面自动撤销这次待确认。
 
 
 ## 已知限制
@@ -90,7 +102,12 @@ cargo run -- --snapshot G:\compile\shots\approval.bmp chat --dialog
 - **没有逐像素滚动**。cpui 的滚动容器不暴露 offset，所以按实测块高从底部反向取一屏，
   超出部分用 `↑ 更早的 N 块` / `↓ 回到最新` 翻页。块高要一帧才测出来，首帧按 96px 估算。
 - **cpui 的 `overflow_hidden` 会把容器高度压扁**：内容明明有多行，实际只画出一行。
-  代码块和 diff 预览都因此去掉了这个样式，改用「只取前 N 行」控制长度。
-- 没有代码高亮、LaTeX、图片预览、粘贴识别、撤回栈、工作区切换、24 页设置、托盘自启；
+  代码块、diff 预览、设置页文本框都因此去掉了这个样式，改用「只取前 N 行」控制长度。
+- **cpui 没有富文本 span**：一行只能一种颜色，所以语法高亮是把一行切成若干短 `ui.text`
+  用 `ui.row().gap(0)` 拼起来（`gap(0)` 才不会把字距拉开）。
+- **`Key` 枚举没有字母变体**（无 `Key::Z`），字母组合键走 `Shortcut::new('z').ctrl()`。
+- 没有 LaTeX、图片预览、粘贴识别、工作区切换、模型切换、工具开关、24 页设置、托盘自启；
   思考段与网络审批需要先扩 `AgentService` 的事件面（详见 `PARITY.md`）。
+- 设置页的「模型」「项目」两栏是只读展示：改模型要整份 `LlmConfig`，切工作区要重建宿主，
+  `AgentService` 都没开写接口。
 - 输入框里 `Enter` 是换行，发送用 `Ctrl+Enter` 或点「发送」。

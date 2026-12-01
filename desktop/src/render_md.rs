@@ -5,6 +5,7 @@
 
 use cpui::{Style, Ui};
 
+use crate::highlight;
 use crate::markdown::{self, Md};
 
 /// 代码块最多画多少行（超出的折成一行提示）。
@@ -63,7 +64,7 @@ pub fn draw(ui: &mut Ui<'_>, text: &str) {
                         ui.text(lang.as_str()).text_sm().muted();
                     }
                     for line in lines.iter().take(shown) {
-                        ui.text(line.as_str()).mono().text_sm();
+                        code_line(ui, line);
                     }
                     if lines.len() > shown {
                         ui.text(format_args!("… 还有 {} 行", lines.len() - shown))
@@ -107,6 +108,24 @@ pub fn draw(ui: &mut Ui<'_>, text: &str) {
             }
         }
     }
+}
+
+/// 一行代码：按片段拼成同一行（cpui 没有富文本，只能多个短 text 首尾相接）。
+fn code_line(ui: &mut Ui<'_>, line: &str) {
+    let theme = ui.theme();
+    if line.trim().is_empty() {
+        // 空行也要占位，否则代码块会被压掉行距。
+        ui.text(" ").mono().text_sm();
+        return;
+    }
+    ui.row().w_fill().gap(0).children(|ui| {
+        for (text, kind) in highlight::split(line) {
+            ui.text(text)
+                .mono()
+                .text_sm()
+                .text_color(highlight::color(kind, &theme));
+        }
+    });
 }
 
 /// 等宽对齐用的显示宽度：中日韩字符按 2 格算。

@@ -62,6 +62,16 @@ pub enum Command {
     LoadTasks,
     /// 取消一个子代理任务。
     CancelTask(String),
+    /// 删除一个会话（界面上要连按两次）。
+    DeleteSession(String),
+    /// 设置页的其它几栏：模型目录、MCP 状态、Skills、项目、诊断。
+    LoadModels,
+    LoadMcp,
+    LoadSkills,
+    LoadProjects,
+    LoadDiagnostics,
+    /// 清理记忆（返回被清理的条目说明）。
+    CleanMemory,
     /// 退出：收尾隔离工作区并按策略清理。
     Shutdown,
 }
@@ -131,6 +141,16 @@ pub enum Update {
     Tasks(Vec<TaskRow>),
     /// 当前会话换了名字。
     Renamed(String),
+    /// 模型目录（设置页）。
+    Models(Vec<(String, String, String)>),
+    /// MCP 状态文本。
+    Mcp(String),
+    /// Skills 列表。
+    Skills(Vec<(String, String)>),
+    /// 项目（工作区）列表：(名字, 路径, 是否当前)。
+    Projects(Vec<(String, String, bool)>),
+    /// 会话诊断文本。
+    Diagnostics(String),
 }
 
 /// 后端句柄：工作线程的生命周期跟着它走。
@@ -251,28 +271,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
             }) => {
                 let _ = service.decide_question(&run_id, &question_id, &answer);
             }
-            Ok(Command::ListSessions) => match service.list_sessions(50, false) {
-                Ok(entries) => {
-                    let current = service.current_session_id();
-                    let rows = entries
-                        .into_iter()
-                        .map(|entry| SessionRow {
-                            current: entry.session_id == current,
-                            id: entry.session_id,
-                            title: if entry.title.trim().is_empty() {
-                                "（未命名会话）".to_string()
-                            } else {
-                                entry.title
-                            },
-                            updated: entry.updated_at.format("%m-%d %H:%M").to_string(),
-                            messages: entry.message_count,
-                            workspace: entry.workspace_root,
-                        })
-                        .collect();
-                    push!(dirty, Update::Sessions { rows, current });
-                }
-                Err(error) => push!(dirty, Update::Notice(error.message)),
-            },
+            Ok(Command::ListSessions) => push!(dirty, sessions_update(&service)),
             Ok(Command::NewSession) => match service.switch_session("", None) {
                 Ok(id) => {
                     push!(dirty, Update::Notice(format!("已新建会话 {id}")));
@@ -355,6 +354,88 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
                 let _ = service.cancel_subagent_task(&id);
                 push!(dirty, Update::Notice(format!("已请求取消 {id}。")));
             }
+            Ok(Command::DeleteSession(id)) => match service.delete_session(&id) {
+                Ok(()) => {
+                    push!(dirty, Update::Notice(format!("已删除会话 {id}。")));
+                    push!(dirty, sessions_update(&service));
+                    push!(dirty, Update::History(Vec::new()));
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::LoadModels) => match service.model_options() {
+                Ok(options) => push!(
+                    dirty,
+                    Update::Models(
+                        options
+                            .into_iter()
+                            .map(|item| (item.id, item.name, item.provider))
+                            .collect()
+                    )
+                ),
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::LoadMcp) => push!(dirty, Update::Mcp(service.mcp_status())),
+            Ok(Command::LoadSkills) => {
+                let rows = service
+                    .skills()
+                    .into_iter()
+                    .map(|item| {
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("未命名")
+                            .to_string();
+                        let detail = item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        (name, detail)
+                    })
+                    .collect();
+                push!(dirty, Update::Skills(rows));
+            }
+            Ok(Command::LoadProjects) => match service.list_projects() {
+                Ok(entries) => {
+                    let current = service.workspace_root().display().to_string();
+                    push!(
+                        dirty,
+                        Update::Projects(
+                            entries
+                                .into_iter()
+                                .map(|entry| {
+                                    let is_current = entry.path == current;
+                                    (entry.name, entry.path, is_current)
+                                })
+                                .collect()
+                        )
+                    );
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
+            Ok(Command::LoadDiagnostics) => {
+                let id = service.current_session_id();
+                match service.session_diagnostics(Some(&id)) {
+                    Ok(value) => push!(
+                        dirty,
+                        Update::Diagnostics(
+                            serde_json::to_string_pretty(&value).unwrap_or_default()
+                        )
+                    ),
+                    Err(error) => push!(dirty, Update::Notice(error.message)),
+                }
+            }
+            Ok(Command::CleanMemory) => match service.clean_memory() {
+                Ok(lines) => {
+                    let detail = if lines.is_empty() {
+                        "没有需要清理的记忆条目。".to_string()
+                    } else {
+                        format!("已清理 {} 条记忆：{}", lines.len(), lines.join("；"))
+                    };
+                    push!(dirty, Update::Notice(detail));
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -400,6 +481,32 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
     service.close();
 }
 
+/// 拉一次会话列表（`ListSessions` 与删除后刷新共用）。
+fn sessions_update(service: &AgentService) -> Update {
+    match service.list_sessions(50, false) {
+        Ok(entries) => {
+            let current = service.current_session_id();
+            let rows = entries
+                .into_iter()
+                .map(|entry| SessionRow {
+                    current: entry.session_id == current,
+                    id: entry.session_id,
+                    title: if entry.title.trim().is_empty() {
+                        "（未命名会话）".to_string()
+                    } else {
+                        entry.title
+                    },
+                    updated: entry.updated_at.format("%m-%d %H:%M").to_string(),
+                    messages: entry.message_count,
+                    workspace: entry.workspace_root,
+                })
+                .collect();
+            Update::Sessions { rows, current }
+        }
+        Err(error) => Update::Notice(error.message),
+    }
+}
+
 /// 解析出来的内核路径若不存在，就看桌面程序同目录下有没有 `omnicrawl`。
 fn sibling_kernel(resolved: &std::path::Path) -> Option<std::path::PathBuf> {
     if resolved.exists() {
@@ -419,7 +526,8 @@ fn sibling_kernel(resolved: &std::path::Path) -> Option<std::path::PathBuf> {
     }
 }
 
-/// 把一条会话事件流还原成对话历史。///
+/// 把一条会话事件流还原成对话历史。
+///
 /// 事件类型沿用会话存储的写法（`user_message` / `assistant_message` / `tool_call` /
 /// `tool_result`），字段名按几种常见键兜底取，读不出来就跳过——回放失败不该影响切换会话。
 fn replay(service: &AgentService, session_id: &str) -> Vec<HistoryItem> {
