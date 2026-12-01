@@ -220,13 +220,24 @@ pub enum TasksAction {
 }
 
 /// 会话页：列表 + 新建 + 重命名 + 删除（删除要连按两次）。
+// ---------------------------------------------------------------- 单选行
+
+/// 一个「选它」的圆点 + 一行可截断的标题，被点中时返回 `true`。
+///
+/// `radio` 自带的标签文字既不换行也不截断（长标题会顶到右边的时间与按钮上），所以
+/// 圆点交给 `radio`、标题自己画一份能截断的；鼠标悬停能看到完整标题。
+fn pick(ui: &mut Ui<'_>, current: &mut String, key: &str, title: &str) -> bool {
+    let changed = ui.radio(current, key.to_string(), "").changed();
+    ui.text(title).truncate().tooltip(title);
+    changed
+}
+
 pub fn sessions(
     ui: &mut Ui<'_>,
     rows: &[(String, String, String, u64, bool)],
     rename_draft: &mut String,
     pending_delete: Option<&str>,
 ) -> SessionsAction {
-    let theme = ui.theme();
     let mut action = SessionsAction::None;
     ui.column().fill().p(24).gap(12).children(|ui| {
         ui.row().w_fill().items_center().gap(10).children(|ui| {
@@ -245,8 +256,13 @@ pub fn sessions(
                 action = SessionsAction::New;
             }
         });
+        // 改名框不铺满整行：输入框拉满 1100px 只为了让「保存」留在最右边，读起来像
+        // 一条没标题的表单。给它一个和「重命名当前会话」大致等长的宽度。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            let _ = ui.text_input(rename_draft).placeholder("重命名当前会话");
+            let _ = ui
+                .text_input(rename_draft)
+                .placeholder("重命名当前会话")
+                .w(320.0);
             if ui.button("保存").small().clicked() {
                 let title = rename_draft.trim().to_string();
                 if !title.is_empty() {
@@ -259,27 +275,23 @@ pub fn sessions(
         if rows.is_empty() {
             ui.empty("还没有会话记录").icon(IconName::FileText);
         }
-        for (id, title, updated, messages, current) in rows {
+        // 「哪一个是当前会话」是单选 → 用 `radio` 一组的原样，点一下就是切过去。
+        // 原先是一个 `●/○` 字 + 一个「切换」按钮，同一个意思写了两遍。
+        let mut current = rows
+            .iter()
+            .find(|row| row.4)
+            .map(|row| row.0.clone())
+            .unwrap_or_default();
+        for (id, title, updated, messages, _) in rows {
             let confirming = pending_delete == Some(id.as_str());
             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                ui.text(if *current { "●" } else { "○" })
-                    .text_sm()
-                    .text_color(if *current {
-                        theme.accent
-                    } else {
-                        theme.muted_foreground
-                    });
-                ui.text(title.as_str()).text_sm().truncate();
+                if pick(ui, &mut current, id, title) {
+                    action = SessionsAction::Switch(id.clone());
+                }
                 ui.spacer();
                 ui.text(format_args!("{updated} · {messages} 条"))
                     .text_sm()
                     .muted();
-                if *current {
-                    ui.text("当前").text_sm().text_color(theme.accent);
-                }
-                if ui.button("切换").small().clicked() {
-                    action = SessionsAction::Switch(id.clone());
-                }
                 // 删除要两下：先变成「确认删除」，再点才真删。
                 let label = if confirming { "确认删除" } else { "删除" };
                 let mut button = ui.button(label).small();
@@ -300,10 +312,9 @@ pub fn sessions(
 ///
 /// 取 `&mut SettingsData` 是因为「提示词」栏要直接编辑附加段草稿。
 pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction {
-    let theme = ui.theme();
     let mut action = SettingsAction::None;
-    // 这一页现在会很长（标签两行 + 六栏对象清单 + 表单），必须能滚：不滚动的话
-    // 超出一屏的部分在 cpui 里既看不到也点不到。
+    // 这一页现在会很长（页签两行 + 下拉 + 表单），必须能滚：不滚动的话超出一屏的
+    // 部分在 cpui 里既看不到也点不到。
     ui.scroll().fill().p(24).gap(12).children(|ui| {
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             ui.heading("设置");
@@ -318,61 +329,56 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
             }
         });
 
-        ui.row().w_fill().gap(6).children(|ui| {
-            for tab in SettingsTab::BASE {
-                let mut button = ui.button(tab.label()).small();
-                if tab == data.tab {
-                    button = button.primary();
-                }
-                if button.clicked() {
-                    action = SettingsAction::Tab(tab);
-                }
-            }
+        // 三组选择各用一件 cpui 组件：八栏与六份对象清单是页签（`Tabs`，选中底纹会滑
+        // 过去、左右键可切），25 个配置段是下拉（`Combobox`，能打字筛）。原先这里是
+        // 39 个 `button().primary()` 铺成四行，既是「按钮墙」，选中态也靠底色自己蹭。
+        let mut picked = data.tab;
+        let base: Vec<(SettingsTab, String)> = SettingsTab::BASE
+            .iter()
+            .map(|tab| (*tab, tab.label()))
+            .collect();
+        let _ = ui.tabs(&mut picked, &base);
+        let collections: Vec<(SettingsTab, &str)> = entityview::COLLECTIONS
+            .iter()
+            .map(|(key, label)| (SettingsTab::Entities(key), *label))
+            .collect();
+        let _ = ui.tabs(&mut picked, &collections);
+        let mut section = data.tab;
+        let sections: Vec<(SettingsTab, String)> = configview::SECTIONS
+            .iter()
+            .map(|(key, label)| (SettingsTab::Config(key), (*label).to_string()))
+            .collect();
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text("配置段").text_sm().muted();
+            let _ = ui
+                .combobox(&mut section, &sections)
+                .placeholder("选一段 config.toml")
+                .small()
+                .w(220.0);
         });
-        // 结构化清单单独一行：和「配置·段」不是一类东西（那边是叶子，这边是对象）。
-        ui.row().w_fill().gap(6).children(|ui| {
-            for (collection, label) in entityview::COLLECTIONS {
-                let mut button = ui.button(label).small();
-                if matches!(data.tab, SettingsTab::Entities(current) if current == collection) {
-                    button = button.primary();
-                }
-                if button.clicked() {
-                    action = SettingsAction::Tab(SettingsTab::Entities(collection));
-                }
-            }
-        });
-        // 配置段单独一行：25 个段和 8 个拼装栏混在一起会挤成一团。每行 8 个。
-        for chunk in configview::SECTIONS.chunks(8) {
-            ui.row().w_fill().gap(6).children(|ui| {
-                for (key, label) in chunk {
-                    let mut button = ui.button(*label).small();
-                    if matches!(data.tab, SettingsTab::Config(current) if current == *key) {
-                        button = button.primary();
-                    }
-                    if button.clicked() {
-                        action = SettingsAction::Tab(SettingsTab::Config(key));
-                    }
-                }
-            });
+        // 页签与下拉都只改本地副本，动作回到 `app` 之后才落到 `data.tab`：这样这一帧
+        // 画出来的仍是旧栏的内容与旧栏的数据，不会出现「新标题 + 旧数据」的一帧。
+        if picked != data.tab {
+            action = SettingsAction::Tab(picked);
+        } else if section != data.tab {
+            action = SettingsAction::Tab(section);
         }
         ui.text(format_args!("当前模型：{}", data.model))
             .text_sm()
             .muted();
         // 外观跟「当前模型」一样属于全局设置，放在分栏内容之外，任何一栏都点得到。
+        // 三选一用 `select`（cpui 自己的例子就是这么选外观的），比三个互斥按钮省地方，
+        // 也不会让人误会「浅色」是个动作。
         ui.row().gap(8).items_center().children(|ui| {
             ui.text("外观").text_sm().muted();
-            for (mode, label) in [
+            let mut appearance = data.appearance;
+            let modes = [
                 (Appearance::System, "跟随系统"),
                 (Appearance::Light, "浅色"),
                 (Appearance::Dark, "深色"),
-            ] {
-                let mut button = ui.button(label).small();
-                if mode == data.appearance {
-                    button = button.primary();
-                }
-                if button.clicked() {
-                    action = SettingsAction::Appearance(mode);
-                }
+            ];
+            if ui.select(&mut appearance, &modes).small().changed() {
+                action = SettingsAction::Appearance(appearance);
             }
             ui.text("跟随系统时，改 Windows 的浅色/深色这里会立刻跟着变；后两项固定住，只影响本次运行。")
                 .text_sm()
@@ -383,30 +389,36 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
         match data.tab {
             SettingsTab::Runtime => {
                 ui.text("审批模式").text_sm().muted();
-                ui.row().gap(8).children(|ui| {
+                // 三选一、并排显示 → `toggle_group`（cpui 对「几个里选一个、要一直选着」
+                // 的推荐控件）；按同一下会松开，松开就当没点，仍然停在原来的档。
+                let mut approval = Some(data.approval.to_string());
+                let changed = ui.toggle_group(&mut approval).small().children(|group| {
                     for mode in ["auto", "manual", "review"] {
-                        let mut button = ui.button(mode).small();
-                        if mode == data.approval {
-                            button = button.primary();
-                        }
-                        if button.clicked() {
-                            action = SettingsAction::Approval(mode.to_string());
-                        }
+                        group.item(mode.to_string(), mode);
                     }
                 });
+                if changed {
+                    if let Some(mode) = approval {
+                        if mode != data.approval {
+                            action = SettingsAction::Approval(mode);
+                        }
+                    }
+                }
 
                 ui.text("推理强度").text_sm().muted();
-                ui.row().gap(8).children(|ui| {
+                let mut effort = Some(data.effort.to_string());
+                let changed = ui.toggle_group(&mut effort).small().children(|group| {
                     for level in ["low", "medium", "high"] {
-                        let mut button = ui.button(level).small();
-                        if level == data.effort {
-                            button = button.primary();
-                        }
-                        if button.clicked() {
-                            action = SettingsAction::Effort(level.to_string());
-                        }
+                        group.item(level.to_string(), level);
                     }
                 });
+                if changed {
+                    if let Some(level) = effort {
+                        if level != data.effort {
+                            action = SettingsAction::Effort(level);
+                        }
+                    }
+                }
 
                 ui.row().gap(8).items_center().children(|ui| {
                     if ui.button("清理记忆").small().clicked() {
@@ -430,23 +442,16 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 }
                 let mut sorted: Vec<&(String, String, String)> = data.models.iter().collect();
                 sorted.sort_by(|left, right| left.0.cmp(&right.0));
+                // 「当前模型」同样是单选：radio 顶掉 `●/○` + 「切换」两件套。
+                let mut current = data.model.to_string();
                 for (id, name, provider) in sorted {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        let current = id == data.model;
-                        ui.text(if current { "●" } else { "○" })
-                            .text_sm()
-                            .text_color(if current {
-                                theme.accent
-                            } else {
-                                theme.muted_foreground
-                            });
-                        ui.text(name.as_str()).text_sm().truncate();
+                        if pick(ui, &mut current, id, name) {
+                            action = SettingsAction::SwitchModel(id.clone());
+                        }
                         ui.spacer();
                         ui.text(provider.as_str()).text_sm().muted();
                         ui.text(id.as_str()).mono().text_sm().muted().truncate();
-                        if !current && ui.button("切换").small().clicked() {
-                            action = SettingsAction::SwitchModel(id.clone());
-                        }
                     });
                     ui.separator();
                 }
@@ -529,21 +534,19 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 if data.projects.is_empty() {
                     ui.empty("没有登记过项目").icon(IconName::FileText);
                 }
-                for (name, path, current) in data.projects {
+                let mut current = data
+                    .projects
+                    .iter()
+                    .find(|project| project.2)
+                    .map(|project| project.1.clone())
+                    .unwrap_or_default();
+                for (name, path, _) in data.projects {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        ui.text(if *current { "●" } else { "○" })
-                            .text_sm()
-                            .text_color(if *current {
-                                theme.accent
-                            } else {
-                                theme.muted_foreground
-                            });
-                        ui.text(name.as_str()).text_sm().truncate();
-                        ui.spacer();
-                        ui.text(path.as_str()).mono().text_sm().muted().truncate();
-                        if !*current && ui.button("切到这里").small().clicked() {
+                        if pick(ui, &mut current, path, name) {
                             action = SettingsAction::SwitchWorkspace(path.clone());
                         }
+                        ui.spacer();
+                        ui.text(path.as_str()).mono().text_sm().muted().truncate();
                     });
                     ui.separator();
                 }
@@ -564,9 +567,13 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                     ui.spacer();
                     ui.text(data.tray).text_sm().muted();
                 });
+                // 开机自启是「一个布尔状态」→ `switch`，别再拿一个「开启/取消」按钮去
+                // 表示：按钮只说得清动作，说不清现在是什么状态。
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    ui.text("开机自启").text_sm();
-                    ui.spacer();
+                    let mut on = data.autostart;
+                    if ui.switch(&mut on, "开机自启").changed() {
+                        action = SettingsAction::ToggleAutostart;
+                    }
                     ui.text(if data.autostart {
                         "已登记（自启时 --minimized 直接进托盘）"
                     } else {
@@ -574,18 +581,6 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                     })
                     .text_sm()
                     .muted();
-                    // 文案说明「按下去会发生什么」，别只写「关闭」——那会被读成关掉这一行。
-                    if ui
-                        .button(if data.autostart {
-                            "取消自启"
-                        } else {
-                            "开启自启"
-                        })
-                        .small()
-                        .clicked()
-                    {
-                        action = SettingsAction::ToggleAutostart;
-                    }
                 });
                 ui.text("本地决策服务").text_sm();
                 // 这行带绝对路径，别跟标题挤一行：单独铺一行再截断。
@@ -803,7 +798,12 @@ pub fn tasks(ui: &mut Ui<'_>, rows: &[(String, String, String, String, bool)]) -
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             ui.heading("子代理与后台任务");
             ui.spacer();
-            if ui.button("独立窗口").small().clicked() {
+            if ui
+                .button("独立窗口")
+                .small()
+                .icon(IconName::ExternalLink)
+                .clicked()
+            {
                 action = TasksAction::OpenWindow;
             }
             if ui.button("刷新").small().icon(IconName::Refresh).clicked() {

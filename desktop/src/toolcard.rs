@@ -1,6 +1,6 @@
 //! 对话块的渲染：用户气泡、助手 Markdown、提示、错误、工具卡（含 diff）。
 
-use cpui::{IconName, Style, Ui};
+use cpui::{IconName, Style, Tone, Ui};
 use serde_json::Value;
 
 use crate::attach;
@@ -87,24 +87,9 @@ pub fn draw(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
             None
         }
         Kind::Error => {
-            ui.container(
-                Style::column()
-                    .w_fill()
-                    .p(10)
-                    .gap(4)
-                    .bg(theme.danger.alpha(0.1))
-                    .border(1, theme.danger.alpha(0.4))
-                    .rounded(theme.radius),
-            )
-            .children(|ui| {
-                ui.row().gap(6).items_center().children(|ui| {
-                    ui.icon(IconName::Warning);
-                    ui.text("出错了")
-                        .text_sm()
-                        .text_color(ink::on(&theme, theme.danger.alpha(0.1), theme.danger));
-                });
-                ui.text(block.text.as_str()).text_sm();
-            });
+            // 用 `alert`：底色、边框、感叹号图标与「红字在白底上要压多深」都由组件负责，
+            // 这里只给文案。
+            let _ = ui.alert(block.text.as_str()).danger().title("出错了");
             None
         }
         Kind::Tool => tool_card(ui, block),
@@ -148,13 +133,15 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
     let tool = block.tool.as_ref()?;
     let mut toggle = None;
     // 还在写参数阶段：卡片先立着，状态是「准备中」，此时既没有结果也没有完整参数。
-    let (label, color) = if tool.pending {
-        ("准备中", theme.muted_foreground)
+    // 状态用小徽标（`badge` + 语义色）：底纹与字色的对比由 `Tone` 算，和后面 diff
+    // 的加减号比，这里不该再手写成一行彩色小字。
+    let (label, tone) = if tool.pending {
+        ("准备中", Tone::Neutral)
     } else {
         match tool.ok {
-            None => ("执行中", theme.muted_foreground),
-            Some(true) => ("完成", ink::on(&theme, theme.muted, theme.success)),
-            Some(false) => ("失败", ink::on(&theme, theme.muted, theme.danger)),
+            None => ("执行中", Tone::Neutral),
+            Some(true) => ("完成", Tone::Success),
+            Some(false) => ("失败", Tone::Danger),
         }
     };
     ui.container(
@@ -178,7 +165,7 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
                 }
             });
             ui.text(tool.name.as_str()).mono().text_sm();
-            ui.text(label).text_sm().text_color(color);
+            ui.badge(label).tone(tone);
             ui.spacer();
             if ui
                 .button(if tool.expanded { "收起" } else { "详情" })

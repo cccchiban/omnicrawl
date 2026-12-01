@@ -37,14 +37,21 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
             // 上沿，按钮要是也在正文里就会被一起切掉，翻不回去。
             if !chat.follow {
                 ui.row().w_fill().justify_center().children(|ui| {
-                    if ui.button("↓ 回到最新").small().primary().clicked() {
+                    if ui
+                        .button("回到最新")
+                        .icon(IconName::ChevronDown)
+                        .small()
+                        .primary()
+                        .clicked()
+                    {
                         page_down = true;
                     }
                 });
             } else if start > 0 {
                 ui.row().w_fill().justify_center().children(|ui| {
                     if ui
-                        .button(format_args!("↑ 更早的 {start} 块"))
+                        .button(format_args!("更早的 {start} 块"))
+                        .icon(IconName::ChevronUp)
                         .small()
                         .clicked()
                     {
@@ -112,40 +119,34 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
 /// 空会话的欢迎页：标题 + 三条上手提示。
 ///
 /// 这里不用 ASCII 艺术字：cpui 的等宽字体缺方块字与制表符字形，回退后会被拉歪。
+/// 整块用 `empty`（图标瓦片 + 标题 + 说明 + 动作区），键位用 `kbd` 画成键帽。
 fn welcome(ui: &mut Ui<'_>) {
-    let theme = ui.theme();
-    ui.row().gap(10).items_center().children(|ui| {
-        ui.icon(IconName::Terminal);
-        ui.heading("OmniCrawl");
-    });
-    ui.text("Desktop Client").text_sm().text_color(theme.accent);
-    ui.text("与 TUI 共用内核与工具表，界面独立实现。")
-        .text_sm()
-        .muted();
-    ui.separator();
-    for (key, hint) in [
-        ("输入消息", "Ctrl+Enter 发送，过程中可继续输入排队"),
-        ("/ 命令", "输入斜杠出候选：会话、审批、任务、设置都在里面"),
-        ("Esc", "关弹层 → 取消当前回合 → 回对话页"),
-    ] {
-        ui.row().gap(8).items_center().children(|ui| {
-            ui.text(key).text_sm().text_color(theme.accent);
-            ui.text(hint).text_sm().muted();
+    let _ = ui
+        .empty("OmniCrawl")
+        .icon(IconName::Terminal)
+        .description("Desktop Client · 与 TUI 共用内核与工具表，界面独立实现。")
+        .children(|ui| {
+            ui.column().gap(6).children(|ui| {
+                for (key, hint) in [
+                    ("Ctrl+Enter", "发送，过程中继续输入会排队"),
+                    ("/", "出命令候选：会话、审批、任务、设置都在里面"),
+                    ("Esc", "关弹层 → 取消当前回合 → 回对话页"),
+                ] {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.kbd(key);
+                        ui.text(hint).text_sm().muted();
+                    });
+                }
+            });
         });
-    }
 }
 
 /// 内核还没握手时的启动画面。
 fn splash(ui: &mut Ui<'_>) {
-    let theme = ui.theme();
-    ui.row().gap(10).items_center().children(|ui| {
-        ui.icon(IconName::Loader);
-        ui.heading("OmniCrawl");
-    });
-    ui.text("正在连接内核…").text_sm().text_color(theme.accent);
-    ui.text("依次装配配置、工具表与 MCP，就绪后这里换成欢迎页。")
-        .text_sm()
-        .muted();
+    let _ = ui
+        .empty("OmniCrawl")
+        .icon(IconName::Loader)
+        .description("正在连接内核… 依次装配配置、工具表与 MCP，就绪后这里换成欢迎页。");
 }
 
 /// 输入区：排队 / 命令菜单 / 输入框共用一个方框。
@@ -196,19 +197,47 @@ pub fn composer(
                     });
                     ui.text(item.chip()).text_sm().mono().truncate();
                     ui.spacer();
-                    if is_image
-                        && ui
-                            .button(if item.open { "收起" } else { "预览" })
+                    // 三个小动作用「只有图标 + 悬停提示」的按钮：文字按钮在附件多的时候
+                    // 会把文件名挤成省略号，图标按钮宽度固定，提示语挂在 tooltip 上。
+                    if is_image {
+                        let (icon, tip) = if item.open {
+                            (IconName::EyeOff, "收起预览")
+                        } else {
+                            (IconName::Eye, "预览图片")
+                        };
+                        if ui
+                            .button(tip)
+                            .icon(icon)
                             .small()
+                            .ghost()
+                            .icon_only()
+                            .tooltip(tip)
                             .clicked()
-                    {
-                        item.open = !item.open;
+                        {
+                            item.open = !item.open;
+                        }
                     }
-                    if ui.button("复制路径").small().clicked() {
+                    if ui
+                        .button("复制路径")
+                        .icon(IconName::Copy)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .tooltip("复制路径")
+                        .clicked()
+                    {
                         // 只有写剪贴板这一条通道：cpui 不提供读回。
                         ui.copy_text(item.path.display().to_string());
                     }
-                    if ui.button("移除").small().clicked() {
+                    if ui
+                        .button("移除")
+                        .icon(IconName::Close)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .tooltip("移除附件")
+                        .clicked()
+                    {
                         drop_one = Some(item.index);
                     }
                 });
@@ -235,13 +264,17 @@ pub fn composer(
 
             if !palette.is_empty() {
                 // 菜单最多占 6 行：再多就把对话区挤没了，剩下的靠继续输入筛选。
+                // 候选用 `menu_item`（名字 + 下面一行说明，悬停/方向键由组件管），
+                // 不再是一颗按钮加一句旁白。
                 for (name, hint) in palette.iter().take(6) {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if ui.button(*name).small().clicked() {
-                            picked = Some((*name).to_string());
-                        }
-                        ui.text(*hint).text_sm().muted();
-                    });
+                    if ui
+                        .menu_item(*name)
+                        .description(*hint)
+                        .icon(IconName::Terminal)
+                        .clicked()
+                    {
+                        picked = Some((*name).to_string());
+                    }
                 }
                 if palette.len() > 6 {
                     ui.text(format_args!(

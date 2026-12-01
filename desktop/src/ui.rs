@@ -34,23 +34,23 @@ pub fn sidebar(
                 .muted();
 
             ui.separator();
-            for (target, label, icon) in [
-                (View::Chat, "对话", IconName::MessageSquare),
-                (View::Sessions, "会话", IconName::FileText),
-                (View::Settings, "设置", IconName::Settings),
-                (View::Tasks, "任务", IconName::PanelRight),
-            ] {
-                let mut button = ui.button(label).icon(icon).small().w_fill();
-                if target == view {
-                    button = button.primary();
-                }
-                if button.clicked() {
-                    next = Some(target);
-                }
+            // 导航用 cpui 的 `sidebar_item`（悬停/选中底纹由组件自己画，键盘也有焦点环），
+            // 不再拿 `button().primary()` 顶：主按钮是「做一件事」，导航是「换个页面」。
+            let mut current = view;
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.sidebar_label("导航");
+                ui.sidebar_item(&mut current, View::Chat, "对话")
+                    .icon(IconName::MessageSquare);
+                ui.sidebar_item(&mut current, View::Sessions, "会话").icon(IconName::FileText);
+                ui.sidebar_item(&mut current, View::Settings, "设置").icon(IconName::Settings);
+                ui.sidebar_item(&mut current, View::Tasks, "任务").icon(IconName::PanelRight);
+            });
+            if current != view {
+                next = Some(current);
             }
 
             ui.separator();
-            ui.text("工作区").text_sm().muted();
+            ui.sidebar_label("工作区");
             ui.text(meta.workspace.as_str()).text_sm().truncate();
             ui.text("模型").text_sm().muted();
             ui.text(meta.model.as_str()).text_sm();
@@ -76,18 +76,23 @@ pub fn sidebar(
                 ui.text(format_args!("任务清单 {done}/{}", todo.len()))
                     .text_sm()
                     .muted();
+                // 勾用图标，不手打 `▣/▢`：图标是 cpui 组件，字距与基线由它自己算。
+                let done_color = crate::ink::on(&theme, theme.surface, theme.success);
                 for (step, completed) in todo.iter().take(6) {
-                    ui.text(format_args!(
-                        "{} {step}",
-                        if *completed { "▣" } else { "▢" }
-                    ))
-                    .text_sm()
-                    .truncate()
-                    .text_color(if *completed {
-                        // 侧栏底色是 surface：浅色主题的原样绿只有 3 左右，压一下才够读。
-                        crate::ink::on(&theme, theme.surface, theme.success)
-                    } else {
-                        theme.muted_foreground
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.icon(if *completed {
+                            IconName::SquareCheck
+                        } else {
+                            IconName::Circle
+                        })
+                        .size(14)
+                        .text_color(if *completed {
+                            // 侧栏底色是 surface：浅色主题的原样绿只有 3 左右，压一下才够读。
+                            done_color
+                        } else {
+                            theme.muted_foreground
+                        });
+                        ui.text(step.as_str()).text_sm().truncate();
                     });
                 }
                 if todo.len() > 6 {
@@ -155,7 +160,8 @@ pub fn footer(ui: &mut Ui<'_>, meta: &Meta, usage: &Usage) {
         .items_center()
         .children(|ui| {
             ui.text(usage.rate_line()).text_sm().muted();
-            ui.text("*").text_sm().muted();
+            // 分隔点用 `·`：原来这里是 `*`，看起来像「38 t/s 乘上路径」。
+            ui.text("·").text_sm().muted();
             ui.text(meta.workspace.as_str()).text_sm().truncate();
             ui.spacer();
             ui.text(format_args!("v{}", env!("CARGO_PKG_VERSION")))

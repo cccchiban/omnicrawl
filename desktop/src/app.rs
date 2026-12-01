@@ -1168,8 +1168,10 @@ impl Desktop {
                     ui.text(question.as_str()).w_fill();
                     if has_options {
                         ui.text("请选择一项").text_sm().muted();
+                        // 选项是「点了就答」的动作，所以仍是按钮；统一铺满宽度，
+                        // 否则长短不一的按钮会左一个右一个地缩在对话框里。
                         for option in options.iter() {
-                            if ui.button(option.clone()).clicked() {
+                            if ui.button(option.clone()).w_fill().clicked() {
                                 *slot.borrow_mut() = Some(option.clone());
                             }
                         }
@@ -1488,25 +1490,17 @@ impl App for Desktop {
                 // 提示条先拷一份：闭包里要读文本，又要能把它关掉，直接借 banner 会打架。
                 if let Some(text) = banner.clone() {
                     let mut dismiss = false;
-                    ui.row()
-                        .w_fill()
-                        .px(16)
-                        .py(8)
-                        .gap(8)
-                        .items_center()
-                        .bg(theme.danger.alpha(0.12))
+                    ui.container(cpui::Style::column().w_fill().px(16).py(8))
                         .children(|ui| {
-                            ui.text(text.as_str())
-                                .text_sm()
-                                .text_color(crate::ink::on(
-                                    &theme,
-                                    theme.danger.alpha(0.12),
-                                    theme.danger,
-                                ));
-                            ui.spacer();
-                            if ui.button("知道了").small().clicked() {
-                                dismiss = true;
-                            }
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                // 一条通栏 `alert`：红底、警示图标、可读的红字都在组件里，
+                                // 这边只剩「关掉它」这个按钮。`alert` 自己 `w_fill`，
+                                // 放在行里就会吃掉按钮之外的全部宽度。
+                                let _ = ui.alert(text.as_str()).danger();
+                                if ui.button("知道了").small().link().clicked() {
+                                    dismiss = true;
+                                }
+                            });
                         });
                     if dismiss {
                         *banner = None;

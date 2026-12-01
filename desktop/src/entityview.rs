@@ -227,10 +227,10 @@ pub fn pane(
     if !data.note.is_empty() {
         ui.text(data.note.as_str()).text_sm().muted();
     }
+    // 报错用 `alert`（自带底色、图标与对比度），不再手写一行红字：手写的那行在
+    // 浅色主题下要额外压一遍对比度，组件里这件事已经做过了。
     if !error.is_empty() {
-        ui.text(error)
-            .text_sm()
-            .text_color(crate::ink::on(&theme, theme.background, theme.danger));
+        ui.alert(error).danger().title("写清单失败");
     }
 
     // 表单浮在最上面：改的时候不用滚到底找它。
@@ -251,6 +251,13 @@ pub fn pane(
     }
 
     let mut group_now = String::new();
+    // 「哪一条是当前」是单选 → radio 一组，点一下就是「设为当前」。
+    let mut active = data
+        .rows
+        .iter()
+        .find(|row| row.active)
+        .map(|row| row.key.clone())
+        .unwrap_or_default();
     for row in &data.rows {
         if row.group != group_now {
             group_now = row.group.clone();
@@ -274,19 +281,18 @@ pub fn pane(
         )
         .children(|ui| {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.text(if row.active { "●" } else { "○" })
+                // 圆点用 `radio`、标题自己画：radio 的标签不截断，长标题会顶到右边按钮上。
+                let changed = ui.radio(&mut active, row.key.clone(), "").changed();
+                ui.text(row.title.as_str())
                     .text_sm()
-                    .text_color(if row.active {
-                        theme.accent
-                    } else {
-                        theme.muted_foreground
-                    });
-                ui.text(row.title.as_str()).text_sm().font_bold().truncate();
-                ui.text(row.key.as_str()).mono().text_sm().muted().truncate();
-                ui.spacer();
-                if !row.active && ui.button("设为当前").small().clicked() {
+                    .font_bold()
+                    .truncate()
+                    .tooltip(row.title.as_str());
+                if changed {
                     action = Action::Activate(row.key.clone());
                 }
+                ui.text(row.key.as_str()).mono().text_sm().muted().truncate();
+                ui.spacer();
                 if ui.button("改").small().clicked() {
                     action = Action::Edit(row.key.clone());
                 }
@@ -360,63 +366,65 @@ fn draw_form(ui: &mut Ui<'_>, data: &Pane, draft: &mut Draft, busy: bool) -> Act
                 result = Action::Cancel;
             }
         });
-        for (index, field) in data.fields.iter().enumerate() {
-            if index >= draft.values.len() {
-                break;
-            }
-            let mut slot = std::mem::take(&mut draft.values[index]);
-            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.container(Style::row().w(120.0)).children(|ui| {
-                    ui.text(field.label.as_str()).text_sm();
-                });
-                match field.kind.as_str() {
-                    "bool" => {
-                        // 拨到哪边就是哪边的值：比「开/关」按钮少猜一次当前状态。
-                        let mut on = slot == "true";
-                        if ui.switch(&mut on, "").changed() {
-                            slot = if on { "true" } else { "false" }.to_string();
-                        }
-                    }
-                    "choice" => {
-                        if field.options.is_empty() {
-                            let _ = ui.text_input(&mut slot).small();
-                        } else {
-                            for option in &field.options {
-                                let label = if option.is_empty() {
-                                    "（空）".to_string()
-                                } else {
-                                    option.clone()
-                                };
-                                let mut button = ui.button(label).small();
-                                if &slot == option {
-                                    button = button.primary();
-                                }
-                                if button.clicked() {
-                                    slot = option.clone();
+        // 字段用 cpui 的 `form` + `field`：标签列由组件按最宽的那一行对齐、点标签能聚焦
+        // 到控件、提示语挂在控件下面。原先是一个 120px 宽的容器硬塞标签，标签一长就挤。
+        ui.form().children(|ui| {
+            for (index, field) in data.fields.iter().enumerate() {
+                if index >= draft.values.len() {
+                    break;
+                }
+                let mut slot = std::mem::take(&mut draft.values[index]);
+                let hint = (!field.hint.is_empty()).then_some(field.hint.as_str());
+                ui.field(field.label.as_str())
+                    .when_some(hint, |field, hint| field.description(hint))
+                    .children(|ui| {
+                        match field.kind.as_str() {
+                            "bool" => {
+                                // 拨到哪边就是哪边的值：比「开/关」按钮少猜一次当前状态。
+                                let mut on = slot == "true";
+                                if ui.switch(&mut on, "").changed() {
+                                    slot = if on { "true" } else { "false" }.to_string();
                                 }
                             }
+                            "choice" => {
+                                if field.options.is_empty() {
+                                    let _ = ui.text_input(&mut slot).small();
+                                } else {
+                                    // 选项给成下拉（`select`）：选项一多，一排按钮会横着
+                                    // 溢出表单，下拉是 cpui 对「几个里选一个」的标准控件。
+                                    let options: Vec<(String, String)> = field
+                                        .options
+                                        .iter()
+                                        .map(|option| {
+                                            let label = if option.is_empty() {
+                                                "（空）".to_string()
+                                            } else {
+                                                option.clone()
+                                            };
+                                            (option.clone(), label)
+                                        })
+                                        .collect();
+                                    let _ = ui.select(&mut slot, &options).small();
+                                }
+                            }
+                            "secret" => {
+                                // 值本身已经是 `******` 掩码，输入框再按密码样式显示一遍：
+                                // 眼睛图标点开才看得见自己敲了什么，不会把凭据明晃晃摆在屏幕上。
+                                let _ = ui
+                                    .text_input(&mut slot)
+                                    .small()
+                                    .w(320.0)
+                                    .password()
+                                    .revealable();
+                            }
+                            _ => {
+                                let _ = ui.text_input(&mut slot).small();
+                            }
                         }
-                    }
-                    "secret" => {
-                        // 值本身已经是 `******` 掩码，输入框再按密码样式显示一遍：
-                        // 眼睛图标点开才看得见自己敲了什么，不会把凭据明晃晃摆在屏幕上。
-                        let _ = ui
-                            .text_input(&mut slot)
-                            .small()
-                            .w(320.0)
-                            .password()
-                            .revealable();
-                    }
-                    _ => {
-                        let _ = ui.text_input(&mut slot).small();
-                    }
-                }
-            });
-            if !field.hint.is_empty() {
-                ui.text(format!("　{}", field.hint)).text_sm().muted();
+                    });
+                draft.values[index] = slot;
             }
-            draft.values[index] = slot;
-        }
+        });
         ui.text("凭据显示 ****** 表示已配置；留着不动就是不改。")
             .text_sm()
             .muted();
