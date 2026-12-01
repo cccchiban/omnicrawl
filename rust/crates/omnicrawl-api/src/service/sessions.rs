@@ -207,7 +207,7 @@ impl AgentService {
                     }
                 }
             }))
-            .map_err(|error| kernel_restart_failed(format!("启动内核进程失败：{error}")))?;
+            .map_err(kernel_restart_failed)?;
             let mut runner = TurnRunner::new(client, spawner.runner.clone(), &spawner.registry_options)
                 .map_err(kernel_restart_failed)?;
             runner
