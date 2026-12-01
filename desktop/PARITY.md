@@ -6,7 +6,7 @@
 
 | | TUI | 桌面 |
 | --- | --- | --- |
-| 源码 | 52,024 行（`src/`） | 10,776 行（23 个文件） |
+| 源码 | 52,024 行（`src/`） | 11,130 行（26 个文件，另有 `build.rs`） |
 | 斜杠命令 | 20 个 + `/skill:<名>` | 25 条可用 |
 | 设置页 | 24 页 | 8 个拼装栏 + 6 栏对象清单 + 25 个配置段 |
 | 会话管理 | 列表/切换/改名/归档/删除/回看 | 列表/新建/切换/改名/归档/删除/回看 |
@@ -198,7 +198,48 @@ DeleteEntity / ActivateEntity / FetchModel / BootServices …`），没有落到
   这类自由表不渲染（改别的字段时原样保留）。
 - **TTS 是固定的三家**：只能改参数与「当前用哪家」，不能新增第四家——与 TUI 同构。
 
-## 这一轮的取舍
+## 配色、外观与 Markdown 体检
+
+这一轮把「白底白字 / 黑底黑字」「主题切不切得动」「Markdown 画没画对」「图标是哪一张」
+四件事逐项过了一遍。
+
+**文字与底色**：全仓没有硬编码颜色（只有图标像素自己算 RGB），一律从 `ui.theme()` 取，
+所以不存在「某处写死了白字」的洞。真正的隐患是**语义色当文字用**：`success` / `warning`
+在浅色主题下放在白底只有 2.6–3.3:1，缩到 12px 会发飘，看上去像「快看不见了」。新增
+`ink.rs`（WCAG 相对亮度 + 对比度 + 往 `foreground` 压到 4.5:1），把这些位置统一过一遍：
+
+| 位置 | 底色 | 处理 |
+| --- | --- | --- |
+| 代码块语法高亮（字符串/数字/关键字/注释） | `theme.muted` | `highlight::color` 内部过 `ink::on` |
+| 工具卡状态「完成 / 失败」 | `theme.muted` | 同上 |
+| diff 的 `+N / -N` 与 `+ / -` 行 | `theme.background` | 同上 |
+| 「出错了」标题 | `danger.alpha(0.1)` | 先合成底色，再压对比度 |
+| 顶部错误条 | `danger.alpha(0.12)` | 同上 |
+| 侧栏任务勾（`▣`） | `theme.surface` | 同上 |
+
+**主题切换**：cpui 自带深浅两套主题，默认 `Appearance::System`，跟着 Windows 走
+（`WM_SETTINGCHANGE` → `system_dark` 重解析，还会做一次 0.12s 的淡入）。原来界面里没有
+入口，这一轮在设置页加了「外观」一行：跟随系统 / 浅色 / 深色，走 `Ui::set_appearance`；
+只在真的换档时才写回，避免每帧重置主题动画。快照加了 `--light`，深浅两版并排看。
+
+**Markdown 的四处真错**（都在 `markdown.rs`，都用单测钉住了）：
+
+| 症状 | 原因 | 处理 |
+| --- | --- | --- |
+| 有序列表被并成一句话：`1.准备环境2.跑测试3.收尾` | `ordered()` 先剥空格再剥点，`1. 文本` 永远匹配不上，整段退化成段落 | 顺序改成「先点、再空格」，并把缩进层数一起带出来 |
+| `*斜体*`、`~~删除~~`、`![图](a.png)` 把标记原样显示 | 只处理了成对的 `**` / `__` | 改成「先找成对强调符再剥」，图片/链接只留可读文字；`2 * 3` 这种被空格夹住的乘号不动 |
+| 任务项显示成 `- [x] 做完了` | 没有认 `[ ] / [x]` | 换成 `▣ / ▢`（与侧栏同一套字形） |
+| 子列表与父列表平齐 | 判读时先 `trim()`，缩进被抹掉 | 用原始行判读，缩进按两格一层 |
+
+另外补了两处排版：块之间按类型给上内边距（标题 12/8、正文与列表 4、围栏块 8），
+`#` 用 `title`、`##` 用 `heading`、`###` 及以下用粗体正文，标题层级不再挤成一片。
+
+**图标**：托盘与任务栏一直是自绘像素，但 **exe 文件本身没有图标资源**——资源管理器、
+桌面快捷方式显示的是系统默认空白图。这一轮补上：`--icon-ico` 落一份九档 `.ico`
+（每档重画，不缩放），`build.rs` 用 SDK 的 `rc.exe` 编进 `RT_GROUP_ICON` 与
+`VERSIONINFO`；窗口图标也从 32 改成 256 一份给系统缩。`.rc` 是 UTF-8，必须写
+`#pragma code_page(65001)`，否则中文「文件说明」会让 `rc.exe` 直接报 `RC2133`。
+
 
 - 没重写 TeX：只补 `\\` / `&` 两条切分规则加一套网格量排（列宽取各行最大、行按基线堆叠），
   复杂环境一律退回源码，省得排出一个「看起来对、其实错位」的公式。
@@ -244,6 +285,10 @@ cargo test
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\entities.bmp settings:entities:channels
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\entities_form.bmp settings:entities:channels --dialog
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\entities_tts.bmp settings:entities:tts
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\md_dark.bmp md --tall
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\md_light.bmp md --tall --light
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\settings_light.bmp settings --light
+.\omnicrawl-desktop.exe --icon-ico assets\omnicrawl.ico
 .\omnicrawl-desktop.exe --probe
 .\omnicrawl-desktop.exe --tray-selftest
 .\omnicrawl-desktop.exe --autostart-selftest
@@ -255,6 +300,11 @@ cargo test
 `settings:entities:<集合>` 拍任意对象栏，集合名取 `entityview::COLLECTIONS`
 （`models` / `channels` / `embeddings` / `rerank` / `decisions` / `tts`）；加 `--dialog`
 顺手把「改一条」的表单打开。
+
+`md` 是 Markdown 样张（标题/列表/任务项/引用/代码/表格/分隔线/公式各一块），`--light`
+用浅色主题出图；两者配一起就是「配色有没有陷进背景」的回归图。
+`--icon-ico <路径>` 重新生成 `assets/omnicrawl.ico`：改了图标像素之后跑一次，再 `cargo build`
+就会重新编进 exe。
 
 `--snapshot chat` 的样张里现在带三段公式：分式/根号/上下标、`aligned` 两行对齐、
 `pmatrix` 矩阵与 `cases` 分段函数；开头还有一行行内公式（`$x_i^2 + \frac{1}{2}y$`），

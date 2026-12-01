@@ -46,24 +46,31 @@ const SAMPLES: u32 = 3;
 ///
 /// `phase` 只在 `Busy` 时有用：0 到 1 的循环相位，决定亮点转到哪一格。
 pub fn rgba(state: State, phase: f32) -> Vec<u8> {
-    let mut out = vec![0_u8; (SIZE * SIZE * 4) as usize];
+    rgba_at(SIZE, state, phase)
+}
+
+/// 同 [`rgba`]，但按 `size` 画：ICO 里要塞 16/24/48/256 几档，放大缩小都会糊。
+/// 几何按 32 像素的比例缩放，其余一律不变。
+pub fn rgba_at(size: u32, state: State, phase: f32) -> Vec<u8> {
+    let mut out = vec![0_u8; (size * size * 4) as usize];
+    let scale = size as f32 / SIZE as f32;
     // 3×3 超采样按预乘累加，最后再除回来，否则透明边缘会发灰。
     let step = 1.0 / SAMPLES as f32;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
+    for y in 0..size {
+        for x in 0..size {
             let (mut premul, mut alpha) = ([0.0_f32; 3], 0.0_f32);
             for sy in 0..SAMPLES {
                 for sx in 0..SAMPLES {
                     let px = x as f32 + (sx as f32 + 0.5) * step;
                     let py = y as f32 + (sy as f32 + 0.5) * step;
-                    let pixel = shade(px, py, state, phase);
+                    let pixel = shade(px, py, size as f32, scale, state, phase);
                     for channel in 0..3 {
                         premul[channel] += pixel[channel] * pixel[3];
                     }
                     alpha += pixel[3];
                 }
             }
-            let index = ((y * SIZE + x) * 4) as usize;
+            let index = ((y * size + x) * 4) as usize;
             let count = (SAMPLES * SAMPLES) as f32;
             if alpha > 0.0 {
                 for channel in 0..3 {
@@ -77,23 +84,36 @@ pub fn rgba(state: State, phase: f32) -> Vec<u8> {
 }
 
 /// 单个采样点的颜色（直通 alpha），逐层「over」叠上去。
-fn shade(x: f32, y: f32, state: State, phase: f32) -> [f32; 4] {
+///
+/// `size` 是画布边长，`scale` 是相对 32 像素的比例（半径、圆角都按它缩）。
+fn shade(x: f32, y: f32, size: f32, scale: f32, state: State, phase: f32) -> [f32; 4] {
     let mut out = [0.0_f32; 4];
+    let ring_radius = RING_RADIUS * scale;
+    let ring_half = (RING_HALF * scale).max(0.6);
+    let dot_radius = DOT_RADIUS * scale;
 
     // 底：圆角方块，自带上浅下深的渐变，放到深色任务栏上才有边界。
-    let cover = coverage(sd_round_rect(x, y, 0.5, 0.5, SIZE as f32 - 0.5, SIZE as f32 - 0.5, 7.5));
+    let cover = coverage(sd_round_rect(
+        x,
+        y,
+        0.5 * scale,
+        0.5 * scale,
+        size - 0.5 * scale,
+        size - 0.5 * scale,
+        7.5 * scale,
+    ));
     if cover <= 0.0 {
         return out;
     }
-    let t = ((y - 0.5) / (SIZE as f32 - 1.0)).clamp(0.0, 1.0);
+    let t = ((y - 0.5 * scale) / (size - scale).max(1.0)).clamp(0.0, 1.0);
     over(&mut out, mix(BG_TOP, BG_BOTTOM, t), cover);
 
-    let dx = x - SIZE as f32 / 2.0;
-    let dy = y - SIZE as f32 / 2.0;
+    let dx = x - size / 2.0;
+    let dy = y - size / 2.0;
     let distance = (dx * dx + dy * dy).sqrt();
 
     // 环：三段状态共用同一圈，只是配色与「亮多少角度」不同。
-    let band = coverage((distance - RING_RADIUS).abs() - RING_HALF);
+    let band = coverage((distance - ring_radius).abs() - ring_half);
     if band > 0.0 {
         match state {
             State::Idle => over(&mut out, ACCENT, band * 0.92),
@@ -123,7 +143,7 @@ fn shade(x: f32, y: f32, state: State, phase: f32) -> [f32; 4] {
     }
 
     // 中心点：给环一个落脚处，缩到 16 像素时也不至于只剩一个空圈。
-    let dot = coverage(distance - DOT_RADIUS);
+    let dot = coverage(distance - dot_radius);
     if dot > 0.0 {
         let color = if state == State::Attention { AMBER } else { ACCENT };
         over(&mut out, color, dot * 0.95);

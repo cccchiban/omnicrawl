@@ -3,7 +3,7 @@
 //! 与 `ui` 的分工：`ui` 画对话那条主链路，这里画侧栏切出来的三个整页。
 //! 同样只读数据、只回动作，不碰后端。
 
-use cpui::{IconName, Style, Ui};
+use cpui::{Appearance, IconName, Style, Ui};
 
 use crate::configview::{self, ConfigSection};
 use crate::entityview;
@@ -156,6 +156,8 @@ pub struct SettingsData<'a> {
     pub boot: &'a [String],
     /// 在途的权重下载：比例（总量未知时为 None）+ 一行文案；没有下载时为 None。
     pub download: Option<(Option<f32>, String)>,
+    /// 当前外观（跟随系统 / 浅色 / 深色）。这一项只活在进程里，不写配置文件。
+    pub appearance: Appearance,
 }
 
 /// 设置页点出来的动作。
@@ -163,6 +165,8 @@ pub enum SettingsAction {
     None,
     Tab(SettingsTab),
     Refresh,
+    /// 换外观：跟随系统 / 浅色 / 深色。
+    Appearance(Appearance),
     Approval(String),
     Effort(String),
     CleanMemory,
@@ -354,6 +358,26 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
         ui.text(format_args!("当前模型：{}", data.model))
             .text_sm()
             .muted();
+        // 外观跟「当前模型」一样属于全局设置，放在分栏内容之外，任何一栏都点得到。
+        ui.row().gap(8).items_center().children(|ui| {
+            ui.text("外观").text_sm().muted();
+            for (mode, label) in [
+                (Appearance::System, "跟随系统"),
+                (Appearance::Light, "浅色"),
+                (Appearance::Dark, "深色"),
+            ] {
+                let mut button = ui.button(label).small();
+                if mode == data.appearance {
+                    button = button.primary();
+                }
+                if button.clicked() {
+                    action = SettingsAction::Appearance(mode);
+                }
+            }
+            ui.text("跟随系统时，改 Windows 的浅色/深色这里会立刻跟着变；后两项固定住，只影响本次运行。")
+                .text_sm()
+                .muted();
+        });
         ui.separator();
 
         match data.tab {

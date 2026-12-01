@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use cpui::{App, Key, Shortcut, Ui};
+use cpui::{App, Appearance, Key, Shortcut, Ui};
 use serde_json::Value;
 
 use crate::attach::{self, Attachment};
@@ -193,6 +193,10 @@ pub struct Desktop {
     entity_close: bool,
     /// 已经点过一次「删」、等第二次确认的那一条（清单键）。
     entity_pending: Option<String>,
+    /// 当前外观；`System` 时由 cpui 跟着 Windows 的深浅色走。
+    appearance: Appearance,
+    /// 上一帧真正交给 cpui 的外观：只有变了才重设，别每帧重置主题动画。
+    appearance_applied: Appearance,
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)。
     net: Option<(u64, String, u64)>,
     /// 正在等第二次点击的删除目标（会话 id）。
@@ -285,6 +289,8 @@ impl Desktop {
             entity_busy: false,
             entity_close: false,
             entity_pending: None,
+            appearance: Appearance::System,
+            appearance_applied: Appearance::System,
             net: None,
             pending_delete: None,
             undo: Vec::new(),
@@ -1380,6 +1386,11 @@ pub fn probe() -> i32 {
 
 impl App for Desktop {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 外观只在真的换了时才写回：每帧 set 一次会把主题淡入淡出反复重启。
+        if self.appearance != self.appearance_applied {
+            ui.set_appearance(self.appearance);
+            self.appearance_applied = self.appearance;
+        }
         // 每帧登记唤醒器：后台线程推完事件就请求一帧，空闲时一帧都不画。
         self.backend.send(Command::Waker(ui.waker()));
         // 托盘线程也要一只：菜单里「新建会话 / 停止回合」得把界面叫醒才办得了。
@@ -1469,6 +1480,7 @@ impl App for Desktop {
                 onejev,
                 download,
                 boot,
+                appearance,
                 ..
             } = self;
 
@@ -1484,7 +1496,13 @@ impl App for Desktop {
                         .items_center()
                         .bg(theme.danger.alpha(0.12))
                         .children(|ui| {
-                            ui.text(text.as_str()).text_sm().text_color(theme.danger);
+                            ui.text(text.as_str())
+                                .text_sm()
+                                .text_color(crate::ink::on(
+                                    &theme,
+                                    theme.danger.alpha(0.12),
+                                    theme.danger,
+                                ));
                             ui.spacer();
                             if ui.button("知道了").small().clicked() {
                                 dismiss = true;
@@ -1580,6 +1598,7 @@ impl App for Desktop {
                                     onejev: onejev.as_str(),
                                     download: download.clone(),
                                     boot: boot.as_slice(),
+                                    appearance: *appearance,
                                 };
                                 settings_action = views::settings(ui, &mut data);
                             }
@@ -1659,6 +1678,10 @@ impl App for Desktop {
                 self.load_settings_tab(tab);
             }
             SettingsAction::Refresh => self.load_settings_tab(self.settings_tab),
+            SettingsAction::Appearance(mode) => {
+                // 只改这一次运行的外观；默认仍是跟随系统（cpui 会跟着 Windows 变）。
+                self.appearance = mode;
+            }
             SettingsAction::Approval(mode) => {
                 self.approval = mode.clone();
                 self.backend.send(Command::SetApproval(mode));

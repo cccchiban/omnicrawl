@@ -84,7 +84,8 @@ pub fn sidebar(
                     .text_sm()
                     .truncate()
                     .text_color(if *completed {
-                        theme.success
+                        // 侧栏底色是 surface：浅色主题的原样绿只有 3 左右，压一下才够读。
+                        crate::ink::on(&theme, theme.surface, theme.success)
                     } else {
                         theme.muted_foreground
                     });

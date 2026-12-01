@@ -14,6 +14,8 @@
 //! 非 Windows 平台整块退化成空实现：`ready()` 永远是假，关窗就是关窗。
 
 pub mod icon;
+/// exe 资源里那份 `.ico` 的打包（`--icon-ico` 生成，`build.rs` 编进可执行文件）。
+pub mod ico;
 
 /// cpui 的主窗口标题，找窗口时按它匹配。
 pub const WINDOW_TITLE: &str = "OmniCrawl Desktop";

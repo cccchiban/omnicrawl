@@ -18,6 +18,7 @@ mod demo;
 mod entityview;
 mod diff;
 mod highlight;
+mod ink;
 mod log;
 mod markdown;
 mod render_md;
@@ -87,9 +88,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tray::stop();
         std::process::exit(if state == tray::STATE_READY { 0 } else { 3 });
     }
-    // 图标自检：把几种状态放大拼成一张 PNG，肉眼确认画的到底是什么。
-    if let Some(index) = args.iter().position(|arg| arg == "--tray-icon") {
+    // exe 图标：把同一份像素落成多尺寸 .ico，给 build.rs 编进资源段。
+    if let Some(index) = args.iter().position(|arg| arg == "--icon-ico") {
         let out = args
+            .get(index + 1)
+            .ok_or("--icon-ico 需要一个输出路径，例如 --icon-ico assets/omnicrawl.ico")?;
+        // 16 是通知区的最小档，256 是资源管理器大图标；每档单独重画，不靠缩放。
+        tray::ico::write(
+            std::path::Path::new(out),
+            &[16, 20, 24, 32, 40, 48, 64, 128, 256],
+            tray::IconState::Idle,
+        )?;
+        println!("已写出 {out}");
+        return Ok(());
+    }
+    // 图标自检：把几种状态放大拼成一张 PNG，肉眼确认画的到底是什么。
+    if let Some(index) = args.iter().position(|arg| arg == "--tray-icon") {        let out = args
             .get(index + 1)
             .ok_or("--tray-icon 需要一个输出路径，例如 --tray-icon icon.png")?;
         tray_icon_sheet(std::path::Path::new(out))?;
@@ -144,6 +158,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         };
         let mut app = demo::Demo::new(view, dialog, tab, empty);
+        // `md`：Markdown 样张（标题/列表/任务/引用/代码/表格/分隔线/公式各来一块）。
+        if spec == "md" {
+            app = app.markdown();
+        }
         // `--attach <文件>` 拍一张输入区挂着附件的图（图片会自动展开预览）。
         if let Some(index) = args.iter().position(|arg| arg == "--attach") {
             if let Some(path) = args.get(index + 1) {
@@ -160,7 +178,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             860
         };
-        snapshot::render(&mut app, 1280, height, 8, out)?;
+        // `--light` 用浅色主题出图：深浅两版对照，才看得出文字有没有陷进背景。
+        let light = args.iter().any(|arg| arg == "--light");
+        app = app.appearance(if light {
+            cpui::Appearance::Light
+        } else {
+            cpui::Appearance::Dark
+        });
+        snapshot::render(&mut app, 1280, height, 8, light, out)?;
         println!("已写出 {out}");
         return Ok(());
     }
@@ -192,11 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut options = Options::new("OmniCrawl 任务")
             .size(880.0, 640.0)
             .min_size(560.0, 420.0);
-        if let Some(icon) = cpui::Bitmap::from_rgba(
-            tray::icon::SIZE,
-            tray::icon::SIZE,
-            tray::icon::rgba(tray::IconState::Idle, 0.0),
-        ) {
+        if let Some(icon) = window_icon() {
             options = options.icon(icon);
         }
         let result = cpui::run(options, desktop);
@@ -215,11 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .size(1280.0, 860.0)
         .min_size(960.0, 640.0);
     // 窗口图标与托盘图标同一份像素：任务栏、Alt+Tab、通知区三处长得一样。
-    if let Some(icon) = cpui::Bitmap::from_rgba(
-        tray::icon::SIZE,
-        tray::icon::SIZE,
-        tray::icon::rgba(tray::IconState::Idle, 0.0),
-    ) {
+    if let Some(icon) = window_icon() {
         options = options.icon(icon);
     }
     let result = cpui::run(options, desktop);
@@ -227,6 +244,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tray::stop();
     result?;
     Ok(())
+}
+
+/// 窗口图标：按 256 像素画一份给系统，任务栏（32）与 Alt+Tab / 高 DPI 都从它缩。
+fn window_icon() -> Option<cpui::Bitmap> {
+    const SIDE: u32 = 256;
+    cpui::Bitmap::from_rgba(
+        SIDE,
+        SIDE,
+        tray::icon::rgba_at(SIDE, tray::IconState::Idle, 0.0),
+    )
 }
 
 /// 把托盘图标的几种状态放大拼成一张 PNG：空闲、扫掠三帧、有事等你。

@@ -12,33 +12,75 @@ use crate::markdown::{self, Md};
 const CODE_LIMIT: usize = 60;
 
 /// 画一段 Markdown。
+///
+/// 块与块之间靠「上内边距」分档：标题大、正文小、围栏块（代码/表格/引用/公式）中等。
+/// 父容器只给了 6px 的 `gap`，标题与上一块的 6px 读起来是粘连的。
 pub fn draw(ui: &mut Ui<'_>, text: &str) {
+    for (index, block) in markdown::parse(text).into_iter().enumerate() {
+        let pad = top_pad(index, &block);
+        if pad <= 0.0 {
+            block_ui(ui, block);
+            continue;
+        }
+        ui.container(Style::column().w_fill().pt(pad))
+            .children(|ui| block_ui(ui, block));
+    }
+}
+
+/// 这一块离上一块要空多少。
+fn top_pad(index: usize, block: &Md) -> f32 {
+    if index == 0 {
+        return 0.0;
+    }
+    match block {
+        Md::Heading(level, _) if *level <= 2 => 12.0,
+        Md::Heading(_, _) => 8.0,
+        Md::Para(_) | Md::Bullets(_) | Md::Ordered(_) => 4.0,
+        Md::Quote(_) | Md::Code { .. } | Md::Table { .. } | Md::Math(_) | Md::Rule => 8.0,
+    }
+}
+
+/// 一个块的画法。
+fn block_ui(ui: &mut Ui<'_>, block: Md) {
     let theme = ui.theme();
-    for block in markdown::parse(text) {
-        match block {
-            Md::Heading(level, body) => {
-                if level <= 2 {
+    match block {
+        Md::Heading(level, body) => {
+            // 三级以上用粗体正文字号：再套标题字号，一条回复里会有好几行一样大的黑体。
+            match level {
+                1 => {
+                    ui.title(body);
+                }
+                2 => {
                     ui.heading(body);
-                } else {
+                }
+                _ => {
                     ui.text(body).font_bold();
                 }
             }
+        }
             Md::Para(body) => {
                 inline(ui, body.as_str());
             }
             Md::Bullets(items) => {
-                for (indent, body) in items {
+                for (indent, task, body) in items {
                     let pad = "  ".repeat(indent.min(4));
+                    // 任务项画成方框，不再把 `[x]` 原样留在句首。
+                    let mark = match task {
+                        Some(true) => "▣ ",
+                        Some(false) => "▢ ",
+                        None => "• ",
+                    };
                     ui.row().w_fill().gap(0).children(|ui| {
-                        ui.text(format_args!("{pad}• ")).selectable();
+                        ui.text(format_args!("{pad}{mark}")).selectable();
                         inline(ui, body.as_str());
                     });
                 }
             }
             Md::Ordered(items) => {
-                for (number, body) in items {
+                for (indent, number, body) in items {
+                    let pad = "  ".repeat(indent.min(4));
                     ui.row().w_fill().gap(0).children(|ui| {
-                        ui.text(format_args!("{number}. ")).selectable();
+                        ui.text(format_args!("{pad}{number}. ")).selectable();
                         inline(ui, body.as_str());
                     });
                 }
@@ -134,7 +176,6 @@ pub fn draw(ui: &mut Ui<'_>, text: &str) {
                     });
                 });
             }
-        }
     }
 }
 

@@ -8,16 +8,23 @@ use std::io::{self, Write};
 use cpui::{App, Context, Offscreen, Theme};
 
 /// 画 `frames` 帧后写到 `path`（32 位 BMP）。
+///
+/// `light` 为真时用浅色主题起帧：两张图对照着看，才能确认文字没有陷进背景里。
 pub fn render<A: App>(
     app: &mut A,
     width: u32,
     height: u32,
     frames: usize,
+    light: bool,
     path: &str,
 ) -> io::Result<()> {
     let mut target = Offscreen::new(width as f32, height as f32, 1.0)
         .map_err(|error| io::Error::other(error.to_string()))?;
-    let mut context = Context::new(Theme::dark());
+    let mut context = Context::new(if light {
+        Theme::light()
+    } else {
+        Theme::dark()
+    });
     // 一帧之内 cpui 会自己重算到稳定，这里多跑几帧是为了让「实测块高 → 取一屏」收敛。
     for _ in 0..frames.max(1) {
         context.frame(&mut target, app);

@@ -189,14 +189,18 @@ pub fn split(line: &str) -> Vec<(String, Kind)> {
 }
 
 /// 类别 → 颜色。
+///
+/// 代码块画在 `theme.muted` 上，所以语义色要先过一遍 `ink`：浅色主题里原样的绿/橙
+/// 放在浅灰底上只有 3 左右，缩成 12px 就发飘了。
 pub fn color(kind: Kind, theme: &Theme) -> Color {
-    match kind {
+    let base = match kind {
         Kind::Plain => theme.foreground,
         Kind::Comment => theme.muted_foreground,
         Kind::Str => theme.success,
         Kind::Number => theme.warning,
         Kind::Keyword => theme.accent,
-    }
+    };
+    crate::ink::on(theme, theme.muted, base)
 }
 
 #[cfg(test)]

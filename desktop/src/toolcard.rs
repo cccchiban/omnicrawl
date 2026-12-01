@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::attach;
 use crate::chat::{Block, Kind};
+use crate::ink;
 use crate::diff::{self, Op};
 use crate::render_md;
 
@@ -24,8 +25,8 @@ pub fn approval_preview(ui: &mut Ui<'_>, name: &str, arguments: &Value) {
             ui.text(changes.path.as_str()).text_sm().mono().truncate();
             for op in changes.ops.iter().take(16) {
                 let (prefix, color) = match op {
-                    Op::Add(_) => ("+", theme.success),
-                    Op::Del(_) => ("-", theme.danger),
+                    Op::Add(_) => ("+", ink::on(&theme, theme.background, theme.success)),
+                    Op::Del(_) => ("-", ink::on(&theme, theme.background, theme.danger)),
                     Op::Same(_) => (" ", theme.muted_foreground),
                 };
                 let body = match op {
@@ -98,7 +99,9 @@ pub fn draw(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
             .children(|ui| {
                 ui.row().gap(6).items_center().children(|ui| {
                     ui.icon(IconName::Warning);
-                    ui.text("出错了").text_sm().text_color(theme.danger);
+                    ui.text("出错了")
+                        .text_sm()
+                        .text_color(ink::on(&theme, theme.danger.alpha(0.1), theme.danger));
                 });
                 ui.text(block.text.as_str()).text_sm();
             });
@@ -150,8 +153,8 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
     } else {
         match tool.ok {
             None => ("执行中", theme.muted_foreground),
-            Some(true) => ("完成", theme.success),
-            Some(false) => ("失败", theme.danger),
+            Some(true) => ("完成", ink::on(&theme, theme.muted, theme.success)),
+            Some(false) => ("失败", ink::on(&theme, theme.muted, theme.danger)),
         }
     };
     ui.container(
@@ -213,10 +216,10 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
                 ui.text(changes.path.as_str()).text_sm().mono().truncate();
                 ui.text(format_args!("+{}", changes.added))
                     .text_sm()
-                    .text_color(theme.success);
+                    .text_color(ink::on(&theme, theme.muted, theme.success));
                 ui.text(format_args!("-{}", changes.removed))
                     .text_sm()
-                    .text_color(theme.danger);
+                    .text_color(ink::on(&theme, theme.muted, theme.danger));
             });
             let limit = if tool.expanded { 240 } else { 12 };
             // 这里不加 overflow_hidden：cpui 里它会把这个容器的高度压扁，行就只剩一行。
@@ -231,8 +234,8 @@ fn tool_card(ui: &mut Ui<'_>, block: &Block) -> Option<u64> {
             .children(|ui| {
                 for op in changes.ops.iter().take(limit) {
                     let (prefix, color) = match op {
-                        Op::Add(_) => ("+", theme.success),
-                        Op::Del(_) => ("-", theme.danger),
+                        Op::Add(_) => ("+", ink::on(&theme, theme.background, theme.success)),
+                        Op::Del(_) => ("-", ink::on(&theme, theme.background, theme.danger)),
                         Op::Same(_) => (" ", theme.muted_foreground),
                     };
                     let body = match op {

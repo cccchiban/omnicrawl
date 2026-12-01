@@ -1,0 +1,38 @@
+// 资源脚本：exe 的图标与版本信息。
+//
+// 图标只有一份（assets/omnicrawl.ico，`--icon-ico` 生成的多尺寸文件），
+// 资源编号取 1：Windows 用它当「默认图标」，任务栏、Alt+Tab、资源管理器都读它。
+//
+// 本文件是 UTF-8：rc.exe 默认按本地代码页读，不声明就会把中文写坏。
+
+#pragma code_page(65001)
+
+1 ICON "assets/omnicrawl.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "OmniCrawl"
+            VALUE "FileDescription", "OmniCrawl 桌面客户端"
+            VALUE "FileVersion", "0.1.0"
+            VALUE "InternalName", "omnicrawl-desktop"
+            VALUE "OriginalFilename", "omnicrawl-desktop.exe"
+            VALUE "ProductName", "OmniCrawl"
+            VALUE "ProductVersion", "0.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

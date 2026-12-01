@@ -111,13 +111,17 @@ cargo run -- --snapshot G:\compile\shots\approval.bmp chat --dialog
 cargo run -- --snapshot G:\compile\shots\net.bmp chat --net
 cargo run -- --snapshot G:\compile\shots\cfg_sandbox.bmp settings:config:sandbox
 cargo run -- --snapshot G:\compile\shots\attach.bmp chat --attach C:\Users\Administrator\AppData\Local\Temp\omni\demo_attach.png
+cargo run -- --snapshot G:\compile\shots\md_light.bmp md --light --tall
 ```
 
 `settings:<栏名>` 里的栏名就是设置页的八个拼装栏：`runtime`（默认）、`models`、`tools`、
 `prompt`、`mcp`、`skills`、`projects`、`diagnostics`；配置栏写成 `settings:config:<段名>`，
 例如 `settings:config:sandbox`、`settings:config:llm`。`--tall` 拍 1280×1400 的高图，
 用来看一屏装不下的上半段；`--net` 把沙盒联网审批弹层支起来；`--attach <文件>` 给输入区挂
-一个附件（图片自动展开预览），用来核对「路径 → 附件 → 预览」这条链。
+一个附件（图片自动展开预览），用来核对「路径 → 附件 → 预览」这条链；`--light` 用浅色主题出图。
+
+`md` 是 Markdown 样张：一份回复里把标题、列表、任务项、引用、代码块、表格、分隔线、行内与
+块级公式各排一遍。改配色或排版之后深浅各拍一张，哪块糊了一眼就看得出来。
 
 不开窗口，用 `cpui::Offscreen` 把界面画进 32 位 BMP。数据来自 `demo.rs` 里写死的一段对话，
 因此没有显示器、没有内核也能检查排版。`OMNI_DEBUG_LAYOUT=1` 会打印对话区高度、可见块范围与
@@ -160,12 +164,38 @@ cpui 一行只有一种字号、一种颜色，`\frac{a}{b}` 原样贴出来就�
   （`\begin{aligned}`、矩阵、`&`）用 `math::is_typesettable` 判出来，退回等宽源码。
 - 位置关系与宽度有单测（分式的线在中间、根号有三段线且横线在上、上下标抬高与压深）。
 
+## 配色与外观
+
+配色只有一处来源：`ui.theme()`。界面里没有硬编码的十六进制颜色（除了图标自己算的像素），
+所以深色/浅色两套主题一换，整页跟着换——这也是「白底白字」不会出现的前提。
+
+- **外观三档**：设置页「外观」一行可切「跟随系统 / 浅色 / 深色」，走 `Ui::set_appearance`；
+  默认跟随系统，改 Windows 的浅色/深色这里立刻跟着变（cpui 读 `system_dark` 并跟着
+  `WM_SETTINGCHANGE` 重解析）。后两档固定住，只影响本次运行。
+- **语义色当文字用要过一遍 `ink`**：`theme.success` / `warning` / `danger` 是拿来当按钮底色的，
+  原样放在白底上对比度只有 2.6–3.3:1，缩成 12px 就发飘。`ink::on(theme, 底色, 色)` 会把它
+  往 `theme.foreground` 压，直到达到 WCAG 正文的 4.5:1；代码块、diff 的 `+/-`、工具卡状态、
+  侧栏任务勾、错误条都走这一层。
+- **出图核对**：`--snapshot <out> <页> --light` 出浅色版，两版并排看。
+
+## Markdown 渲染
+
+`markdown.rs` 只做块级解析（cpui 一行一种样式，没有富文本），`render_md.rs` 把块摊成组件：
+
+- 标题分三档：`#` 用 `title`、`##` 用 `heading`、`###` 及以下用粗体正文。
+- 有序列表按「数字 + 点 + 空格」判读，缩进保留成层数；任务项 `- [x]` 换成 `▣ / ▢`。
+- 行内标记只去**成对**的强调符（`**粗**`、`*斜*`、`~~删~~`），`2 * 3 * 4` 里的乘号留着；
+  链接与图片只留可读文字。
+- 正文续行拼接时，中文与 ASCII 之间补一个空格（否则 `环境` 和 `2.` 会粘成 `环境2.`）。
+- 块之间靠上内边距分档：标题 12/8、正文与列表 4、围栏块（代码/表格/引用/公式）8。
+
 ## 任务页与独立窗口
 
 「任务」页列子代理与后台任务，右上角「独立窗口」是另起一个**本程序的进程**：
 cpui 一个进程只有一个窗口（TUI 那边是 `CREATE_NEW_CONSOLE`，同一个意思），所以拉
 `omnicrawl-desktop.exe --tasks-window --no-tray`，落位在任务页、窗口小一号，并且不挂托盘、
 不重复准备外部服务——它只是第二个视图。`--snapshot tasks` 仍是不开窗的离屏画法。
+
 ## 托盘、开机自启与 OneJev 自启动
 
 三条系统集成，全部走真实系统接口，界面只显示现状：
@@ -196,9 +226,21 @@ cpui 一个进程只有一个窗口（TUI 那边是 `CREATE_NEW_CONSOLE`，同�
 
 ### 托盘的富交互
 
-图标不用系统那只通用问号，是 `tray/icon.rs` 自己画的：32×32 圆角深底 + 一个环 + 中心点，
-每像素 3×3 超采样，再由 `CreateDIBSection` + `CreateIconIndirect` 裹成 `HICON`
-（窗口图标 `Options::icon` 用的是同一份像素，任务栏、Alt+Tab、通知区长得一样）。
+图标不用系统那只通用问号，是 `tray/icon.rs` 自己画的：圆角深底 + 一个环 + 中心点，
+每像素 3×3 超采样，再由 `CreateDIBSection` + `CreateIconIndirect` 裹成 `HICON`。
+同一份像素按不同尺寸重画（不是缩放）：通知区要 32，窗口图标给系统的是 256
+（`tray::icon::rgba_at`），任务栏、Alt+Tab、通知区长得一样。
+
+**exe 自己的图标**（资源管理器、桌面快捷方式、双击前看到的那一个）读的是可执行文件里的
+`RT_GROUP_ICON`，只有链接期能写进去，所以还要两步：
+
+1. `omnicrawl-desktop.exe --icon-ico assets/omnicrawl.ico` 把 16/20/24/32/40/48/64/128/256
+   九档落成多尺寸 `.ico`（每档单独重画，不用缩放；条目是 32 位 BMP，兼容性最好）。
+2. `build.rs` 用 Windows SDK 的 `rc.exe` 把 `assets/app.rc`（图标 + 版本信息）编成 `.res`，
+   交给链接器（`cargo:rustc-link-arg`）。找不到 `rc.exe` 时只 warn，不拦编译。
+
+`.rc` 里写了 `#pragma code_page(65001)`：文件是 UTF-8，不声明的话 `rc.exe` 按本地代码页读，
+中文的「文件说明」会变成乱码甚至直接报 `RC2133`。
 
 | 状态 | 什么时候 | 画法 |
 | --- | --- | --- |

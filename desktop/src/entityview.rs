@@ -228,7 +228,9 @@ pub fn pane(
         ui.text(data.note.as_str()).text_sm().muted();
     }
     if !error.is_empty() {
-        ui.text(error).text_sm().text_color(theme.danger);
+        ui.text(error)
+            .text_sm()
+            .text_color(crate::ink::on(&theme, theme.background, theme.danger));
     }
 
     // 表单浮在最上面：改的时候不用滚到底找它。

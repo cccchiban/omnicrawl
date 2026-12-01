@@ -2,7 +2,7 @@
 //!
 //! 数据是写死的，不产生任何副作用；渲染走的是与真实界面完全相同的那套组件。
 
-use cpui::{App, Ui};
+use cpui::{App, Appearance, Ui};
 use serde_json::json;
 
 use crate::attach::Attachment;
@@ -57,9 +57,80 @@ pub struct Demo {
     autostart: bool,
     onejev: String,
     boot: Vec<String>,
+    /// 截图用的外观：`None` 表示不动（沿用 `Context` 建帧时的主题）。
+    appearance: Option<Appearance>,
 }
 
+/// Markdown 样张：一段回复里把能画的块都排一遍（`--snapshot md` 用）。
+///
+/// 存在的意义是回归：改配色或排版后，深浅两版各拍一张，一眼看得出哪块糊了。
+const MARKDOWN_SAMPLE: &str = "\
+# 一级标题
+
+## 二级标题
+
+### 三级标题
+
+普通段落，含 **粗体**、*斜体*、`行内代码`、[链接文字](https://example.com) 与删除线 ~~划掉~~。
+
+- 第一层要点
+  - 第二层要点
+    - 第三层要点
+- 回到第一层
+
+1. 准备环境
+2. 跑一遍全量测试
+3. 收尾
+
+- [x] 已经做完的
+- [ ] 还没做的
+
+> 引用一段别人的话，行尾不带引号。
+> 第二行仍在同一块里。
+
+```rust
+// 注释
+pub fn close(h: *mut c_void) {
+    let value = 0x1f + 42;
+    println!(\"done: {}\", value);
+}
+```
+
+| 集合 | 条数 | 说明 |
+| --- | --- | --- |
+| models | 3 | 模型条目 |
+| channels | 2 | 渠道与凭据 |
+| embeddings | 1 | 向量化 |
+
+---
+
+行内公式 $a^2 + b^2 = c^2$ 与 $\\frac{1}{2}$ 各占一段。
+
+$$
+\\sum_{i=1}^{n} x_i = \\frac{n(n+1)}{2}
+$$
+";
+
 impl Demo {
+    /// 指定出图用的外观（`--light` / `--dark`）：既记在页面上，也真的切一次主题。
+    pub fn appearance(mut self, mode: Appearance) -> Demo {
+        self.appearance = Some(mode);
+        self
+    }
+
+    /// 把示例对话换成 Markdown 样张（其余字段仍走 `new` 那套）。
+    pub fn markdown(mut self) -> Demo {
+        let mut chat = Chat::new();
+        chat.push_user("把这些块都画一遍。");
+        chat.begin_run();
+        chat.append_delta(MARKDOWN_SAMPLE);
+        chat.finish("");
+        self.chat = chat;
+        self.attach.clear();
+        self.queue.clear();
+        self
+    }
+
     /// `empty` 为真时不给示例对话，用来拍欢迎页。
     pub fn new(view: View, dialog: bool, tab: SettingsTab, empty: bool) -> Demo {
         // 对象栏 + `--dialog`：把「改一条」的表单也打开，截图能一次看全列表与表单；
@@ -295,6 +366,7 @@ impl Demo {
                 "抓取接口：未启用。".to_string(),
                 "本地决策服务：已就绪，复用本机那一份（pid 31284）。".to_string(),
             ],
+            appearance: None,
         }
     }
 
@@ -314,6 +386,9 @@ impl Demo {
 
 impl App for Demo {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some(mode) = self.appearance {
+            ui.set_appearance(mode);
+        }
         let theme = ui.theme();
         let mut next_view = None;
         ui.column().fill().bg(theme.background).children(|ui| {
@@ -377,6 +452,8 @@ impl App for Demo {
                                 // 演示页给一帧「下载到 42%」，看一眼进度条与托盘环。
                                 download: Some((Some(0.42), "aoci 9B · 4.6 GB / 11.0 GB".to_string())),
                                 boot: &self.boot,
+                                // 设置页那一行按钮要显示当前外观；没指定就按深色（截图默认）。
+                                appearance: self.appearance.unwrap_or(Appearance::Dark),
                             };
                             match views::settings(ui, &mut data) {
                                 SettingsAction::None => {}
