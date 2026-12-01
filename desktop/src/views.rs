@@ -294,7 +294,9 @@ pub fn sessions(
 pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction {
     let theme = ui.theme();
     let mut action = SettingsAction::None;
-    ui.column().fill().p(24).gap(12).children(|ui| {
+    // 这一页现在会很长（标签两行 + 六栏对象清单 + 表单），必须能滚：不滚动的话
+    // 超出一屏的部分在 cpui 里既看不到也点不到。
+    ui.scroll().fill().p(24).gap(12).children(|ui| {
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             ui.heading("设置");
             ui.spacer();
