@@ -21,6 +21,8 @@ pub enum State {
     Busy,
     /// 有事等你：琥珀满环（回合结束、出错、任务完结）。
     Attention,
+    /// 下载中：`phase` 当进度用（0 到 1），环按比例点亮，剩下的留底色。
+    Progress,
 }
 
 /// 环的半径与半宽。
@@ -96,6 +98,16 @@ fn shade(x: f32, y: f32, state: State, phase: f32) -> [f32; 4] {
         match state {
             State::Idle => over(&mut out, ACCENT, band * 0.92),
             State::Attention => over(&mut out, AMBER, band * 0.96),
+            State::Progress => {
+                over(&mut out, RING_BASE, band);
+                // 从正上方顺时针填到 fraction：环本身就是进度条。
+                let angle = (dy.atan2(dx) + std::f32::consts::FRAC_PI_2)
+                    .rem_euclid(std::f32::consts::TAU)
+                    / std::f32::consts::TAU;
+                if angle <= phase.clamp(0.0, 1.0) {
+                    over(&mut out, ACCENT, band * 0.95);
+                }
+            }
             State::Busy => {
                 over(&mut out, RING_BASE, band);
                 // 从正上方顺时针走：尾巴越靠后越淡，像一颗划过去的亮点。
@@ -256,7 +268,7 @@ mod tests {
     /// 三种状态都要画满整张图，且都有不透明的像素。
     #[test]
     fn every_state_paints_something() {
-        for state in [State::Idle, State::Busy, State::Attention] {
+        for state in [State::Idle, State::Busy, State::Attention, State::Progress] {
             let pixels = rgba(state, 0.25);
             assert_eq!(pixels.len(), (SIZE * SIZE * 4) as usize);
             let opaque = pixels.chunks(4).filter(|px| px[3] > 200).count();

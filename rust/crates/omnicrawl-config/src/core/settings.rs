@@ -123,6 +123,12 @@ fn serialize_mcp_config(config: &McpConfigData) -> Table {
     out
 }
 
+/// 读过名字的段：旧名里的 `enabled` 当作新段的开关继续生效。
+///
+/// 工作日志在 Python 版叫 `[knowledge]`，Rust 版改名 `[worklog]`；老配置里只有旧段，
+/// 升级后不该让用户的显式「关掉」悄悄变回「开启」。
+const LEGACY_SECTIONS: &[(&str, &str)] = &[("worklog", "knowledge")];
+
 /// 读取 `<section>.enabled`，缺省时保持既有默认行为。
 ///
 /// `subagents` 段已迁到独立文件：该段的开关只从子代理设置文件读取。
@@ -141,7 +147,19 @@ pub fn load_feature_enabled(
     };
     let section = get_section(&data, section_name)?;
     match section.get("enabled") {
-        None => Ok(default),
+        None => {
+            // 新段没写开关：看看旧名里有没有（`[knowledge]` → `[worklog]`）。
+            if let Some((_, legacy)) = LEGACY_SECTIONS
+                .iter()
+                .find(|(current, _)| *current == section_name)
+            {
+                let old = get_section(&data, legacy)?;
+                if let Some(Value::Boolean(flag)) = old.get("enabled") {
+                    return Ok(*flag);
+                }
+            }
+            Ok(default)
+        }
         Some(Value::Boolean(flag)) => Ok(*flag),
         Some(_) => Err(ConfigError::new(format!(
             "配置项 {section_name}.enabled 必须是布尔值。"
@@ -497,6 +515,28 @@ mod tests {
         std::fs::write(path, text).expect("写 config.toml");
     }
 
+    /// 旧段名 `[knowledge]` 里的开关要继续管用：改名不该把「关掉」变成「开启」。
+    #[test]
+    fn legacy_knowledge_section_still_drives_worklog() {
+        let env = environment("legacy-worklog");
+        seed(&env, "[knowledge]\nenabled = false\n");
+        let off = load_feature_enabled(&env, "worklog", true, None, None).expect("读旧段");
+        assert!(!off, "旧段明确关掉时不该回落到默认开启");
+        // 写回新段之后以新段为准。
+        save_feature_enabled(&env, "worklog", true, None, None).expect("写新段");
+        let on = load_feature_enabled(&env, "worklog", false, None, None).expect("读新段");
+        assert!(on);
+    }
+
+    /// 两段都没写的时候仍然吃默认值，别把缺省行为也一起改了。
+    #[test]
+    fn legacy_lookup_falls_back_to_the_default() {
+        let env = environment("legacy-default");
+        seed(&env, "[worklog]\nenabled = true\n");
+        assert!(load_feature_enabled(&env, "worklog", false, None, None).expect("读新段"));
+        seed(&env, "");
+        assert!(load_feature_enabled(&env, "worklog", true, None, None).expect("空配置走默认"));
+    }
     /// 写一个叶子不能带动同段的兄弟键：设置面板一次只改一格。
     #[test]
     fn writing_one_leaf_keeps_its_siblings() {

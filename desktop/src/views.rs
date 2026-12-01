@@ -129,6 +129,8 @@ pub struct SettingsData<'a> {
     pub onejev: &'a str,
     /// 启动期外部服务的日志（逐条）。
     pub boot: &'a [String],
+    /// 在途的权重下载：比例（总量未知时为 None）+ 一行文案；没有下载时为 None。
+    pub download: Option<(Option<f32>, String)>,
 }
 
 /// 设置页点出来的动作。
@@ -157,6 +159,8 @@ pub enum SettingsAction {
     ConfigCancel,
     /// 系统集成：翻开机自启。
     ToggleAutostart,
+    /// 系统集成：下载当前那一档的 OneJev 权重。
+    FetchModel,
     /// 系统集成：立刻把三条外部服务准备一次。
     RunBoot,
 }
@@ -166,6 +170,8 @@ pub enum TasksAction {
     None,
     Refresh,
     Cancel(String),
+    /// 另开一个独立窗口（对齐 TUI 「子代理独立控制台」那条路）。
+    OpenWindow,
 }
 
 /// 会话页：列表 + 新建 + 重命名 + 删除（删除要连按两次）。
@@ -507,6 +513,35 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 ui.text("本地决策服务").text_sm();
                 // 这行带绝对路径，别跟标题挤一行：单独铺一行再截断。
                 ui.text(data.onejev).text_sm().mono().muted().truncate();
+                // 权重下载：没在下载时给按钮，在下载时把比例与阶段铺在同一行。
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    match data.download.as_ref() {
+                        Some((ratio, text)) => {
+                            let fraction = (*ratio).unwrap_or(0.0);
+                            let percent = (*ratio).map(|ratio| (ratio * 100.0).round() as i32);
+                            match percent {
+                                Some(percent) => {
+                                    // 托盘图标是环，这里用一条细条：同一份比例，两种画法。
+                                    let width = (ui.available_width() - 260.0).max(120.0);
+                                    ui.progress(fraction as f64).w(width);
+                                    ui.text(format!("{percent}%")).text_sm().mono();
+                                }
+                                None => {
+                                    ui.text("准备中…").text_sm().muted();
+                                }
+                            }
+                            ui.text(text.as_str()).text_sm().muted().truncate();
+                        }
+                        None => {
+                            if ui.button("下载权重").small().clicked() {
+                                action = SettingsAction::FetchModel;
+                            }
+                            ui.text("缺权重时自部署起不来；已就绪会直接跳过，中断后重跑接着下")
+                                .text_sm()
+                                .muted();
+                        }
+                    }
+                });
                 for line in data.boot {
                     ui.text(line.as_str()).text_sm().muted();
                 }
@@ -644,6 +679,9 @@ pub fn tasks(ui: &mut Ui<'_>, rows: &[(String, String, String, String, bool)]) -
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             ui.heading("子代理与后台任务");
             ui.spacer();
+            if ui.button("独立窗口").small().clicked() {
+                action = TasksAction::OpenWindow;
+            }
             if ui.button("刷新").small().icon(IconName::Refresh).clicked() {
                 action = TasksAction::Refresh;
             }

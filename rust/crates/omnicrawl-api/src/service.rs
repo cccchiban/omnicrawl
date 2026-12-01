@@ -45,7 +45,7 @@ use omnicrawl_host::turn::{Interactor, RunnerOptions, TurnControl, TurnError, Tu
 use omnicrawl_ipc::bridge::{
     Command, HostEvent, KernelCompactionConfig, KernelModelConfig, KernelSessionConfig,
     SessionAppendParams, SessionModelSettings, SessionSettingsParams, SubagentEventPayload,
-    SubagentRunParams,
+    SubagentRunParams, TurnImageAttachment,
 };
 use omnicrawl_mcp::client::McpClientManager;
 use omnicrawl_session::redaction::redact_sensitive_values;
@@ -585,7 +585,7 @@ impl AgentService {
 
 mod catalog;
 mod mcp;
-mod bootstrap;
+pub mod bootstrap;
 mod monitors;
 mod review;
 mod runs;

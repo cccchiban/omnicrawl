@@ -94,6 +94,9 @@ mod stub {
     pub fn set_state(_state: IconState) -> bool {
         false
     }
+    pub fn set_progress(_fraction: f32) -> bool {
+        false
+    }
     pub fn set_tip(_text: &str) {}
     pub fn set_running(_running: bool) {}
     pub fn running() -> bool {
@@ -323,6 +326,8 @@ mod imp {
             IconState::Idle => (0_u8, 0_u32),
             IconState::Attention => (2, 0),
             IconState::Busy => (1, (phase * SPIN_STEPS as f32) as u32 % SPIN_STEPS),
+            // 进度态由 `set_progress` 负责（它自带比例），这里落到空闲免得留一格旧图。
+            IconState::Progress => (0, 0),
         };
         if ICON_STATE.load(Ordering::Relaxed) == code
             && ICON_BUCKET.load(Ordering::Relaxed) == bucket
@@ -332,6 +337,29 @@ mod imp {
         ICON_STATE.store(code, Ordering::Relaxed);
         ICON_BUCKET.store(bucket, Ordering::Relaxed);
         unsafe { update_icon(tray as HWND, state, phase) }
+    }
+
+    /// 下载进度环：`fraction` 是 0 到 1 的完成比例。
+    ///
+    /// 每 2% 才换一次图（再造一个 `HICON` 太贵），回调里调得再密也只落到 50 格上。
+    pub fn set_progress(fraction: f32) -> bool {
+        if !ready() {
+            return false;
+        }
+        let tray = TRAY.load(Ordering::Relaxed);
+        if tray == 0 {
+            return false;
+        }
+        let fraction = fraction.clamp(0.0, 1.0);
+        let bucket = (fraction * 50.0).round() as u32;
+        if ICON_STATE.load(Ordering::Relaxed) == 3
+            && ICON_BUCKET.load(Ordering::Relaxed) == bucket
+        {
+            return true;
+        }
+        ICON_STATE.store(3, Ordering::Relaxed);
+        ICON_BUCKET.store(bucket, Ordering::Relaxed);
+        unsafe { update_icon(tray as HWND, IconState::Progress, fraction) }
     }
 
     /// 改悬停提示（`szTip`）。内容没变就不发。

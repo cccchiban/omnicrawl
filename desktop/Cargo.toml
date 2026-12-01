@@ -24,6 +24,10 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 omnicrawl-api = { path = "../rust/crates/omnicrawl-api" }
 omnicrawl-config = { path = "../rust/crates/omnicrawl-config" }
+# 图片随消息上传要用协议里的 `TurnImageAttachment` 和 base64。
+omnicrawl-ipc = { path = "../rust/crates/omnicrawl-ipc" }
+omnicrawl-onejev = { path = "../rust/crates/omnicrawl-onejev" }
+base64 = "0.22"
 omnicrawl-host = { path = "../rust/crates/omnicrawl-host" }
 serde_json = "1"
 

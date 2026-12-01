@@ -10,6 +10,7 @@ use cpui::{App, Key, Shortcut, Ui};
 use serde_json::Value;
 
 use crate::attach::{self, Attachment};
+use omnicrawl_ipc::bridge::TurnImageAttachment;
 use crate::backend::{Backend, Command, HistoryItem, SessionRow, TaskRow, Update};
 use crate::chat::Chat;
 use crate::chatview;
@@ -69,6 +70,70 @@ pub enum Pending {
     },
 }
 
+/// 一张图 → 视觉通道载荷：视觉只吃 png/jpeg/webp，别的（bmp/gif/tiff）先转 PNG；
+/// 超过 8 MB 或解码失败就放弃——该图仍以路径形式写在正文里，工具照样能读。
+fn vision_payload(path: &std::path::Path) -> Option<TurnImageAttachment> {
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            crate::log::line(&format!("读图失败 {}：{error}", path.display()));
+            return None;
+        }
+    };
+    if bytes.len() as u64 > LIMIT {
+        crate::log::line(&format!("图片超过 8 MB，只留路径：{}", path.display()));
+        return None;
+    }
+    let media_type = match crate::attach::extension(path).as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        other => {
+            // 生图/截图常见的 bmp、gif、ico、tiff：统一转成 PNG 再发。
+            let decoded = match image::load_from_memory(&bytes) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    crate::log::line(&format!("{other} 解码失败：{error}，只留路径"));
+                    return None;
+                }
+            };
+            let mut png = Vec::new();
+            if image::DynamicImage::write_to(
+                &decoded,
+                &mut std::io::Cursor::new(&mut png),
+                image::ImageFormat::Png,
+            )
+            .is_err()
+            {
+                crate::log::line(&format!("{other} 转 PNG 失败，只留路径"));
+                return None;
+            }
+            return Some(TurnImageAttachment {
+                media_type: "image/png".to_string(),
+                data_base64: base64_encode(&png),
+                detail: String::new(),
+            });
+        }
+    };
+    Some(TurnImageAttachment {
+        media_type: media_type.to_string(),
+        data_base64: base64_encode(&bytes),
+        detail: String::new(),
+    })
+}
+
+/// 图片字节 → base64（协议里的 `data_base64` 不带 data URL 前缀）。
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// 排队中的一条消息：原文 + 随它一起走的图片。
+struct Queued {
+    text: String,
+    images: Vec<TurnImageAttachment>,
+}
 pub struct Desktop {
     backend: Backend,
     chat: Chat,
@@ -83,8 +148,8 @@ pub struct Desktop {
     banner: Option<String>,
     /// 任务清单（`todo.updated`）。
     todo: Vec<(String, bool)>,
-    /// 生成期间排队的消息。
-    queue: Vec<String>,
+    /// 生成期间排队的消息（带上随消息走的图片，出队时原样提交）。
+    queue: Vec<Queued>,
     /// 提交历史（输入框空着时按上下键翻）与当前翻到的位置。
     history: Vec<String>,
     history_cursor: Option<usize>,
@@ -137,6 +202,10 @@ pub struct Desktop {
     tray_attention: bool,
     /// 「已缩到托盘」这句气泡只提示一次，别每次关窗都烦人。
     tray_hinted: bool,
+    /// 独立窗口（`--tasks-window`）：不挂托盘、不重复准备外部服务，只当一个视图用。
+    standalone: bool,
+    /// 在途的权重下载：比例（总量未知时为 None）+ 一行文案，设置页与托盘共用。
+    download: Option<(Option<f32>, String)>,
     /// 长文本粘贴的原文（1 起编号）：输入框里只留 `[[粘贴 #n: 1.2k 字]]` 占位，
     /// 提交时才展开——几万字的报错日志塞进输入框会把整个编辑区顶没。
     pastes: Vec<String>,
@@ -208,6 +277,8 @@ impl Desktop {
             hide_after_tray: 0,
             tray_attention: false,
             tray_hinted: false,
+            standalone: false,
+            download: None,
             pastes: Vec::new(),
             pending_paste: None,
             run_started: None,
@@ -227,7 +298,10 @@ impl Desktop {
                     crate::log::line(&format!("内核就绪：模型 {model}，工作区 {workspace}"));
                     self.backend.send(Command::LoadSettings);
                     // 启动期外部服务（决策接口 / 抓取接口 / OneJev 自部署）：幂等，已在跑就复用。
-                    self.backend.send(Command::BootServices);
+                    // 独立窗口只是第二个视图，不重复准备一份。
+                    if !self.standalone {
+                        self.backend.send(Command::BootServices);
+                    }
                 }
                 Update::Boot { lines, onejev } => {
                     self.onejev = onejev.clone();
@@ -240,6 +314,48 @@ impl Desktop {
                         tray::notify("外部服务", &lines[0], Level::Info);
                     }
                     self.boot = lines;
+                }
+                Update::ModelProgress { ratio, text } => {
+                    // 托盘图标本身就是进度环（32 像素画不下字，比例写在悬停提示里）。
+                    self.download = Some((ratio, text.clone()));
+                    match ratio {
+                        Some(ratio) => {
+                            tray::set_progress(ratio);
+                            tray::set_tip(&format!(
+                                "OneJev 权重下载 {}% · {}",
+                                (ratio * 100.0).round() as i32,
+                                text
+                            ));
+                        }
+                        None => {
+                            tray::set_progress(0.0);
+                            tray::set_tip(&text);
+                        }
+                    }
+                    tray::pulse(400);
+                }
+                Update::ModelDone { ok, text } => {
+                    self.download = None;
+                    tray::set_progress(0.0);
+                    tray::set_state(if ok {
+                        IconState::Idle
+                    } else {
+                        IconState::Attention
+                    });
+                    tray::set_tip("OmniCrawl");
+                    if ok {
+                        crate::log::line(&format!("权重就绪：{text}"));
+                        self.chat.push_notice(&text);
+                        // 权重齐了，自部署那一行要重算（可能现在就能起服务）。
+                        self.backend.send(Command::LoadDiagnostics);
+                        self.backend.send(Command::LoadSettings);
+                    } else {
+                        crate::log::line(&format!("下载失败：{text}"));
+                        self.chat.push_error(&format!("下载失败：{text}"));
+                        if !tray::window_visible() {
+                            tray::notify("权重下载失败", &brief(&text), Level::Error);
+                        }
+                    }
                 }
                 Update::Failed(detail) => {
                     crate::log::line(&format!("失败：{detail}"));
@@ -295,11 +411,11 @@ impl Desktop {
                         self.tray_attention = true;
                     }
                     // 排队里还有消息就接着发，和 TUI 的排队语义一致。
-                    if let Some(next) = self.queue.first().cloned() {
-                        self.queue.remove(0);
-                        self.chat.push_user(&next);
+                    if !self.queue.is_empty() {
+                        let next = self.queue.remove(0);
+                        self.chat.push_user(&next.text);
                         self.status = "提交中".to_string();
-                        self.backend.send(Command::Submit(next));
+                        self.backend.send(Command::Submit(next.text, next.images));
                     }
                 }
                 Update::Sessions { rows, current } => {
@@ -590,6 +706,20 @@ impl Desktop {
         crate::log::line(&format!("附加文件：{}", self.attach[index - 1].path.display()));
     }
 
+    /// 附件里的图片 → 视觉通道载荷：视觉只吃 png/jpeg/webp，
+    /// 所以 bmp/gif 之类先解码再转 PNG；单张超过 8 MB 只留路径（别把请求顶爆）。
+    fn pending_images(&self) -> Vec<TurnImageAttachment> {
+        let images: Vec<TurnImageAttachment> = self
+            .attach
+            .iter()
+            .filter(|item| item.kind == attach::Kind::Image)
+            .filter_map(|item| vision_payload(&item.path))
+            .collect();
+        if !images.is_empty() {
+            crate::log::line(&format!("随消息上传 {} 张图片", images.len()));
+        }
+        images
+    }
     /// 附件图例：`#1 = C:\a\b.png`。正文保持用户原样，路径按编号补在后面，
     /// 模型与工具都按路径取文件——和 TUI 的 `[ #1 ]` 记号是同一套口径。
     fn attachment_legend(&self) -> String {
@@ -603,6 +733,45 @@ impl Desktop {
         legend
     }
 
+    /// `--tasks-window`：独立窗口只当一个视图用，不重复准备外部服务。
+    pub fn set_standalone(&mut self, standalone: bool) {
+        self.standalone = standalone;
+    }
+
+    /// 直接落在某一页（独立窗口用）。
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
+        match view {
+            View::Sessions => self.backend.send(Command::ListSessions),
+            View::Settings => self.load_settings_tab(self.settings_tab),
+            View::Tasks => self.backend.send(Command::LoadTasks),
+            View::Chat => {}
+        }
+    }
+
+    /// 另起一个本程序的进程，只显示任务页：cpui 一个进程一个窗口，
+    /// 「独立窗口」只能这么实现（TUI 那边是 `CREATE_NEW_CONSOLE`，同一个意思）。
+    fn open_tasks_window(&mut self) {
+        let exe = std::env::current_exe();
+        let Ok(exe) = exe else {
+            self.chat.push_error("找不到本程序路径，开不了独立窗口。");
+            return;
+        };
+        // 独立窗口不再挂托盘、不再走开机自启那套：它只是个视图。
+        let spawned = std::process::Command::new(exe)
+            .arg("--tasks-window")
+            .arg("--no-tray")
+            .spawn();
+        match spawned {
+            Ok(child) => {
+                crate::log::line(&format!("打开任务独立窗口：pid {}", child.id()));
+                self.chat.push_notice("已另开一个窗口显示任务。");
+            }
+            Err(error) => self
+                .chat
+                .push_error(&format!("开独立窗口失败：{error}")),
+        }
+    }
     /// 剪贴板里是文件/图片就直接挂成附件，是一大段文本就折成占位符。
     ///
     /// cpui 的输入框自己会处理 `Ctrl+V` 的文本粘贴，所以这里只「加料」不「拦截」：
@@ -688,13 +857,14 @@ impl Desktop {
                 self.history.remove(0);
             }
         }
+        let images = self.pending_images();
         if self.running {
-            self.queue.push(text);
+            self.queue.push(Queued { text, images });
             return;
         }
         self.chat.push_user(&text);
         self.status = "提交中".to_string();
-        self.backend.send(Command::Submit(text));
+        self.backend.send(Command::Submit(text, images));
     }
 
     /// 执行一条斜杠命令。
@@ -1231,6 +1401,7 @@ impl App for Desktop {
                 attach,
                 autostart,
                 onejev,
+                download,
                 boot,
                 ..
             } = self;
@@ -1273,7 +1444,7 @@ impl App for Desktop {
                                     .into_iter()
                                     .map(|item| (item.name, item.hint))
                                     .collect::<Vec<_>>();
-                                let queue_rows = queue.clone();
+                                let queue_rows = queue.iter().map(|item| item.text.clone()).collect::<Vec<_>>();
                                 let (wants_send, picked_cmd) = chatview::composer(
                                     ui,
                                     composer,
@@ -1336,6 +1507,7 @@ impl App for Desktop {
                                     },
                                     autostart: *autostart,
                                     onejev: onejev.as_str(),
+                                    download: download.clone(),
                                     boot: boot.as_slice(),
                                 };
                                 settings_action = views::settings(ui, &mut data);
@@ -1483,6 +1655,16 @@ impl App for Desktop {
                     Err(error) => self.chat.push_error(&error),
                 }
             }
+            SettingsAction::FetchModel => {
+                // 已在下载就别再排一份：后端也会挡，这里先给个即时反馈。
+                if self.download.is_some() {
+                    self.chat.push_notice("权重已经在下载了。");
+                } else {
+                    self.download = Some((Some(0.0), "开始下载 OneJev 权重…".to_string()));
+                    tray::set_progress(0.0);
+                    self.backend.send(Command::FetchModel);
+                }
+            }
             SettingsAction::RunBoot => self.backend.send(Command::BootServices),
         }
 
@@ -1490,6 +1672,7 @@ impl App for Desktop {
             TasksAction::None => {}
             TasksAction::Refresh => self.backend.send(Command::LoadTasks),
             TasksAction::Cancel(id) => self.backend.send(Command::CancelTask(id)),
+            TasksAction::OpenWindow => self.open_tasks_window(),
         }
 
         // 弹层放在最后：它盖在整页之上，并且自己要吃键盘。
@@ -1539,6 +1722,34 @@ impl App for Desktop {
 #[cfg(test)]
 mod paste_tests {
     use super::{expand_pastes, paste_marker};
+
+    /// 一张 2×2 的图 → 视觉载荷：png 原样带过去，bmp 转成 png。
+    #[test]
+    fn vision_payload_converts_and_encodes() {
+        let dir = std::env::temp_dir().join("omni-vision-test");
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let rgba = image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 160, 200, 255]));
+        let png = dir.join("a.png");
+        image::DynamicImage::ImageRgba8(rgba.clone())
+            .save(&png)
+            .expect("写 png");
+        let payload = super::vision_payload(&png).expect("png 直传");
+        assert_eq!(payload.media_type, "image/png");
+        assert!(!payload.data_base64.is_empty());
+
+        let bmp = dir.join("a.bmp");
+        image::DynamicImage::ImageRgba8(rgba).save(&bmp).expect("写 bmp");
+        let payload = super::vision_payload(&bmp).expect("bmp 转 png");
+        assert_eq!(payload.media_type, "image/png", "视觉只吃 png/jpeg/webp");
+        let raw = super::base64_encode(b"abc");
+        assert_eq!(raw, "YWJj");
+    }
+
+    /// 读不到的文件返回 None（正文里仍留着路径），不能把提交整条挂掉。
+    #[test]
+    fn vision_payload_skips_missing_files() {
+        assert!(super::vision_payload(std::path::Path::new("Z:\\nope\\x.png")).is_none());
+    }
 
     #[test]
     fn marker_carries_index_and_length() {

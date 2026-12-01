@@ -113,23 +113,25 @@ pub fn draw(ui: &mut Ui<'_>, text: &str) {
                 ui.separator();
             }
             Md::Math(body) => {
-                // 不做二维排版（那需要自己排分式/根号的图形），但公式单独成块、等宽、着色，
-                // 与正文区分开，不会把 `\frac{a}{b}` 混进句子里被当成普通文字。
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .p(10)
-                        .gap(2)
-                        .bg(theme.muted)
-                        .rounded(theme.radius_sm),
-                )
-                .children(|ui| {
-                    for line in body.lines() {
-                        ui.text(format_args!("  {line}"))
-                            .mono()
-                            .text_sm()
-                            .text_color(theme.accent);
-                    }
+                // 真的排出来：分式、根号、上下标都是自己画的位置，不再是等宽源码。
+                // 只留一条左侧的细竖线当「这是公式」的记号，不套背景框。
+                ui.row().w_fill().gap(10).children(|ui| {
+                    ui.container(
+                        Style::column().w(2.0).h_fill().bg(theme.accent.alpha(0.45)),
+                    );
+                    ui.container(Style::column().gap(4)).children(|ui| {
+                        if crate::math::is_typesettable(body.as_str()) {
+                            crate::math::block(ui, body.as_str());
+                        } else {
+                            // 认不出的写法（多行对齐、矩阵环境…）仍按源码贴出来，别丢内容。
+                            for line in body.lines() {
+                                ui.text(format_args!("  {line}"))
+                                    .mono()
+                                    .text_sm()
+                                    .text_color(theme.accent);
+                            }
+                        }
+                    });
                 });
             }
         }

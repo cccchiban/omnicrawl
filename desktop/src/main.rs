@@ -11,6 +11,7 @@ mod backend;
 mod chat;
 mod chatview;
 mod clipboard;
+mod math;
 mod commands;
 mod configview;
 mod demo;
@@ -163,6 +164,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // 权重下载自检：不打界面，跑一遍 api 里那条下载路径（已就绪会立刻返回）。
+    if args.iter().any(|arg| arg == "--fetch-selftest") {
+        let progress = omnicrawl_onejev::ProgressHandle::new();
+        println!("现状：{}", omnicrawl_api::service::bootstrap::onejev_status());
+        let outcome = omnicrawl_api::service::bootstrap::fetch_onejev_model(&progress);
+        let snapshot = progress.snapshot();
+        println!(
+            "进度快照：{} · {:?} · {}",
+            snapshot.stage,
+            snapshot.ratio(),
+            snapshot.detail()
+        );
+        match outcome {
+            Ok(text) => println!("完成：{text}"),
+            Err(error) => println!("失败：{error}"),
+        }
+        return Ok(());
+    }
+    // 独立窗口（任务页）：cpui 一个进程一个窗口，所以是「再起一个自己」。
+    // 它只是第二个视图——不挂托盘、不重复准备外部服务、窗口也小一号。
+    if args.iter().any(|arg| arg == "--tasks-window") {
+        let mut desktop = app::Desktop::new();
+        desktop.set_standalone(true);
+        desktop.set_view(View::Tasks);
+        let mut options = Options::new("OmniCrawl 任务")
+            .size(880.0, 640.0)
+            .min_size(560.0, 420.0);
+        if let Some(icon) = cpui::Bitmap::from_rgba(
+            tray::icon::SIZE,
+            tray::icon::SIZE,
+            tray::icon::rgba(tray::IconState::Idle, 0.0),
+        ) {
+            options = options.icon(icon);
+        }
+        let result = cpui::run(options, desktop);
+        result?;
+        return Ok(());
+    }
+
     let mut desktop = app::Desktop::new();
     // 自启的实例用 `--minimized`：窗口建出来之后第一帧就藏进托盘。
     desktop.set_start_hidden(args.iter().any(|arg| arg == "--minimized"));
@@ -201,6 +241,12 @@ fn tray_icon_sheet(out: &std::path::Path) -> Result<(), Box<dyn std::error::Erro
         (State::Busy, 0.0),
         (State::Busy, 0.33),
         (State::Busy, 0.66),
+        // 权重下载的进度环：三段比例，肉眼看得出「填到哪」。
+        (State::Progress, 0.0),
+        (State::Progress, 0.25),
+        (State::Progress, 0.5),
+        (State::Progress, 0.75),
+        (State::Progress, 1.0),
         (State::Attention, 0.0),
     ];
     let zoom = 6_u32;

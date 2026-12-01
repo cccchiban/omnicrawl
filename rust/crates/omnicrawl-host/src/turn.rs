@@ -26,7 +26,8 @@ use omnicrawl_ipc::bridge::{
     ToolEventPayload, ToolStartedPayload,
 };
 use omnicrawl_ipc::{
-    error_code, Frame, Id, ToolBatchResult, TurnCancelParams, TurnSubmitParams, PROTOCOL_VERSION,
+    error_code, Frame, Id, ToolBatchResult, TurnCancelParams, TurnImageAttachment,
+    TurnSubmitParams, PROTOCOL_VERSION,
 };
 use serde_json::{json, Map, Value};
 
@@ -466,6 +467,19 @@ impl TurnRunner {
         interactor: &mut dyn Interactor,
         on_event: &mut dyn FnMut(HostEvent),
     ) -> Result<TurnOutcome, TurnError> {
+        self.submit_with_images(text, &[], control, interactor, on_event)
+    }
+
+    /// 带图提交：`images` 走 `turn.submit` 的视觉通道（TUI 早就在用这条），
+    /// 只写路径的附件仍按路径让工具自己去读，两者不冲突。
+    pub fn submit_with_images(
+        &mut self,
+        text: &str,
+        images: &[TurnImageAttachment],
+        control: &TurnControl,
+        interactor: &mut dyn Interactor,
+        on_event: &mut dyn FnMut(HostEvent),
+    ) -> Result<TurnOutcome, TurnError> {
         let turn_id = format!("turn-{}", self.next_turn);
         self.next_turn += 1;
         // `/skill:<名> [余下文本]` 在提交给内核之前处理（与 Python 的
@@ -501,7 +515,7 @@ impl TurnRunner {
         self.custody_context.advisor_replies.clear();
         // 提问建议：把「本次该用哪些 Skill」拼进 user 尾部（不可用或没有建议时原文照发）。
         let user_text = self.with_suggestions(user_text);
-        let result = self.run_turn(&turn_id, &user_text, control, interactor, on_event);
+        let result = self.run_turn(&turn_id, &user_text, images, control, interactor, on_event);
         if restore_skill_context {
             self.restore_skill_context(on_event);
         }
@@ -592,6 +606,7 @@ impl TurnRunner {
         &mut self,
         turn_id: &str,
         text: &str,
+        images: &[TurnImageAttachment],
         control: &TurnControl,
         interactor: &mut dyn Interactor,
         on_event: &mut dyn FnMut(HostEvent),
@@ -605,7 +620,7 @@ impl TurnRunner {
         let frame = Command::TurnSubmit(TurnSubmitParams {
             turn_id: turn_id.to_string(),
             user_text: text.to_string(),
-            images: Vec::new(),
+            images: images.to_vec(),
             retry: false,
         })
         .to_frame(id.clone());

@@ -5,6 +5,15 @@ use super::*;
 impl AgentService {
         /// 受理一个生成任务：登记运行、起回合线程，立刻返回待办视图。
         pub fn start_run(self: &Arc<Self>, message: &str) -> Result<RunRecord, ApiError> {
+            self.start_run_with_images(message, Vec::new())
+        }
+
+        /// 带图受理：图片随本回合走视觉通道（桌面端附图就靠这条）。
+        pub fn start_run_with_images(
+            self: &Arc<Self>,
+            message: &str,
+            images: Vec<TurnImageAttachment>,
+        ) -> Result<RunRecord, ApiError> {
             let text = message.trim();
             if text.is_empty() {
                 return Err(ApiError::bad_request(
@@ -19,7 +28,7 @@ impl AgentService {
             let run_id = record.run_id.clone();
             let service = Arc::clone(self);
             let message = text.to_string();
-            thread::spawn(move || service.execute_run(&run_id, &message));
+            thread::spawn(move || service.execute_run_with_images(&run_id, &message, &images));
             Ok(record)
         }
 
@@ -273,6 +282,16 @@ impl AgentService {
         }
 
         pub(super) fn execute_run(self: Arc<Self>, run_id: &str, message: &str) {
+            self.execute_run_with_images(run_id, message, &[]);
+        }
+
+        /// 回合主体：`images` 原样交给宿主走视觉通道。
+        pub(super) fn execute_run_with_images(
+            self: Arc<Self>,
+            run_id: &str,
+            message: &str,
+            images: &[TurnImageAttachment],
+        ) {
             let _ = self.store.set_status(run_id, RunStatus::Running);
             let session_id = self.current_session_id();
             let _ = self.store.append_event(
@@ -304,7 +323,13 @@ impl AgentService {
                 match guard.as_mut() {
                     Some(runner) => {
                         let mut sink = |event: HostEvent| self.publish(run_id, event);
-                        runner.submit(message, &control, &mut interactor, &mut sink)
+                        runner.submit_with_images(
+                            message,
+                            images,
+                            &control,
+                            &mut interactor,
+                            &mut sink,
+                        )
                     }
                     None => Err(TurnError::KernelExited),
                 }

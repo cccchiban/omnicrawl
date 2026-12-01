@@ -13,6 +13,7 @@ use std::time::Duration;
 use cpui::Waker;
 use omnicrawl_api::service::{options_from_process, resolve_kernel_program};
 use omnicrawl_api::AgentService;
+use omnicrawl_ipc::bridge::TurnImageAttachment;
 use omnicrawl_config::core::runtime::ConfigEnvironment;
 use serde_json::Value;
 
@@ -24,7 +25,8 @@ const POLL: Duration = Duration::from_millis(80);
 /// 主线程 → 后端。
 pub enum Command {
     /// 提交一条用户消息。
-    Submit(String),
+    /// 文本 + 随消息走的图片（视觉通道）。
+    Submit(String, Vec<TurnImageAttachment>),
     /// 取消当前回合。
     Cancel,
     /// 审批决议。
@@ -106,6 +108,8 @@ pub enum Command {
     ProbeReview,
     /// 启动期外部服务：决策接口、抓取接口、OneJev 自部署（幂等，已在跑就复用）。
     BootServices,
+    /// 下载当前配置那一档的 OneJev 权重（分钟级，放后台线程）。
+    FetchModel,
     /// 退出：收尾隔离工作区并按策略清理。
     Shutdown,
 }
@@ -201,6 +205,10 @@ pub enum Update {
     ReviewProbe(String),
     /// 启动期外部服务的结果：逐条日志 + 自部署现状一行。
     Boot { lines: Vec<String>, onejev: String },
+    /// OneJev 权重下载进度：比例（总量未知时为 None）+ 一行文案。
+    ModelProgress { ratio: Option<f32>, text: String },
+    /// 下载收场：`ok` 假时 `text` 是失败原因。
+    ModelDone { ok: bool, text: String },
 }
 
 /// 后端句柄：工作线程的生命周期跟着它走。
@@ -242,6 +250,14 @@ impl Drop for Backend {
         // 不 join：内核子进程的收尾由工作线程自己完成，界面关窗不应该被它阻塞。
         let _ = self.thread.take();
     }
+}
+
+/// 一次在途的权重下载：句柄给界面取进度，槽位接线程最后的结论。
+struct ModelFetch {
+    progress: omnicrawl_onejev::ProgressHandle,
+    result: Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    last_ratio: Option<f32>,
+    last_text: String,
 }
 
 /// 工作线程：起服务、跑一轮命令、把事件推回界面。
@@ -295,11 +311,13 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
     let mut dirty = false;
     // 上一轮看到的网络审批（用于去重，避免每秒都因为倒计时而重画）。
     let mut net_seen: Option<(u64, String, u64)> = None;
+    // 在途的权重下载：有就每轮取一次进度，变了才推。
+    let mut model_fetch: Option<ModelFetch> = None;
 
     loop {
         match commands.recv_timeout(POLL) {
             Ok(Command::Waker(next)) => waker = Some(next),
-            Ok(Command::Submit(text)) => match service.start_run(&text) {
+            Ok(Command::Submit(text, images)) => match service.start_run_with_images(&text, images) {
                 Ok(record) => {
                     push!(
                         dirty,
@@ -614,6 +632,38 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
                 let onejev = service.onejev_status();
                 push!(dirty, Update::Boot { lines, onejev });
             }
+            Ok(Command::FetchModel) => {
+                if model_fetch.is_some() {
+                    push!(dirty, Update::Notice("已经在下载权重了，等这一轮跑完。".to_string()));
+                } else {
+                    // 下载放在自己的线程里：权重是分钟级，后端循环不能陪着等。
+                    let progress = omnicrawl_onejev::ProgressHandle::new();
+                    let slot: Arc<std::sync::Mutex<Option<Result<String, String>>>> =
+                        Arc::new(std::sync::Mutex::new(None));
+                    let worker_slot = Arc::clone(&slot);
+                    let worker_progress = progress.clone();
+                    let worker_service = Arc::clone(&service);
+                    std::thread::spawn(move || {
+                        let outcome = worker_service.download_onejev_model(&worker_progress);
+                        if let Ok(mut guard) = worker_slot.lock() {
+                            *guard = Some(outcome);
+                        }
+                    });
+                    model_fetch = Some(ModelFetch {
+                        progress,
+                        result: slot,
+                        last_ratio: Some(0.0),
+                        last_text: String::new(),
+                    });
+                    push!(
+                        dirty,
+                        Update::ModelProgress {
+                            ratio: Some(0.0),
+                            text: "开始下载 OneJev 权重…".to_string(),
+                        }
+                    );
+                }
+            }
             Ok(Command::Review(scope)) => {
                 // 前置检查先问一次：不满足时说人话，别起一个必然失败的后台回合。
                 if let Some(reason) = service.review_precheck(&scope) {
@@ -685,6 +735,38 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>) {
             if next != net_seen {
                 net_seen = next.clone();
                 push!(dirty, Update::NetApproval(next));
+            }
+        }
+
+        // 权重下载：每轮取一次快照，比例或文案变了才推（托盘进度环就靠这条）。
+        let mut finished: Option<Result<String, String>> = None;
+        if let Some(fetch) = model_fetch.as_mut() {
+            let snapshot = fetch.progress.snapshot();
+            let ratio = snapshot.ratio().map(|ratio| ratio as f32);
+            let detail = snapshot.detail();
+            let text = if snapshot.stage.is_empty() {
+                "正在下载 OneJev 权重…".to_string()
+            } else if detail.is_empty() {
+                snapshot.stage.clone()
+            } else {
+                format!("{} · {}", snapshot.stage, detail)
+            };
+            if ratio != fetch.last_ratio || text != fetch.last_text {
+                fetch.last_ratio = ratio;
+                fetch.last_text = text.clone();
+                push!(dirty, Update::ModelProgress { ratio, text });
+            }
+            finished = fetch
+                .result
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+        }
+        if let Some(outcome) = finished {
+            model_fetch = None;
+            match outcome {
+                Ok(text) => push!(dirty, Update::ModelDone { ok: true, text }),
+                Err(text) => push!(dirty, Update::ModelDone { ok: false, text }),
             }
         }
 

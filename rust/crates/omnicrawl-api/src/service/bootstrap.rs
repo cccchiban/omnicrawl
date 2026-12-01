@@ -26,6 +26,16 @@ impl AgentService {
     pub fn onejev_status(&self) -> String {
         onejev_status()
     }
+
+    /// 下载当前配置那一档的 OneJev 权重（分钟级动作，调用方自己放后台线程）。
+    ///
+    /// `progress` 由调用方持有并轮询，界面据此画进度；返回值是给人看的一句话。
+    pub fn download_onejev_model(
+        &self,
+        progress: &omnicrawl_onejev::ProgressHandle,
+    ) -> Result<String, String> {
+        fetch_onejev_model(progress)
+    }
 }
 
 /// 一条启动日志：`service` 是服务名，`message` 是内核/服务自己写的那句话。
@@ -142,6 +152,28 @@ fn autostart_onejev_local(environment: &ConfigEnvironment) -> Vec<BootLine> {
     // 权重加载 + CUDA 图捕获是分钟级动作：只把进程拉起来，不在这里等它就绪。
     let outcome = server.start_with_progress(spec, false, 1, &mut |_| {});
     vec![BootLine::new("本地决策服务", outcome.message)]
+}
+
+/// 下载当前配置那一档的 OneJev 权重。
+///
+/// 只做「按配置取目标 + 交给 onejev 的下载器」这一件事：重试、断点续传、
+/// 「已就绪就直接返回」都在下载器里（它按文件大小跳过已完整的部分）。
+pub fn fetch_onejev_model(progress: &omnicrawl_onejev::ProgressHandle) -> Result<String, String> {
+    let environment = ConfigEnvironment::from_process();
+    let local = load_local_deployment(&environment, None);
+    let target = omnicrawl_onejev::find_size(&local.size)
+        .ok_or_else(|| format!("未知的自部署尺寸 {}，先到设置里选一档。", local.size))?;
+    let root = omnicrawl_onejev::resolve_root(&environment, &local.model_dir);
+    progress.stage(format!("准备下载 {} 权重", target.key));
+    let mut sink = progress.bytes_sink();
+    let callback: &mut dyn FnMut(u64, u64) = &mut sink;
+    let outcome = omnicrawl_onejev::download_model(&environment, &root, &target, Some(callback))?;
+    Ok(format!(
+        "{} 权重就绪（{} · {}）",
+        target.key,
+        omnicrawl_onejev::human_bytes(outcome.total_bytes),
+        outcome.dir.display()
+    ))
 }
 
 /// 自部署现状一行：跑着哪一档、环境与权重齐不齐。读磁盘与端口，不读本实例状态。

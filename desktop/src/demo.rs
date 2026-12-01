@@ -77,7 +77,10 @@ impl Demo {
                  | crate | unsafe | 说明 |\n\
                  | --- | --- | --- |\n\
                  | omnicrawl-host | 14 | FFI 边界 |\n\
-                 | omnicrawl-connectors | 9 | 句柄封装 |\n",
+                 | omnicrawl-connectors | 9 | 句柄封装 |\n\n\
+                 顺手把两段公式也排一下，验一验分式、根号与上下标的二维版式：\n\n\
+                 $$\\frac{\\partial L}{\\partial w} = \\frac{1}{N}\\sum_{i=1}^{N}(y_i - \\hat{y}_i)\\,x_i$$\n\n\
+                 $$\\sqrt[3]{x^2 + y_0^2} \\le \\alpha \\cdot \\beta + \\frac{a+b}{c}$$\n",
             );
             chat.tool_started(
                 "call-1",
@@ -118,6 +121,14 @@ impl Demo {
                 item.open = true;
                 attach.push(item);
             }
+            chat.finish("");
+            // 公式样张放在最末一段：离屏截图默认滚到底，不用翻就能验收二维排版。
+            chat.push_user("这两段也排一下，我要看分式、根号、上下标跟运算符对不对齐。");
+            chat.begin_run();
+            chat.append_delta(
+                "$$\\int_{0}^{1} \\frac{x^{2} + 1}{\\sqrt{1 - x^{2}}}\\, dx = \\frac{\\pi}{2}$$\n\n\
+                 $$a_{n+1} = \\frac{1}{2}\\left(a_n + \\frac{2}{a_n}\\right), \\quad \\lim_{n \\to \\infty} a_n = \\sqrt{2}$$\n",
+            );
             chat.finish("");
         }
 
@@ -327,6 +338,8 @@ impl App for Demo {
                                 tray: "已挂到通知区（左键显隐 · 右键直达新会话 · 气泡提醒）",
                                 autostart: self.autostart,
                                 onejev: self.onejev.as_str(),
+                                // 演示页给一帧「下载到 42%」，看一眼进度条与托盘环。
+                                download: Some((Some(0.42), "aoci 9B · 4.6 GB / 11.0 GB".to_string())),
                                 boot: &self.boot,
                             };
                             match views::settings(ui, &mut data) {
