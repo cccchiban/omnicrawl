@@ -70,6 +70,27 @@ impl AgentService {
                 .unwrap_or_default()
         }
 
+        /// `GET /prompt/system`：当前装配好的 system prompt 与它所在的那套模板。
+        ///
+        /// 只读投影，不在这里重新拼：模板正文、顾问准则、模式区块与附加段已经由
+        /// `PromptRuntime` 合成一段文本，界面照原样显示。`mode` 是活动模式（空串＝
+        /// 未启用），`templates_dir` 为空表示这份构建用的是编译期内嵌模板。
+        pub fn system_prompt_view(&self) -> Value {
+            let prompt = self.options.prompt.as_ref();
+            json!({
+                "system_prompt": prompt
+                    .map(|prompt| prompt.system_prompt())
+                    .unwrap_or_default(),
+                "mode": prompt
+                    .map(|prompt| prompt.active_mode().to_string())
+                    .unwrap_or_default(),
+                "templates_dir": omnicrawl_host::prompt::locate_templates_dir(&self.options.env)
+                    .map(|dir| dir.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                "append_chars": self.prompt_append().chars().count(),
+            })
+        }
+
         /// 以当前装配为底重建提示词并下发；`mode` 为空串表示不带模式区块。
         ///
         /// 返回 `(切换前的模式, 切换后的模式)`；第一次查询与重建在同一把锁内完成，

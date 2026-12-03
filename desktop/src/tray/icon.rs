@@ -29,13 +29,20 @@ pub enum State {
 /// 环的半径与半宽。环只做状态指示，细一圈，别和薯片抢地方。
 const RING_RADIUS: f32 = 13.4;
 const RING_HALF: f32 = 1.05;
+/// 底块圆角半径（按 32 像素的基准算，其余档位等比缩）。
+///
+/// 7.5（23%）看着偏方，任务栏缩到 24/20 像素时几乎读不出圆角；10（31%）是
+/// Windows 11 自家图标那一档，缩到 16 像素仍是一眼能认出的圆角块。
+const CORNER: f32 = 10.0;
 /// 薯片在方块里占的边长比例（相对整张图像素）。
 const CHIP_SPAN: f32 = 0.78;
 /// 扫掠尾巴占整圈的比例（忙时）。
 const TAIL: f32 = 0.34;
 
-const BG_TOP: [f32; 3] = [0.055, 0.078, 0.137];
-const BG_BOTTOM: [f32; 3] = [0.102, 0.145, 0.235];
+/// 底块的上浅下深：原来的 [0.055..] 一档在深色任务栏上几乎和背景同色，圆角读不出来，
+/// 看着还是一枚浮在空中的薯片。抬到「一眼能看出是块方片」的亮度，浅色任务栏上也压得住。
+const BG_TOP: [f32; 3] = [0.106, 0.137, 0.216];
+const BG_BOTTOM: [f32; 3] = [0.157, 0.204, 0.322];
 const RING_BASE: [f32; 3] = [0.129, 0.180, 0.278];
 const ACCENT: [f32; 3] = [0.133, 0.827, 0.933];
 const AMBER: [f32; 3] = [0.961, 0.620, 0.043];
@@ -54,15 +61,34 @@ struct Chip {
 }
 
 /// 取薯片原图；解码失败就退化成「只有底色方块」，托盘不至于空着。
+///
+/// 原图（`assets/omnicrawl.png`）是**黑底**的薯片，背景不透明。直接按原样叠上去，
+/// 圆角方块里就会嵌一个带直角的黑方块——任务栏上那枚「不像圆角图标」的观感正是它。
+/// 这里在解码后当场把黑底抠掉：亮度当 alpha，颜色归一成白，原图自带的抗锯齿灰边
+/// 顺势变成半透明边缘，薯片之外的像素全透明。
 fn chip() -> Option<&'static Chip> {
     CHIP.get_or_init(|| {
         let bytes = include_bytes!("../../assets/omnicrawl.png");
         let image = image::load_from_memory(bytes).ok()?.to_rgba8();
         let (width, height) = image.dimensions();
+        let mut data = image.into_raw();
+        for pixel in data.chunks_exact_mut(4) {
+            let luminance =
+                (pixel[0].max(pixel[1]).max(pixel[2]) as f32 / 255.0).clamp(0.0, 1.0);
+            // 原有 alpha（若将来换成带透明通道的图）与亮度取小：两边都算「实心」才算实心。
+            let alpha = (pixel[3] as f32 / 255.0) * luminance;
+            // 颜色归一：不然「灰 × alpha」叠两次，薯片会变成深灰的一团。
+            if luminance > 0.0 {
+                for channel in 0..3 {
+                    pixel[channel] = ((pixel[channel] as f32 / luminance).min(255.0)) as u8;
+                }
+            }
+            pixel[3] = (alpha * 255.0).round() as u8;
+        }
         Some(Chip {
             width: width as f32,
             height: height as f32,
-            data: image.into_raw(),
+            data,
         })
     })
     .as_ref()
@@ -135,7 +161,7 @@ fn shade(
         0.5 * scale,
         size - 0.5 * scale,
         size - 0.5 * scale,
-        7.5 * scale,
+        CORNER * scale,
     ));
     if cover <= 0.0 {
         return out;

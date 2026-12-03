@@ -224,6 +224,82 @@ pub fn candidates(prefix: &str) -> Vec<&'static Item> {
         .collect()
 }
 
+/// 菜单里的一行：命令名 + 一行说明。
+///
+/// 注册表命令是 `&'static str`，运行期 Skill 的名字来自工作区扫描，长度与内容都到运行时
+/// 才知道，因此统一成 `String`。
+pub type Row = (String, String);
+
+/// 菜单候选：注册表命令在前，运行期 Skill（`/skill:<名>`）在后。
+///
+/// 与 TUI 的 `command_options_with_skills` 同形：桌面端自己按工作区发现 Skill（设置页
+/// 的「Skills」栏读的就是同一份），菜单里能打的命令与内核真正能跑的 `/skill:` 是同一份清单。
+pub fn palette(prefix: &str, skills: &[(String, String)]) -> Vec<Row> {
+    let mut rows: Vec<Row> = candidates(prefix)
+        .into_iter()
+        .map(|item| (item.name.to_string(), item.hint.to_string()))
+        .collect();
+    rows.extend(skill_candidates(prefix, skills));
+    rows
+}
+
+/// 运行期 Skill 的候选（`/skill:<名>`）。
+///
+/// 两种前缀都认：补全出来的全名 `/skill:bili`，以及直接打 Skill 名的 `/bili`（TUI 的
+/// 搜索文本里也带着 `/{名}` 这一份）。
+fn skill_candidates(prefix: &str, skills: &[(String, String)]) -> Vec<Row> {
+    let prefix = prefix.trim();
+    if !prefix.starts_with('/') || prefix.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let lowered = prefix.to_lowercase();
+    skills
+        .iter()
+        .filter_map(|(name, description)| {
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let full = format!("/skill:{name}");
+            let short = format!("/{name}");
+            if full.to_lowercase().starts_with(&lowered)
+                || short.to_lowercase().starts_with(&lowered)
+            {
+                Some((full, brief(description)))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// 候选行只有一行高度：描述取首行并截到 52 字，别让半句话撑满整行。
+fn brief(description: &str) -> String {
+    let line = description.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= 52 {
+        return line.to_string();
+    }
+    let mut short: String = line.chars().take(52).collect();
+    short.push('…');
+    short
+}
+
+/// 是否是运行期命令 `/skill:<名> [任务]`。
+///
+/// 它不在注册表里（`parse` 认不出），真正加载技能的是内核那套「活动 Skill 上下文」
+/// （`omnicrawl-host` 的 `TurnRunner` 在提交前拦截）。所以这类输入要当一轮对话发出去，
+/// 而不是走 `run_command` 变成一句「未知命令」。
+pub fn is_skill_command(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    match trimmed.strip_prefix("/skill:") {
+        Some(rest) => {
+            let rest = rest.trim_start();
+            !rest.is_empty() && !rest.starts_with(char::is_whitespace)
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +349,65 @@ mod tests {
         let hits = candidates("/se");
         assert!(hits.iter().any(|item| item.name == "/sessions"));
         assert!(candidates("普通文本").is_empty());
+    }
+
+    /// 工作区里装着的 Skill 也要出现在菜单里：`/skill:` 与直接打 Skill 名两种前缀都命中。
+    #[test]
+    fn palette_appends_skills_from_the_workspace() {
+        let skills = vec![
+            ("bili-note".to_string(), "提取 B 站内容".to_string()),
+            ("doubao-doc".to_string(), "写飞书文档".to_string()),
+        ];
+        let all = palette("/", &skills);
+        assert!(all.iter().any(|(name, _)| name == "/new"));
+        let skill_row = all
+            .iter()
+            .find(|(name, _)| name == "/skill:bili-note")
+            .expect("Skill 候选应出现在菜单里");
+        assert_eq!(skill_row.1, "提取 B 站内容");
+
+        // 打出全名的一部分：只剩这一条。
+        let hits = palette("/skill:bili", &skills);
+        assert!(hits.iter().any(|(name, _)| name == "/skill:bili-note"));
+        assert!(!hits.iter().any(|(name, _)| name == "/skill:doubao-doc"));
+        // 直接打 Skill 名也认。
+        let hits = palette("/dou", &skills);
+        assert_eq!(
+            hits,
+            vec![("/skill:doubao-doc".to_string(), "写飞书文档".to_string())]
+        );
+        // 没有 Skill 时装不装都不该多出空行。
+        assert!(palette("/zzz", &skills).is_empty());
+        assert!(palette("/", &[])
+            .iter()
+            .all(|(name, _)| !name.starts_with("/skill:")));
+    }
+
+    /// 描述只占一行：长描述截到 52 字，免得候选行被半句话撑开。
+    #[test]
+    fn skill_hint_keeps_one_short_line() {
+        let long = "第一行说明\n第二行不该出现".to_string();
+        let padded = "很长的描述".repeat(20);
+        let skills = vec![
+            ("multi-line".to_string(), long),
+            ("padded".to_string(), padded),
+        ];
+        let rows = palette("/skill:", &skills);
+        assert_eq!(rows[0].1, "第一行说明");
+        assert_eq!(rows[1].1.chars().count(), 53, "52 字 + 省略号");
+        assert!(rows[1].1.ends_with('…'));
+    }
+
+    /// `/skill:<名> [任务]` 不进命令表：它是一轮对话，交给内核加载活动技能。
+    #[test]
+    fn skill_commands_are_not_registry_commands() {
+        assert!(is_skill_command("/skill:bili-note"));
+        assert!(is_skill_command("/skill:bili-note 总结这期视频"));
+        assert!(is_skill_command("  /skill:bili-note 总结"));
+        assert!(!is_skill_command("/skill:"));
+        assert!(!is_skill_command("/skills"));
+        assert!(!is_skill_command("普通文本"));
+        // 注册表确实不认识它，所以 `submit` 必须绕开 `run_command`。
+        assert!(matches!(parse("/skill:bili-note"), Action::Blocked(_)));
     }
 }

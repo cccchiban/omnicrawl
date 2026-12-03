@@ -20,6 +20,7 @@ use omnicrawl_host::kernel::KernelClient;
 use omnicrawl_ipc::bridge::TurnImageAttachment;
 use serde_json::{Map, Value};
 
+use crate::agentview::AgentCatalog;
 use crate::configview::{sections_from_json, ConfigSection};
 use crate::entityview::Pane as EntityPane;
 
@@ -55,9 +56,24 @@ pub enum Command {
     /// 拉会话列表。
     ListSessions,
     /// 新建会话（空 id 就是新建，与 `POST /sessions` 同一条路径）。
-    NewSession,
-    /// 切到指定会话。
-    SwitchSession(String),
+    ///
+    /// 带界面的请求号：换会话要重起内核（数秒），回来时要让界面认得出这是哪一次请求
+    /// （见 `Update::History`）。
+    NewSession(u64),
+    /// 在指定工作区里新建会话：换根 + 新会话一起做（内核按新根重起）。
+    ///
+    /// 与「打开工作区」的区别只在会话：那边沿用当前会话，这边要一条全新的。
+    NewSessionIn {
+        request: u64,
+        workspace: String,
+    },
+    /// 切到指定会话（同样带请求号）。
+    SwitchSession(String, u64),
+    /// 只看一眼指定会话的正文（不换当前会话、不碰内核）。
+    ///
+    /// 回合在途时内核被独占，`SwitchSession` 必然被拒；这时想翻别的会话，只能从磁盘
+    /// 转录里回放一份快照。它与 `SwitchSession` 的分工是「看」与「切」。
+    PreviewSession(String),
     /// 重命名当前会话。
     Rename(String),
     /// 压缩当前上下文。
@@ -101,6 +117,16 @@ pub enum Command {
     /// 提示词附加段：读 / 写。
     LoadPromptAppend,
     SetPromptAppend(String),
+    /// 提示词页：读当前装配好的 system prompt（模板 + 顾问 + 模式 + 附加段）。
+    LoadSystemPrompt,
+    /// 提示词页「提示词管理」：最近用过的提问（query 为空＝全部，按时间倒序）。
+    LoadPromptHistory(String),
+    /// 子代理页：读当前工作区可见的全部 Agent 定义。
+    LoadAgents,
+    /// 子代理页：新建 / 覆盖一份项目层定义。
+    SaveAgent(crate::agentview::Draft),
+    /// 子代理页：删掉项目层、兼容层与用户层的同名定义。
+    DeleteAgent(String),
     /// 进入 / 退出计划模式（`plan` / `solve` / `programming`）。
     EnterMode(String),
     ExitMode,
@@ -150,8 +176,7 @@ pub struct SessionRow {
     pub title: String,
     pub updated: String,
     pub messages: u64,
-    /// 工作区路径：列表里暂时不画，留着以后按工作区分组。
-    #[allow(dead_code)]
+    /// 工作区路径：会话页按它分组。
     pub workspace: String,
     pub current: bool,
 }
@@ -205,12 +230,21 @@ pub enum Update {
         current: String,
     },
     /// 切换会话后的历史。
-    History(Vec<HistoryItem>),
+    ///
+    /// 带上发请求时的编号：换会话要重起内核（数秒），这期间界面可能已经点过「新建」
+    /// 或另一个会话。迟到的这一份只属于它自己那次请求，不能铺到别人那一格上——
+    /// 否则旧会话的正文会被画进刚开的空会话里，还把那一格的「空占位」标记清掉，
+    /// 切回来时内核已经把这条 0 消息的会话回收了，只剩一句「会话不存在」。
+    History {
+        request: u64,
+        items: Vec<HistoryItem>,
+    },
     /// 换会话失败。
     ///
     /// `missing` 为真：目标会话在内核里已经不存在（空占位被丢弃、转录被删、记录被清理）。
     /// 界面要据此把那一格标签摘掉——留着它只会点一次报一次，关掉还可能被列表刷新补回来。
     SwitchFailed {
+        request: u64,
         session_id: String,
         message: String,
         missing: bool,
@@ -219,7 +253,17 @@ pub enum Update {
     ///
     /// 与 `History` 分开是因为「切到哪条会话」这件事可能失败——目标会话的转录
     /// 被删掉时只会来一条 `Notice` 和一份新列表，此时不该把用户扔到一个空对话页。
-    Switched,
+    Switched { request: u64 },
+    /// 只读预览的正文：某个会话（不是当前那条）从磁盘转录回放出来的快照。
+    ///
+    /// 与 `History` 分开是因为它绝不改「当前会话」——内核还在跑这一回合，
+    /// 换会话得等它收工（见 `PreviewSession`）。
+    Preview {
+        session_id: String,
+        items: Vec<HistoryItem>,
+    },
+    /// 预览读不出来：目标会话已不存在、或转录坏了。
+    PreviewFailed { message: String },
     /// 运行期设置。
     Settings {
         approval: String,
@@ -251,6 +295,19 @@ pub enum Update {
     ToolSwitchesFailed(String),
     /// 提示词附加段。
     PromptAppend(String),
+    /// 当前装配好的 system prompt，以及模板实际落点（空串＝用编译期内嵌模板）。
+    SystemPrompt {
+        text: String,
+        dir: String,
+    },
+    /// 最近用过的提问：(正文, 「07-12 15:03」)，按时间倒序。
+    PromptHistory(Vec<(String, String)>),
+    /// 子代理页：当前工作区可见的定义清单（含发现诊断与写入目录）。
+    Agents(AgentCatalog),
+    /// 子代理页：写成功之后的清单（界面据此关掉表单）。
+    AgentSaved(AgentCatalog),
+    /// 子代理页：写失败原因。表单留着，人接着改。
+    AgentFailed(String),
     /// 计划模式当前值（空串表示没进模式）。
     Mode(String),
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)；`None` 表示没有待决。
@@ -260,7 +317,9 @@ pub enum Update {
     /// 一份结构化清单（读成功 / 写成功之后回推最新内容）。
     Entity(EntityPane),
     /// 结构化清单写失败：文案给人看，界面把表单留着好改。
-    EntityFailed(String),
+    ///
+    /// 带上是哪一份清单：报错块画在清单页里，切到别的清单后不能再挂着上一份的错。
+    EntityFailed { collection: String, message: String },
     /// 沙盒状态说明（配置意图 + 本机实际能力）。
     SandboxNote(String),
     /// 自检输出：评审前置检查的结论。
@@ -414,6 +473,9 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     let mut model_fetch: Option<ModelFetch> = None;
     // 子代理事件的游标：和主回合的事件流分开算（那边是 per-run 的序号）。
     let mut subagent_cursor: u64 = 0;
+    // 最近一次界面请求的换会话编号：每次真正把一份正文交给界面就更新它，
+    // 之后发出去的 `History` 都带这个号，界面据此判断「这是不是我要的那一次」。
+    let mut session_request: u64 = 0;
     // 空闲时不必每 80ms 都去存储里问一次「最近一次 Run」：隔几拍看一次就够。
     let mut subagent_tick: u32 = 0;
 
@@ -455,40 +517,105 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 let _ = service.decide_question(&run_id, &question_id, &answer);
             }
             Ok(Command::ListSessions) => push!(dirty, sessions_update(&service)),
-            Ok(Command::NewSession) => match service.switch_session("", None) {
-                Ok(id) => {
-                    // 换会话 = 换一条子代理事件流，游标得从头算。
-                    subagent_cursor = 0;
-                    push!(dirty, Update::Notice(format!("已新建会话 {id}")));
-                    push!(dirty, Update::History(Vec::new()));
+            Ok(Command::NewSession(request)) => {
+                session_request = request;
+                match service.switch_session("", None) {
+                    Ok(id) => {
+                        // 换会话 = 换一条子代理事件流，游标得从头算。
+                        subagent_cursor = 0;
+                        push!(dirty, Update::Notice(format!("已新建会话 {id}")));
+                        push!(dirty, Update::History {
+                            request,
+                            items: Vec::new(),
+                        });
+                    }
+                    Err(error) => push!(dirty, Update::Notice(error.message)),
                 }
-                Err(error) => push!(dirty, Update::Notice(error.message)),
-            },
-            Ok(Command::SwitchSession(id)) => match service.switch_session(&id, None) {
-                Ok(switched) => {
-                    subagent_cursor = 0;
-                    let history = replay(&service, &switched);
-                    push!(dirty, Update::Notice(format!("已切换到会话 {switched}")));
-                    push!(dirty, Update::History(history));
-                    push!(dirty, Update::Switched);
+            }
+            Ok(Command::NewSessionIn { request, workspace }) => {
+                session_request = request;
+                match service.switch_session("", Some(std::path::Path::new(&workspace))) {
+                    Ok(id) => {
+                        subagent_cursor = 0;
+                        push!(
+                            dirty,
+                            Update::Notice(format!("已在 {workspace} 新建会话 {id}"))
+                        );
+                        push!(dirty, Update::History {
+                            request,
+                            items: Vec::new(),
+                        });
+                        // 换根 = 换模型运行环境、提示词与 Skill 目录：让界面把侧栏与设置页
+                        // 跟着回读一遍（与「打开工作区」同一条收尾）。
+                        push!(dirty, sessions_update(&service));
+                        push!(dirty, Update::Projects(project_rows(&service)));
+                        push!(
+                            dirty,
+                            Update::Ready {
+                                model: service.current_model(),
+                                workspace: service.workspace_root().display().to_string(),
+                            }
+                        );
+                    }
+                    Err(error) => push!(dirty, Update::Notice(error.message)),
                 }
-                Err(error) => {
-                    // 目标会话已不存在（转录被删、空占位被丢弃、记录被清理）：刷新列表把那一行
-                    // 摘掉，否则它会一直留在页面上，点一次报一次。
-                    let missing = error.code == "SESSION_NOT_FOUND"
-                        || error.code == "NOT_FOUND"
-                        || error.message.contains("未找到会话");
+            }
+            Ok(Command::PreviewSession(id)) => {
+                // 只读：读的是磁盘上的转录，不碰内核、不改当前会话。
+                // 会话不在（被删、空占位被回收）时如实报一句，别给一片空白。
+                let exists = service
+                    .list_sessions(50, false)
+                    .map(|entries| entries.iter().any(|entry| entry.session_id == id))
+                    .unwrap_or(false);
+                if exists {
                     push!(
                         dirty,
-                        Update::SwitchFailed {
-                            session_id: id,
-                            message: error.message,
-                            missing,
+                        Update::Preview {
+                            session_id: id.clone(),
+                            items: replay(&service, &id),
                         }
                     );
-                    push!(dirty, sessions_update(&service));
+                } else {
+                    push!(
+                        dirty,
+                        Update::PreviewFailed {
+                            message: "这条会话已经不存在了。".to_string(),
+                        }
+                    );
                 }
-            },
+            }
+            Ok(Command::SwitchSession(id, request)) => {
+                session_request = request;
+                match service.switch_session(&id, None) {
+                    Ok(switched) => {
+                        subagent_cursor = 0;
+                        let history = replay(&service, &switched);
+                        push!(dirty, Update::Notice(format!("已切换到会话 {switched}")));
+                        push!(dirty, Update::History {
+                            request,
+                            items: history,
+                        });
+                        push!(dirty, Update::Switched { request });
+                    }
+                    Err(error) => {
+                        // 目标会话已不存在（转录被删、空占位被丢弃、记录被清理）：刷新列表把那一行
+                        // 摘掉，否则它会一直留在页面上，点一次报一次。
+                        let missing = error.code == "SESSION_NOT_FOUND"
+                            || error.code == "NOT_FOUND"
+                            || error.message.contains("未找到会话");
+                        push!(
+                            dirty,
+                            Update::SwitchFailed {
+                                request,
+                                session_id: id,
+                                message: error.message,
+                                missing,
+                            }
+                        );
+                        push!(dirty, sessions_update(&service));
+                    }
+                }
+            }
             Ok(Command::Rename(title)) => match service.rename_current_session(&title) {
                 Ok(entry) => push!(dirty, Update::Renamed(entry.title)),
                 Err(error) => push!(dirty, Update::Notice(error.message)),
@@ -502,14 +629,20 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                     let id = service.current_session_id();
                     let history = replay(&service, &id);
                     push!(dirty, Update::Notice("已回退上一轮。".to_string()));
-                    push!(dirty, Update::History(history));
+                    push!(dirty, Update::History {
+                        request: session_request,
+                        items: history,
+                    });
                 }
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
             Ok(Command::Archive) => match service.archive_current_session() {
                 Ok(entry) => {
                     push!(dirty, Update::Notice(format!("已归档 {}。", entry.title)));
-                    push!(dirty, Update::History(Vec::new()));
+                    push!(dirty, Update::History {
+                        request: session_request,
+                        items: Vec::new(),
+                    });
                 }
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
@@ -599,7 +732,10 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 Ok(()) => {
                     push!(dirty, Update::Notice(format!("已删除会话 {id}。")));
                     push!(dirty, sessions_update(&service));
-                    push!(dirty, Update::History(Vec::new()));
+                    push!(dirty, Update::History {
+                        request: session_request,
+                        items: Vec::new(),
+                    });
                 }
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
@@ -607,26 +743,39 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 push!(dirty, Update::Models(model_rows(&service)));
             }
             Ok(Command::LoadMcp) => push!(dirty, Update::Mcp(service.mcp_status())),
-            Ok(Command::LoadSkills) => {
-                let rows = service
-                    .skills()
-                    .into_iter()
-                    .map(|item| {
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("未命名")
-                            .to_string();
-                        let detail = item
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        (name, detail)
-                    })
-                    .collect();
-                push!(dirty, Update::Skills(rows));
+            Ok(Command::LoadSkills) => push!(dirty, Update::Skills(skill_rows(&service))),
+            Ok(Command::LoadAgents) => push!(
+                dirty,
+                Update::Agents(AgentCatalog::from_json(&service.subagent_definitions()))
+            ),
+            Ok(Command::SaveAgent(draft)) => {
+                // 名字即文件名，界面没做改名：编辑时用原名覆盖，本身就是「改」。
+                let payload = serde_json::json!({
+                    "name": draft.original.clone().unwrap_or_else(|| draft.name.clone()),
+                    "description": draft.description,
+                    "prompt": draft.prompt,
+                    "model": draft.model,
+                    "tools": draft.tools,
+                    "permissionMode": draft.permission_mode,
+                });
+                match service.save_subagent_definition(&payload) {
+                    Ok(value) => push!(
+                        dirty,
+                        Update::AgentSaved(AgentCatalog::from_json(&value))
+                    ),
+                    Err(error) => push!(dirty, Update::AgentFailed(error.message)),
+                }
             }
+            Ok(Command::DeleteAgent(name)) => match service.delete_subagent_definition(&name) {
+                Ok(value) => {
+                    push!(
+                        dirty,
+                        Update::AgentSaved(AgentCatalog::from_json(&value))
+                    );
+                    push!(dirty, Update::Notice(format!("已删除子代理 {name}")));
+                }
+                Err(error) => push!(dirty, Update::AgentFailed(error.message)),
+            },
             Ok(Command::LoadProjects) => {
                 push!(dirty, Update::Projects(project_rows(&service)));
             }
@@ -663,8 +812,14 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                             dirty,
                             Update::Notice(format!("已切换到工作区 {path}（内核已按新根重起）"))
                         );
+                        // 会话可能是新建的（原来的空占位在内核收尾时被丢掉）：侧栏要跟着刷新，
+                        // 否则「当前」那一行还指着已经不存在的 id。
+                        push!(dirty, sessions_update(&service));
                         push!(dirty, Update::Projects(project_rows(&service)));
-                        push!(dirty, Update::History(history));
+                        push!(dirty, Update::History {
+                            request: session_request,
+                            items: history,
+                        });
                         push!(
                             dirty,
                             Update::Ready {
@@ -673,13 +828,20 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                             }
                         );
                     }
-                    Err(error) => push!(dirty, Update::Notice(error.message)),
+                    Err(error) => {
+                        push!(dirty, Update::Notice(error.message));
+                        // 失败多半是会话记录没了：刷一次列表，把那条摘掉，别让它一直挂着。
+                        push!(dirty, sessions_update(&service));
+                    }
                 }
             }
             Ok(Command::SwitchModel(id)) => match service.switch_model(&id) {
                 Ok(model) => {
                     push!(dirty, Update::Notice(format!("已切换模型：{model}")));
                     push!(dirty, Update::Models(model_rows(&service)));
+                    // 设置页那份数据（当前模型 / 运行期快照）也得跟着回读：界面原先只在
+                    // 打开页面时取一次，切完模型那一栏还停在旧值上。
+                    push!(dirty, settings_update(&service));
                     push!(
                         dirty,
                         Update::Ready {
@@ -717,6 +879,41 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 }
                 Err(detail) => push!(dirty, Update::Notice(detail)),
             },
+            Ok(Command::LoadSystemPrompt) => {
+                let view = service.system_prompt_view();
+                push!(
+                    dirty,
+                    Update::SystemPrompt {
+                        text: pick(&view, &["system_prompt"]).unwrap_or_default(),
+                        dir: pick(&view, &["templates_dir"]).unwrap_or_default(),
+                    }
+                );
+            }
+            Ok(Command::LoadPromptHistory(query)) => {
+                // 读失败不弹错：这一栏是「翻旧账」的辅助，坏一份历史索引不该挡住设置页。
+                let rows = service
+                    .search_prompt_history(&query, 30, false)
+                    .map(|entries| {
+                        entries
+                            .into_iter()
+                            .map(|entry| {
+                                let stamp = chrono::DateTime::<chrono::Utc>::from_timestamp(
+                                    entry.timestamp,
+                                    0,
+                                )
+                                .map(|time| {
+                                    time.with_timezone(&chrono::Local)
+                                        .format("%m-%d %H:%M")
+                                        .to_string()
+                                })
+                                .unwrap_or_default();
+                                (entry.display, stamp)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                push!(dirty, Update::PromptHistory(rows));
+            }
             Ok(Command::EnterMode(mode)) => match service.activate_mode(&mode) {
                 Ok(active) => {
                     push!(dirty, Update::Notice(format!("已进入 {active} 模式")));
@@ -775,10 +972,19 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                     Some(pane) => push!(dirty, Update::Entity(pane)),
                     None => push!(
                         dirty,
-                        Update::EntityFailed(format!("清单 {collection} 的载荷读不懂。"))
+                        Update::EntityFailed {
+                            collection,
+                            message: "载荷读不懂。".to_string(),
+                        }
                     ),
                 },
-                Err(error) => push!(dirty, Update::EntityFailed(error.message)),
+                Err(error) => push!(
+                    dirty,
+                    Update::EntityFailed {
+                        collection,
+                        message: error.message,
+                    }
+                ),
             },
             Ok(Command::SaveEntity {
                 collection,
@@ -791,10 +997,19 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                         Some(pane) => push!(dirty, Update::Entity(pane)),
                         None => push!(
                             dirty,
-                            Update::EntityFailed(format!("清单 {collection} 的载荷读不懂。"))
+                            Update::EntityFailed {
+                                collection,
+                                message: "载荷读不懂。".to_string(),
+                            }
                         ),
                     },
-                    Err(error) => push!(dirty, Update::EntityFailed(error.message)),
+                    Err(error) => push!(
+                        dirty,
+                        Update::EntityFailed {
+                            collection,
+                            message: error.message,
+                        }
+                    ),
                 }
             }
             Ok(Command::DeleteEntity { collection, key }) => {
@@ -803,22 +1018,55 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                         Some(pane) => push!(dirty, Update::Entity(pane)),
                         None => push!(
                             dirty,
-                            Update::EntityFailed(format!("清单 {collection} 的载荷读不懂。"))
+                            Update::EntityFailed {
+                                collection,
+                                message: "载荷读不懂。".to_string(),
+                            }
                         ),
                     },
-                    Err(error) => push!(dirty, Update::EntityFailed(error.message)),
+                    Err(error) => push!(
+                        dirty,
+                        Update::EntityFailed {
+                            collection,
+                            message: error.message,
+                        }
+                    ),
                 }
             }
             Ok(Command::ActivateEntity { collection, key }) => {
+                // 「模型 / 渠道 → 设为当前」就是在换模型：顶栏与设置页那份当前模型必须回读，
+                // 否则后台已经换了，界面还显示旧模型。
+                let model_switched = collection == "models" || collection == "channels";
                 match service.activate_entity(&collection, &key) {
-                    Ok(value) => match EntityPane::from_json(&value) {
-                        Some(pane) => push!(dirty, Update::Entity(pane)),
-                        None => push!(
-                            dirty,
-                            Update::EntityFailed(format!("清单 {collection} 的载荷读不懂。"))
-                        ),
-                    },
-                    Err(error) => push!(dirty, Update::EntityFailed(error.message)),
+                    Ok(value) => {
+                        match EntityPane::from_json(&value) {
+                            Some(pane) => push!(dirty, Update::Entity(pane)),
+                            None => push!(
+                                dirty,
+                                Update::EntityFailed {
+                                    collection,
+                                    message: "载荷读不懂。".to_string(),
+                                }
+                            ),
+                        }
+                        if model_switched {
+                            push!(dirty, settings_update(&service));
+                            push!(
+                                dirty,
+                                Update::Ready {
+                                    model: service.current_model(),
+                                    workspace: service.workspace_root().display().to_string(),
+                                }
+                            );
+                        }
+                    }
+                    Err(error) => push!(
+                        dirty,
+                        Update::EntityFailed {
+                            collection,
+                            message: error.message,
+                        }
+                    ),
                 }
             }
             Ok(Command::ProbeReview) => {
@@ -922,6 +1170,8 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                         run_id: run_id.clone(),
                     }
                 );
+                // 这一轮里装的 Skill（`skill_install` 之类）下一轮就该能打出来：收尾重读清单。
+                push!(dirty, Update::Skills(skill_rows(&service)));
                 active = None;
             }
         }
@@ -1086,6 +1336,29 @@ fn sessions_update(service: &AgentService) -> Update {
         }
         Err(error) => Update::Notice(error.message),
     }
+}
+
+/// 设置页「Skills」栏与命令菜单共用的一份清单：名字 + 一行描述。
+///
+/// 命令菜单把它拼成 `/skill:<名>`：Skill 是运行时扫工作区扫出来的，菜单不能只认注册表。
+fn skill_rows(service: &AgentService) -> Vec<(String, String)> {
+    service
+        .skills()
+        .into_iter()
+        .map(|item| {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("未命名")
+                .to_string();
+            let detail = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            (name, detail)
+        })
+        .collect()
 }
 
 /// 内核从哪来。

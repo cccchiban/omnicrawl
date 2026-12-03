@@ -1,10 +1,12 @@
-//! 整页视图：会话列表、设置（八栏）、子代理与后台任务。
+//! 整页视图：会话列表、设置（九栏）、子代理与后台任务。
 //!
 //! 与 `ui` 的分工：`ui` 画对话那条主链路，这里画侧栏切出来的三个整页。
 //! 同样只读数据、只回动作，不碰后端。
 
 use cpui::{Appearance, IconName, Style, Ui};
 
+use crate::agentview;
+use crate::backend::SessionRow;
 use crate::configview::{self, ConfigSection};
 use crate::entityview;
 
@@ -22,6 +24,8 @@ pub enum SessionsAction {
     None,
     Refresh,
     New,
+    /// 在指定工作区里新建会话（内核会按那个根重起）。
+    NewInWorkspace(String),
     Switch(String),
     Rename(String),
     Delete(String),
@@ -29,7 +33,7 @@ pub enum SessionsAction {
 
 /// 设置页的分栏。
 ///
-/// 前八栏是拼装好的东西（运行期、模型、工具开关、提示词、MCP、Skills、项目、诊断）；
+/// 前九栏是拼装好的东西（运行期、模型、工具开关、提示词、MCP、Skills、项目、诊断、子代理）；
 /// 后面用 `Config(段名)` 覆盖 TUI 那 24 页里所有的纯配置页——每一栏就是把
 /// `config.toml` 的一个段逐键铺开。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,16 +46,19 @@ pub enum SettingsTab {
     Skills,
     Projects,
     Diagnostics,
+    /// 子代理：定义清单 + 增删改（写项目层 `.omnicrawl/agents`）。
+    Agents,
     Config(&'static str),
     /// 结构化清单（模型库 / 渠道 / 向量 / 重排序 / 决策 / TTS）。
     Entities(&'static str),
 }
 
 impl SettingsTab {
-    pub const BASE: [SettingsTab; 8] = [
+    pub const BASE: [SettingsTab; 9] = [
         SettingsTab::Runtime,
         SettingsTab::Models,
         SettingsTab::Tools,
+        SettingsTab::Agents,
         SettingsTab::Prompt,
         SettingsTab::Mcp,
         SettingsTab::Skills,
@@ -64,6 +71,7 @@ impl SettingsTab {
             SettingsTab::Runtime => "运行期".to_string(),
             SettingsTab::Models => "模型".to_string(),
             SettingsTab::Tools => "工具".to_string(),
+            SettingsTab::Agents => "子代理".to_string(),
             SettingsTab::Prompt => "提示词".to_string(),
             SettingsTab::Mcp => "MCP".to_string(),
             SettingsTab::Skills => "Skills".to_string(),
@@ -89,6 +97,7 @@ impl SettingsTab {
             SettingsTab::Skills => "skills".to_string(),
             SettingsTab::Projects => "projects".to_string(),
             SettingsTab::Diagnostics => "diagnostics".to_string(),
+            SettingsTab::Agents => "agents".to_string(),
             SettingsTab::Config(key) => format!("config:{key}"),
             SettingsTab::Entities(key) => format!("entities:{key}"),
         }
@@ -99,8 +108,8 @@ impl SettingsTab {
         if let Some(section) = name.strip_prefix("config:") {
             return configview::SECTIONS
                 .iter()
-                .find(|(key, _)| *key == section)
-                .map(|(key, _)| SettingsTab::Config(key));
+                .find(|spec| spec.key == section)
+                .map(|spec| SettingsTab::Config(spec.key));
         }
         if let Some(collection) = name.strip_prefix("entities:") {
             return entityview::COLLECTIONS
@@ -132,6 +141,14 @@ pub struct SettingsData<'a> {
     pub tool_error: &'a str,
     /// 提示词附加段的可变草稿（输入框直接改它）。
     pub prompt_append: &'a mut String,
+    /// 装配好的 system prompt（只读投影，提示词页照原样显示）。
+    pub system_prompt: &'a str,
+    /// 模板实际落点（空串＝这份构建用的是编译期内嵌模板）。
+    pub prompt_templates: &'a str,
+    /// 「提示词管理」：最近用过的提问（正文, 「07-12 15:03」）。
+    pub prompt_history: &'a [(String, String)],
+    /// 那一栏的搜索词（输入框直接改）。
+    pub prompt_query: &'a mut String,
     /// `config.toml` 的段快照（配置栏用）。
     pub config: &'a [ConfigSection],
     /// 配置栏顶部的说明（沙盒会带一行「当前实际能力」）。
@@ -144,10 +161,22 @@ pub struct SettingsData<'a> {
     pub entity_draft: &'a mut Option<entityview::Draft>,
     /// 上一次写清单的错误（成功时清空）。
     pub entity_error: &'a str,
+    /// 上面那条错误属于哪一份清单；只在那份清单页显示。
+    pub entity_error_pane: &'a str,
     /// 已经点过一次「删」、等第二次确认的那一条（清单键）。
     pub entity_pending: &'a mut Option<String>,
     /// 正在提交（按钮显示「保存中…」）。
     pub entity_busy: bool,
+    /// 子代理栏：当前工作区可见的定义清单（还没读到时为 `None`）。
+    pub agents: Option<&'a agentview::AgentCatalog>,
+    /// 子代理栏：正在编辑的表单。
+    pub agent_draft: &'a mut Option<agentview::Draft>,
+    /// 子代理栏：上一次写失败的原因（成功时清空）。
+    pub agent_error: &'a str,
+    /// 子代理栏：写入在途。
+    pub agent_busy: bool,
+    /// 子代理栏：已经点过一次「删」、等第二次确认的那一条。
+    pub agent_pending: &'a mut Option<String>,
     /// 托盘状态一行（已挂上 / 启动中 / 失败 / 该平台没有）。
     pub tray: &'a str,
     /// 是否已登记开机自启（读注册表现状，不读本实例记忆）。
@@ -183,11 +212,23 @@ pub enum SettingsAction {
     },
     /// 保存提示词附加段。
     SavePrompt,
+    /// 提示词页：重读一遍装配好的 system prompt（切模式、改附加段之后用）。
+    ReloadPrompt,
+    /// 提示词管理：按当前搜索词重查历史提问。
+    SearchPromptHistory,
+    /// 提示词管理：把这一条历史提问填回输入框。
+    UsePrompt(String),
     /// 配置栏：翻一个布尔值。
     ConfigToggle {
         section: &'static str,
         key: String,
         value: bool,
+    },
+    /// 配置栏：下拉 / 步进器直接把值写回（不走草稿，改一下就存）。
+    ConfigValue {
+        section: &'static str,
+        key: String,
+        value: String,
     },
     /// 配置栏：开始编辑一行（非布尔）。
     ConfigEdit {
@@ -225,6 +266,20 @@ pub enum SettingsAction {
         collection: &'static str,
         key: String,
     },
+    /// 子代理栏：重新读定义清单。
+    AgentRefresh,
+    /// 子代理栏：新开一张表单。
+    AgentNew,
+    /// 子代理栏：改某一条（把它的提示词等填进表单）。
+    AgentEdit(String),
+    /// 子代理栏：提交表单。
+    AgentSave,
+    /// 子代理栏：丢弃表单。
+    AgentCancel,
+    /// 子代理栏：第一次点删，只挂起等确认。
+    AgentArmDelete(String),
+    /// 子代理栏：删某一条。
+    AgentDelete(String),
     /// 系统集成：翻开机自启。
     ToggleAutostart,
     /// 系统集成：下载当前那一档的 OneJev 权重。
@@ -245,7 +300,6 @@ pub enum TasksAction {
     },
 }
 
-/// 会话页：列表 + 新建 + 重命名 + 删除（删除要连按两次）。
 // ---------------------------------------------------------------- 单选行
 
 /// 一个「选它」的圆点 + 一行可截断的标题，被点中时返回 `true`。
@@ -316,14 +370,21 @@ pub fn model_picker(
     chosen
 }
 
+/// 会话页：按工作区分组，最新用过的排在最前。
+///
+/// 组序直接照内核给的行序：`list_sessions` 按 `updated_at` 倒序，所以某个工作区第一次
+/// 出现的那一刻就是它最近一次活动；组内也已经是新的在上。组头的「新建会话」把新会话
+/// 落到那个工作区（内核按新根重起），不用先切工作区再新建。
 pub fn sessions(
     ui: &mut Ui<'_>,
-    rows: &[(String, String, String, u64, bool)],
+    rows: &[SessionRow],
     rename_draft: &mut String,
     pending_delete: Option<&str>,
 ) -> SessionsAction {
     let mut action = SessionsAction::None;
-    ui.column().fill().p(24).gap(12).children(|ui| {
+    // 会话可以很多（50 条上限 + 多个工作区）：这一页必须能滚，否则超出一屏的组既看不到
+    // 也点不到。
+    ui.scroll().fill().p(24).gap(12).children(|ui| {
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             ui.heading("会话");
             ui.spacer();
@@ -358,39 +419,99 @@ pub fn sessions(
 
         if rows.is_empty() {
             ui.empty("还没有会话记录").icon(IconName::FileText);
+            return;
         }
         // 「哪一个是当前会话」是单选 → 用 `radio` 一组的原样，点一下就是切过去。
         // 原先是一个 `●/○` 字 + 一个「切换」按钮，同一个意思写了两遍。
         let mut current = rows
             .iter()
-            .find(|row| row.4)
-            .map(|row| row.0.clone())
+            .find(|row| row.current)
+            .map(|row| row.id.clone())
             .unwrap_or_default();
-        for (id, title, updated, messages, _) in rows {
-            let confirming = pending_delete == Some(id.as_str());
-            ui.row().w_fill().gap(10).items_center().children(|ui| {
-                // 右边那两截（时间 · 条数 + 删除）大约占 230px，再留 20px 给间距。
-                if pick(ui, &mut current, id, title, 250.0) {
-                    action = SessionsAction::Switch(id.clone());
-                }
-                ui.spacer();
-                ui.text(format_args!("{updated} · {messages} 条"))
+
+        // 按工作区归拢（保持首次出现的先后＝最近活动先后），不重排会话本身。
+        let groups = group_by_workspace(rows);
+
+        for (index, (workspace, group)) in groups.iter().enumerate() {
+            if index > 0 {
+                ui.separator();
+            }
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.text(workspace_label(workspace))
+                    .text_size(13.0)
+                    .font_semibold();
+                // 同一个目录名可能不止一处：完整路径留在旁边，占掉剩下的宽度，放不下就
+                // 省略（悬停看全文）。`w_fill` 会先给右边的「N 条会话」和按钮让位。
+                ui.text(*workspace)
+                    .truncate()
+                    .w_fill()
+                    .text_sm()
+                    .muted()
+                    .tooltip(*workspace);
+                ui.text(format_args!("{} 条会话", group.len()))
+                    .truncate()
                     .text_sm()
                     .muted();
-                // 删除要两下：先变成「确认删除」，再点才真删。
-                let label = if confirming { "确认删除" } else { "删除" };
-                let mut button = ui.button(label).small();
-                if confirming {
-                    button = button.danger();
-                }
-                if button.clicked() {
-                    action = SessionsAction::Delete(id.clone());
+                // 老记录可能没有工作区：那种组里别给「新建」（不知道该切到哪个根）。
+                if !workspace.is_empty()
+                    && ui.button("新建会话").small().icon(IconName::Plus).clicked()
+                {
+                    action = SessionsAction::NewInWorkspace((*workspace).to_string());
                 }
             });
-            ui.separator();
+            for row in group {
+                let confirming = pending_delete == Some(row.id.as_str());
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    // 右边那两截（时间 · 条数 + 删除）大约占 230px，再留 20px 给间距。
+                    if pick(ui, &mut current, &row.id, &row.title, 250.0) {
+                        action = SessionsAction::Switch(row.id.clone());
+                    }
+                    ui.spacer();
+                    ui.text(format_args!("{} · {} 条", row.updated, row.messages))
+                        .text_sm()
+                        .muted();
+                    // 删除要两下：先变成「确认删除」，再点才真删。
+                    let label = if confirming { "确认删除" } else { "删除" };
+                    let mut button = ui.button(label).small();
+                    if confirming {
+                        button = button.danger();
+                    }
+                    if button.clicked() {
+                        action = SessionsAction::Delete(row.id.clone());
+                    }
+                });
+            }
         }
     });
     action
+}
+
+/// 组头显示的工作区名：取最后一段目录名；根目录去掉结尾就空了，整段照显示。
+fn workspace_label(path: &str) -> &str {
+    if path.is_empty() {
+        return "（未记录工作区）";
+    }
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    match trimmed.rsplit(['\\', '/']).next() {
+        Some(name) if !name.is_empty() => name,
+        _ => path,
+    }
+}
+
+/// 按工作区归拢会话：组序照每组的首次出现（内核已按 `updated_at` 倒序，所以就是最近
+/// 活动的工作区在前），组内顺序原样不动。
+fn group_by_workspace(rows: &[SessionRow]) -> Vec<(&str, Vec<&SessionRow>)> {
+    let mut groups: Vec<(&str, Vec<&SessionRow>)> = Vec::new();
+    for row in rows {
+        match groups
+            .iter_mut()
+            .find(|(workspace, _)| *workspace == row.workspace.as_str())
+        {
+            Some((_, group)) => group.push(row),
+            None => groups.push((row.workspace.as_str(), vec![row])),
+        }
+    }
+    groups
 }
 
 /// 推理强度的六档：取值与内核的 `VALID_REASONING_EFFORTS` 对齐（`none` 也算一档），
@@ -457,7 +578,7 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
         let mut section = data.tab;
         let sections: Vec<(SettingsTab, String)> = configview::SECTIONS
             .iter()
-            .map(|(key, label)| (SettingsTab::Config(key), (*label).to_string()))
+            .map(|spec| (SettingsTab::Config(spec.key), spec.label.to_string()))
             .collect();
         let combo = ui.row().w_fill().items_center().gap(8).children_with_response(|ui| {
             ui.text("配置段").text_sm().muted();
@@ -639,6 +760,33 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 }
             }
             SettingsTab::Prompt => {
+                // System prompt：装配结果只读展示。模板 + 顾问准则 + 模式区块 + 附加段
+                // 由后端合成，界面不重拼；要改的是下面那个附加段。
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.text("System prompt").text_sm();
+                    ui.spacer();
+                    if ui.button("重新读取").small().clicked() {
+                        action = SettingsAction::ReloadPrompt;
+                    }
+                });
+                ui.text(format_args!(
+                    "当前 {} 字；由模板{} + 顾问准则 + 模式区块 + 下面的附加段合成，这里只读。",
+                    data.system_prompt.chars().count(),
+                    if data.prompt_templates.is_empty() {
+                        "（编译期内嵌）".to_string()
+                    } else {
+                        format!("（{}）", data.prompt_templates)
+                    }
+                ))
+                .text_sm()
+                .muted();
+                if data.system_prompt.is_empty() {
+                    ui.text("还没有读到 system prompt").text_sm().muted();
+                } else {
+                    // 整段提示词是几万字：限高滚动，别把下面的附加段顶到屏幕外。
+                    text_box(ui, data.system_prompt, 320.0);
+                }
+                ui.separator();
                 ui.text("提示词附加段：追加在装配好的 system prompt 之后，切会话、换工作区都会保留。")
                     .text_sm()
                     .muted();
@@ -658,6 +806,42 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                     .text_sm()
                     .muted();
                 });
+                ui.separator();
+                // 提示词管理：历史提问的可搜索清单，选中一条就填回输入框接着改。
+                ui.text("提示词管理").text_sm();
+                ui.text("最近用过的提问，按时间倒序；点「填入」把这条放回输入框，跳回对话接着改。")
+                    .text_sm()
+                    .muted();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    let width = (ui.available_width() - 110.0).max(160.0);
+                    let _ = ui
+                        .text_input(data.prompt_query)
+                        .placeholder("按关键词过滤，留空＝全部")
+                        .w(width);
+                    if ui.button("搜索").small().clicked() {
+                        action = SettingsAction::SearchPromptHistory;
+                    }
+                });
+                if data.prompt_history.is_empty() {
+                    ui.text("没有历史提问（还没问过，或搜索词没命中）")
+                        .text_sm()
+                        .muted();
+                } else {
+                    // 按条数给高：只有三条时留一大片空白看着像没画完；超过六条再滚动。
+                    let list_h = (data.prompt_history.len() as f32 * 34.0 + 4.0).min(212.0);
+                    ui.scroll().w_fill().h(list_h).gap(4).children(|ui| {
+                        for (text, stamp) in data.prompt_history {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(text.as_str()).text_sm().truncate();
+                                ui.spacer();
+                                ui.text(stamp.as_str()).text_sm().muted();
+                                if ui.button("填入").small().clicked() {
+                                    action = SettingsAction::UsePrompt(text.clone());
+                                }
+                            });
+                        }
+                    });
+                }
             }
             SettingsTab::Mcp => {
                 ui.text("MCP 状态").text_sm().muted();
@@ -668,6 +852,11 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
             }
             SettingsTab::Skills => {
                 ui.text(format_args!("已装载 {} 个 Skill", data.skills.len()))
+                    .text_sm()
+                    .muted();
+                // 这一栏只是清单。真正能改的两处都在配置段里，把路指清楚，免得再
+                // 把「建议 Skill」开关当成 Skill 管理。
+                ui.text("常驻 Skill 与额外路径在「配置段 → Skills 管理」；「建议 Skill」开关在「提问建议」段。")
                     .text_sm()
                     .muted();
                 if data.skills.is_empty() {
@@ -719,8 +908,9 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 text_box(ui, data.diagnostics, 420.0);
                 ui.separator();
 
-                // 系统集成：托盘、开机自启、本地决策服务。三者都读真实系统状态
-                // （托盘线程的状态位、注册表、进程与磁盘），不是本实例自己的记忆。
+                // 系统集成：托盘、开机自启。两者都读真实系统状态（托盘线程的状态位、
+                // 注册表），不是本实例自己的记忆。本地决策服务是部署状态而不是诊断，
+                // 已经挪到「决策」页（见 `decision_service`）。
                 ui.text("系统集成").text_sm().muted();
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     ui.text("系统托盘").text_sm();
@@ -742,49 +932,46 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                     .text_sm()
                     .muted();
                 });
-                ui.text("本地决策服务").text_sm();
-                // 这行带绝对路径，别跟标题挤一行：单独铺一行再截断。
-                ui.text(data.onejev).text_sm().mono().muted().truncate();
-                // 权重下载：没在下载时给按钮，在下载时把比例与阶段铺在同一行。
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    match data.download.as_ref() {
-                        Some((ratio, text)) => {
-                            let fraction = (*ratio).unwrap_or(0.0);
-                            let percent = (*ratio).map(|ratio| (ratio * 100.0).round() as i32);
-                            match percent {
-                                Some(percent) => {
-                                    // 托盘图标是环，这里用一条细条：同一份比例，两种画法。
-                                    let width = (ui.available_width() - 260.0).max(120.0);
-                                    ui.progress(fraction as f64).w(width);
-                                    ui.text(format!("{percent}%")).text_sm().mono();
-                                }
-                                None => {
-                                    ui.text("准备中…").text_sm().muted();
-                                }
+                ui.text("本地决策服务的权重与自部署在「决策」页。")
+                    .text_sm()
+                    .muted();
+            }
+            SettingsTab::Agents => {
+                match data.agents {
+                    Some(catalog) => {
+                        let pending = data.agent_pending.clone();
+                        let picked = agentview::pane(
+                            ui,
+                            catalog,
+                            data.agent_draft.as_mut(),
+                            data.agent_error,
+                            data.agent_busy,
+                            pending.as_deref(),
+                        );
+                        match picked {
+                            agentview::Action::None => {}
+                            agentview::Action::Refresh => action = SettingsAction::AgentRefresh,
+                            agentview::Action::New => action = SettingsAction::AgentNew,
+                            agentview::Action::Edit(name) => {
+                                action = SettingsAction::AgentEdit(name)
                             }
-                            ui.text(text.as_str()).text_sm().muted().truncate();
-                        }
-                        None => {
-                            if ui.button("下载权重").small().clicked() {
-                                action = SettingsAction::FetchModel;
+                            agentview::Action::Save => action = SettingsAction::AgentSave,
+                            agentview::Action::Cancel => action = SettingsAction::AgentCancel,
+                            agentview::Action::ArmDelete(name) => {
+                                action = SettingsAction::AgentArmDelete(name)
                             }
-                            ui.text("缺权重时自部署起不来；已就绪会直接跳过，中断后重跑接着下")
-                                .text_sm()
-                                .muted();
+                            agentview::Action::Delete(name) => {
+                                action = SettingsAction::AgentDelete(name)
+                            }
                         }
                     }
-                });
-                for line in data.boot {
-                    ui.text(line.as_str()).text_sm().muted();
+                    None => {
+                        ui.text("还没有读到子代理清单").text_sm().muted();
+                        if ui.button("读取").small().clicked() {
+                            action = SettingsAction::AgentRefresh;
+                        }
+                    }
                 }
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    if ui.button("立即准备外部服务").small().clicked() {
-                        action = SettingsAction::RunBoot;
-                    }
-                    ui.text("决策接口 / 抓取接口 / OneJev 自部署：已在跑就复用，不会起第二份")
-                        .text_sm()
-                        .muted();
-                });
             }
             SettingsTab::Config(section) => {
                 // 只接一手 `config_pane` 的动作，不能直接赋值：上面页签栏与配置段下拉
@@ -796,14 +983,27 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 }
             }
             SettingsTab::Entities(collection) => {
+                // 「决策」页先铺这台机器上的决策服务现状与两个准备动作，再铺决策模型清单：
+                // 权重、自部署是部署状态，和清单里那几行模型配置不是一类东西。
+                if collection == "decisions" {
+                    decision_service(ui, data, &mut action);
+                    ui.separator();
+                }
                 match data.entities.iter().find(|item| item.collection == collection) {
                     Some(pane) => {
                         let pending = data.entity_pending.clone();
+                        // 报错只跟着它自己那份清单走：切到别的清单时，上一份的错
+                        // 不能挂在新的清单标题下面。
+                        let error = if data.entity_error_pane == collection {
+                            data.entity_error
+                        } else {
+                            ""
+                        };
                         let picked = entityview::pane(
                             ui,
                             pane,
                             data.entity_draft.as_mut(),
-                            data.entity_error,
+                            error,
                             data.entity_busy,
                             pending.as_deref(),
                         );
@@ -842,6 +1042,57 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
     action
 }
 
+/// 「决策」页顶部的本地决策服务：现状一行、权重下载、一键拉起外部服务。
+///
+/// 原来挂在「诊断 → 系统集成」里，跟托盘、开机自启挤在一起。它读的是进程与磁盘
+/// （服务有没有在跑、权重下没下完），不是「诊断信息」，摆到「决策」页才跟决策模型
+/// 清单挨着。
+fn decision_service(ui: &mut Ui<'_>, data: &SettingsData<'_>, action: &mut SettingsAction) {
+    ui.text("本地决策服务").text_sm();
+    // 这行带绝对路径，别跟标题挤一行：单独铺一行再截断。
+    ui.text(data.onejev).text_sm().mono().muted().truncate();
+    // 权重下载：没在下载时给按钮，在下载时把比例与阶段铺在同一行。
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        match data.download.as_ref() {
+            Some((ratio, text)) => {
+                let fraction = (*ratio).unwrap_or(0.0);
+                let percent = (*ratio).map(|ratio| (ratio * 100.0).round() as i32);
+                match percent {
+                    Some(percent) => {
+                        // 托盘图标是环，这里用一条细条：同一份比例，两种画法。
+                        let width = (ui.available_width() - 260.0).max(120.0);
+                        ui.progress(fraction as f64).w(width);
+                        ui.text(format!("{percent}%")).text_sm().mono();
+                    }
+                    None => {
+                        ui.text("准备中…").text_sm().muted();
+                    }
+                }
+                ui.text(text.as_str()).text_sm().muted().truncate();
+            }
+            None => {
+                if ui.button("下载权重").small().clicked() {
+                    *action = SettingsAction::FetchModel;
+                }
+                ui.text("缺权重时自部署起不来；已就绪会直接跳过，中断后重跑接着下")
+                    .text_sm()
+                    .muted();
+            }
+        }
+    });
+    for line in data.boot {
+        ui.text(line.as_str()).text_sm().muted();
+    }
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        if ui.button("立即准备外部服务").small().clicked() {
+            *action = SettingsAction::RunBoot;
+        }
+        ui.text("决策接口 / 抓取接口 / OneJev 自部署：已在跑就复用，不会起第二份")
+            .text_sm()
+            .muted();
+    });
+}
+
 /// 一块等宽的只读文本：高度封顶，超出在框里滚。
 ///
 /// 原来是 `max_h`（只是「最高不超过」）：文本照样整体排出来，多出来的部分溢出到框外，
@@ -850,9 +1101,20 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
 /// 短文本框就矮，长文本在框内上下滑。
 fn text_box(ui: &mut Ui<'_>, text: &str, max_h: f32) {
     let theme = ui.theme();
-    // 12px 等宽小字一行约 18.5px（含行距），上下内边距合计 20px。
+    // 12px 等宽小字：一行 18.5px（含行距），上内边距 10px 之后第一行字顶还要再低 3px，
+    // 下内边距 10px。
+    const LINE: f32 = 18.5;
+    const LEAD: f32 = 13.0;
     let lines = text.lines().count().max(1) as f32;
-    let height = (lines * 18.5 + 20.0).min(max_h);
+    let wanted = lines * LINE + 20.0;
+    // 封顶高度对到整行、并正好切在行与行之间：差几像素时最后一行会露出半截字，
+    // 看着像被裁了。把「首行落点 + 整行数」算准，滚动区底边就不会啃字。
+    let height = if wanted <= max_h {
+        wanted
+    } else {
+        let rows = ((max_h - 20.0 - LEAD) / LINE).floor().max(1.0);
+        20.0 + LEAD + rows * LINE
+    };
     ui.scroll()
         .w_fill()
         .h(height)
@@ -865,104 +1127,396 @@ fn text_box(ui: &mut Ui<'_>, text: &str, max_h: f32) {
         });
 }
 
-/// 配置栏：把 `config.toml` 的一个段逐键铺开。
+/// 配置栏：把 `config.toml` 的一个段按「中文名 + 一句说明 + 合适的控件」铺开。
 ///
-/// 布尔值用开关拨；其余类型点「改」之后在顶部输入框里改，回车/保存才落盘——
-/// 每行一个输入框会让 cpui 的焦点管理失控，而且一段里常有二十来行。
+/// 文案与控件来自 [`configview`] 的字段表：布尔给开关、枚举给下拉、数字给步进器、
+/// 凭据只显示「已配置 / 未配置」。字段表没收录的键仍按原始键铺在「其他设置」里，
+/// 不会因为界面改版而丢掉可改性。
 fn config_pane(
     ui: &mut Ui<'_>,
     section: &'static str,
     data: &mut SettingsData<'_>,
 ) -> SettingsAction {
-    let theme = ui.theme();
     let mut action = SettingsAction::None;
+    let spec = configview::section_spec(section);
     let rows = configview::section(data.config, section)
         .map(|found| found.rows.as_slice())
         .unwrap_or(&[]);
     // 先按共享借用取说明文本，再把 `config_edit` 的独占借用拿出来给闭包用。
-    let note = data.config_note;
+    // 沙盒那行「当前实际能力」只属于沙盒：`config_note` 是实例级字段，切到别的段
+    // 不清掉就会把沙盒说明挂到模型参数、工具开关头上。
+    let note = if section == "sandbox" {
+        data.config_note
+    } else {
+        configview::section_note(section)
+    };
     let edit = &mut *data.config_edit;
 
     if !note.is_empty() {
         ui.text(note).text_sm().muted();
     }
-    ui.text("布尔值直接拨开关；其余类型点「改」后编辑（回车即存）。凭据只会显示是否已配置。")
-        .text_sm()
-        .muted();
-
-    if let Some((active_key, draft)) = edit.as_mut() {
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(active_key.as_str()).mono().text_sm();
-            let _ = ui.text_input(draft).placeholder("新值，回车或点保存");
-            // 输入框是单行的，回车不会换行，就直接当提交。
-            if ui.key_pressed(cpui::Key::Enter) {
-                action = SettingsAction::ConfigSave;
-            }
-            if ui.button("保存").small().primary().clicked() {
-                action = SettingsAction::ConfigSave;
-            }
-            if ui.button("取消").small().clicked() {
-                action = SettingsAction::ConfigCancel;
-            }
-        });
-        ui.separator();
-    }
-
     if rows.is_empty() {
         ui.empty("这一段还没有配置").icon(IconName::Settings);
         return action;
     }
 
+    // 三类行各有去处：字段表收录的按字段画；MCP 的服务器按名字归组；剩下的原始键兜底。
+    let mut servers: Vec<&configview::ConfigRow> = Vec::new();
+    let mut rest: Vec<&configview::ConfigRow> = Vec::new();
+    let mut hidden = false;
     for row in rows {
-        let editing = edit
-            .as_ref()
-            .map(|(key, _)| key == &row.key)
-            .unwrap_or(false);
-        ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.text(row.key.as_str()).mono().text_sm().truncate();
-            ui.spacer();
-            if row.kind != "bool" {
-                let shown = if row.value.is_empty() {
-                    "（空）".to_string()
-                } else {
-                    row.value.clone()
+        if configview::elsewhere(section, &row.key) {
+            hidden = true;
+            continue;
+        }
+        if section == "mcp" && row.key.starts_with("servers.") {
+            servers.push(row);
+            continue;
+        }
+        if configview::field(section, &row.key).is_none() {
+            rest.push(row);
+        }
+    }
+
+    ui.form().children(|ui| {
+        if let Some(spec) = spec {
+            for field in spec.fields {
+                let Some(row) = rows.iter().find(|row| row.key == field.key) else {
+                    continue;
                 };
-                ui.text(shown)
-                    .text_sm()
-                    .text_color(if row.secret {
-                        theme.muted_foreground
-                    } else {
-                        theme.foreground
-                    })
-                    .truncate();
+                setting_row(ui, section, field, &row.key, row, edit, &mut action);
             }
-            match row.kind.as_str() {
-                "bool" => {
-                    // 开关控件比「开启/关闭」按钮少一层歧义：拨到哪边就是哪边的状态。
-                    let mut on = row.value == "开";
-                    if ui.switch(&mut on, "").changed() {
-                        action = SettingsAction::ConfigToggle {
-                            section,
-                            key: row.key.clone(),
-                            value: on,
-                        };
-                    }
+            if hidden && !spec.elsewhere.is_empty() {
+                ui.text(spec.elsewhere).text_sm().muted();
+            }
+        }
+        if !servers.is_empty() {
+            mcp_servers(ui, &servers, edit, &mut action);
+        }
+        if !rest.is_empty() {
+            ui.separator();
+            ui.text("其他设置（原文键名）")
+                .text_sm()
+                .font_semibold()
+                .muted();
+            for row in &rest {
+                raw_row(ui, section, row, edit, &mut action);
+            }
+        }
+    });
+    action
+}
+
+/// 一个设置项：左边中文名 + 说明，右边控件。
+fn setting_row(
+    ui: &mut Ui<'_>,
+    section: &'static str,
+    field: &configview::Field,
+    full_key: &str,
+    row: &configview::ConfigRow,
+    edit: &mut Option<(String, String)>,
+    action: &mut SettingsAction,
+) {
+    let editing = edit.as_ref().is_some_and(|(key, _)| key == full_key);
+    let hint = (!field.hint.is_empty()).then_some(field.hint);
+    ui.field(field.label)
+        .when_some(hint, |field, hint| field.description(hint))
+        .children(|ui| match &field.control {
+            configview::Control::Switch => {
+                // 拨到哪边就是哪边的值：比「开 / 关」两枚按钮少猜一次当前状态。
+                let mut on = row.value == "开";
+                if ui.switch(&mut on, "").changed() {
+                    *action = SettingsAction::ConfigToggle {
+                        section,
+                        key: full_key.to_string(),
+                        value: on,
+                    };
                 }
-                "table" => {}
-                _ if editing => {}
-                _ => {
-                    if ui.button("改").small().clicked() {
-                        action = SettingsAction::ConfigEdit {
-                            key: row.key.clone(),
-                            value: row.value.clone(),
-                        };
-                    }
+            }
+            configview::Control::Choice(options) => {
+                let options: Vec<(&str, &str)> = options
+                    .iter()
+                    .map(|(value, label)| (*value, *label))
+                    .collect();
+                let mut current = row.value.as_str();
+                if ui.select(&mut current, &options).small().w(260.0).changed() {
+                    *action = SettingsAction::ConfigValue {
+                        section,
+                        key: full_key.to_string(),
+                        value: current.to_string(),
+                    };
                 }
+                // 别名（`ask` 之于 `manual`）不在下拉里：把现值说出来，选一项就归一化了。
+                if !options.iter().any(|(value, _)| *value == current) && !row.value.is_empty() {
+                    ui.text(format_args!("当前：{}", row.value))
+                        .text_sm()
+                        .muted();
+                }
+            }
+            configview::Control::Int {
+                min,
+                max,
+                step,
+                unit,
+            } => {
+                if let Ok(mut number) = row.value.parse::<i64>() {
+                    ui.row().items_center().gap(6).children(|ui| {
+                        if ui
+                            .number_input(&mut number, *min..=*max)
+                            .step(*step)
+                            .small()
+                            .w(140.0)
+                            .changed()
+                        {
+                            *action = SettingsAction::ConfigValue {
+                                section,
+                                key: full_key.to_string(),
+                                value: number.to_string(),
+                            };
+                        }
+                        if !unit.is_empty() {
+                            ui.text(*unit).text_sm().muted();
+                        }
+                    });
+                } else {
+                    // 值读不成整数（空串、手写坏的值）：退回文本编辑，别把原值吞掉。
+                    edit_value(ui, full_key, &row.value, "输入数字", edit, action);
+                }
+            }
+            configview::Control::Float {
+                min,
+                max,
+                step,
+                decimals,
+                unit,
+            } => {
+                if let Ok(mut number) = row.value.parse::<f64>() {
+                    ui.row().items_center().gap(6).children(|ui| {
+                        if ui
+                            .number_input(&mut number, *min..=*max)
+                            .step(*step)
+                            .decimals(*decimals)
+                            .small()
+                            .w(140.0)
+                            .changed()
+                        {
+                            *action = SettingsAction::ConfigValue {
+                                section,
+                                key: full_key.to_string(),
+                                value: number.to_string(),
+                            };
+                        }
+                        if !unit.is_empty() {
+                            ui.text(*unit).text_sm().muted();
+                        }
+                    });
+                } else {
+                    edit_value(ui, full_key, &row.value, "输入数字", edit, action);
+                }
+            }
+            configview::Control::Text { placeholder }
+            | configview::Control::List { placeholder } => {
+                edit_value(ui, full_key, &row.value, placeholder, edit, action);
+            }
+            configview::Control::Secret => {
+                secret_row(ui, full_key, &row.value, edit, action);
+            }
+            configview::Control::ReadOnly => {
+                ui.text(if row.value.is_empty() {
+                    "（空）"
+                } else {
+                    row.value.as_str()
+                })
+                .text_sm()
+                .muted()
+                .truncate()
+                .w(320.0);
+            }
+            configview::Control::Fixed(text) => {
+                ui.text(*text).text_sm().muted();
             }
         });
-        ui.separator();
+}
+
+/// 文本 / 列表 / 数字兜底：平时的样子是一行值 + 「修改」；点了才在这一行里出输入框。
+fn edit_value(
+    ui: &mut Ui<'_>,
+    full_key: &str,
+    value: &str,
+    placeholder: &str,
+    edit: &mut Option<(String, String)>,
+    action: &mut SettingsAction,
+) {
+    let theme = ui.theme();
+    let editing = edit.as_ref().is_some_and(|(key, _)| key == full_key);
+    if editing {
+        if let Some((_, draft)) = edit.as_mut() {
+            ui.row().items_center().gap(6).children(|ui| {
+                let _ = ui
+                    .text_input(draft)
+                    .small()
+                    .w(300.0)
+                    .placeholder(placeholder);
+                if ui.key_pressed(cpui::Key::Enter) || ui.button("保存").small().primary().clicked()
+                {
+                    *action = SettingsAction::ConfigSave;
+                }
+                if ui.button("取消").small().clicked() {
+                    *action = SettingsAction::ConfigCancel;
+                }
+            });
+        }
+    } else {
+        ui.row().items_center().gap(8).children(|ui| {
+            ui.text(if value.is_empty() { "（空）" } else { value })
+                .text_sm()
+                .text_color(if value.is_empty() {
+                    theme.muted_foreground
+                } else {
+                    theme.foreground
+                })
+                .truncate()
+                .w(280.0)
+                .tooltip(value);
+            if ui.button("修改").small().clicked() {
+                *action = SettingsAction::ConfigEdit {
+                    key: full_key.to_string(),
+                    value: value.to_string(),
+                };
+            }
+        });
     }
-    action
+}
+
+/// 凭据行：只说「已配置 / 未配置」，从不在界面上回显 Key。
+fn secret_row(
+    ui: &mut Ui<'_>,
+    full_key: &str,
+    value: &str,
+    edit: &mut Option<(String, String)>,
+    action: &mut SettingsAction,
+) {
+    let editing = edit.as_ref().is_some_and(|(key, _)| key == full_key);
+    if editing {
+        // 草稿从空串起：留空点取消就是「不改」，保存按钮也只在有内容时出现。
+        if let Some((_, draft)) = edit.as_mut() {
+            let can_save = !draft.trim().is_empty();
+            ui.row().items_center().gap(6).children(|ui| {
+                let _ = ui
+                    .text_input(draft)
+                    .small()
+                    .w(300.0)
+                    .placeholder("输入新的 Key")
+                    .password()
+                    .revealable();
+                if can_save
+                    && (ui.key_pressed(cpui::Key::Enter)
+                        || ui.button("保存").small().primary().clicked())
+                {
+                    *action = SettingsAction::ConfigSave;
+                }
+                if ui.button("取消").small().clicked() {
+                    *action = SettingsAction::ConfigCancel;
+                }
+            });
+        }
+    } else {
+        let configured = value == "******";
+        ui.row().items_center().gap(8).children(|ui| {
+            ui.text(if configured { "已配置" } else { "未配置" })
+                .text_sm()
+                .muted();
+            if ui
+                .button(if configured { "更换" } else { "填写" })
+                .small()
+                .clicked()
+            {
+                *action = SettingsAction::ConfigEdit {
+                    key: full_key.to_string(),
+                    value: String::new(),
+                };
+            }
+        });
+    }
+}
+
+/// MCP 段的服务器：一台一段，开关与地址各自成行。
+fn mcp_servers(
+    ui: &mut Ui<'_>,
+    rows: &[&configview::ConfigRow],
+    edit: &mut Option<(String, String)>,
+    action: &mut SettingsAction,
+) {
+    let mut names: Vec<&str> = Vec::new();
+    for row in rows {
+        let Some(rest) = row.key.strip_prefix("servers.") else {
+            continue;
+        };
+        let Some((name, _)) = rest.split_once('.') else {
+            continue;
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    for name in names {
+        ui.separator();
+        ui.text(format_args!("服务器 · {name}"))
+            .text_size(13.0)
+            .font_semibold();
+        for field in configview::mcp_server_fields() {
+            let full = format!("servers.{name}.{}", field.key);
+            let Some(row) = rows.iter().find(|row| row.key == full) else {
+                continue;
+            };
+            setting_row(ui, "mcp", field, &full, row, edit, action);
+        }
+        // 环境变量与请求头是任意键值表：留在 config.toml 里改，这里只说有几项。
+        for (tail, label) in [("env", "环境变量"), ("headers", "请求头")] {
+            let full = format!("servers.{name}.{tail}");
+            if let Some(row) = rows.iter().find(|row| row.key == full) {
+                ui.text(format_args!(
+                    "{label}：{}（在 config.toml 维护）",
+                    row.value
+                ))
+                .text_sm()
+                .muted();
+            }
+        }
+    }
+}
+
+/// 字段表没收录的键：中文名只能给键名，但开关 / 文本仍然按值类型给对。
+fn raw_row(
+    ui: &mut Ui<'_>,
+    section: &'static str,
+    row: &configview::ConfigRow,
+    edit: &mut Option<(String, String)>,
+    action: &mut SettingsAction,
+) {
+    let label = row.key.as_str();
+    ui.field(label)
+        .description("未收录中文说明的配置项")
+        .children(|ui| match row.kind.as_str() {
+            "bool" => {
+                let mut on = row.value == "开";
+                if ui.switch(&mut on, "").changed() {
+                    *action = SettingsAction::ConfigToggle {
+                        section,
+                        key: row.key.clone(),
+                        value: on,
+                    };
+                }
+            }
+            "table" => {
+                ui.text(format_args!("{}（表）", row.value))
+                    .text_sm()
+                    .muted();
+            }
+            // 没收录的键也可能装的是凭据：照样只报「有没有」，不回显星号以外的值。
+            _ if row.secret => secret_row(ui, &row.key, &row.value, edit, action),
+            _ => edit_value(ui, &row.key, &row.value, "新值", edit, action),
+        });
 }
 
 /// 任务页：子代理与后台任务。
@@ -1017,6 +1571,72 @@ pub fn tasks(ui: &mut Ui<'_>, rows: &[(String, String, String, String, bool)]) -
 #[cfg(test)]
 mod tests {
     use super::effort_level;
+    use crate::configview;
+
+    #[test]
+    fn suggestion_and_skills_sections_do_not_share_a_label() {
+        // `[suggestion]` 里只有一个叫 `skills` 的开关，`[skills]` 才是 Skill 自己的配置。
+        // 两段各用各的名字：曾经 suggestion 挂着「skills 管理」，点开只有一个建议开关。
+        assert_eq!(configview::section_label("suggestion"), "提问建议");
+        assert_eq!(configview::section_label("skills"), "Skills 管理");
+        assert!(!configview::section_note("suggestion").is_empty());
+        assert!(!configview::section_note("skills").is_empty());
+    }
+
+    #[test]
+    fn every_config_section_key_is_listed_once() {
+        let mut keys: Vec<&str> = configview::SECTIONS.iter().map(|spec| spec.key).collect();
+        let total = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), total, "配置段下拉里不该有重复键");
+    }
+
+    #[test]
+    fn every_field_key_is_defined_once_per_section() {
+        // 同一段里重复写一个键，界面上就会出现两个控件抢同一个值。
+        for spec in configview::SECTIONS {
+            let mut keys: Vec<&str> = spec.fields.iter().map(|field| field.key).collect();
+            let total = keys.len();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), total, "段 {} 里有重复字段", spec.key);
+        }
+        let mut keys: Vec<&str> = configview::mcp_server_fields()
+            .iter()
+            .map(|field| field.key)
+            .collect();
+        let total = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), total, "MCP 服务器字段里有重复键");
+    }
+
+    #[test]
+    fn config_fields_are_found_by_their_dotted_key() {
+        // 键是点分路径，字段表也按点分路径收录；写错了就会整段落进「其他设置」。
+        assert_eq!(
+            configview::field("llm", "defaults.reasoning_effort").map(|field| field.label),
+            Some("默认推理强度")
+        );
+        assert_eq!(
+            configview::field("mcp", "policy.require_confirmation_for_write").map(|f| f.label),
+            Some("写操作需确认")
+        );
+        assert!(configview::field("llm", "no_such_key").is_none());
+        assert!(configview::field("no_such_section", "enabled").is_none());
+    }
+
+    #[test]
+    fn llm_profiles_point_at_the_channels_tab() {
+        // 渠道地址与 Key 在「渠道」栏维护：这里只指路，不再铺一遍。
+        assert!(configview::elsewhere("llm", "profiles.my-channel.api_key"));
+        assert!(!configview::elsewhere(
+            "llm",
+            "defaults.request_timeout_seconds"
+        ));
+        assert!(!configview::elsewhere("mcp", "servers.aoci.enabled"));
+    }
 
     #[test]
     fn effort_levels_cover_all_six_and_fold_aliases() {
@@ -1032,5 +1652,54 @@ mod tests {
         assert_eq!(effort_level("disabled"), "none");
         assert_eq!(effort_level(""), "none");
         assert_eq!(effort_level("ultra"), "none");
+    }
+
+    fn row(id: &str, workspace: &str, current: bool) -> super::SessionRow {
+        super::SessionRow {
+            id: id.to_string(),
+            title: id.to_string(),
+            updated: "12-01 09:30".to_string(),
+            messages: 1,
+            workspace: workspace.to_string(),
+            current,
+        }
+    }
+
+    #[test]
+    fn sessions_group_by_workspace_in_first_seen_order() {
+        // 行序来自内核（`updated_at` 倒序）：第一次出现的工作区就是最近用过的那一个，
+        // 组序照它走；组内仍保持新的在上，不去动行序。
+        let rows = vec![
+            row("a", "D:\\code\\one", true),
+            row("b", "D:\\code\\two", false),
+            row("c", "D:\\code\\one", false),
+        ];
+        let groups = super::group_by_workspace(&rows);
+        let order: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|(workspace, group)| {
+                (
+                    *workspace,
+                    group.iter().map(|row| row.id.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("D:\\code\\one", vec!["a", "c"]),
+                ("D:\\code\\two", vec!["b"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_label_is_the_last_segment() {
+        assert_eq!(super::workspace_label("D:\\code\\one"), "one");
+        assert_eq!(super::workspace_label("/home/me/proj/"), "proj");
+        // 根目录没有最后一段，整段照显示；空串给一句人话，别留一个空白的组头。
+        assert_eq!(super::workspace_label("D:\\"), "D:");
+        assert_eq!(super::workspace_label("/"), "/");
+        assert_eq!(super::workspace_label(""), "（未记录工作区）");
     }
 }

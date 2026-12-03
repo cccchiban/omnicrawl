@@ -11,6 +11,13 @@ use cpui::{CursorIcon, IconName, Style, Ui};
 /// 一屏最多摆几个标签：再多就把当前那个以外的挤出去，别把末尾的「新建」顶到窗口外。
 const VISIBLE_TABS: usize = 6;
 
+/// 一格标签大概占多宽：左右内边距 8+8、图标 12、间隔 6、定宽标题 148、关闭键约 20。
+/// 用来按可用宽度算这一屏能摆几格——算不准的那几像素由末尾的弹性空隙吸收。
+const TAB_WIDTH: f32 = 206.0;
+
+/// 标签栏右侧固定那两颗（Git / 新建）连同行内边距要留出来的宽度。
+const TRAILING_WIDTH: f32 = 8.0 * 2.0 + 26.0 * 2.0 + 8.0;
+
 /// 标签指向什么。
 #[derive(Clone, PartialEq, Eq)]
 pub enum TabTarget {
@@ -28,6 +35,11 @@ pub struct Tab {
     pub running: bool,
     /// 后台有动静但没被点开过（子代理标签用）。
     pub unread: bool,
+    /// 这一格还是「一句话都没说」的空会话。
+    ///
+    /// 内核退场会把 0 条消息的空占位连同索引记录一起丢掉，这一格的 id 随即变成
+    /// 一条不存在的记录；点回来时按「占位」复活成一个新的空会话，而不是报错。
+    pub blank: bool,
 }
 
 impl Tab {
@@ -37,6 +49,7 @@ impl Tab {
             title: title.into(),
             running: false,
             unread: false,
+            blank: false,
         }
     }
 
@@ -53,6 +66,7 @@ impl Tab {
             title: title.into(),
             running: true,
             unread: false,
+            blank: false,
         }
     }
 }
@@ -69,20 +83,32 @@ pub enum Action {
 
 /// 标签栏：一行标签 + 末尾「新建」。返回这一帧被点的那一项。
 ///
-/// 标签数量超过 `VISIBLE_TABS` 时，只摆「当前标签收尾的那几格」：选中的那个一定在
+/// 标签数量超过这一屏放得下的格数时，只摆「当前标签收尾的那几格」：选中的那个一定在
 /// 视野里，其余旧标签仍活着，去会话页能重新点回来。
 ///
-/// `git_open` 只用来给末尾的 Git 按钮上强调色：面板收起来时它得看起来是「可点的」，
+/// `width` 是这一行实际能用的宽度：标签按它算格数，不能多到把末尾的 Git / 新建
+/// 顶出窗口——那两颗被挤出去的时候，面板按钮就点不到了。
+///
+/// `git_open` 只用来给末尾的 Git 按钮上强调底：面板收起来时它得看起来是「可点的」，
 /// 打开时看出来是「已经开了」。
-pub fn bar(ui: &mut Ui<'_>, tabs: &[Tab], active: usize, git_open: bool) -> Action {
+pub fn bar(
+    ui: &mut Ui<'_>,
+    tabs: &[Tab],
+    active: usize,
+    git_open: bool,
+    width: f32,
+) -> Action {
     let theme = ui.theme();
     let mut action = Action::None;
-    let first = if tabs.len() > VISIBLE_TABS {
-        active.saturating_sub(VISIBLE_TABS - 1)
+    // 能摆几格：至少一格，最多 `VISIBLE_TABS`。
+    let fits = (((width - TRAILING_WIDTH) / TAB_WIDTH).floor().max(1.0) as usize)
+        .clamp(1, VISIBLE_TABS);
+    let first = if tabs.len() > fits {
+        active.saturating_sub(fits - 1)
     } else {
         0
     };
-    let end = (first + VISIBLE_TABS).min(tabs.len());
+    let end = (first + fits).min(tabs.len());
     ui.row()
         .w_fill()
         .h(38.0)
@@ -160,13 +186,17 @@ pub fn bar(ui: &mut Ui<'_>, tabs: &[Tab], active: usize, git_open: bool) -> Acti
             }
             ui.spacer();
             // Git 按钮紧挨「新建」：两个都是「给这一屏加点东西」，放一起不打乱标签的扫读。
-            // 面板已经开着时图标走主色，收起来时是普通前景——一眼能看出当前状态。
+            // 面板已经开着时整颗按钮垫一层 `muted` 底，收起来时贴近窗口底色——一眼能看出
+            // 当前状态。
+            //
+            // 这里必须是真按钮，不能再用「容器 + 图标 + `hover`」那套：那样只有悬停认得准，
+            // 按下的那一下会记到图标那一层上，同一个位置点两次会时开时不开。
             let hover_bg = theme.muted;
             let (_, git_hit) = ui
                 .container(
                     Style::row()
                         .h(26.0)
-                        .px(6)
+                        .px(2)
                         .items_center()
                         .rounded(theme.radius_sm)
                         .bg(if git_open {
@@ -177,19 +207,20 @@ pub fn bar(ui: &mut Ui<'_>, tabs: &[Tab], active: usize, git_open: bool) -> Acti
                 )
                 .hover(move |style| style.bg(hover_bg))
                 .children_with_response(|ui| {
-                    ui.icon(IconName::GitBranch)
-                        .size(14)
-                        .text_color(if git_open {
-                            theme.accent
-                        } else {
-                            theme.muted_foreground
-                        });
+                    if ui
+                        .button("")
+                        .icon(IconName::GitBranch)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("变更面板（Git）")
+                        .clicked()
+                    {
+                        action = Action::ToggleGit;
+                    }
                 });
             if git_hit.hovered() {
                 ui.set_cursor(CursorIcon::Pointer);
-            }
-            if git_hit.clicked() {
-                action = Action::ToggleGit;
             }
             if ui
                 .button("")

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use cpui::{App, Appearance, FileDialog, Key, Shortcut, Ui};
 use serde_json::Value;
 
+use crate::agentview;
 use crate::attach::{self, Attachment};
 use crate::backend::{Backend, Command, HistoryItem, SessionRow, TaskRow, Update};
 use crate::chat::Chat;
@@ -46,6 +47,9 @@ pub struct Meta {
 pub struct Usage {
     pub input: u64,
     pub output: u64,
+    /// 正在生成的那一次调用已经吐出的估算 token：真正结算量要等 `usage.updated`，
+    /// 但界面不能等——一次调用跑十几秒，两行数字一直不动看着就像卡死了。
+    pub live: u64,
     /// 最近一次事件换算出的 token/s。
     pub rate: Option<f32>,
 }
@@ -57,6 +61,128 @@ impl Usage {
             Some(rate) if rate > 0.0 => format!("{rate:.0} t/s"),
             _ => "— t/s".to_string(),
         }
+    }
+
+    /// 「输入 X · 输出 Y」：输出把还没结算的流式估算一起加上，生成期间数字才会走。
+    pub fn token_line(&self) -> String {
+        format!("输入 {} · 输出 {}", self.input, self.output + self.live)
+    }
+}
+
+/// 输出速率：照 TUI 的算法（`assets/docs/TERMINAL_UI.md`）在桌面端重算一遍。
+///
+/// 内核的 `usage.updated` 是**一次模型调用结束**才来的，拿它算速度只能得到「上一轮用完
+/// 多少」，界面上一整轮都停在「— t/s」。这里改成跟着 `assistant.delta` /
+/// `assistant.reasoning` 走：
+///
+/// - token 用字符估（CJK 一字一 token，其余四字符一 token），与 TUI 同一个口径；
+/// - 只累计「真的在出字」的时间：相邻增量间隔超过 2 秒（工具执行、模型停顿）不计时；
+/// - 速率 = 会话累计估算 token ÷ 会话累计输出秒数，回合结束后**保留不归零**，
+///   这样停下来还能看到刚才跑多快；
+/// - 流中断回滚（`assistant.rollback`）时把本次调用已计入的量撤掉再重算。
+#[derive(Default)]
+pub struct StreamMeter {
+    /// 会话累计的估算输出 token。
+    tokens: f32,
+    /// 会话累计的有效输出秒数（不含 >2 秒的停顿）。
+    active: f32,
+    /// 上一次增量到达的时刻。
+    last: Option<Instant>,
+    /// 本次调用（自上次 `usage.updated` 以来）的估算量：结算/回滚时要扣回去。
+    call: f32,
+}
+
+impl StreamMeter {
+    /// 收到一段增量：记账、计时，并把新的速率写回 `usage.rate`。
+    fn push(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let add = estimate_tokens(delta);
+        self.tokens += add;
+        self.call += add;
+        if let Some(last) = self.last {
+            let gap = now.saturating_duration_since(last).as_secs_f32();
+            // 2 秒以上的空档是工具执行 / 模型停顿，不算「输出时间」。
+            if gap <= 2.0 {
+                self.active += gap;
+            }
+        }
+        self.last = Some(now);
+    }
+
+    /// 当前平均速率；样本太短（不到半秒）时不给数，免得开头蹦出一个 300 t/s。
+    fn rate(&self) -> Option<f32> {
+        if self.active >= 0.5 && self.tokens > 0.0 {
+            Some(self.tokens / self.active)
+        } else {
+            None
+        }
+    }
+
+    /// 一次调用结算：`usage.updated` 到了，估算量清掉（权威数字已经接上）。
+    fn settle(&mut self) {
+        self.call = 0.0;
+    }
+
+    /// 本次调用已经吐出的估算 token（界面把它临时加到「输出」上）。
+    fn live_tokens(&self) -> f32 {
+        self.call
+    }
+
+    /// 流中断：本次调用吐过的字数作废，不留在平均值里。
+    fn rollback(&mut self) {
+        self.tokens = (self.tokens - self.call).max(0.0);
+        self.call = 0.0;
+        self.last = None;
+    }
+}
+
+/// 字符 → token 的粗估：CJK（以及全角标点）一字一 token，其余按四字符一 token。
+fn estimate_tokens(text: &str) -> f32 {
+    let mut tokens = 0.0f32;
+    for character in text.chars() {
+        if (character as u32) >= 0x2E80 {
+            tokens += 1.0;
+        } else {
+            tokens += 0.25;
+        }
+    }
+    tokens
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    /// 估算口径与 TUI 一致：中文一字一 token，英文四字符一 token。
+    #[test]
+    fn estimate_follows_tui_rule() {
+        assert!((estimate_tokens("中文") - 2.0).abs() < f32::EPSILON);
+        assert!((estimate_tokens("abcd") - 1.0).abs() < f32::EPSILON);
+        assert!((estimate_tokens("中文abcd") - 3.0).abs() < f32::EPSILON);
+    }
+
+    /// 单条增量没有时间跨度：样本不到半秒不给速率（免得开头蹦出几百 t/s）。
+    #[test]
+    fn rate_needs_a_window() {
+        let mut meter = StreamMeter::default();
+        meter.push("一段输出");
+        assert_eq!(meter.rate(), None);
+        assert!(meter.live_tokens() > 0.0);
+    }
+
+    /// 「输出」把未结算的估算加在权威值上，结算后归位。
+    #[test]
+    fn token_line_counts_live_output() {
+        let usage = Usage {
+            input: 100,
+            output: 40,
+            live: 10,
+            rate: None,
+        };
+        assert_eq!(usage.token_line(), "输入 100 · 输出 50");
     }
 }
 
@@ -137,6 +263,18 @@ fn base64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// 撤回的排队正文并回输入框：草稿留着，撤回来的接在后面。
+///
+/// 直接替换会把用户刚打的字冲掉——撤回是为了接着改，不是清场。
+fn merge_withdrawn(composer: &mut String, text: &str) {
+    if composer.trim().is_empty() {
+        *composer = text.to_string();
+    } else {
+        composer.push_str("\n\n");
+        composer.push_str(text);
+    }
+}
+
 /// 排队中的一条消息：原文 + 随它一起走的图片。
 struct Queued {
     text: String,
@@ -183,6 +321,14 @@ pub struct Desktop {
     tool_error: String,
     /// 提示词附加段的编辑草稿。
     prompt_append: String,
+    /// 当前装配好的 system prompt（只读投影，提示词页照原样显示）。
+    system_prompt: String,
+    /// system prompt 模板的实际落点（空串＝这份构建用的是编译期内嵌模板）。
+    prompt_templates: String,
+    /// 「提示词管理」列表：(正文, 「07-12 15:03」)。
+    prompt_history: Vec<(String, String)>,
+    /// 那一栏的搜索词。
+    prompt_query: String,
     /// 计划模式（`plan` / `solve` / `programming`，空串表示普通模式）。
     mode: String,
     /// `config.toml` 的段快照（设置页配置栏）。
@@ -197,12 +343,24 @@ pub struct Desktop {
     entity_draft: Option<entityview::Draft>,
     /// 上一次写清单的报错（成功时清空）。
     entity_error: String,
+    /// 上面那条报错属于哪一份清单：只在该清单页显示，切栏不串台。
+    entity_error_pane: String,
     /// 是否有一条清单写入在路上（按钮显示「保存中…」）。
     entity_busy: bool,
     /// 写入成功后是否关掉表单（失败时留着好改）。
     entity_close: bool,
     /// 已经点过一次「删」、等第二次确认的那一条（清单键）。
     entity_pending: Option<String>,
+    /// 子代理栏的清单（含发现诊断与写入目录）。
+    agents: Option<agentview::AgentCatalog>,
+    /// 正在编辑的子代理表单（同一时刻只开一份）。
+    agent_draft: Option<agentview::Draft>,
+    /// 上一次写子代理的报错（成功时清空）。
+    agent_error: String,
+    /// 子代理写入是否在路上（按钮转圈并挡连点）。
+    agent_busy: bool,
+    /// 已经点过一次「删」、等第二次确认的那个子代理。
+    agent_pending: Option<String>,
     /// 当前外观；`System` 时由 cpui 跟着 Windows 的深浅色走。
     appearance: Appearance,
     /// 上一帧真正交给 cpui 的外观：只有变了才重设，别每帧重置主题动画。
@@ -215,6 +373,8 @@ pub struct Desktop {
     undo: Vec<String>,
     /// 命令候选菜单的翻页位置（滚轮改的就是它）。
     palette: chatview::PaletteState,
+    /// 排队列表的展开状态（超过一屏时才有意义）。
+    queue_state: chatview::QueueState,
     /// `/model` 的选择器是否开着（对话页弹层，不进设置页）。
     model_picker: bool,
     /// 点开的大图（拖动 / 缩放 / 复制）；画在整页之上。
@@ -247,9 +407,10 @@ pub struct Desktop {
     /// 输入框里的粘贴是 cpui 自己办的，我们只能在**它落字之后**把那段换成占位符，
     /// 所以这里留几帧重试，而不是当场改。
     pending_paste: Option<(String, u8)>,
-    /// 提交时间与起始输出量，用来算 token/s。
+    /// 提交时间，用来报「用时 N 秒」。
     run_started: Option<Instant>,
-    output_at_start: u64,
+    /// 输出速率的估算器（流式增量 → token/s，见 [`StreamMeter`]）。
+    stream: StreamMeter,
     /// 自绘标题栏：上一次在标题区按下的时刻（双击最大化）。
     title_press: Option<Instant>,
     /// 自绘标题栏：按下时的指针位置，移动超过阈值才交给系统拖动。
@@ -273,7 +434,114 @@ pub struct Desktop {
     closed_sessions: HashSet<String>,
     /// 点了标签、正等内核换会话：(新选中的下标, 切换前那一格)。
     tab_switch: Option<(usize, usize)>,
+    /// 界面发出的第几次换会话请求（从 1 起）。
+    ///
+    /// 换会话要重起内核，几秒后才回来；这期间人可能又点了「新建」或另一个会话。
+    /// 请求号回传让它认得出「这份正文是不是我要的那一次」——迟到的旧结果一律丢掉，
+    /// 绝不能铺到新会话那一格上。
+    switch_seq: u64,
+    /// 生成中翻看别的会话：一份从磁盘转录回放出来的只读正文，带着它是哪条会话。
+    ///
+    /// 回合在途时内核被独占，换会话要等它收工；这期间点别的会话标签只切到这份快照上，
+    /// 内核那条正文（`chat`）原样留在后台继续收流。回合结束时若还停在预览里，
+    /// `finish_preview` 再真正切过去。
+    preview: Option<(String, Chat)>,
     should_quit: bool,
+}
+
+/// 会话列表回来时把标签对齐：补 id、换标题，当前会话必要时补一格或就地接管一格。
+///
+/// 抽成自由函数是为了能在不开窗口的情况下单独测「换工作区后不留下死标签」这条路径
+/// （见文件末尾的 `tab_tests`）。
+fn align_tabs(
+    tabs: &mut Vec<Tab>,
+    active: &mut usize,
+    rows: &[SessionRow],
+    current: &str,
+    previous: &str,
+    closed: &HashSet<String>,
+) {
+    // 当前会话已经有格了就不拿它去填空白格：刚重开的空会话正等内核报新 id，
+    // 这一下要是把它填成「上一个会话」，就会出现两格指同一条、新 id 又开一格。
+    let current_taken = tabs.iter().any(
+        |tab| matches!(&tab.target, TabTarget::Session(id) if !id.is_empty() && id == current),
+    );
+    for tab in tabs.iter_mut() {
+        let TabTarget::Session(id) = &mut tab.target else {
+            continue;
+        };
+        // 空白标签就是刚新建的那一格：当前会话的 id 直接填给它。
+        if id.is_empty() && !current.is_empty() && !current_taken && !closed.contains(current) {
+            *id = current.to_string();
+        }
+        if let Some(row) = rows.iter().find(|row| &row.id == id) {
+            if !row.title.trim().is_empty() {
+                tab.title = row.title.clone();
+            }
+            // 列表是索引里的事实：0 条消息的会话随时会被内核回收，标成空占位。
+            tab.blank = row.messages == 0;
+        }
+    }
+    let known = tabs
+        .iter()
+        .any(|tab| matches!(&tab.target, TabTarget::Session(id) if id == current));
+    // 刚被关掉的那一格不补回来：换会话失败时后端会刷一次列表，刷一次就把标签
+    // 重新插回去的话，关掉的动作看起来等于没生效。
+    if current.is_empty() || known || closed.contains(current) {
+        return;
+    }
+    let row = rows.iter().find(|row| row.id == current);
+    let title = row
+        .map(|row| row.title.clone())
+        .unwrap_or_else(|| "会话".to_string());
+    // 「当前会话不在标签里」有两种来路，落点不一样：
+    //
+    // * 手上这一格是空会话（0 条消息），而它已经从索引里消失——内核收尾时把空占位
+    //   连同索引记录一起丢掉，「打开工作区文件夹」每次重起内核都走这条路。这时把
+    //   这一格就地改成新会话，**不再补一格**；否则原来那格会变成一条永远点不开的
+    //   死标签，点一次弹一次「未找到会话」，用户看到的就是「换完工作区多出一个会话、
+    //   点回原来那个直接报错」。
+    // * 别的情况（启动后第一次拉列表、在别处换过会话、那一格有内容）：老老实实补一格。
+    //
+    // 「是不是空占位」不能只看 `blank`：内核重起得很快，新会话在索引里可能还没落盘，
+    // 于是那一格从没被标成空占位。补一条判据——**上一刻还是当前会话、这一下从索引里
+    // 消失了**。内核只会在退场收尾时丢掉 0 条消息的空会话，因此「刚还是当前、转眼没了」
+    // 本身就是「它一句话都没说」的证据。
+    let dead_blank = |tab: &Tab| {
+        matches!(&tab.target, TabTarget::Session(id)
+            if !id.is_empty()
+                && !rows.iter().any(|row| &row.id == id)
+                && (tab.blank || (!previous.is_empty() && id == previous)))
+    };
+    let takeover = if tabs.get(*active).is_some_and(dead_blank) {
+        Some(*active)
+    } else {
+        tabs.iter().position(dead_blank)
+    };
+    if let Some(index) = takeover {
+        tabs[index].target = TabTarget::Session(current.to_string());
+        tabs[index].unread = false;
+        // 标题与「是不是空占位」都按索引里的事实更新；索引里还没这一条就保留原标题
+        // （空会话本来就叫「新会话」，改成「会话」反而像另一条）。
+        if let Some(row) = row {
+            if !row.title.trim().is_empty() {
+                tabs[index].title = row.title.clone();
+            }
+            tabs[index].blank = row.messages == 0;
+        }
+        // 单测里这条会写进用户真实的 desktop.log，测试用的假会话 id 不该出现在那儿。
+        if !cfg!(test) {
+            crate::log::line(&format!("空会话已被内核回收，这一格就地改成 {current}"));
+        }
+        return;
+    }
+    tabs.push(Tab::session(current, title));
+    *active = tabs.len() - 1;
+    // 启动时那一格多半就是内核刚开出来的空会话：按索引里的消息数标成占位，
+    // 切走再点回来才不会被「记录已经不存在」挡住。
+    if let Some(row) = row {
+        tabs[*active].blank = row.messages == 0;
+    }
 }
 
 impl Desktop {
@@ -319,6 +587,10 @@ impl Desktop {
             tool_switches: Vec::new(),
             tool_error: String::new(),
             prompt_append: String::new(),
+            system_prompt: String::new(),
+            prompt_templates: String::new(),
+            prompt_history: Vec::new(),
+            prompt_query: String::new(),
             mode: String::new(),
             config: Vec::new(),
             config_note: String::new(),
@@ -326,15 +598,22 @@ impl Desktop {
             entities: Vec::new(),
             entity_draft: None,
             entity_error: String::new(),
+            entity_error_pane: String::new(),
             entity_busy: false,
             entity_close: false,
             entity_pending: None,
+            agents: None,
+            agent_draft: None,
+            agent_error: String::new(),
+            agent_busy: false,
+            agent_pending: None,
             appearance: Appearance::System,
             appearance_applied: Appearance::System,
             net: None,
             pending_delete: None,
             undo: Vec::new(),
             palette: chatview::PaletteState::default(),
+            queue_state: chatview::QueueState::default(),
             model_picker: false,
             lightbox: None,
             last_composer: String::new(),
@@ -350,7 +629,7 @@ impl Desktop {
             pastes: Vec::new(),
             pending_paste: None,
             run_started: None,
-            output_at_start: 0,
+            stream: StreamMeter::default(),
             title_press: None,
             title_anchor: None,
             sidebar_collapsed: false,
@@ -361,8 +640,20 @@ impl Desktop {
             closed_subagents: HashSet::new(),
             closed_sessions: HashSet::new(),
             tab_switch: None,
+            switch_seq: 0,
+            preview: None,
             should_quit: false,
         }
+    }
+
+    /// 流式增量到达：记进速率估算器，并把「输出」的实时估算同步给遥测块。
+    fn stream_output(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        self.stream.push(delta);
+        self.usage.live = self.stream.live_tokens().round() as u64;
+        self.usage.rate = self.stream.rate();
     }
 
     /// 排空后端更新。
@@ -375,6 +666,9 @@ impl Desktop {
                     self.status = "就绪".to_string();
                     crate::log::line(&format!("内核就绪：模型 {model}，工作区 {workspace}"));
                     self.backend.send(Command::LoadSettings);
+                    // 命令候选里的 `/skill:<名>` 来自工作区已装载的 Skill：启动时就拉一次，
+                    // 否则菜单里只剩注册表命令（设置页的「Skills」栏读的是同一份）。
+                    self.backend.send(Command::LoadSkills);
                     // 会话 ID 与列表要主动拉一次：内核把 ID 报在就绪回调里，
                     // 界面不主动问就只能在侧栏看到「内核未返回会话 ID」。
                     self.backend.send(Command::ListSessions);
@@ -469,7 +763,9 @@ impl Desktop {
                     self.status = "生成中".to_string();
                     self.chat.begin_run();
                     self.run_started = Some(Instant::now());
-                    self.output_at_start = self.usage.output;
+                    // 新一轮从零开始累计「本次调用」的估算量；会话平均速率保留。
+                    self.stream.settle();
+                    self.usage.live = 0;
                 }
                 Update::Event { name, data } => self.apply_event(&name, &data),
                 Update::Finished { run_id } => {
@@ -500,10 +796,16 @@ impl Desktop {
                         self.chat.push_user(&next.text);
                         self.status = "提交中".to_string();
                         self.backend.send(Command::Submit(next.text, next.images));
+                    } else {
+                        // 生成中点开的那一格：这会儿内核空闲了，补上真正的切换。
+                        self.finish_preview();
                     }
                 }
                 Update::Sessions { rows, current } => {
                     self.sessions = rows;
+                    // 先记住「这份列表之前界面以为的当前会话」：换工作区重起内核之后，
+                    // 空占位会被丢掉，这一格要就地改成新会话（见 `align_tabs`）。
+                    let previous = self.meta.session.clone();
                     if !current.is_empty() {
                         self.meta.session = current;
                     }
@@ -511,46 +813,56 @@ impl Desktop {
                     // 先借出去再还回来，免得 `&self.sessions` 和 `&mut self` 打架。
                     let rows = std::mem::take(&mut self.sessions);
                     let current = self.meta.session.clone();
-                    self.sync_tabs(&rows, &current);
+                    self.sync_tabs(&rows, &current, &previous);
                     self.sessions = rows;
                 }
-                Update::History(items) => {
-                    self.chat.clear();
-                    self.todo.clear();
-                    for item in items {
-                        match item {
-                            HistoryItem::User(text) => self.chat.push_user(&text),
-                            HistoryItem::Thinking(text) => self.chat.push_thinking(&text),
-                            HistoryItem::Assistant(text) => self.chat.push_assistant(&text),
-                            HistoryItem::Tool {
-                                id,
-                                name,
-                                arguments,
-                                ok,
-                                output,
-                            } => {
-                                self.chat.tool_started(&id, &name, arguments);
-                                if let Some(ok) = ok {
-                                    self.chat.tool_finished(&id, ok, &output);
-                                }
-                            }
+                Update::History { request, items } => {
+                    // 迟到的旧结果：这期间人已经点过「新建」或另一个会话，这份正文属于
+                    // 上一次请求，不属于眼前这一格。铺进来就会把旧会话的记录画进新会话，
+                    // 还顺手把新会话的「空占位」标记清掉——之后切回它，内核已经把这条
+                    // 0 消息的会话回收了，只剩一句「会话不存在」。
+                    if request == self.switch_seq {
+                        if !items.is_empty() {
+                            // 回放里有内容：这一格不是空占位，内核退场时不会被丢掉。
+                            self.mark_tab_used();
                         }
+                        self.chat.clear();
+                        self.todo.clear();
+                        Self::fill_chat(items, &mut self.chat);
+                        self.backend.send(Command::ListSessions);
                     }
-                    self.backend.send(Command::ListSessions);
                 }
                 // 切会话成功：标签栏里选中的那格留下来，页面回到对话。
-                Update::Switched => {
-                    self.tab_switch = None;
-                    self.view = View::Chat;
-                    if self.status == "切换中…" {
-                        self.status = "就绪".to_string();
+                Update::Switched { request } => {
+                    if request == self.switch_seq {
+                        self.tab_switch = None;
+                        self.view = View::Chat;
+                        if self.status == "切换中…" {
+                            self.status = "就绪".to_string();
+                        }
                     }
                 }
                 Update::SwitchFailed {
+                    request,
                     session_id,
                     message,
                     missing,
-                } => self.switch_failed(&session_id, message, missing),
+                } => {
+                    // 旧请求的失败同样不认：那一次的标签早就不在眼前了，摘它只会摘错格。
+                    if request == self.switch_seq {
+                        self.switch_failed(&session_id, message, missing)
+                    }
+                }
+                // 只读预览：写进预览那份正文，绝不碰 `chat`（那还是内核手上这一回合）。
+                Update::Preview { session_id, items } => {
+                    self.preview_ready(&session_id, items);
+                }
+                Update::PreviewFailed { message } => {
+                    // 会话没了：预览收起来，退回内核手上那一格，并说清为什么。
+                    self.preview = None;
+                    self.land_on_live_tab();
+                    self.chat.push_notice(&message);
+                }
                 Update::Settings {
                     approval,
                     effort,
@@ -592,9 +904,33 @@ impl Desktop {
                     self.tool_error = message;
                 }
                 Update::PromptAppend(text) => self.prompt_append = text,
+                Update::SystemPrompt { text, dir } => {
+                    self.system_prompt = text;
+                    self.prompt_templates = dir;
+                }
+                Update::PromptHistory(rows) => self.prompt_history = rows,
+                Update::Agents(catalog) => {
+                    self.agents = Some(catalog);
+                    self.agent_busy = false;
+                }
+                Update::AgentSaved(catalog) => {
+                    // 写成功＝表单收工：清单换成刚读回来的那一份，报错清空。
+                    self.agents = Some(catalog);
+                    self.agent_draft = None;
+                    self.agent_error.clear();
+                    self.agent_pending = None;
+                    self.agent_busy = false;
+                }
+                Update::AgentFailed(message) => {
+                    // 失败时表单留着：名字、提示词都还在，改一处再存即可。
+                    self.agent_error = message;
+                    self.agent_busy = false;
+                }
                 Update::Mode(mode) => {
                     self.meta.mode = mode.clone();
                     self.mode = mode;
+                    // 模式区块就挂在 system prompt 尾巴上，提示词页的正文明细跟着变。
+                    self.backend.send(Command::LoadSystemPrompt);
                 }
                 Update::NetApproval(pending) => self.net = pending,
                 Update::Config(sections) => self.config = sections,
@@ -611,15 +947,20 @@ impl Desktop {
                     }
                     self.entity_busy = false;
                     self.entity_error.clear();
+                    self.entity_error_pane.clear();
                     if self.entity_close {
                         self.entity_draft = None;
                         self.entity_close = false;
                     }
                 }
-                Update::EntityFailed(message) => {
+                Update::EntityFailed {
+                    collection,
+                    message,
+                } => {
                     self.entity_busy = false;
                     self.entity_close = false;
                     self.entity_error = message;
+                    self.entity_error_pane = collection;
                 }
                 // 只有 `--probe` 会发这条；正常运行期不该有界面消费它。
                 Update::ReviewProbe(line) => eprintln!("{line}"),
@@ -636,9 +977,22 @@ impl Desktop {
         }
         let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("");
         match name {
-            "assistant.delta" => self.chat.append_delta(text("delta")),
+            "assistant.delta" => {
+                self.chat.append_delta(text("delta"));
+                self.stream_output(text("delta"));
+            }
             // 下面四条只在嵌入模式（`stream_partials`）出现，见 `docs/API.md` 的可选事件。
-            "assistant.reasoning" => self.chat.append_reasoning(text("delta")),
+            "assistant.reasoning" => {
+                // 思考段也是模型吐出来的字：TUI 的速率把两者一起算，桌面端照同一口径。
+                self.chat.append_reasoning(text("delta"));
+                self.stream_output(text("delta"));
+            }
+            // 流中断、重试：这一轮已计入的估算量作废，速率回到上一次的平均值。
+            "assistant.rollback" => {
+                self.stream.rollback();
+                self.usage.live = 0;
+                self.usage.rate = self.stream.rate();
+            }
             "tool.call_started" => self
                 .chat
                 .tool_call_started(text("tool_call_id"), text("tool")),
@@ -689,7 +1043,11 @@ impl Desktop {
                 self.chat.finish(text("result"));
                 self.status = "就绪".to_string();
                 self.todo.clear();
-                self.usage.rate = None;
+                // 速率**不归零**：TUI 的规矩是「回合结束后平均值保留」，停下来还能看到
+                // 刚才跑多快；下一次出字时会接着算会话平均。
+                self.stream.settle();
+                self.usage.live = 0;
+                self.usage.rate = self.stream.rate();
             }
             "run.failed" => {
                 let message = match text("message") {
@@ -711,6 +1069,8 @@ impl Desktop {
                 }
             }
             "usage.updated" => {
+                // 一次模型调用的权威结算：IN/OUT 换成内核给的数，之前那条流式估算
+                // 已经算进 OUT 里了（否则会一直挂在「输出」上重复计数）。
                 self.usage.input = data
                     .get("input_tokens")
                     .and_then(Value::as_u64)
@@ -719,13 +1079,9 @@ impl Desktop {
                     .get("output_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                if let Some(started) = self.run_started {
-                    let seconds = started.elapsed().as_secs_f32();
-                    let produced = self.usage.output.saturating_sub(self.output_at_start) as f32;
-                    if seconds > 0.3 {
-                        self.usage.rate = Some(produced / seconds);
-                    }
-                }
+                self.stream.settle();
+                self.usage.live = 0;
+                self.usage.rate = self.stream.rate();
             }
             "confirmation.required" => {
                 let total = data
@@ -896,6 +1252,11 @@ impl Desktop {
     /// 只能读这一帧的原始按键：带 Shift 或 Ctrl 的 Enter 留给换行，输入法组字中（`preedit`
     /// 非空）的那一下 Enter 是在选字。
     fn enter_submit(&mut self, ui: &mut Ui<'_>) {
+        // 这一帧的 Enter 已经在候选菜单里当过「补全」了：别再顺手发出去。
+        if self.palette.ate_enter {
+            self.palette.ate_enter = false;
+            return;
+        }
         let enter_send = {
             let input = ui.input();
             input.keys.contains(&Key::Enter)
@@ -929,8 +1290,18 @@ impl Desktop {
             }
         }
         if ui.key_pressed(Key::Escape) {
+            // 候选菜单开着时，Esc 先关菜单（Codex 的 popup 先吃键），别顺手把回合取消了。
+            if !self.palette.closed
+                && !crate::commands::palette(self.composer.as_str(), &self.skills).is_empty()
+            {
+                self.palette.closed = true;
+                return;
+            }
             if self.pending.is_some() {
                 self.pending = None;
+            } else if self.on_preview() {
+                // 只看了一眼的那一页：Esc 退回内核手上这一格，别顺手把回合取消了。
+                self.land_on_live_tab();
             } else if self.running {
                 self.backend.send(Command::Cancel);
             } else if self.view != View::Chat {
@@ -938,7 +1309,11 @@ impl Desktop {
             }
         }
         // 只有输入框空着才抢上下键：里面有字时那是光标移动。
-        if self.view == View::Chat && self.composer.trim().is_empty() && !self.history.is_empty() {
+        if self.view == View::Chat
+            && !self.on_preview()
+            && self.composer.trim().is_empty()
+            && !self.history.is_empty()
+        {
             if ui.key_pressed(Key::Up) {
                 self.history_cursor = Some(match self.history_cursor {
                     None => self.history.len() - 1,
@@ -967,15 +1342,12 @@ impl Desktop {
 
     /// 往输入区挂一个附件；重复路径不重复挂，编号永远连号。
     fn push_attachment(&mut self, path: PathBuf) {
-        if self.attach.iter().any(|item| item.path == path) {
+        if !attach::add(&mut self.attach, path) {
             return;
         }
-        let index = self.attach.len() + 1;
-        self.attach.push(Attachment::new(index, path));
-        crate::log::line(&format!(
-            "附加文件：{}",
-            self.attach[index - 1].path.display()
-        ));
+        if let Some(item) = self.attach.last() {
+            crate::log::line(&format!("附加文件：{}", item.path.display()));
+        }
     }
 
     /// 附件里的图片 → 视觉通道载荷：视觉只吃 png/jpeg/webp，
@@ -1082,6 +1454,7 @@ impl Desktop {
     fn enter_sends(&self) -> bool {
         self.view == View::Chat
             && !self.on_subagent_tab()
+            && !self.on_preview()
             && self.net.is_none()
             && self.pending.is_none()
             && !self.model_picker
@@ -1089,8 +1462,8 @@ impl Desktop {
     }
 
     fn submit(&mut self) {
-        // 子代理那页是只读的：输入区根本没画，这里再兜一层，别让回车把话发进主会话。
-        if self.on_subagent_tab() {
+        // 子代理那页与只读预览页都没画输入区，这里再兜一层，别让回车把话发进主会话。
+        if self.on_subagent_tab() || self.on_preview() {
             return;
         }
         // 先展开粘贴占位符，再按老规矩处理命令与附件图例。
@@ -1103,15 +1476,19 @@ impl Desktop {
         if text.is_empty() {
             return;
         }
-        // 命令不吃附件图例（`/review src` 这类参数不能被路径串味）。
-        if !text.starts_with('/') {
+        // `/skill:<名> [任务]` 是运行期命令：注册表里没有它，加载技能的是内核那套
+        // 「活动 Skill 上下文」（`omnicrawl-host` 的 `TurnRunner` 在提交前拦截）。
+        // 所以它照常当一轮对话发出去；落到 `run_command` 只会变成一句「未知命令」。
+        let skill_turn = commands::is_skill_command(&text);
+        // 命令不吃附件图例（`/review src` 这类参数不能被路径串味）；Skill 是一轮对话，照吃。
+        if !text.starts_with('/') || skill_turn {
             text.push_str(&self.attachment_legend());
         }
         self.composer.clear();
         self.attach.clear();
         self.history_cursor = None;
         crate::log::line(&format!("提交 {} 字", text.chars().count()));
-        if text.starts_with('/') {
+        if text.starts_with('/') && !skill_turn {
             self.run_command(&text);
             return;
         }
@@ -1123,6 +1500,8 @@ impl Desktop {
             }
         }
         let images = self.pending_images();
+        // 说过话就不再是空占位：这一格的 id 内核不会再回收。
+        self.mark_tab_used();
         if self.running {
             self.queue.push(Queued { text, images });
             return;
@@ -1132,6 +1511,29 @@ impl Desktop {
         self.backend.send(Command::Submit(text, images));
     }
 
+    /// 撤回一条排队消息：移出队列、正文回到输入框，接着改完再发。
+    ///
+    /// 图片随消息走的是 base64，撤回时回不到「附件芯片」那一层（芯片要的是路径），
+    /// 所以这里如实说一声：文字回来了，图得重新挂。
+    fn withdraw_queued(&mut self, index: usize) {
+        if index >= self.queue.len() {
+            return;
+        }
+        let item = self.queue.remove(index);
+        merge_withdrawn(&mut self.composer, &item.text);
+        crate::log::line(&format!("撤回排队消息 #{}", index + 1));
+        if !item.images.is_empty() {
+            self.chat.push_notice(&format!(
+                "这条排队消息带着 {} 张图片，文字已回到输入框，图片需要重新附上。",
+                item.images.len()
+            ));
+        }
+        // 撤回后光标该落在末尾：换一个编辑区 id 就等于换一个光标（同补全那一套），
+        // 再让输入区这一帧把焦点收回来，撤完就能直接改。
+        self.palette.caret_anchor += 1;
+        self.queue_state.refocus = true;
+    }
+
     /// 新建会话：三个入口（会话页「新建」、`/新建` 命令、托盘菜单）共用这一条。
     ///
     /// 之前会话页的「新建」只发了 `Command::NewSession` 就完事——后端确实建了新会话，
@@ -1139,12 +1541,43 @@ impl Desktop {
     /// 切回对话页、当场清空上一段记录，再请后端换一个空会话（后端回来的
     /// `Update::History(空)` 会再清一次，是幂等的）。
     fn new_session(&mut self, source: &str) {
-        self.backend.send(Command::NewSession);
+        self.start_session(None, source);
+    }
+
+    /// 在某个工作区下新建会话：会话页每个组头那颗按钮走这里。
+    ///
+    /// 不用先「打开工作区」再新建——`switch_session("", Some(root))` 本来就是「按新根重起
+    /// 内核 + 建一条新会话」，一步到位；回来的 `Update::Ready` 会把侧栏工作区、模型和
+    /// Skill 清单一起刷新。
+    fn new_session_in(&mut self, workspace: &str, source: &str) {
+        self.start_session(Some(workspace), source);
+    }
+
+    /// 新建会话的公共部分：`workspace` 为 `Some` 时换到那个工作区再建。
+    fn start_session(&mut self, workspace: Option<&str>, source: &str) {
+        // 新建会话要重起内核（换一条会话），回合在途时它被独占：这里先别动正文，
+        // 否则清空之后才发现换不过去，正在跑的这段就从眼前消失了。
+        if self.running {
+            self.chat.push_notice(
+                "当前回合还在跑，等它结束再新建会话（标签栏里的其他会话可以先看去）。",
+            );
+            return;
+        }
+        // 这一次请求独占一个号：之前还没回来的切换结果从此作废（见 `Update::History`）。
+        self.switch_seq += 1;
+        match workspace {
+            Some(path) => self.backend.send(Command::NewSessionIn {
+                request: self.switch_seq,
+                workspace: path.to_string(),
+            }),
+            None => self.backend.send(Command::NewSession(self.switch_seq)),
+        }
         self.view = View::Chat;
         self.chat.clear();
         self.todo.clear();
         self.pending = None;
         self.pending_delete = None;
+        self.preview = None;
         // 手上要是还有一次没回来的切换，它的结果对新会话没意义了：丢掉这层「正等切换」。
         self.tab_switch = None;
         self.rename_draft.clear();
@@ -1159,13 +1592,18 @@ impl Desktop {
             Some(index) => {
                 self.active_tab = index;
                 self.tabs[index].unread = false;
+                self.tabs[index].blank = true;
             }
             None => {
                 self.tabs.push(Tab::session(String::new(), "新会话"));
                 self.active_tab = self.tabs.len() - 1;
+                self.tabs[self.active_tab].blank = true;
             }
         }
-        crate::log::line(&format!("新建会话（{source}）"));
+        match workspace {
+            Some(path) => crate::log::line(&format!("新建会话（{source}，工作区 {path}）")),
+            None => crate::log::line(&format!("新建会话（{source}）")),
+        }
     }
 
     // ---------------------------------------------------------------- 标签
@@ -1202,41 +1640,124 @@ impl Desktop {
         self.tabs.len() - 1
     }
 
-    /// 会话列表回来时把标签对齐：补 id、换标题，新会话补一格并选中。
-    fn sync_tabs(&mut self, rows: &[SessionRow], current: &str) {
-        for tab in &mut self.tabs {
-            let TabTarget::Session(id) = &mut tab.target else {
-                continue;
-            };
-            // 空白标签就是刚新建的那一格：当前会话的 id 直接填给它。
-            if id.is_empty() && !current.is_empty() && !self.closed_sessions.contains(current) {
-                *id = current.to_string();
+    /// 这一格有内容了：不再是可被内核回收的空占位。
+    fn mark_tab_used(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if matches!(tab.target, TabTarget::Session(_)) {
+                tab.blank = false;
             }
-            if let Some(row) = rows.iter().find(|row| &row.id == id) {
-                if !row.title.trim().is_empty() {
-                    tab.title = row.title.clone();
-                }
-            }
-        }
-        let known = self
-            .tabs
-            .iter()
-            .any(|tab| matches!(&tab.target, TabTarget::Session(id) if id == current));
-        // 刚被关掉的那一格不补回来：换会话失败时后端会刷一次列表，刷一次就把标签
-        // 重新插回去的话，关掉的动作看起来等于没生效。
-        if !current.is_empty() && !known && !self.closed_sessions.contains(current) {
-            // 当前会话不在标签里（启动后第一次拉列表、或者别处换过会话）：补一格。
-            let title = rows
-                .iter()
-                .find(|row| row.id == current)
-                .map(|row| row.title.clone())
-                .unwrap_or_else(|| "会话".to_string());
-            self.tabs.push(Tab::session(current, title));
-            self.active_tab = self.tabs.len() - 1;
         }
     }
 
+    /// 把一份回放条目铺进某个对话区（调用方先清空）。
+    fn fill_chat(items: impl IntoIterator<Item = HistoryItem>, chat: &mut Chat) {
+        for item in items {
+            match item {
+                HistoryItem::User(text) => chat.push_user(&text),
+                HistoryItem::Thinking(text) => chat.push_thinking(&text),
+                HistoryItem::Assistant(text) => chat.push_assistant(&text),
+                HistoryItem::Tool {
+                    id,
+                    name,
+                    arguments,
+                    ok,
+                    output,
+                } => {
+                    chat.tool_started(&id, &name, arguments);
+                    if let Some(ok) = ok {
+                        chat.tool_finished(&id, ok, &output);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 预览正文到货：铺进预览那一格，人当场就能翻。
+    fn preview_ready(&mut self, session_id: &str, items: Vec<HistoryItem>) {
+        // 到货慢了一拍、人已经点回内核那格了：这份快照没人看，丢掉。
+        if !matches!(&self.preview, Some((id, _)) if id == session_id) {
+            return;
+        }
+        let mut chat = Chat::new();
+        Self::fill_chat(items, &mut chat);
+        if let Some((_, slot)) = self.preview.as_mut() {
+            *slot = chat;
+        }
+    }
+
+    /// 回合结束：还停在预览里就真正切过去（内核这会儿空闲了）。
+    ///
+    /// 生成中点开的那一格只有「看」，现在补上「切」——否则用户点了别的会话，
+    /// 回合跑完之后还得再点一次才真回去。
+    fn finish_preview(&mut self) {
+        let Some((id, _)) = self.preview.take() else {
+            return;
+        };
+        // 内核手上已经是这条了（期间别处切过）：什么也不用做。
+        if id.is_empty() || id == self.meta.session {
+            return;
+        }
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| matches!(&tab.target, TabTarget::Session(current) if *current == id))
+        else {
+            return;
+        };
+        // 切换失败要退回「内核手上那一格」，不是退回这一格自己（那就是原地不动了）。
+        let previous = self
+            .tabs
+            .iter()
+            .position(|tab| {
+                matches!(&tab.target, TabTarget::Session(current) if *current == self.meta.session)
+            })
+            .unwrap_or(self.active_tab);
+        self.status = "切换中…".to_string();
+        self.tab_switch = Some((index, previous));
+        self.active_tab = index;
+        self.send_switch(id);
+    }
+
+    /// 会话列表回来时把标签对齐：补 id、换标题，新会话补一格并选中。
+    ///
+    /// `previous` 是这份列表落地前界面以为的当前会话：内核重起把空占位丢掉之后，
+    /// 靠它认出「眼前这一格已经被回收」，交给 `align_tabs` 就地改写。
+    fn sync_tabs(&mut self, rows: &[SessionRow], current: &str, previous: &str) {
+        // 对齐规则在 `align_tabs` 里（自由函数，好单测「换工作区不留下死标签」）。
+        align_tabs(
+            &mut self.tabs,
+            &mut self.active_tab,
+            rows,
+            current,
+            previous,
+            &self.closed_sessions,
+        );
+    }
+
+    /// 发一次换会话请求，领一个请求号。
+    ///
+    /// 号只在这里发：后端会把它原样带回来（`Update::History` / `Switched` /
+    /// `SwitchFailed`），界面只认等于手上这个号的结果。否则「切旧会话」途中点了
+    /// 「新建」，那次旧会话的正文回来时会把新会话那一格写成旧会话的样子。
+    fn send_switch(&mut self, id: String) {
+        self.switch_seq += 1;
+        self.backend
+            .send(Command::SwitchSession(id, self.switch_seq));
+    }
+
+    /// 生成中点一个会话标签，该不该只读预览而不是真切。
+    ///
+    /// 真切要重起内核，而回合在途时内核被独占（`switch_session` 会回 `RUN_ACTIVE`），
+    /// 那一下只会把标签退回来、什么都不给。所以这时只读快照。
+    fn previews_instead_of_switching(running: bool, id: &str, current: &str) -> bool {
+        running && !id.is_empty() && id != current
+    }
+
     /// 选一个标签：主会话要请内核换过去，子代理只换正文。
+    ///
+    /// 回合在途时内核被独占（换会话要重起内核），点别的会话标签只能**看**：切到一份
+    /// 磁盘转录回放出来的只读正文上，内核那条继续在后台收流，回合结束时
+    /// `finish_preview` 再真切过去。
     fn select_tab(&mut self, index: usize) {
         let previous = self.active_tab;
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -1247,17 +1768,37 @@ impl Desktop {
         self.view = View::Chat;
         let id = match &tab.target {
             TabTarget::Session(id) => id.clone(),
-            TabTarget::Subagent { .. } => return,
+            TabTarget::Subagent { .. } => {
+                // 子代理那格只是换正文：内核手上那条继续在后台跑，预览也该收起来。
+                self.preview = None;
+                return;
+            }
         };
-        // 已经是内核里那一个：不重起，省一次几秒的等待。
+        // 已经是内核里那一个：不重起，省一次几秒的等待（预览也该收起来）。
         if id.is_empty() || id == self.meta.session {
+            self.preview = None;
+            return;
+        }
+        if Self::previews_instead_of_switching(self.running, &id, &self.meta.session) {
+            self.open_preview(id);
             return;
         }
         // 正文不在这里清：等 `Update::History` 落地再换。切失败时对话区仍留着原来那段，
         // 否则一次失败的切换会先把正文清空、再只留一条报错。
+        self.preview = None;
         self.status = "切换中…".to_string();
         self.tab_switch = Some((index, previous));
-        self.backend.send(Command::SwitchSession(id));
+        self.send_switch(id);
+    }
+
+    /// 生成中点开别的会话：先挂一份空正文占位，再请后端从转录回放。
+    fn open_preview(&mut self, id: String) {
+        // 手上有同一格的快照就留着（翻回去不闪一下空白），换个会话才换一份。
+        let same = matches!(&self.preview, Some((current, _)) if *current == id);
+        if !same {
+            self.preview = Some((id.clone(), Chat::new()));
+            self.backend.send(Command::PreviewSession(id));
+        }
     }
 
     /// 换会话失败：收起「正等切换」的状态，必要时把这格死标签摘掉。
@@ -1268,6 +1809,23 @@ impl Desktop {
     fn switch_failed(&mut self, session_id: &str, message: String, missing: bool) {
         let previous = self.tab_switch.take().map(|(_, previous)| previous);
         if missing {
+            // 这一格要是「一句话都没说」的空会话，就不算丢失：内核退场会把 0 条消息的
+            // 空占位连同索引记录一起丢掉（`SessionStore::discard_empty_session`），
+            // 于是 /new → 切到别的会话 → 点回来时这条 id 已经不存在。用户点的是自己
+            // 刚开的那一格，要的是一个空白新会话，不是「记录已经不存在，标签可以关掉」。
+            // 那就把这一格还原成占位（空 id），重新要一条空会话；有内容的会话照旧报错，
+            // 那种缺失是真丢了东西，得说清楚。
+            if let Some(index) = self.tabs.iter().position(
+                |tab| matches!(&tab.target, TabTarget::Session(current) if current == session_id),
+            ) {
+                if self.tabs[index].blank {
+                    crate::log::line(&format!("空会话 {session_id} 已被内核回收，重开一条空会话"));
+                    self.tabs[index].target = TabTarget::Session(String::new());
+                    self.tabs[index].title = "新会话".to_string();
+                    self.new_session("空会话已回收");
+                    return;
+                }
+            }
             if let Some(index) = self.tabs.iter().position(
                 |tab| matches!(&tab.target, TabTarget::Session(current) if current == session_id),
             ) {
@@ -1316,6 +1874,10 @@ impl Desktop {
             TabTarget::Session(id) => {
                 // 记一笔「是自己关的」：列表刷新时别把这一格又补回来。
                 if !id.is_empty() {
+                    // 正看着这一格的快照：一起收掉，别让预览挂在一格已经没了的标签上。
+                    if matches!(&self.preview, Some((current, _)) if *current == id) {
+                        self.preview = None;
+                    }
                     self.closed_sessions.insert(id);
                 }
             }
@@ -1374,6 +1936,13 @@ impl Desktop {
         )
     }
 
+    /// 眼前这一页是不是「生成中翻看别的会话」的只读快照。
+    ///
+    /// 这一页不接人手发言：内核还在跑另一条会话的回合，发出去的话会落到它身上去。
+    fn on_preview(&self) -> bool {
+        !self.on_subagent_tab() && self.preview.is_some()
+    }
+
     /// 执行一条斜杠命令。
     fn run_command(&mut self, text: &str) {
         match commands::parse(text) {
@@ -1422,8 +1991,10 @@ impl Desktop {
             Action::Mode(mode) => self.backend.send(Command::EnterMode(mode)),
             Action::ExitMode => self.backend.send(Command::ExitMode),
             Action::Resume(id) => {
-                self.backend.send(Command::SwitchSession(id));
-                self.view = View::Chat;
+                // 走标签那条路径：生成中点开别的会话要变成只读预览，而不是发一条
+                // 立刻被内核拒掉的换会话请求。
+                let index = self.claim_session_tab(&id, None);
+                self.select_tab(index);
             }
             Action::CleanMemory => self.backend.send(Command::CleanMemory),
             Action::Review(scope) => {
@@ -1481,6 +2052,8 @@ impl Desktop {
             SettingsTab::Skills => Command::LoadSkills,
             SettingsTab::Projects => Command::LoadProjects,
             SettingsTab::Diagnostics => Command::LoadDiagnostics,
+            // 子代理栏：定义清单（四层发现 + 诊断）一份读完。
+            SettingsTab::Agents => Command::LoadAgents,
             // 配置栏一律先要整份快照，再按需补一段状态说明（沙盒才有）。
             SettingsTab::Config(_) => Command::LoadConfig,
             // 对象栏：一份清单一次读完（字段表随清单一起回来）。
@@ -1488,6 +2061,14 @@ impl Desktop {
         });
         if let SettingsTab::Config("sandbox") = tab {
             self.backend.send(Command::LoadSandbox);
+        }
+        // 提示词页要两份：附加段草稿，加上合成后的 system prompt 全文
+        // （模板 + 顾问准则 + 模式区块 + 附加段，只有后端拼得出来）。
+        if let SettingsTab::Prompt = tab {
+            self.backend.send(Command::LoadSystemPrompt);
+            // 「提示词管理」那栏：最近用过的提问，按当前搜索词拉一遍。
+            self.backend
+                .send(Command::LoadPromptHistory(self.prompt_query.clone()));
         }
     }
 
@@ -1871,8 +2452,11 @@ pub fn probe() -> i32 {
                     );
                     entities += 1;
                 }
-                Update::EntityFailed(detail) => {
-                    eprintln!("读清单失败：{detail}");
+                Update::EntityFailed {
+                    collection,
+                    message,
+                } => {
+                    eprintln!("读清单 {collection} 失败：{message}");
                     entities += 1;
                 }
                 Update::Failed(detail) => {
@@ -1926,7 +2510,7 @@ pub fn kernel_selftest() -> i32 {
 
     let mut ids: Vec<String> = Vec::new();
     for round in 1..=2 {
-        backend.send(Command::NewSession);
+        backend.send(Command::NewSession(round));
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut created: Option<String> = None;
         while Instant::now() < deadline && created.is_none() {
@@ -1959,6 +2543,48 @@ pub fn kernel_selftest() -> i32 {
         return 4;
     }
     println!("内核重起正常：{} → {}", ids[0], ids[1]);
+
+    // 第三段：拿「刚建出来的空会话」去切工作区——这就是用户点「打开工作区文件夹」的动作。
+    // 内核退出收尾会把 0 条消息的空占位连转录一起删掉；宿主若不在收尾之后复查，
+    // 就会把这个已经没了的 id 递进 initialize，界面上看到的是
+    // 「内核握手失败：内核拒绝握手：会话初始化失败：未找到会话：<id>」。
+    let workspace = std::env::temp_dir().join(format!("omnicrawl-selftest-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&workspace);
+    backend.send(Command::SwitchWorkspace(workspace.display().to_string()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut switched = false;
+    while Instant::now() < deadline && !switched {
+        for update in backend.drain() {
+            match update {
+                Update::Notice(text) => {
+                    if text.starts_with("已切换到工作区") {
+                        println!("切工作区成功：{text}");
+                        switched = true;
+                    } else if text.contains("内核握手失败") || text.contains("未找到会话")
+                    {
+                        eprintln!("切工作区失败：{text}");
+                        let _ = std::fs::remove_dir_all(&workspace);
+                        return 5;
+                    }
+                }
+                Update::Failed(detail) => {
+                    eprintln!("切工作区失败：{detail}");
+                    let _ = std::fs::remove_dir_all(&workspace);
+                    return 5;
+                }
+                _ => {}
+            }
+        }
+        if !switched {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if !switched {
+        eprintln!("切工作区没有等到结果");
+        let _ = std::fs::remove_dir_all(&workspace);
+        return 6;
+    }
+    let _ = std::fs::remove_dir_all(&workspace);
     0
 }
 
@@ -2040,6 +2666,8 @@ impl App for Desktop {
         let mut send = false;
         let mut tab_action = tabs::Action::None;
         let mut picked: Option<String> = None;
+        // 排队列表里点了撤回：整条要回到输入框重新编辑。
+        let mut withdraw: Option<usize> = None;
         let mut sessions_action = SessionsAction::None;
         let mut settings_action = SettingsAction::None;
         let mut tasks_action = TasksAction::None;
@@ -2071,14 +2699,24 @@ impl App for Desktop {
                 tool_switches,
                 tool_error,
                 prompt_append,
+                system_prompt,
+                prompt_templates,
+                prompt_history,
+                prompt_query,
                 config,
                 config_note,
                 config_edit,
                 entities,
                 entity_draft,
                 entity_error,
+                entity_error_pane,
                 entity_busy,
                 entity_pending,
+                agents,
+                agent_draft,
+                agent_error,
+                agent_busy,
+                agent_pending,
                 pending_delete,
                 chat,
                 attach,
@@ -2094,7 +2732,9 @@ impl App for Desktop {
                 tabs,
                 active_tab: active_tab_index,
                 subagent_chats,
+                preview,
                 palette: palette_state,
+                queue_state,
                 ..
             } = self;
 
@@ -2117,6 +2757,7 @@ impl App for Desktop {
                     TitleAction::ToggleSidebar => {
                         crate::log::trace("titlebar: expand-sidebar");
                         *sidebar_collapsed = false;
+                        ui.request_repaint();
                     }
                 }
                 // 拖动与双击最大化：单击只记时间，真的拖起来（移动超过阈值）才把窗口
@@ -2146,26 +2787,35 @@ impl App for Desktop {
                     }
                 }
                 // 提示条先拷一份：闭包里要读文本，又要能把它关掉，直接借 banner 会打架。
+                //
+                // 套一层 `ui.key`：它只在出错时出现，要是按序号排进去，一出现一消失就把下面
+                // 整棵树的 widget id 全挪一格，输入框里的焦点连同光标一起掉——报错之后
+                // 光标点回去也打不进字。
                 if let Some(text) = banner.clone() {
                     let mut dismiss = false;
-                    ui.container(cpui::Style::column().w_fill().px(16).py(8))
-                        .children(|ui| {
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                // 一条通栏 `alert`：红底、警示图标、可读的红字都在组件里，
-                                // 这边只剩「关掉它」这个按钮。`alert` 自己 `w_fill`，
-                                // 放在行里就会吃掉按钮之外的全部宽度。
-                                let _ = ui.alert(text.as_str()).danger();
-                                if ui.button("知道了").small().link().clicked() {
-                                    dismiss = true;
-                                }
+                    ui.key("banner", |ui| {
+                        ui.container(cpui::Style::column().w_fill().px(16).py(8))
+                            .children(|ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    // 一条通栏 `alert`：红底、警示图标、可读的红字都在组件里，
+                                    // 这边只剩「关掉它」这个按钮。`alert` 自己 `w_fill`，
+                                    // 放在行里就会吃掉按钮之外的全部宽度。
+                                    let _ = ui.alert(text.as_str()).danger();
+                                    if ui.button("知道了").small().link().clicked() {
+                                        dismiss = true;
+                                    }
+                                });
                             });
-                        });
+                    });
                     if dismiss {
                         *banner = None;
                     }
                 }
 
                 // 后台 git 命令落地了：收回结果，并让 tick 重读状态。
+                // 先把唤醒器交给面板：它的读命令在后台线程里跑，回来得叫醒界面，
+                // 否则结果要等到下一次鼠标动作才画出来（看着像「面板打不开」）。
+                git.attach_waker(ui.waker());
                 git.poll(meta.workspace.as_str());
                 // Git 面板开着才跑命令，且两秒一次：这里只是让缓存在绘制前是新鲜的。
                 git.tick(meta.workspace.as_str());
@@ -2213,6 +2863,8 @@ impl App for Desktop {
                                     Some(ui::SidebarAction::Collapse) => {
                                         crate::log::trace("sidebar: collapse");
                                         *sidebar_collapsed = true;
+                                        // 收起是缓动：下一帧才开始缩，空闲时不会自己出帧。
+                                        ui.request_repaint();
                                     }
                                     Some(ui::SidebarAction::OpenWorkspace) => {
                                         crate::log::trace("sidebar: open workspace folder");
@@ -2223,9 +2875,27 @@ impl App for Desktop {
                             });
                         });
                     }
-                    ui.column().fill().children(|ui| {
+                    // Git 面板的收放也走缓动，和左边侧栏同一个手感：宽度从 0 长到 300，
+                    // 内层保持 300 的固定排版往右贴齐，过程中面板是被「抽出来 / 推回去」，
+                    // 不是一帧之内跳出来——那一跳要把整篇正文重新折行，最像卡顿的就是它。
+                    // 目标放大到 2，这条 300px 的行程走 240ms。
+                    let git_open = ui.animate("git-open", if git.open { 2.0 } else { 0.0 }) / 2.0;
+                    let git_width = ui::GIT_PANEL_WIDTH * git_open;
+                    // 正文宽度自己算，不用 `fill()`：`fill()` 会把这一行剩下的宽度全吃掉，
+                    // 后画的 300px 面板就被挤到窗口外面去了（有时要等一两帧布局才收回来，
+                    // 表现就是「有时候打得开有时候打不开」）。扣掉侧栏和面板，宽度是确定的。
+                    let content_w = (ui.window_size().0 - width - git_width).max(0.0);
+                    ui.column().w(content_w).h_fill().children(|ui| {
                         // 标签栏横在所有页面之上：和浏览器一样，翻到设置页也不丢标签。
-                        tab_action = tabs::bar(ui, tabs, *active_tab_index, git.open);
+                        // 面板开关就地处理：这一帧后面就要画面板，等到帧末再翻状态，
+                        // 面板得多等一帧（空闲时根本等不到，得靠鼠标动一下才出来）。
+                        match tabs::bar(ui, tabs, *active_tab_index, git.open, content_w) {
+                            tabs::Action::ToggleGit => {
+                                git.toggle();
+                                ui.request_repaint();
+                            }
+                            other => tab_action = other,
+                        }
                         match *view {
                             View::Chat => {
                                 // 子代理那格只有正文：那边是子代理自己的回合，不接人手发言。
@@ -2244,6 +2914,9 @@ impl App for Desktop {
                                 let opened = subagent
                                     .as_deref()
                                     .and_then(|key| subagent_chats.get_mut(key));
+                                // 生成中翻看别的会话：这一页是磁盘快照，画成只读——
+                                // 内核手上那回合还在跑，这里的话发不得。
+                                let showing_preview = opened.is_none() && preview.is_some();
                                 match opened {
                                     Some(chat) => {
                                         chatview::transcript(ui, chat, false);
@@ -2253,28 +2926,46 @@ impl App for Desktop {
                                             .unwrap_or(false);
                                         chatview::readonly_footer(ui, running);
                                     }
+                                    None if showing_preview => {
+                                        let (_, shown) = preview
+                                            .as_mut()
+                                            .expect("showing_preview 成立时预览必然在");
+                                        chatview::transcript(ui, shown, false);
+                                        let title = tabs
+                                            .get(*active_tab_index)
+                                            .map(|tab| tab.title.as_str())
+                                            .unwrap_or("会话");
+                                        chatview::preview_footer(ui, title);
+                                    }
                                     None => {
                                         chatview::transcript(ui, chat, *status == "正在启动内核…");
-                                        let palette = commands::candidates(composer.as_str())
-                                            .into_iter()
-                                            .map(|item| (item.name, item.hint))
-                                            .collect::<Vec<_>>();
+                                        let palette =
+                                            commands::palette(composer.as_str(), skills.as_slice());
                                         let queue_rows = queue
                                             .iter()
-                                            .map(|item| item.text.clone())
+                                            .map(|item| chatview::QueuedLine {
+                                                text: item.text.clone(),
+                                                images: item.images.len(),
+                                            })
                                             .collect::<Vec<_>>();
                                         let acted = chatview::composer(
                                             ui,
                                             composer,
                                             *running,
                                             &queue_rows,
+                                            queue_state,
                                             &palette,
                                             attach,
                                             palette_state,
+                                            meta.model.as_str(),
                                         );
                                         send = acted.send;
                                         cancel = cancel || acted.cancel;
                                         picked = acted.picked;
+                                        withdraw = acted.withdraw;
+                                        if acted.toggle_queue {
+                                            queue_state.expanded = !queue_state.expanded;
+                                        }
                                         if acted.send {
                                             crate::log::trace("composer: 点了发送");
                                         }
@@ -2285,21 +2976,9 @@ impl App for Desktop {
                                 }
                             }
                             View::Sessions => {
-                                let rows = sessions
-                                    .iter()
-                                    .map(|row| {
-                                        (
-                                            row.id.clone(),
-                                            row.title.clone(),
-                                            row.updated.clone(),
-                                            row.messages,
-                                            row.current,
-                                        )
-                                    })
-                                    .collect::<Vec<_>>();
                                 sessions_action = views::sessions(
                                     ui,
-                                    &rows,
+                                    sessions.as_slice(),
                                     rename_draft,
                                     pending_delete.as_deref(),
                                 );
@@ -2319,14 +2998,24 @@ impl App for Desktop {
                                     tool_switches,
                                     tool_error: tool_error.as_str(),
                                     prompt_append,
+                                    system_prompt: system_prompt.as_str(),
+                                    prompt_templates: prompt_templates.as_str(),
+                                    prompt_history: prompt_history.as_slice(),
+                                    prompt_query,
                                     config,
                                     config_note: config_note.as_str(),
                                     config_edit,
                                     entities: entities.as_slice(),
                                     entity_draft,
                                     entity_error: entity_error.as_str(),
+                                    entity_error_pane: entity_error_pane.as_str(),
                                     entity_busy: *entity_busy,
                                     entity_pending,
+                                    agents: agents.as_ref(),
+                                    agent_draft,
+                                    agent_error: agent_error.as_str(),
+                                    agent_busy: *agent_busy,
+                                    agent_pending,
                                     tray: if !crate::tray::enabled() {
                                         "已关闭（--no-tray）"
                                     } else {
@@ -2364,32 +3053,68 @@ impl App for Desktop {
                             }
                         }
                     });
-                    // Git 面板贴在正文右侧：和左边的侧栏对称，收起来就整列消失。
-                    if git.open {
-                        match ui::git_panel(ui, git) {
-                            ui::GitAction::Close => {
-                                crate::log::trace("git: close");
-                                git.close();
-                            }
-                            ui::GitAction::Refresh => {
-                                crate::log::trace("git: refresh");
-                                // 交给下一帧的 `tick` 去后台读，别在这里等两百毫秒。
-                                git.invalidate();
-                            }
-                            ui::GitAction::Run(job) => {
-                                crate::log::trace("git: run job");
-                                git.start(meta.workspace.as_str(), job);
-                            }
-                            ui::GitAction::None => {}
-                        }
+                    // Git 面板贴在正文右侧：和左边的侧栏对称。`git.open` 关掉之后还要把
+                    // 收回的动画走完，所以判据是「开着，或者宽度还没收到 0」。
+                    if git.open || git_width > 0.5 {
+                        ui.container(
+                            cpui::Style::row()
+                                .w(git_width)
+                                .h_fill()
+                                .overflow_hidden(),
+                        )
+                        .children(|ui| {
+                            // 内层固定 300 宽、整体右移到底：面板是贴着窗口右沿被抽出来的，
+                            // 过程中内部不重新折行。
+                            ui.container(
+                                cpui::Style::column()
+                                    .w(ui::GIT_PANEL_WIDTH)
+                                    .h_fill()
+                                    .offset(-(ui::GIT_PANEL_WIDTH - git_width), 0.0),
+                            )
+                            .children(|ui| {
+                                match ui::git_panel(ui, git) {
+                                    ui::GitAction::Close => {
+                                        crate::log::trace("git: close");
+                                        git.close();
+                                        // 收起的动画要在下一帧才开始：空闲时不会自己出帧。
+                                        ui.request_repaint();
+                                    }
+                                    ui::GitAction::Refresh => {
+                                        crate::log::trace("git: refresh");
+                                        // 交给下一帧的 `tick` 去后台读，别在这里等两百毫秒。
+                                        git.invalidate();
+                                        ui.request_repaint();
+                                    }
+                                    ui::GitAction::Run(job) => {
+                                        crate::log::trace("git: run job");
+                                        git.start(meta.workspace.as_str(), job);
+                                        // 「正在执行…」这一帧就得看见。
+                                        ui.request_repaint();
+                                    }
+                                    ui::GitAction::None => {}
+                                }
+                            });
+                        });
                     }
                 });
             });
 
             if let Some(command) = picked {
-                composer.push_str(&command);
-                composer.push(' ');
+                // 候选在 `chatview::composer` 里已经把命令写进输入框（键盘补全与鼠标
+                // 点击走同一条路径），这里只补一个空格，接着打参数不用自己敲。
+                // 这个空格不算「输入变了」：菜单的变更判断忽略末尾空白，见
+                // `chatview::input_changed`——否则下一帧候选又摊开，Enter 会再被吃一次。
+                if !composer.trim_end().ends_with(command.as_str()) {
+                    composer.push_str(&command);
+                }
+                if !composer.ends_with(' ') {
+                    composer.push(' ');
+                }
             }
+        }
+
+        if let Some(index) = withdraw {
+            self.withdraw_queued(index);
         }
 
         if let Some(target) = next_view {
@@ -2419,6 +3144,7 @@ impl App for Desktop {
             tabs::Action::New => self.new_session("标签栏"),
             tabs::Action::Select(index) => self.select_tab(index),
             tabs::Action::Close(index) => self.close_tab(index),
+            // 面板开关在标签栏那一行就地翻掉了（见上面的 match）：这里只兜个底。
             tabs::Action::ToggleGit => self.git.toggle(),
         }
 
@@ -2426,6 +3152,7 @@ impl App for Desktop {
             SessionsAction::None => {}
             SessionsAction::Refresh => self.backend.send(Command::ListSessions),
             SessionsAction::New => self.new_session("会话页"),
+            SessionsAction::NewInWorkspace(path) => self.new_session_in(&path, "会话页"),
             SessionsAction::Switch(id) => {
                 // 点一行 = 多开一格标签（已经有那一格就切过去），不再挤掉手上这一格。
                 self.pending_delete = None;
@@ -2468,6 +3195,13 @@ impl App for Desktop {
             SettingsAction::None => {}
             SettingsAction::Tab(tab) => {
                 self.entity_pending = None;
+                // 清单的报错与配置草稿都只对「当时那一栏」成立，换栏必须作废：
+                // 报错留着会挂到另一份清单头上，草稿留着会把 A 段的键写进 B 段
+                // （`ConfigSave` 用的是当前段 + 草稿里的键）。
+                self.entity_error.clear();
+                self.entity_error_pane.clear();
+                self.config_edit = None;
+                self.config_note.clear();
                 self.settings_tab = tab;
                 self.load_settings_tab(tab);
             }
@@ -2495,6 +3229,18 @@ impl App for Desktop {
             SettingsAction::SavePrompt => {
                 let text = self.prompt_append.clone();
                 self.backend.send(Command::SetPromptAppend(text));
+                // 附加段是 system prompt 的尾巴：存完顺手把全文重读一遍。
+                self.backend.send(Command::LoadSystemPrompt);
+            }
+            SettingsAction::ReloadPrompt => self.backend.send(Command::LoadSystemPrompt),
+            SettingsAction::SearchPromptHistory => {
+                let query = self.prompt_query.clone();
+                self.backend.send(Command::LoadPromptHistory(query));
+            }
+            SettingsAction::UsePrompt(text) => {
+                // 历史列表的用处就是「接着改」：填回输入框并跳回对话，焦点随后落在编辑区。
+                self.composer = text;
+                self.view = View::Chat;
             }
             SettingsAction::ConfigToggle {
                 section,
@@ -2506,6 +3252,18 @@ impl App for Desktop {
                     section: section.to_string(),
                     key,
                     value: value.to_string(),
+                });
+            }
+            SettingsAction::ConfigValue {
+                section,
+                key,
+                value,
+            } => {
+                // 下拉 / 步进器没有草稿阶段：选完或点一下就是最终值。
+                self.backend.send(Command::SetConfig {
+                    section: section.to_string(),
+                    key,
+                    value,
                 });
             }
             SettingsAction::ConfigEdit { key, value } => {
@@ -2614,6 +3372,53 @@ impl App for Desktop {
                     collection: collection.to_string(),
                     key,
                 });
+            }
+            SettingsAction::AgentRefresh => {
+                self.agent_pending = None;
+                self.backend.send(Command::LoadAgents);
+            }
+            SettingsAction::AgentNew => {
+                self.agent_pending = None;
+                self.agent_error.clear();
+                self.agent_draft = Some(agentview::Draft::blank());
+            }
+            SettingsAction::AgentEdit(name) => {
+                self.agent_pending = None;
+                if let Some(definition) = self
+                    .agents
+                    .as_ref()
+                    .and_then(|catalog| catalog.definitions.iter().find(|item| item.name == name))
+                {
+                    self.agent_draft = Some(agentview::Draft::of(definition));
+                    self.agent_error.clear();
+                }
+            }
+            SettingsAction::AgentSave => {
+                // 表单先留在原地（成功时后端推 `AgentSaved` 才关，失败时内容不丢）：
+                // 提示词动辄几百行，一提交就清空、出错再让人重敲一遍是不可接受的。
+                if let Some(draft) = self.agent_draft.clone() {
+                    self.agent_busy = true;
+                    self.agent_error.clear();
+                    self.agent_pending = None;
+                    self.backend.send(Command::SaveAgent(draft));
+                }
+            }
+            SettingsAction::AgentCancel => {
+                self.agent_draft = None;
+                self.agent_error.clear();
+                self.agent_busy = false;
+                self.agent_pending = None;
+            }
+            SettingsAction::AgentArmDelete(name) => {
+                // 第一次点只挂起，按钮变「确认删除」；点别处或刷新就作废。
+                self.agent_pending = Some(name);
+                self.agent_error.clear();
+            }
+            SettingsAction::AgentDelete(name) => {
+                self.agent_pending = None;
+                self.agent_error.clear();
+                self.agent_busy = true;
+                self.backend.send(Command::DeleteAgent(name));
             }
             SettingsAction::ToggleAutostart => {
                 // 注册表是唯一真相：写完立刻回读，界面显示的是「现在到底有没有」。
@@ -2730,6 +3535,140 @@ impl App for Desktop {
 }
 
 #[cfg(test)]
+mod tab_tests {
+    use super::{align_tabs, SessionRow, Tab, TabTarget};
+    use std::collections::HashSet;
+
+    fn row(id: &str, title: &str, messages: u64) -> SessionRow {
+        SessionRow {
+            id: id.to_string(),
+            title: title.to_string(),
+            updated: String::new(),
+            messages,
+            workspace: String::new(),
+            current: false,
+        }
+    }
+
+    fn blank_session(id: &str) -> Tab {
+        let mut tab = Tab::session(id, "新会话");
+        tab.blank = true;
+        tab
+    }
+
+    /// 「打开工作区文件夹」：内核收尾把 0 条消息的旧会话连索引一起丢掉，回头报一个新 id。
+    /// 手上这一格是空占位，就该被就地改写，而不是再补一格留一条点不开的死标签。
+    #[test]
+    fn workspace_switch_reuses_the_dead_blank_tab() {
+        let mut tabs = vec![blank_session("s0")];
+        let mut active = 0;
+        let rows = vec![row("s1", "新会话", 0)];
+        align_tabs(&mut tabs, &mut active, &rows, "s1", "s0", &HashSet::new());
+        assert_eq!(tabs.len(), 1, "不该多出一格");
+        assert!(
+            matches!(&tabs[0].target, TabTarget::Session(id) if id == "s1"),
+            "这一格应该改成新会话"
+        );
+        assert_eq!(active, 0);
+        assert!(tabs[0].blank, "新开出来的会话仍然是空占位");
+    }
+
+    /// 那一格没被标成空占位（新会话还没落进索引、列表里查不到它的消息数），
+    /// 但它是上一刻的当前会话、这一下从索引里消失了：同样是空占位，照样就地改写。
+    #[test]
+    fn workspace_switch_reuses_a_stale_unflagged_tab() {
+        let mut tabs = vec![Tab::session("s0", "会话")];
+        let mut active = 0;
+        let rows = vec![];
+        align_tabs(&mut tabs, &mut active, &rows, "s1", "s0", &HashSet::new());
+        assert_eq!(tabs.len(), 1);
+        assert!(matches!(&tabs[0].target, TabTarget::Session(id) if id == "s1"));
+    }
+
+    /// 加载旧会话期间点了「新建」：那一格刚领到的新 id 必须由列表认成空占位，
+    /// 否则切回它时内核已经把这条 0 消息的会话回收了，只剩「会话不存在」。
+    #[test]
+    fn a_fresh_tab_is_flagged_blank_by_its_own_row() {
+        let mut tabs = vec![
+            Tab::session("old", "旧会话"),
+            Tab::session("fresh", "新会话"),
+        ];
+        let mut active = 1;
+        let rows = vec![row("old", "旧会话", 12), row("fresh", "新会话", 0)];
+        align_tabs(
+            &mut tabs,
+            &mut active,
+            &rows,
+            "fresh",
+            "old",
+            &HashSet::new(),
+        );
+        assert_eq!(tabs.len(), 2, "两格各归各的会话");
+        assert!(!tabs[0].blank, "旧会话有内容");
+        assert!(tabs[1].blank, "新建那一格是空占位");
+        assert_eq!(active, 1);
+    }
+
+    /// 有内容的会话不在标签里（别处换过会话）：照旧补一格，不许顶掉手上这一格。
+    #[test]
+    fn live_session_still_gets_its_own_tab() {
+        let mut tabs = vec![Tab::session("s0", "旧会话")];
+        let mut active = 0;
+        let rows = vec![row("s0", "旧会话", 12), row("s1", "另一条", 3)];
+        align_tabs(&mut tabs, &mut active, &rows, "s1", "s0", &HashSet::new());
+        assert_eq!(tabs.len(), 2);
+        assert!(matches!(&tabs[0].target, TabTarget::Session(id) if id == "s0"));
+        assert!(matches!(&tabs[1].target, TabTarget::Session(id) if id == "s1"));
+        assert_eq!(active, 1);
+    }
+
+    /// 刚点「新建」那一格 id 还是空的：当前会话的 id 直接填给它，不另开一格。
+    #[test]
+    fn empty_id_tab_takes_the_current_id() {
+        let mut tabs = vec![blank_session("")];
+        let mut active = 0;
+        let rows = vec![row("s1", "新会话", 0)];
+        align_tabs(&mut tabs, &mut active, &rows, "s1", "s0", &HashSet::new());
+        assert_eq!(tabs.len(), 1);
+        assert!(matches!(&tabs[0].target, TabTarget::Session(id) if id == "s1"));
+    }
+
+    /// 自己关掉的那一格不许被列表刷新补回来。
+    #[test]
+    fn closed_session_is_not_reopened() {
+        let mut tabs = vec![Tab::session("s0", "旧会话")];
+        let mut active = 0;
+        let mut closed = HashSet::new();
+        closed.insert("s1".to_string());
+        let rows = vec![row("s0", "旧会话", 4), row("s1", "刚关掉的", 2)];
+        align_tabs(&mut tabs, &mut active, &rows, "s1", "s0", &closed);
+        assert_eq!(tabs.len(), 1);
+    }
+
+    /// 生成中切别的会话走只读预览：真切要重起内核，回合在途时它必然被拒。
+    #[test]
+    fn running_turn_reads_other_sessions_instead_of_switching() {
+        use super::Desktop;
+        assert!(
+            Desktop::previews_instead_of_switching(true, "s1", "s0"),
+            "生成中点另一条会话：只读预览"
+        );
+        assert!(
+            !Desktop::previews_instead_of_switching(false, "s1", "s0"),
+            "空闲时直接切"
+        );
+        assert!(
+            !Desktop::previews_instead_of_switching(true, "s0", "s0"),
+            "点的就是内核手上那一条：不重起、也不用预览"
+        );
+        assert!(
+            !Desktop::previews_instead_of_switching(true, "", ""),
+            "空 id 那格还没有会话：什么都不用做"
+        );
+    }
+}
+
+#[cfg(test)]
 mod paste_tests {
     use super::{expand_pastes, paste_marker};
 
@@ -2791,5 +3730,33 @@ mod paste_tests {
         let pastes = vec!["z".repeat(500)];
         // 用户把占位符删了：展开时什么都不该发生，也不能 panic。
         assert_eq!(expand_pastes("没有占位符", &pastes), "没有占位符");
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::merge_withdrawn;
+
+    /// 撤回的正文回填输入框：空草稿直接放进去，有草稿接在后面（不清场）。
+    #[test]
+    fn withdrawing_fills_the_composer_and_keeps_the_draft() {
+        let mut composer = String::new();
+        merge_withdrawn(&mut composer, "第一条");
+        assert_eq!(composer, "第一条");
+
+        // 已有草稿：撤回来的接在后面，草稿留着。
+        composer.push_str("（草稿）");
+        merge_withdrawn(&mut composer, "第二条");
+        assert!(composer.starts_with("第一条（草稿）"));
+        assert!(composer.ends_with("第二条"));
+        assert_eq!(composer, "第一条（草稿）\n\n第二条");
+    }
+
+    /// 只有空白也算空：撤回不该在输入框顶部留两行空行。
+    #[test]
+    fn withdrawing_into_a_blank_draft_adds_no_separator() {
+        let mut composer = "   \n ".to_string();
+        merge_withdrawn(&mut composer, "只这一条");
+        assert_eq!(composer, "只这一条");
     }
 }

@@ -232,6 +232,17 @@ pub struct AgentService {
     store: Arc<RunBackend>,
     /// 内核连接与工具表；持有整段回合，因此同时只有一个回合在跑。
     runner: Mutex<Option<TurnRunner>>,
+    /// 回合在途时接下的运行期设置（`session.settings`）：内核主循环那时正被回合占用，
+    /// 这批设置按序挂起，回合收尾或空闲泵里补发。
+    ///
+    /// 不在这里排队的话，「生成中点一下换模型」只能回一条 `kernel_busy`，下一轮请求
+    /// 照旧用旧模型——桌面端看到的就是「换了模型却还在用旧的」。
+    pending_settings: Mutex<Vec<SessionSettingsParams>>,
+    /// 宿主侧「这次请求交不交图」（原生视觉或 `[vision]` 代理任一可用）。
+    ///
+    /// 换模型只能改这一个判定值：运行器的锁可能正被整段回合占着，为写一个布尔去等锁
+    /// 会把换模型卡成一整段生成时间，因此先记在这里，回合收尾补发时落到运行器上。
+    vision_attach: Mutex<bool>,
     control: Mutex<Option<TurnControl>>,
     session_id: Mutex<String>,
     /// 连接器注入的 system prompt 追加段（如 QQ 机器人的预设提示词）。
@@ -487,9 +498,12 @@ impl AgentService {
         let model = options.model.model.clone();
         let workspace = options.workspace_root.clone();
         let mcp = options.mcp.clone();
+        let vision_attach = options.native_vision || vision_proxy_configured(&options.env);
         Self {
             store,
             runner: Mutex::new(Some(runner)),
+            pending_settings: Mutex::new(Vec::new()),
+            vision_attach: Mutex::new(vision_attach),
             control: Mutex::new(None),
             session_id: Mutex::new(String::new()),
             prompt_append: Mutex::new(String::new()),
@@ -622,6 +636,7 @@ impl AgentService {
 }
 
 mod catalog;
+mod agents;
 mod mcp;
 pub mod bootstrap;
 mod monitors;

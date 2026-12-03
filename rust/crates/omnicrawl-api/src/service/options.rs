@@ -102,35 +102,7 @@ pub(super) fn options_from_process_profile(
         Some(runtime) => runtime.system_prompt(),
         None => system_prompt,
     };
-    let model = KernelModelConfig {
-        model: llm.model.clone(),
-        provider: llm.provider.clone(),
-        protocol: llm.protocol.clone(),
-        base_url: llm.base_url.clone(),
-        api_key: llm.api_key.clone(),
-        user_agent: if llm.user_agent.trim().is_empty() {
-            USER_AGENT.to_string()
-        } else {
-            llm.user_agent.clone()
-        },
-        system_prompt,
-        // system 之外的上下文消息由运行器按提示词装配结果覆盖。
-        context_messages: Vec::new(),
-        // 工具声明由运行器用工具表覆盖。
-        tools: Vec::new(),
-        options: generation_options(&llm),
-        request_timeout_seconds: (llm.request_timeout_seconds > 0)
-            .then_some(llm.request_timeout_seconds as f64),
-        context_window_tokens: llm.context_window_tokens,
-        // 自定义模型条目声明的 prompt 缓存能力；未声明时只对 GPT 系列回退尝试。
-        prompt_cache_capable: llm.prompt_cache.unwrap_or(false),
-        prompt_cache_identity: Default::default(),
-        // 原生视觉的优先级由内核判定（`route_image_result` 同顺序）：为真时不走代理。
-        // 传三态而不是布尔：未配置时留给内核按模型能力回落，压成 `false` 会误走代理。
-        native_vision: llm.native_vision,
-        vision_capability: llm.vision_capability,
-        request_retry_count: llm.request_retry_count.max(1) as u32,
-    };
+    let model = kernel_model_config(&llm, &system_prompt);
     let mut options = ServiceOptions::new(workspace.clone(), model);
     // 会话根与 Python 一致：`~/.OmniCrawl/.agent_sessions`（不绑工作区），切换工作区不必搬会话。
     options.session_root = Some(user_config_dir(env).join(".agent_sessions"));
@@ -281,6 +253,43 @@ pub(super) fn generation_options(llm: &LlmConfig) -> Value {
         map.insert("provider_options".to_string(), json!(llm.provider_options));
     }
     Value::Object(map)
+}
+/// 把一份 `LlmConfig` 折成内核模型配置。
+///
+/// 启动装配与运行期换模型（`apply_model_switch` 同步重起快照）共用这一份字段映射：
+/// 两处各写一遍，换模型时漏掉 `context_window_tokens` / 能力位这类字段就会变成
+/// 「运行中是新模型、重起内核后又按旧模型的窗口与能力跑」。
+///
+/// `system_prompt` 由调用方给，`context_messages` / `tools` 留空：那三项归提示词装配与
+/// 工具表，换模型不该把它们清掉（重起内核时握手会重新装一遍）。
+pub(super) fn kernel_model_config(llm: &LlmConfig, system_prompt: &str) -> KernelModelConfig {
+    KernelModelConfig {
+        model: llm.model.clone(),
+        provider: llm.provider.clone(),
+        protocol: llm.protocol.clone(),
+        base_url: llm.base_url.clone(),
+        api_key: llm.api_key.clone(),
+        user_agent: if llm.user_agent.trim().is_empty() {
+            USER_AGENT.to_string()
+        } else {
+            llm.user_agent.clone()
+        },
+        system_prompt: system_prompt.to_string(),
+        context_messages: Vec::new(),
+        tools: Vec::new(),
+        options: generation_options(llm),
+        request_timeout_seconds: (llm.request_timeout_seconds > 0)
+            .then_some(llm.request_timeout_seconds as f64),
+        context_window_tokens: llm.context_window_tokens,
+        // 自定义模型条目声明的 prompt 缓存能力；未声明时只对 GPT 系列回退尝试。
+        prompt_cache_capable: llm.prompt_cache.unwrap_or(false),
+        prompt_cache_identity: Default::default(),
+        // 原生视觉的优先级由内核判定（`route_image_result` 同顺序）：为真时不走代理。
+        // 传三态而不是布尔：未配置时留给内核按模型能力回落，压成 `false` 会误走代理。
+        native_vision: llm.native_vision,
+        vision_capability: llm.vision_capability,
+        request_retry_count: llm.request_retry_count.max(1) as u32,
+    }
 }
 pub(super) fn runner_options(options: &ServiceOptions) -> RunnerOptions {
     RunnerOptions {

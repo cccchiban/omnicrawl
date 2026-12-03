@@ -484,6 +484,36 @@ pub fn llm_config_to_profile_and_descriptor(
     (profile, descriptor)
 }
 
+/// 把「模型发现」给出的裸 model_id 归一成当前 Profile 的引用。
+///
+/// 发现接口回的是裸模型名，而聚合网关的模型名本身可能带 `/`（`doubao/doubao-auto`、
+/// `codearts/GLM-5.1`）。这种串直接交给 `apply_model_selection` 会被当成
+/// `profile/model_id`，首段不是 Profile 时报「Profile 不存在或未启用」。
+/// 两条判据，命中任何一条都保留原样：models.toml 的 key/别名/模型名（自定义条目优先），
+/// 或者首段确实是已存在的 Profile。剩下的整串就是当前渠道上的模型名，补当前 Profile 再解析。
+pub fn qualify_selection(env: &ConfigEnvironment, config: &LlmConfig, selection: &str) -> String {
+    let token = selection.trim();
+    let profile_id = config.profile_id.trim();
+    let Some((head, tail)) = token.split_once('/') else {
+        return token.to_string();
+    };
+    let head = head.trim();
+    if profile_id.is_empty() || head.is_empty() || tail.trim().is_empty() {
+        return token.to_string();
+    }
+    // 自定义条目（key / 别名 / 模型名）优先：`auto/deepseek-v4.1-flash` 这类模型名
+    // 在 models.toml 里有对应条目时，切过去要落在那个条目上，而不是变成裸 id。
+    if let Ok(store) = load_model_store(env, None) {
+        if matches!(store.resolve_alias(token), Ok(Some(_))) {
+            return token.to_string();
+        }
+    }
+    if head == profile_id || profiles_from_disk(env).contains_key(head) {
+        return token.to_string();
+    }
+    format!("{profile_id}/{token}")
+}
+
 /// 把 selection 解析为新的运行时 LLM 视图：自定义 key/alias、`profile/model_id` 或裸 model_id。
 pub fn apply_model_selection(
     env: &ConfigEnvironment,

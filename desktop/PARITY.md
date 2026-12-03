@@ -7,7 +7,7 @@
 | | TUI | 桌面 |
 | --- | --- | --- |
 | 源码 | 52,024 行（`src/`） | 11,306 行（26 个文件，另有 `build.rs`） |
-| 斜杠命令 | 20 个 + `/skill:<名>` | 25 条可用 |
+| 斜杠命令 | 20 个 + `/skill:<名>` | 25 条 + `/skill:<名>`（按工作区实际装载） |
 | 设置页 | 24 页 | 8 个拼装栏 + 6 栏对象清单 + 25 个配置段 |
 | 会话管理 | 列表/切换/改名/归档/删除/回看 | 列表/新建/切换/改名/归档/删除/回看 |
 
@@ -29,7 +29,7 @@
 | 文件改动 diff（LCS 行级，+/- 着色，可展开） | `diff.rs` + `toolcard.rs` |
 | 工具卡展开/收起、状态图标 | `toolcard.rs` |
 | 斜杠命令菜单（输入 `/` 出候选，最多 6 行） | `commands.rs` + `chatview.rs` |
-| 会话页：列表、新建、切换、改名 | `views.rs::sessions` |
+| 会话页：按工作区分组（最新在前），组内新建、切换、改名 | `views.rs::sessions` |
 | 任务页：子代理任务 + 后台监控，可取消 | `views.rs::tasks` |
 | 会话切换后的历史回放（尽力还原 user/assistant/tool） | `backend.rs::replay` |
 | 底部遥测（token/s、工作区、版本） | `ui.rs::footer` |
@@ -58,7 +58,7 @@
 | 思考段逐字展开 | `ServiceOptions::stream_partials` + `service/runs.rs::publish` 下发 `assistant.reasoning`；桌面 `chat::append_reasoning` + `toolcard::Kind::Thinking` |
 | 工具卡「参数还在流里就立起来」 | 同上三条事件 `tool.call_started` / `tool.call_arguments` / `tool.output`；桌面 `chat::tool_call_started` 复用同一张卡 |
 | 网络审批面板（沙盒内程序联网） | `AgentService::net_approvals()` 暴露宿主 `ApprovalStation`；桌面每帧取队列、弹层显示目标与剩余秒数，退出时交还接管权 |
-| 模型切换 | `AgentService::switch_model(id)`（同网关沿用端点，配了渠道走渠道凭据）+ 设置页「模型」栏 |
+| 模型切换 | `AgentService::switch_model(id)`（同网关沿用端点，配了渠道走渠道凭据；模型名自带 `/` 时按当前 Profile 归一，不当成 Profile 前缀）+ 设置页「模型」栏 |
 | 工具开关 | `AgentService::tool_switches()` / `set_tool_switch()`（`save_tool_switch` 落盘 + `reload_tool_switches` 即时重建）+ 设置页「工具」栏 |
 | 工作区切换 | 设置页「项目」栏走 `switch_session(id, Some(path))`，内核按新根重起 |
 | 提示词附加段 | `prompt_append()` / `set_prompt_append()` + 设置页「提示词」栏（可编辑、可保存） |
@@ -297,7 +297,7 @@ DeleteEntity / ActivateEntity / FetchModel / BootServices …`），没有落到
 | 「↓ 回到最新 / ↑ 更早的 N 块」 | `button().icon(ChevronDown / ChevronUp)` | 箭头靠字体画，基线不跟按钮文字对齐 |
 | Markdown 表格（补空格对齐的等宽文本） | `table` + `TableColumn` | 中文按两格算的近似一旦遇到混排就错列；真表格还有列头与行分隔 |
 | Markdown 任务项 `▣/▢` | `icon(SquareCheck / Circle)` | 同上 |
-| 欢迎页/启动页「图标 + 标题 + 说明」自己排 | `empty().icon().description().children()` | 空态是组件：图标瓦片、居中、最大宽度都定好了 |
+| 欢迎页/启动页「块字 logo + 说明 + 键位提示」自己排 | 图标瓦片那套 `empty()` 用不上：它的内栏 `max_w(400)` 装不下 93 列的块字，改为 `logo::draw` + 自排的列 |
 | 键位提示「Ctrl+Enter」纯文本 | `kbd` | 键帽是组件，深浅两版都有底色 |
 | 页脚分隔用了 `*` | `·` | 那不是符号问题，是打错了：`38 t/s * D:\…` 看着像乘法 |
 
@@ -351,8 +351,10 @@ stderr，GUI 启动时等于丢掉，所以 `notice` 里额外补一份到 `logs
 2. **没有富文本 span / inline run**：一行只能一种颜色。所以语法高亮只能把一行切成若干短
    `ui.text` 用 `ui.row().gap(0)` 拼起来，字距靠 `gap(0)` 才正常。
 3. **`Key` 枚举没有字母变体**（无 `Key::Z`），字母组合键用 `Shortcut::new('z').ctrl()`。
-4. **等宽字体缺方块字与制表符字形**，ASCII 艺术字 logo 会被拉歪或退化成乱码；
-   欢迎页改用图标 + 标题。
+4. **界面等宽字体缺方块字字形**：HarmonyOS Sans SC 没有 `▒`（U+2592），缺字回退到雅黑后
+   字宽一变，ASCII 艺术字会被拉歪。所以块字 logo 单独走一个等宽栈（Cascadia Mono /
+   Consolas，方块与空格同宽），见 `logo.rs`；另外多行文本的行距是 `max(字号 × 1.5, 行高)`，
+   块字要**一行一个文本节点**摆进 `gap(0)` 的列里才拼得上。
 5. **`table` 每行的格子数必须等于列数**：少一个不会补齐，debug 下直接
    `debug_assert_eq!` 断言崩掉。Markdown 表格因此先把列数取成「表头与各行里最宽的一行」，
    短行补空串。
@@ -366,6 +368,185 @@ stderr，GUI 启动时等于丢掉，所以 `notice` 里额外补一份到 `logs
 9. **`radio` 的标签文字既不换行也不截断**：长标题会一直顶到右边的按钮上，套一层
    `max_w` / `w` 的容器也压不住（文字按自然宽度量）。所以单选行的写法是「圆点交给
    `radio`（标签传空串），标题自己画一份 `.truncate()`」，见 `views::pick`。
+10. **`key_pressed` 只是「查」，挡不住 textarea 读键**：编辑器自己遍历 `input.keys` 挪光标
+   （↑↓ 是上一行 / 下一行），`claim_keys` 只影响后来问 `key_pressed` 的人。所以浮层要把键
+   真正收走，得从这一帧的输入里删掉——本地补的 `Ui::take_keys` 就是干这个的（命令候选菜单
+   用它收 ↑↓，见 `chatview::composer` 与 `tests/cpui_patches.rs`）。
+
+## 斜杠命令两处修复（2026-12-03）
+
+| 问题 | 原因 | 改法 |
+| --- | --- | --- |
+| 菜单里没有 `/skill:<名>` | 候选只从 `commands::LIST` 来，Skill 是运行时扫描出来的，桌面端只在设置页读它 | `commands::palette(prefix, skills)`：注册表命令在前，工作区 Skill 以 `/skill:<名>`（描述取自 Skill 自己的 description）接在后面；`Ready` 时补一条 `Command::LoadSkills` |
+| 打不出 `/skill:`（落到「未知命令」） | `submit` 把一切 `/` 开头的都交给 `run_command`，而注册表里没有运行期 Skill | `commands::is_skill_command` 放行：`/skill:<名> [任务]` 照常当一轮对话发出去，由内核的 `TurnRunner` 在提交前装技能正文（与 TUI 同一条路） |
+| 候选 ↑↓ 时输入框光标也跟着动 | 菜单读键调整高亮，但 textarea 同一帧也读 `input.keys` 挪光标 | `Ui::take_keys` 把 ↑↓ 从这一帧的输入里摘掉（只在菜单开着时；关着仍归输入框） |
+
+另外：`/skill:` 这一轮算普通对话，附件图例照挂（`/review src` 那种命令才不吃图例）。
+
+## 输入区对齐 Codex 客户端（第十轮）
+
+照 openai/codex 的 bottom pane 重排了输入区：候选 popup 贴着输入框上沿，输入框随内容
+长高，附件做成芯片排成可换行的流。发送键与字数收进输入框自己的底行（框内右下角的
+灰色圆角方钮），空闲状态下框里不再重复写「Enter 发送」那行键位提示——占位文字已经
+交代了 `/` 命令与拖入附件。
+
+| 能力 | 实现位置 |
+| --- | --- |
+| 输入框 2–10 行自动长高（中文按 2 格估折行） | `chatview.rs::composer_rows` |
+| 命令候选浮在框上方、`↑↓` 移动、`Enter` 补全、`Esc` 关闭 | `chatview.rs::composer` + `PaletteState` |
+| 补全吃掉的 Enter 不再触发发送 | `app.rs::enter_submit`（`PaletteState::ate_enter`） |
+| 输入框里已是同一条命令时，`Enter` 直接发送／执行（不再做同名补全） | `chatview.rs::is_same_command` |
+| 补全后补的那个空格不算「输入变了」，候选不会立刻又摊开 | `chatview.rs::input_changed` |
+| Esc：先关候选 → 再取消回合 → 再回对话页 | `app.rs::shortcuts` |
+| 附件芯片（可换行，带预览 / 移除） | `chatview.rs::composer`（`flow`） |
+| 框内底行：菜单 / 生成中才给键位提示，右侧字数 | `chatview.rs::composer` |
+| 灰色圆角方发送键（30×30），生成中换红色停止 | `ui.rs::send_button` |
+| 排队压成一行（条数 + 第一条） | `chatview.rs::composer` |
+
+没搬的三样，都是 cpui 的输入框不暴露接口：`@` 文件引用（要文件索引）、Tab 补全
+（与焦点遍历抢键）、`Ctrl+R` 反向历史搜索（要接管输入框的搜索态）。
+
+## 会话流对齐 DeepSeek Harness（第十一轮）
+
+> 本轮的正文渲染已被第十四轮取代：正文不再进定高滚动框，`facet_of` / `summary_of` /
+> `body_cap` / `thinking_body_height` 这些符号也随之删掉，保留下表只作为「单行步骤」
+> 这一层的来路。
+
+照 DSH 的会话区把「工具调用 / 思考」从卡片改成单行步骤流：一步一行灰字
+「图标 · 类别 · 参数摘要」，右侧只留状态、改动量与折叠箭头；点整行展开参数、diff 与输出。
+原来的浅底圆角卡片、`badge`、`收起 / 详情` 按钮全部去掉——用户明确排斥卡片式，
+长会话里一叠卡片也挡住了「这一步做了什么」的主线。
+
+| 能力 | 实现位置 |
+| --- | --- |
+| 单行步骤：图标 + 中文类别 + `·` + 参数摘要 + 折叠箭头 | `toolcard.rs::step_row` |
+| 工具名 → 类别 + cpui 原生 `IconName` | `toolcard.rs::facet_of` |
+| 参数摘要按工具挑关键字段（命令 / 路径 / 查询 / URL…） | `toolcard.rs::summary_of` |
+| 状态：准备中 / 执行中 / 失败；成功不占字 | `toolcard.rs::tool_row` 行尾 |
+| 改动量 +N −N（零不写，按底色压过对比度） | `toolcard.rs::tool_row`（`ink::on`） |
+| 展开：无边框缩进块，定高滚动框；普通工具只露最新五行、框内往回滚，编辑类的改动预览露十行；不溢出按内容收高 | `toolcard.rs::tool_row`、`body_cap` |
+| 思考段：一行「思考 · 第一句」，默认展开、只露最新五行，框内往回滚看以前的推理 | `toolcard.rs::thinking_row`、`thinking_body_height` |
+| 默认展开、点行切换（工具卡与思考段都摊开，正文框定高不撑高会话） | `chat.rs`（`Tool::expanded` / `Block::expanded`、`toggle_block`） |
+| 块高估算跟着改（步骤行 22，展开 = 步骤行 + 正文框 + 预览） | `chat.rs::estimate_tool` → `toolcard.rs::expanded_height` |
+| 切换展开态时当场把该块高度换成新状态的估算值（下一帧一帧到位，不抖） | `chat.rs::toggle_block`、`chat::tests::toggle_reaches_final_layout_in_one_frame` |
+| 估高与实测必须同源（正文框高度、预览框高度都由画的那一方给） | `toolcard.rs::body_height` / `expanded_height`、`attach.rs::preview_height` |
+
+图标映射（全部 cpui 原生，无图片资源）：`bash`→Terminal、`read`→FileText、
+`read_image`→FileImage、`write_file`→FilePlus、`edit_file`→Edit、`glob/find`→Folder、
+`grep`→Regex、`web_search`→Globe、`web_fetch`→Download、`subagent_*`→Users、
+`skill`→Sparkle、`memory_*`→Database、`worklog_*`→History、`monitor`→Timer、
+`screenshot`→Camera、`ask_user`→MessageCircle、`todo_*`→ClipboardCheck、其余→Wrench。
+
+没搬的两样：DSH 右侧的 `Turn / Step` 轨迹面板（要拆回合与步骤的独立数据），
+以及结果里的「Payload / Result / Schema / Timing」分页（本项目的工具结果只有
+参数与输出两段）。图片预览从「常驻卡片」改成「展开才画」，收起的一行不该被预览撑高。
+
+样张：`--snapshot ... chat --height=1500`（工具卡默认展开，一张图就能验收单行摘要与摊开的
+diff / 输出正文），`--light` 出一版浅色，深/浅两份对着看对比度。
+
+正文框「钉在末尾」靠的是本地补丁 `Ui::scroll_end` / `Container::follow_end`（见
+`vendor/cpui` 与 `Cargo.toml` 的补丁说明）：滚动框开在最新内容上、跟着长，滚轮往回翻就
+停在原处，滚回末尾又接着跟。回归用例在 `tests/cpui_patches.rs`。
+
+（第十四轮把正文框整个换掉了：正文铺进消息流、按 TUI 折叠，见下一节。）
+
+## 工具调用展示对齐 TUI（第十四轮）
+
+三件事一起爆出来的：`Edit_file` 的改动预览只剩一坨转义 JSON、普通工具的输出看不全、
+滚轮往回翻的下一帧又被拽回末尾。前两个是渲染口径，第三个是补丁里的状态没落盘。
+
+根因有两条，都在「看不到全部内容」上：
+
+1. diff 只认 `old_string` / `new_string`，而内核的 `Edit_file` 收的是 `old_text` / `new_text`。
+   真机上 `for_tool` 永远取不到新旧文本，整张卡退化成「参数 JSON + 输出」，再被
+   `DIFF_BODY_ROWS = 10` 的定高框切掉大半。
+2. `follow_end` 把 `pinned` 写在 `scroll_area` 的**局部** `state` 上，没写回 `ctx.scroll`。
+   于是每一帧都认为「这是新框」，把 `follow` 重新打开，滚轮翻上去后下一帧又算回末尾——
+   也就是「一滚就跳回最新五行」。
+
+改法：正文不再有自己的滚动框，一律铺进消息流，折叠规则照 TUI 的
+`ui/fullscreen/rendering/tool_diff.rs`。
+
+| 能力 | 实现位置 |
+| --- | --- |
+| 标题一行：状态色图标 + 正式工具名 + 参数上下文 + `+N −N` + `· ✓ 成功` | `toolcard.rs::step_row` / `tool_row` |
+| 正式工具名（`Edit_file` / `bash` / `read`…，MCP 保留命名空间） | `toolcard.rs::display_name` |
+| 参数上下文按工具挑：命令全文、路径 + 行号、检索目标、任务描述… | `toolcard.rs::title_context` |
+| 状态：成功 / 失败 / 调用中（参数还在流里也是「调用中」） | `toolcard.rs::status_of` |
+| 改文件：`@@ snippet @@` + 旁注行号 diff（真实文件行号，从结果里的上下文块推）+ `结果：替换 N 处` | `toolcard.rs::file_change_rows`、`diff.rs::edit_start_line` |
+| 写文件：`@@ rewrite / append · showing new content only @@` + 带行号的新内容 | `toolcard.rs::file_change_rows` |
+| 文件变更正文**不折叠**（收起态也整段给，最多 80 行 + 截断提示） | `toolcard.rs::body_layout`、`MAX_DIFF_LINES` |
+| 其他工具：收起态首 2 行 + `点击展开 N 行` + 尾 2 行，点开铺全文 | `toolcard.rs::split_body` / `hint_row` |
+| `read` / 记忆 / 工作记录不铺正文（标题已带路径与行号，对映 TUI 的 `HIDDEN_BODY_TOOLS`） | `toolcard.rs::hidden_body` |
+| `fetcher` 只留汇总 / URL / 状态 / 标题，网页正文不铺 | `toolcard.rs::fetch_rows` |
+| 思考段收起态只露**最新**五行 + `⋯ 思考已折叠，仅显示最新 5 行（共 N 行）` | `toolcard.rs::thinking_row` |
+| 正文行距：单行盒 14 / 16，行与行再让 4px，折行按 18 | `BODY_ROW_GAP` / `MONO_LINE_H` / `TEXT_LINE_H` |
+| 默认收起（工具卡与思考段都是），点标题或省略提示行切换 | `chat.rs`（`Tool::expanded` / `Block::expanded`）、`toolcard` 的 `Drawn::toggle` |
+| 块高估算是同一套口径（标题 22 + 正文逐行折行数 + 行距 + 图片） | `toolcard.rs::block_height`、`chat.rs::estimate_tool` |
+| 修复 `follow_end`：`pinned` 落进 `ctx.scroll`，往回翻就停在原处 | `vendor/cpui/src/ui/scroll.rs`、`tests/cpui_patches.rs` |
+
+不再有「定高正文框」，`Chat` 那套 `bodies` / `over_body`（滚轮归属判断）一并删掉：
+滚轮落在对话区里就只滚对话区，不存在「框吃一格、对话区也吃一格」的双跳。
+
+几处有意的取舍：
+
+- 长输出展开最多铺 2000 行（`MAX_OUTPUT_LINES`），单行最多 400 字符（压缩过的 JS 不撑爆一行）；
+  超出的写一行说明，不静默吞掉。
+- TUI 的 `工具：Edit_file` 首行没搬：标题已经在同一处写了工具名，再重复一行只是噪声。
+- TUI 标题末尾的耗时（`· 457ms`）没搬：桌面的 `Tool` 不记开始时间，等它有了时间戳再加。
+
+样张：`--snapshot ... chat --scroll=640`（一眼看到「Edit_file 整段 diff + 结果」「bash 收起态
+首尾两行 + 展开提示」「write_file 调用中」「read_image 预览」四态），`--light` 再出一版核对配色。
+
+## 会话页按工作区分组（第十二轮）
+
+会话多起来之后，列表是一根平铺的时间线：不同项目的会话交错排，看不出「这段是哪个项目的」。
+现在按工作区归组，组头一行「目录名 + 完整路径 + N 条会话 + 新建会话」，组间一条分隔线。
+仍然是扁平行 + 分隔线（不做卡片），组头的路径放不下就省略、悬停看全文。
+
+组序不额外算时间：`list_sessions` 本来就按 `updated_at` 倒序，某个工作区第一次出现的
+位置就是它最近一次活动——所以最新的工作区自然在最前，组内也已经是新的在上。
+
+| 能力 | 实现位置 |
+| --- | --- |
+| 分组：按 `workspace` 首次出现归拢，组内顺序不动 | `views.rs::group_by_workspace` |
+| 组头：目录名（semibold）+ 路径（`truncate` + `w_fill`，tooltip）+ 条数 | `views.rs::sessions` |
+| 目录名：取最后一段；根目录与空串各有退路 | `views.rs::workspace_label` |
+| 会话页可滚（多组不溢出、超一屏也能点到） | `views.rs::sessions`（`ui.scroll()`） |
+| 组内新建：`NewInWorkspace(path)` | `views.rs::SessionsAction` → `app.rs::new_session_in` |
+| 「换根 + 新建」一步做完 | `backend.rs::Command::NewSessionIn` → `switch_session("", Some(root))` |
+| 换根后的收尾与「打开工作区」一致：会话列表、项目、模型、工作区 | `backend.rs`（`sessions_update` + `Update::Projects` + `Update::Ready`） |
+| `SessionRow.workspace` 不再是预留字段 | `backend.rs:167`（去掉 `dead_code`） |
+| 样张：两个工作区、时间交错 | `demo.rs`（`--snapshot sessions`） |
+
+顶部那枚「新建」仍在，落在当前工作区；组头那颗才是「在那个工作区里建」，不要求先切根。
+
+## 配置段改成设置页（第十三轮）
+
+配置栏原来是「点分键 + 值 + 改」：`defaults.reasoning_effort` 这种键名直接铺在界面上，
+值是一串文本，改一个数字要先知道它是不是数字。现在每段是一张表单：左边中文名、下面一句
+说明，右边按值的语义给控件；`config.toml` 的全套键仍然一个不少。
+
+| 能力 | 实现位置 |
+| --- | --- |
+| 段 → 字段表的元数据（25 段、中文名 / 说明 / 控件 / 候选值） | `configview.rs::SECTIONS`、`SectionSpec`、`Field`、`Control` |
+| 控件：开关 / 下拉 / 整数步进 / 小数步进 / 文本 / 列表 / 凭据 / 只读 / 固定说明 | `views.rs::setting_row` |
+| 表单排版（标签列对齐、点标签聚焦控件） | cpui 的 `ui.form()` + `ui.field()` |
+| 下拉 / 步进器直接落盘（无草稿） | `views::SettingsAction::ConfigValue` → `app.rs` → `Command::SetConfig` |
+| 文本 / 列表仍走行内草稿：回车或「保存」才写，且输入框就在这一行 | `views.rs::edit_value`、`SettingsAction::{ConfigEdit,ConfigSave,ConfigCancel}` |
+| 凭据只报「已配置 / 未配置」：草稿从空串起，留空点取消=不改 | `views.rs::secret_row` |
+| MCP：基础开关在上，`servers.<名>.*` 每台服务器一段（开关 / 传输 / 命令 / 参数 / 地址 / 超时 / 风险） | `views.rs::mcp_servers`、`configview::MCP_SERVER_FIELDS` |
+| MCP 的 `env` / `headers`：只显示「N 项（在 config.toml 维护）」 | `views.rs::mcp_servers` |
+| 字段表没收录的键：落到「其他设置（原文键名）」，开关 / 文本仍按值类型给 | `views.rs::raw_row` |
+| 段说明：沙盒用后端回报的实际能力，其余用段自带说明 | `views.rs::config_pane` |
+| 渠道与模型不在这里重复：`llm` 段的 `profiles.*` 隐藏并指路「渠道 / 模型库」 | `configview::elsewhere` |
+
+只渲染 `config.toml` 里**实际存在**的键：后端写回时按现值类型定型（`to_toml_value`），
+凭空造一个不存在的数字 / 布尔键会被写成字符串，等于把配置写坏。字段表里多出来的定义
+（比如本机没开的 `bash` 工具）就不显示。
+
+段落顺序与下拉选项都来自同一张字段表，所以新增一个配置项只要在 `configview.rs` 里补一行，
+界面、候选值、说明一起到位。
 
 ## 验证方式
 
@@ -376,6 +557,8 @@ cargo build --message-format short
 cargo test
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\chat.bmp chat
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\chat_tall.bmp chat --tall
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\chat_tools.bmp chat --scroll=640
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\chat_tools_light.bmp chat --scroll=640 --light
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\welcome.bmp welcome
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\sessions.bmp sessions
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\settings.bmp settings
@@ -390,6 +573,7 @@ cargo test
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\cfg_sandbox.bmp settings:config:sandbox
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\cfg_llm.bmp settings:config:llm
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\attach.bmp chat --attach <某个图片路径>
+.\omnicrawl-desktop.exe --snapshot G:\compile\shots\palette.bmp chat --compose "/skill:"
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\diag.bmp settings:diagnostics
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\entities.bmp settings:entities:channels
 .\omnicrawl-desktop.exe --snapshot G:\compile\shots\entities_form.bmp settings:entities:channels --dialog
@@ -405,6 +589,9 @@ cargo test
 ```
 
 `--tall` 拍 1280×1400 的高图：一屏装得多，能看见平时滚出视野的上半段（思考块等）。
+
+`--compose "/se"` 往输入框里放草稿：拍自动长高、候选菜单与高亮；和 `--attach` 一起用，
+能同时看到芯片与候选。
 
 `settings:config:<段名>` 拍任意配置栏，段名即 `configview::SECTIONS` 里的键。
 `settings:entities:<集合>` 拍任意对象栏，集合名取 `entityview::COLLECTIONS`

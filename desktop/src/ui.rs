@@ -156,6 +156,10 @@ fn group_heading(ui: &mut Ui<'_>, icon: IconName, text: &str) {
 }
 
 /// 侧栏：品牌、四个入口、工作区（带打开文件夹）/ 模型 / 会话、用量。
+///
+/// 分三段：品牌行，以及「运行状态 + 空闲 / 版本」那一块，钉在上下两头；中间（导航、
+/// 工作区、用量、任务清单）放进滚动容器。窗口一矮，以前是整列继续往下排、最后一行落到
+/// 窗口外面，看着就像「下面被遮住」；现在中间自己滚，两头永远留在窗口里。
 pub fn sidebar(
     ui: &mut Ui<'_>,
     meta: &Meta,
@@ -167,200 +171,117 @@ pub fn sidebar(
     view: View,
 ) -> Option<SidebarAction> {
     let theme = ui.theme();
-    let mut next = None;
     let mut collapse = false;
     let mut open_workspace = false;
-    ui.column()
+    let mut picked = None;
+    // 中间滚动区的上限 = 侧栏这一列从顶上算起还剩多少，再减掉上下两段。几个数都不能写死
+    // （标题栏、提示条、字号、任务清单条数都会动它），按上一帧量到的算；不设上限的话，
+    // 窗口一矮滚动区不会把位置让出来（cpui 的生长项不会低于上一帧的高度），
+    // 整列继续往下长，底下那一段就跑到窗口外面去了。
+    //
+    // 注意不能用列自己的高度当基数：这一列的高度是被内容撑出来的（内容越长它越高），
+    // 拿它算上限等于没有上限。用「窗口底 − 列的顶」才是外部给的那块地方。
+    let (col_y, head_h, foot_h) = ui.local("sidebar-fixed", || (0.0f32, 0.0f32, 0.0f32));
+    // 第一帧还没量到列的顶：先按标题栏高度估一个，下一帧就换成真实值。
+    let col_y = if col_y > 0.0 { col_y } else { TITLEBAR_HEIGHT };
+    let budget = (ui.window_size().1 - col_y - head_h - foot_h).max(120.0);
+    let mut measured = (head_h, foot_h);
+    let (_, column) = ui
+        .column()
         .w(SIDEBAR_WIDTH)
         .h_fill()
-        .p(16)
-        .gap(10)
         .bg(theme.surface)
-        .children(|ui| {
-            // 品牌行右侧放收起按钮：侧栏自己的开关留在自己头上，跟浏览器/编辑器的习惯一致。
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.icon(IconName::Terminal);
-                ui.heading("OmniCrawl");
-                ui.spacer();
-                if ui
-                    .button("")
-                    .icon(IconName::Sidebar)
-                    .icon_only()
-                    .ghost()
-                    .tooltip("收起侧边栏")
-                    .clicked()
-                {
-                    collapse = true;
-                }
-            });
-            ui.text(format_args!("Desktop {}", env!("CARGO_PKG_VERSION")))
-                .text_sm()
-                .muted();
-
-            ui.separator();
-            // 导航用 cpui 的 `sidebar_item`（悬停/选中底纹由组件自己画，键盘也有焦点环），
-            // 不再拿 `button().primary()` 顶：主按钮是「做一件事」，导航是「换个页面」。
-            let mut current = view;
-            ui.column().w_fill().gap(2).children(|ui| {
-                // 分组标题一律用同一套「图标 + 粗体小标题」，都从内容左边缘起笔；
-                // 不能有的用 `sidebar_label`（自带 8px 左内边距）、有的用图标行，
-                // 否则几个标题会落在 16 / 24 / 48 三条竖线上，看着就是没对齐。
-                ui.row()
-                    .w_fill()
-                    .pt(8)
-                    .pb(4)
-                    .gap(8)
-                    .items_center()
-                    .children(|ui| {
-                        group_heading(ui, IconName::Compass, "导航");
+        .children_with_response(|ui| {
+            // 顶部：品牌与版本。收起按钮在这里，窗口再矮也得点得到。
+            let (_, head) = ui
+                .container(
+                    cpui::Style::column()
+                        .w_fill()
+                        .px(16)
+                        .pt(16)
+                        .pb(2)
+                        .gap(10),
+                )
+                .children_with_response(|ui| {
+                    // 品牌行右侧放收起按钮：侧栏自己的开关留在自己头上，跟浏览器/编辑器的习惯一致。
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Terminal);
+                        ui.heading("OmniCrawl");
+                        ui.spacer();
+                        if ui
+                            .button("")
+                            .icon(IconName::Sidebar)
+                            .icon_only()
+                            .ghost()
+                            .tooltip("收起侧边栏")
+                            .clicked()
+                        {
+                            collapse = true;
+                        }
                     });
-                ui.sidebar_item(&mut current, View::Chat, "对话")
-                    .icon(IconName::MessageSquare);
-                ui.sidebar_item(&mut current, View::Sessions, "会话")
-                    .icon(IconName::FileText);
-                ui.sidebar_item(&mut current, View::Settings, "设置")
-                    .icon(IconName::Settings);
-                ui.sidebar_item(&mut current, View::Tasks, "任务")
-                    .icon(IconName::PanelRight);
-            });
-            if current != view {
-                next = Some(SidebarAction::Go(current));
-            }
-
-            ui.separator();
-            // 分组标题带内置图标：和导航项同一套字形，扫读时不用先读字。
-            // 标题整块贴着内容左边缘起笔（图标在最左、文字紧跟），下面那几行
-            // 路径 / 模型 / 会话也在这条线上，标题和内容才不会一左一右错开。
-            // 上下留白留在整行上（不是留在标题里），图标才不会相对文字浮高一截。
-            // 标题右边留一颗打开文件夹的钮：换工作区的入口就摆在工作区自己头上，
-            // 不必先翻到设置页再从登记过的项目里挑。
-            ui.row()
-                .w_fill()
-                .pt(8)
-                .pb(4)
-                .gap(8)
-                .items_center()
-                .children(|ui| {
-                    group_heading(ui, IconName::Folders, "工作区");
-                    ui.spacer();
-                    if ui
-                        .button("")
-                        .icon(IconName::FolderOpen)
-                        .icon_only()
-                        .ghost()
-                        // 小号：默认按钮 32 高，会把这一行撑得比其他分组标题高出半行。
-                        .small()
-                        .tooltip("打开工作区文件夹")
-                        .clicked()
-                    {
-                        open_workspace = true;
-                    }
+                    ui.text(format_args!("Desktop {}", env!("CARGO_PKG_VERSION")))
+                        .text_sm()
+                        .muted();
                 });
-            ui.text(meta.workspace.as_str()).text_sm().truncate();
-            ui.text("模型").text_sm().muted();
-            ui.text(meta.model.as_str()).text_sm();
-            ui.text("会话").text_sm().muted();
-            ui.text(if meta.session.is_empty() {
-                "（内核未返回会话 ID）"
-            } else {
-                meta.session.as_str()
-            })
-            .text_sm()
-            .mono();
-
-            ui.separator();
-            // 和「工作区」标题同一条竖线：图标贴内容左边缘，标题紧跟其后。
-            ui.row()
+            measured.0 = head.rect().h;
+            // 中部：放不下时在这里滚。滚动条只在悬停/拖动时浮出来，不占常驻宽度。
+            ui.scroll()
                 .w_fill()
+                .h_fill()
+                .max_h(budget)
+                .px(16)
                 .pt(8)
-                .pb(4)
-                .gap(8)
-                .items_center()
+                .pb(6)
+                .gap(10)
                 .children(|ui| {
-                    group_heading(ui, IconName::Timer, "本轮用量");
+                    picked = sidebar_sections(ui, meta, usage, todo, view, &mut open_workspace);
                 });
-            ui.text(format_args!("输入 {} · 输出 {}", usage.input, usage.output))
-                .text_sm();
-            ui.text(usage.rate_line()).text_sm().muted();
-
-            // 任务清单放侧栏（TUI 也是侧面板），免得把输入区顶高。
-            if !todo.is_empty() {
-                let done = todo.iter().filter(|(_, ok)| *ok).count();
-                ui.separator();
-                // 标题也用同一套「图标 + 粗体小标题」，否则它比别的分组标题左出一截。
-                ui.row()
-                    .w_fill()
-                    .pt(8)
-                    .pb(4)
-                    .gap(8)
-                    .items_center()
-                    .children(|ui| {
-                        group_heading(ui, IconName::ClipboardCheck, "任务清单");
-                        ui.text(format_args!("{done}/{}", todo.len()))
-                            .text_sm()
-                            .muted();
-                    });
-                // 勾用图标，不手打 `▣/▢`：图标是 cpui 组件，字距与基线由它自己算。
-                // 条目比标题再缩进 8：和导航项（`sidebar_item` 自带 8px 内边距）同一个层级，
-                // 侧栏里两张清单才不会一张贴边、一张缩进。
-                let done_color = crate::ink::on(&theme, theme.surface, theme.success);
-                for (step, completed) in todo.iter().take(6) {
+            // 底部：运行状态、回合状态与版本。不参与滚动，窗口再矮也留在最下面。
+            let (_, foot) = ui
+                .container(cpui::Style::column().w_fill().px(16).pt(6).pb(16))
+                .children_with_response(|ui| {
+                    ui.separator();
+                    // 和「工作区」标题同一条竖线：图标贴内容左边缘，标题紧跟其后。
                     ui.row()
                         .w_fill()
-                        .px(8)
+                        .pt(8)
+                        .pb(4)
                         .gap(8)
                         .items_center()
                         .children(|ui| {
-                            ui.icon(if *completed {
-                                IconName::SquareCheck
-                            } else {
-                                IconName::Circle
-                            })
-                            .text_color(if *completed {
-                                // 侧栏底色是 surface：浅色主题的原样绿只有 3 左右，压一下才够读。
-                                done_color
+                            group_heading(ui, IconName::Info, "运行状态");
+                        });
+                    telemetry(ui, meta, usage, status, approval);
+                    ui.row().w_fill().pt(8).items_center().children(|ui| {
+                        ui.text(if running { "回合进行中" } else { "空闲" })
+                            .text_sm()
+                            .text_color(if running {
+                                theme.accent
                             } else {
                                 theme.muted_foreground
                             });
-                            ui.text(step.as_str()).text_sm().truncate();
-                        });
-                }
-                if todo.len() > 6 {
-                    ui.text(format_args!("… 还有 {} 条", todo.len() - 6))
-                        .text_sm()
-                        .muted();
-                }
-            }
-
-            // 遥测块：从窗口底部那条挪到侧栏这块空白里（底栏占的那一条还给对话区）。
-            // 侧栏只有 218px 可用宽度，所以这里用的是 11px 的小字、分行摆放。
-            ui.separator();
-            ui.row()
-                .w_fill()
-                .pt(8)
-                .pb(4)
-                .gap(8)
-                .items_center()
-                .children(|ui| {
-                    group_heading(ui, IconName::Info, "运行状态");
-                });
-            telemetry(ui, meta, usage, status, approval);
-
-            ui.spacer();
-            ui.row().w_fill().items_center().children(|ui| {
-                ui.text(if running { "回合进行中" } else { "空闲" })
-                    .text_sm()
-                    .text_color(if running {
-                        theme.accent
-                    } else {
-                        theme.muted_foreground
+                        ui.spacer();
+                        ui.text(format_args!("v{}", env!("CARGO_PKG_VERSION")))
+                            .text_size(11.0)
+                            .text_color(theme.muted_foreground);
                     });
-                ui.spacer();
-                ui.text(format_args!("v{}", env!("CARGO_PKG_VERSION")))
-                    .text_size(11.0)
-                    .text_color(theme.muted_foreground);
-            });
+                });
+            measured.1 = foot.rect().h;
+            if std::env::var_os("OMNI_DEBUG_LAYOUT").is_some() {
+                let f = foot.rect();
+                crate::log::line(&format!(
+                    "侧栏 列顶 {:.0} 头 {:.0} 脚 {:.0} 上限 {budget:.0} 脚顶 {:.0} 脚底 {:.0}",
+                    col_y,
+                    measured.0,
+                    measured.1,
+                    f.y,
+                    f.y + f.h
+                ));
+            }
         });
+    ui.local_mut("sidebar-fixed", || (0.0f32, 0.0f32, 0.0f32), |v| {
+        *v = (column.rect().y, measured.0, measured.1);
+    });
     // 收起优先于换页与挑目录：这一帧都没点的话三个标记仍是初始值。
     if collapse {
         return Some(SidebarAction::Collapse);
@@ -368,49 +289,227 @@ pub fn sidebar(
     if open_workspace {
         return Some(SidebarAction::OpenWorkspace);
     }
+    picked.map(SidebarAction::Go)
+}
+
+/// 侧栏中段：导航、工作区、本轮用量、任务清单。返回这一帧点到的页面。
+///
+/// 单独拆出来是为了让 [`sidebar`] 把整段塞进滚动容器：`children` 闭包里再套一层，
+/// 这一百多行会多出四级缩进，读起来就没法看了。
+fn sidebar_sections(
+    ui: &mut Ui<'_>,
+    meta: &Meta,
+    usage: &Usage,
+    todo: &[(String, bool)],
+    view: View,
+    open_workspace: &mut bool,
+) -> Option<View> {
+    let theme = ui.theme();
+    let mut next = None;
+    ui.separator();
+    // 导航用 cpui 的 `sidebar_item`（悬停/选中底纹由组件自己画，键盘也有焦点环），
+    // 不再拿 `button().primary()` 顶：主按钮是「做一件事」，导航是「换个页面」。
+    let mut current = view;
+    ui.column().w_fill().gap(2).children(|ui| {
+        // 分组标题一律用同一套「图标 + 粗体小标题」，都从内容左边缘起笔；
+        // 不能有的用 `sidebar_label`（自带 8px 左内边距）、有的用图标行，
+        // 否则几个标题会落在 16 / 24 / 48 三条竖线上，看着就是没对齐。
+        ui.row()
+            .w_fill()
+            .pt(8)
+            .pb(4)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                group_heading(ui, IconName::Compass, "导航");
+            });
+        ui.sidebar_item(&mut current, View::Chat, "对话")
+            .icon(IconName::MessageSquare);
+        ui.sidebar_item(&mut current, View::Sessions, "会话")
+            .icon(IconName::FileText);
+        ui.sidebar_item(&mut current, View::Settings, "设置")
+            .icon(IconName::Settings);
+        ui.sidebar_item(&mut current, View::Tasks, "任务")
+            .icon(IconName::PanelRight);
+    });
+    if current != view {
+        next = Some(current);
+    }
+
+    ui.separator();
+    // 分组标题带内置图标：和导航项同一套字形，扫读时不用先读字。
+    // 标题整块贴着内容左边缘起笔（图标在最左、文字紧跟），下面那几行
+    // 路径 / 模型 / 会话也在这条线上，标题和内容才不会一左一右错开。
+    // 上下留白留在整行上（不是留在标题里），图标才不会相对文字浮高一截。
+    // 标题右边留一颗打开文件夹的钮：换工作区的入口就摆在工作区自己头上，
+    // 不必先翻到设置页再从登记过的项目里挑。
+    ui.row()
+        .w_fill()
+        .pt(8)
+        .pb(4)
+        .gap(8)
+        .items_center()
+        .children(|ui| {
+            group_heading(ui, IconName::Folders, "工作区");
+            ui.spacer();
+            if ui
+                .button("")
+                .icon(IconName::FolderOpen)
+                .icon_only()
+                .ghost()
+                // 小号：默认按钮 32 高，会把这一行撑得比其他分组标题高出半行。
+                .small()
+                .tooltip("打开工作区文件夹")
+                .clicked()
+            {
+                *open_workspace = true;
+            }
+        });
+    ui.text(meta.workspace.as_str()).text_sm().truncate();
+    ui.text("模型").text_sm().muted();
+    ui.text(meta.model.as_str()).text_sm();
+    ui.text("会话").text_sm().muted();
+    ui.text(if meta.session.is_empty() {
+        "（内核未返回会话 ID）"
+    } else {
+        meta.session.as_str()
+    })
+    .text_sm()
+    .mono();
+
+    ui.separator();
+    // 和「工作区」标题同一条竖线：图标贴内容左边缘，标题紧跟其后。
+    ui.row()
+        .w_fill()
+        .pt(8)
+        .pb(4)
+        .gap(8)
+        .items_center()
+        .children(|ui| {
+            group_heading(ui, IconName::Timer, "本轮用量");
+        });
+    ui.text(usage.token_line()).text_sm();
+    ui.text(usage.rate_line()).text_sm().muted();
+
+    // 任务清单放侧栏（TUI 也是侧面板），免得把输入区顶高。
+    if !todo.is_empty() {
+        let done = todo.iter().filter(|(_, ok)| *ok).count();
+        ui.separator();
+        // 标题也用同一套「图标 + 粗体小标题」，否则它比别的分组标题左出一截。
+        ui.row()
+            .w_fill()
+            .pt(8)
+            .pb(4)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                group_heading(ui, IconName::ClipboardCheck, "任务清单");
+                ui.text(format_args!("{done}/{}", todo.len()))
+                    .text_sm()
+                    .muted();
+            });
+        // 勾用图标，不手打 `▣/▢`：图标是 cpui 组件，字距与基线由它自己算。
+        // 条目比标题再缩进 8：和导航项（`sidebar_item` 自带 8px 内边距）同一个层级，
+        // 侧栏里两张清单才不会一张贴边、一张缩进。
+        let done_color = crate::ink::on(&theme, theme.surface, theme.success);
+        for (step, completed) in todo.iter().take(6) {
+            ui.row()
+                .w_fill()
+                .px(8)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    ui.icon(if *completed {
+                        IconName::SquareCheck
+                    } else {
+                        IconName::Circle
+                    })
+                    .text_color(if *completed {
+                        // 侧栏底色是 surface：浅色主题的原样绿只有 3 左右，压一下才够读。
+                        done_color
+                    } else {
+                        theme.muted_foreground
+                    });
+                    ui.text(step.as_str()).text_sm().truncate();
+                });
+        }
+        if todo.len() > 6 {
+            ui.text(format_args!("… 还有 {} 条", todo.len() - 6))
+                .text_sm()
+                .muted();
+        }
+    }
+
+    // 遥测块不在这里：它是「随时要看一眼」的状态，跟着底部的回合行一起钉住
+    // （见 `sidebar`），窗口矮的时候不至于被滚出去。
     next
 }
 
 /// 发送 / 停止：同一颗圆钮，图标跟着回合状态换。
 ///
-/// 空闲时画框架自带的 `IconName::Send`（纸飞机，强调色），回合进行中换成
-/// `IconName::Stop`（方块，危险色）——位置、大小、命中区都不动，只有图形与颜色变，
-/// 所以看着就是「发送键变成了停止键」，回合结束再自己变回来。点下去表示发送还是取消，
-/// 由调用方按 `running` 决定。
+/// 外形照 Codex 客户端 composer 右下角那颗：直径 30 的实心圆形、中间一支上箭头
+/// （`IconName::ArrowUp`）。三态只用颜色区分，位置、大小、命中区都不动：
+///
+/// - 有字（`armed`）：填充前景色——浅色主题下是黑底白箭，深色主题下是白底黑箭，
+///   和 Codex 的「可发送」态一致，是整块输入区最重的一笔；
+/// - 空着：同一颗圆，填充压到前景色 8%，箭头退成 muted，像 Codex 的禁用态；
+/// - 回合进行中：红底方块（`IconName::Stop`），点一下中断。
 ///
 /// 以前这一段画的是用户给的那张黄色循环箭头：图标按几何现算成位图（距离场求覆盖率），
 /// 点一下还要它转一整圈。现在图标直接交给框架的画笔（`painter.icon`）：矢量绘制，
 /// 深浅两套主题都对得上；悬停与按下的淡底也画在同一层 `canvas` 里——它自己就是命中区。
-pub fn send_button(ui: &mut Ui<'_>, running: bool) -> bool {
+pub fn send_button(ui: &mut Ui<'_>, running: bool, armed: bool) -> bool {
     let theme = ui.theme();
-    let diameter = 36.0;
-    // 图标不铺满整颗钮：纸飞机的机头是尖的，方块贴边也显得挤。
-    let inset = 9.0;
-    let (icon, ink, label) = if running {
-        (IconName::Stop, theme.danger, "停止生成")
+    let side = 30.0;
+    // 正圆：半径吃满边长的一半。
+    let radius = side / 2.0;
+    // 圆钮里图标是方的，四周留白要比方钮多一点才不显挤。
+    let inset = 8.0;
+    let (icon, fill, ink, label) = if running {
+        (
+            IconName::Stop,
+            theme.danger,
+            theme.danger_foreground,
+            "停止生成",
+        )
+    } else if armed {
+        (
+            IconName::ArrowUp,
+            theme.foreground,
+            theme.background,
+            "发送",
+        )
     } else {
-        (IconName::Send, theme.accent, "发送")
+        // 空输入：同一颗圆压到几乎透明，箭头退成灰，只留个位置。
+        (
+            IconName::ArrowUp,
+            theme.foreground.alpha(0.08),
+            theme.muted_foreground,
+            "发送",
+        )
     };
-    ui.canvas(diameter, diameter)
-        .rounded(diameter / 2.0)
+    ui.canvas(side, side)
+        .rounded(radius)
         .aria_label(label)
         .paint(|painter| {
             let (w, h) = painter.size();
+            let square = Rect::new(0.0, 0.0, w, h);
+            // 实心方钮：悬停 / 按下再压一层很淡的提亮。
+            painter.rounded(square, radius, fill);
             painter.icon(
                 icon,
                 Rect::new(inset, inset, w - inset * 2.0, h - inset * 2.0),
                 ink,
             );
-            // 悬停 / 按下的反馈：一层很淡的底，压在图标上也不碍事。
             let response = painter.response();
             let tint = if response.pressed() {
-                theme.foreground.alpha(0.16)
+                0.18
             } else if response.hovered() {
-                theme.foreground.alpha(0.09)
+                0.10
             } else {
                 return;
             };
-            painter.rounded(Rect::new(0.0, 0.0, w, h), w / 2.0, tint);
+            painter.rounded(square, radius, theme.foreground.alpha(tint));
         })
         .clicked()
 }
@@ -461,9 +560,12 @@ pub enum GitAction {
 /// Git 面板每块最多列这么多行：没被忽略的构建目录能列到几千行，把面板拖死没必要。
 const GIT_ROWS: usize = 200;
 
+/// 右侧 Git 面板的宽度。收放动画、正文宽度预算都以它为准，别在两处各写一个 300。
+pub const GIT_PANEL_WIDTH: f32 = 300.0;
+
 /// 右侧 Git 面板：分支与同步按钮一行、文件清单、底部提交框。
 ///
-/// 宽度固定 300：这一列只解决「看改了什么、随手提一次」，不跟对话区抢主要空间。
+/// 宽度固定 [`GIT_PANEL_WIDTH`]：这一列只解决「看改了什么、随手提一次」，不跟对话区抢主要空间。
 /// 写操作一律以 `Job` 交回去，由 `app` 丢进后台线程——界面这一帧不等 git。
 pub fn git_panel(ui: &mut Ui<'_>, panel: &mut GitPanel) -> GitAction {
     let theme = ui.theme();
@@ -471,7 +573,7 @@ pub fn git_panel(ui: &mut Ui<'_>, panel: &mut GitPanel) -> GitAction {
     let mut action = GitAction::None;
     let busy = panel.busy();
     ui.column()
-        .w(300)
+        .w(GIT_PANEL_WIDTH)
         .h_fill()
         .bg(theme.surface)
         .children(|ui| {
@@ -621,11 +723,15 @@ pub fn git_panel(ui: &mut Ui<'_>, panel: &mut GitPanel) -> GitAction {
                             ui.text("工作区干净，没有待提交的改动").text_sm().muted();
                         } else {
                             if !status.changes.is_empty() {
-                                group_header(
+                                if let Some(stage) = group_header(
                                     ui,
                                     format_args!("更改 {}", status.changes.len()),
                                     Some((status.insertions, status.deletions)),
-                                );
+                                    &status.changes,
+                                    busy,
+                                ) {
+                                    action = GitAction::Run(group_job(&status.changes, stage));
+                                }
                                 for change in status.changes.iter().take(GIT_ROWS) {
                                     if let Some(job) = file_row(ui, change, busy) {
                                         action = GitAction::Run(job);
@@ -644,11 +750,15 @@ pub fn git_panel(ui: &mut Ui<'_>, panel: &mut GitPanel) -> GitAction {
                                 if !status.changes.is_empty() {
                                     ui.separator();
                                 }
-                                group_header(
+                                if let Some(stage) = group_header(
                                     ui,
                                     format_args!("未跟踪的文件 {}", status.untracked.len()),
                                     None,
-                                );
+                                    &status.untracked,
+                                    busy,
+                                ) {
+                                    action = GitAction::Run(group_job(&status.untracked, stage));
+                                }
                                 for change in status.untracked.iter().take(GIT_ROWS) {
                                     if let Some(job) = file_row(ui, change, busy) {
                                         action = GitAction::Run(job);
@@ -742,15 +852,46 @@ pub fn git_panel(ui: &mut Ui<'_>, panel: &mut GitPanel) -> GitAction {
     action
 }
 
-/// 分组标题：左边名字，右边这组的增删行数（未跟踪的那组没有行数，传 `None`）。
-fn group_header(ui: &mut Ui<'_>, title: impl std::fmt::Display, diff: Option<(u32, u32)>) {
+/// 分组标题：左边整组勾选框（全选/全不选）+ 名字，右边这组的增删行数。
+///
+/// 三态：整组都进索引 = 勾上，只进了一部分 = 半勾（短横），一个都没进 = 空。点一下把
+/// 整组推到相反的状态——一行行点勾选框时，每点一次都要等一条 git 命令跑完（期间整列
+/// 都按在 `disabled` 上），改动一多就没法把整组选上。
+///
+/// 返回要点的那一下：`Some(true)` 整组暂存，`Some(false)` 整组取消暂存。
+fn group_header(
+    ui: &mut Ui<'_>,
+    title: impl std::fmt::Display,
+    diff: Option<(u32, u32)>,
+    changes: &[Change],
+    busy: bool,
+) -> Option<bool> {
     let theme = ui.theme();
+    let mut toggle = None;
+    let staged = changes.iter().filter(|change| change.staged).count();
+    let all = !changes.is_empty() && staged == changes.len();
+    // 未跟踪的那一组永远是「还没进索引」，半勾对它们没有意义。
+    let partial = staged > 0 && !all;
+    let mut checked = all;
     ui.row()
         .w_fill()
         .h(26.0)
         .gap(6)
         .items_center()
         .children(|ui| {
+            if ui
+                .checkbox(&mut checked, "")
+                .indeterminate(partial)
+                .disabled(busy || changes.is_empty())
+                .tooltip(if all {
+                    format!("取消暂存这 {} 个文件", changes.len())
+                } else {
+                    format!("暂存这 {} 个文件", changes.len())
+                })
+                .changed()
+            {
+                toggle = Some(!all);
+            }
             ui.text(title).text_sm().muted();
             ui.spacer();
             if let Some((insertions, deletions)) = diff {
@@ -768,6 +909,23 @@ fn group_header(ui: &mut Ui<'_>, title: impl std::fmt::Display, diff: Option<(u3
                 }
             }
         });
+    toggle
+}
+
+/// 一整组要跑的那一条：暂存 / 取消暂存合并成一次 `git add --`，不逐个发。
+///
+/// 逐个发会被 `Panel::start` 的「上一件没做完就忽略」挡掉大半——那正是「怎么点都选不全」
+/// 的来源。一次带上全部路径，git 自己会跑完。
+fn group_job(changes: &[Change], stage: bool) -> Job {
+    let paths = changes
+        .iter()
+        .map(|change| change.path.clone())
+        .collect::<Vec<_>>();
+    if stage {
+        Job::Stage(paths)
+    } else {
+        Job::Unstage(paths)
+    }
 }
 
 /// 一行文件：勾选框（暂存）+ 状态字母 + 文件名 + 右侧浮灰的目录。
@@ -822,6 +980,138 @@ fn mark_ink(theme: &Theme, mark: Mark) -> Color {
 mod tests {
     use super::*;
 
+    /// 整组勾选要并成**一条**命令：逐个发会被「上一件没做完就忽略」挡掉大半，
+    /// 表现就是「怎么点都选不全」。
+    #[test]
+    fn group_toggle_folds_the_whole_group_into_one_job() {
+        let changes = vec![
+            Change {
+                mark: Mark::Modified,
+                name: "app.rs".to_string(),
+                dir: "desktop/src".to_string(),
+                path: "desktop/src/app.rs".to_string(),
+                staged: false,
+            },
+            Change {
+                mark: Mark::Modified,
+                name: "my file.rs".to_string(),
+                dir: "desktop/src".to_string(),
+                path: "desktop/src/my file.rs".to_string(),
+                staged: false,
+            },
+        ];
+        match group_job(&changes, true) {
+            Job::Stage(paths) => {
+                assert_eq!(paths, vec!["desktop/src/app.rs", "desktop/src/my file.rs"]);
+            }
+            other => panic!("整组暂存该走 Stage，实际 {:?}", job_kind(&other)),
+        }
+        match group_job(&changes, false) {
+            Job::Unstage(paths) => assert_eq!(paths.len(), 2),
+            other => panic!("整组取消暂存该走 Unstage，实际 {:?}", job_kind(&other)),
+        }
+    }
+
+    fn job_kind(job: &Job) -> &'static str {
+        match job {
+            Job::Stage(_) => "Stage",
+            Job::Unstage(_) => "Unstage",
+            Job::StageAll => "StageAll",
+            Job::UnstageAll => "UnstageAll",
+            Job::Commit { .. } => "Commit",
+            Job::Stash => "Stash",
+            Job::Pull => "Pull",
+            Job::Push => "Push",
+            Job::Fetch => "Fetch",
+            Job::Checkout(_) => "Checkout",
+        }
+    }
+
+    /// 分组标题那个勾选框要真能点：三态（空 / 半勾 / 勾上）+ 点一下整组翻面。
+    #[test]
+    fn group_checkbox_is_clickable_and_reports_the_flip() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+
+        struct Probe {
+            changes: Vec<Change>,
+            busy: bool,
+            toggled: Option<bool>,
+        }
+
+        impl App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().w_fill().p(8).children(|ui| {
+                    let changes = self.changes.clone();
+                    if let Some(stage) = group_header(
+                        ui,
+                        format_args!("更改 {}", changes.len()),
+                        Some((3, 1)),
+                        &changes,
+                        self.busy,
+                    ) {
+                        self.toggled = Some(stage);
+                    }
+                });
+            }
+        }
+
+        fn change(staged: bool) -> Change {
+            Change {
+                mark: Mark::Modified,
+                name: "app.rs".to_string(),
+                dir: "desktop/src".to_string(),
+                path: "desktop/src/app.rs".to_string(),
+                staged,
+            }
+        }
+
+        /// 跑两帧让布局稳定，再在 (14, 21) 点一下——标题行 26px 高、勾选框在最左。
+        fn click(probe: &mut Probe) -> Option<bool> {
+            let mut target = Offscreen::new(300.0, 120.0, 1.0).unwrap();
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, probe);
+            ctx.frame(&mut target, probe);
+            ctx.input.pointer = Some((14.0, 21.0));
+            ctx.input.pressed = true;
+            ctx.frame(&mut target, probe);
+            ctx.input.released = true;
+            ctx.frame(&mut target, probe);
+            probe.toggled
+        }
+
+        // 一个都没暂存：点一下整组暂存。
+        let mut probe = Probe {
+            changes: vec![change(false), change(false)],
+            busy: false,
+            toggled: None,
+        };
+        assert_eq!(click(&mut probe), Some(true), "空 → 整组暂存");
+
+        // 只有一部分暂存：半勾，点一下也整组暂存（补齐）。
+        let mut probe = Probe {
+            changes: vec![change(true), change(false)],
+            busy: false,
+            toggled: None,
+        };
+        assert_eq!(click(&mut probe), Some(true), "半勾 → 补齐整组");
+
+        // 整组都暂存了：点一下整组取消。
+        let mut probe = Probe {
+            changes: vec![change(true), change(true)],
+            busy: false,
+            toggled: None,
+        };
+        assert_eq!(click(&mut probe), Some(false), "勾上 → 整组取消");
+
+        // 忙的时候按不动：这时发命令会被 `Panel::start` 丢掉。
+        let mut probe = Probe {
+            changes: vec![change(false), change(false)],
+            busy: true,
+            toggled: None,
+        };
+        assert_eq!(click(&mut probe), None, "忙时不该接受点击");
+    }
+
     /// 空闲时点发送、生成中点停止：同一颗钮，两态都得收得到点击。
     #[test]
     fn send_button_takes_a_click_in_both_states() {
@@ -834,7 +1124,7 @@ mod tests {
 
         impl App for Probe {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                // 摆在正中：离屏 400×300，36px 的钮中心就是 (200,150)，不用猜。
+                // 摆在正中：离屏 400×300，30px 的钮中心就是 (200,150)，不用猜。
                 ui.container(
                     Style::row()
                         .w_fill()
@@ -843,7 +1133,7 @@ mod tests {
                         .justify_center(),
                 )
                 .children(|ui| {
-                    if send_button(ui, self.running) {
+                    if send_button(ui, self.running, true) {
                         self.clicks += 1;
                     }
                 });
@@ -866,7 +1156,7 @@ mod tests {
             ctx.input.released = true;
             ctx.frame(&mut target, &mut app);
 
-            assert_eq!(app.clicks, 1, "running={running} 时点圆钮要能被接住");
+            assert_eq!(app.clicks, 1, "running={running} 时点方钮要能被接住");
         }
     }
 }

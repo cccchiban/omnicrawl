@@ -12,6 +12,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod agentview;
 mod attach;
 mod autostart;
 mod backend;
@@ -29,6 +30,7 @@ mod highlight;
 mod ink;
 mod lightbox;
 mod log;
+mod logo;
 mod markdown;
 mod math;
 mod render_md;
@@ -224,6 +226,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if spec == "subagent" {
             app = app.subagent_tab();
         }
+        // `preview`：生成中翻看另一条会话，看只读快照那一页（含底部说明）。
+        if spec == "preview" {
+            app = app.preview_tab();
+        }
+        // `--queue=fold|all`：排上几条待发消息，看排队列表折叠 / 展开的样子。
+        if let Some(arg) = args.iter().find(|arg| arg.starts_with("--queue=")) {
+            app = app.queued(&arg[8..] == "all");
+        }
         // `--git`：把右侧 Git 变更面板撑起来（假状态，只看排版）。
         if args.iter().any(|arg| arg == "--git") {
             app = app.with_git();
@@ -243,6 +253,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(index) = args.iter().position(|arg| arg == "--attach") {
             if let Some(path) = args.get(index + 1) {
                 app = app.with_attachment(std::path::PathBuf::from(path), true);
+            }
+        }
+        // `--compose "/se"` 往输入框里放草稿：看自动长高、命令候选与高亮。
+        if let Some(index) = args.iter().position(|arg| arg == "--compose") {
+            if let Some(text) = args.get(index + 1) {
+                app = app.with_composer(text);
             }
         }
         // `--net` 拍网络审批弹层。
@@ -413,22 +429,18 @@ fn fit_to_workarea(width: f32, height: f32) -> (f32, f32) {
 }
 
 /// 窗口图标：按 256 像素画一份给系统，任务栏（32）与 Alt+Tab / 高 DPI 都从它缩。
-/// 像素来自 `assets/omnicrawl.png`——就是 `assets/omnicrawl.ico` 里 256 那一片，
-/// 编进二进制，安装目录不用额外带图。托盘图标仍由 `tray::icon` 按状态现画（它要
-/// 用颜色和进度环表示忙闲），两者不是同一份。
+///
+/// 像素**不再**直接读 `assets/omnicrawl.png`：那张是薯片本身（**黑底不透明**的 256 方块），
+/// 拿它当窗口图标，任务栏上就是一个黑方角块，和 exe 资源里的圆角块对不上。现在统一走
+/// [`tray::icon::rgba_at`]——和托盘、`--icon-ico` 写出的 `.ico`、exe 资源同一份像素，
+/// 圆角、底色渐变、薯片比例只在这一处定义，改一次全都跟着变。
 fn window_icon() -> Option<cpui::Bitmap> {
     const SIDE: u32 = 256;
-    let bytes = include_bytes!("../assets/omnicrawl.png");
-    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let image = if image.width() == SIDE && image.height() == SIDE {
-        image
-    } else {
-        image::imageops::resize(&image, SIDE, SIDE, image::imageops::FilterType::Lanczos3)
-    };
-    cpui::Bitmap::from_rgba(SIDE, SIDE, image.into_raw())
+    let pixels = tray::icon::rgba_at(SIDE, tray::IconState::Idle, 0.0);
+    cpui::Bitmap::from_rgba(SIDE, SIDE, pixels)
 }
 
-/// 界面字体：HarmonyOS Sans。
+/// 界面字体：HarmonyOS Sans；另加一档块字用的等宽栈（见 [`logo::LOGO_FONT`]）。
 ///
 /// 字体文件随程序一起发布（安装目录下的 `fonts/`），不要求用户先装进系统：装到
 /// `Program Files` 之后程序目录只读，但读字体不受影响。开发态没有 `fonts/`，
@@ -436,6 +448,21 @@ fn window_icon() -> Option<cpui::Bitmap> {
 /// 再没有就是平台默认——缺字体是观感问题，不该拦住启动。
 fn font_set() -> cpui::FontSet {
     let mut fonts = cpui::FontSet::default();
+    // 欢迎页块字用的等宽栈，**必须第一个加**：`logo::LOGO_FONT` 就是 `Custom(0)`，也就是
+    // 栈在 `FontSet::stacks` 里的第 0 项。列在这里的字体都带方块字（█ U+2588 / ▒ U+2592），
+    // 而且方块与空格同宽——界面字 HarmonyOS Sans SC 缺 `▒`，缺字回退到雅黑就换字宽，
+    // 8×93 的块字会歪成一片。找不到时往后一个一个试，最后落到系统的等宽默认（也是这两种之一）。
+    let logo_stack = fonts.add(cpui::FontStack::monospaced(vec![
+        cpui::FontSpec::Name("Cascadia Mono".into()),
+        cpui::FontSpec::Name("Consolas".into()),
+        cpui::FontSpec::Name("DejaVu Sans Mono".into()),
+        cpui::FontSpec::Name("Menlo".into()),
+    ]));
+    debug_assert_eq!(
+        logo_stack,
+        logo::LOGO_FONT,
+        "块字的等宽栈必须是第一个栈，否则 LOGO_FONT 指到别的字体上"
+    );
     let mut ui: Vec<cpui::FontSpec> = Vec::new();
     // 三个字重都要给：cpui 在同族里按字重挑，少了 Bold 标题会画成常规粗细。
     for weight in ["Regular", "Medium", "Bold"] {

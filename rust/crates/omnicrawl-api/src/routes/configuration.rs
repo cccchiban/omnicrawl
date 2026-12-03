@@ -84,6 +84,9 @@ async fn set_model(
 ) -> Result<Json<Value>, ApiError> {
     let selection = resolve_model_selection(&body)?;
     let service = state.service()?;
+    // 回合在途时先拒掉：这里必须是「要么都改、要么都不改」，先落盘再撞 409 会留下
+    // 「磁盘新、内核旧」的错配（嵌入式宿主另走「挂起到回合收尾」那条路）。
+    service.ensure_mutation_allowed()?;
     let env = service.environment();
     // 先解析出新模型视图（非法选择在这里就失败，不会写盘），再落盘，最后下发内核。
     let current = load_llm_config(env).map_err(invalid_setting)?;
@@ -116,6 +119,8 @@ async fn set_reasoning(
     let effort = body_text("effort", raw.as_deref(), MAX_EFFORT_CHARS)?;
     let normalized = normalize_reasoning_effort(&effort).map_err(invalid_setting)?;
     let service = state.service()?;
+    // 同上：先判忙再落盘，避免写盘成功却被内核拒掉。
+    service.ensure_mutation_allowed()?;
     save_reasoning_effort(service.environment(), normalized, None).map_err(invalid_setting)?;
     service.apply_reasoning_effort(normalized)?;
     Ok(data(json!({"reasoning_effort": normalized})))
@@ -130,6 +135,8 @@ async fn set_approval(
     let mode = body_text("mode", raw.as_deref(), MAX_MODE_CHARS)?;
     let normalized = normalize_approval_mode(&mode).map_err(invalid_setting)?;
     let service = state.service()?;
+    // 同上：先判忙再落盘。
+    service.ensure_mutation_allowed()?;
     save_approval_mode(service.environment(), normalized, None).map_err(invalid_setting)?;
     // 与启动路径同一套映射：`review` 也是真跑审查模型，不再按「人工」处理。
     let runtime = match normalized {

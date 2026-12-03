@@ -31,6 +31,12 @@ impl AgentService {
             store
                 .prune_missing_sessions(utc_now())
                 .map_err(session_store_error)?;
+            let current = self.current_session_id();
+            let keep = if current.trim().is_empty() {
+                None
+            } else {
+                Some(current.as_str())
+            };
             let query = SessionListQuery {
                 workspace_root: None,
                 project_path: None,
@@ -38,7 +44,11 @@ impl AgentService {
                 include_archived: false,
                 archived_only: archived,
                 exclude_empty_placeholders: true,
-                keep_empty_placeholder: None,
+                // 当前会话即使是 0 条的空占位也照列：客户端要靠这一行知道「手上这条
+                // 还没说过话」。藏起来的话，刚 `/new` 出来的会话在列表里根本没有，
+                // 界面上那一格既等不到 id、也没法按「空占位」来处置，切回来就只剩
+                // 一句「会话不存在」。
+                keep_empty_placeholder: keep,
             };
             store
                 .list_sessions_filtered(&query)
@@ -128,7 +138,8 @@ impl AgentService {
         ///
         /// 协议 v1 没有「换会话」命令，而内核的 `KernelSession::open` 已经支持按 id 续跑，
         /// 因此宿主侧的等价做法是重起内核并把目标会话写进 `initialize`。会话目录不随工作区
-        /// 变化（与 Python 一致），所以工作区切换保持同一会话。
+        /// 变化（与 Python 一致），所以工作区切换保持同一会话；只有「空占位在收尾时被丢掉」
+        /// 这种情况才改走新建（见下面那次复查）。
         pub fn switch_session(
             &self,
             session_id: &str,
@@ -137,30 +148,49 @@ impl AgentService {
             // 目标会话的转录可能已经被删掉（清磁盘、手动删文件），索引里却还留着 id。
             // 先清一遍幽灵记录；目标本身是幽灵就当场报「已清理」，别把内核重起一遍再失败——
             // 那条路在界面上只表现为「加载失败」，用户既看不出原因也不知道记录已经没用了。
+            //
+            // 只有「切会话」（`workspace_root` 为 `None`）才把这段当错误：用户点的是某一条
+            // 记录，记录没了就该说清楚。「打开工作区」要的是换根，会话只是顺带沿用；
+            // 沿用不上就新建一条，不该为一条已经不存在的记录把工作区挡在门外。
             let target = session_id.trim().to_string();
-            if !target.is_empty() {
-                let store = self.session_store()?;
+            let store = if target.is_empty() {
+                None
+            } else {
+                Some(self.session_store()?)
+            };
+            // 目标能不能续跑：这里先判一次，旧内核收完尾后还要再确认一次（见下）。
+            let mut reopen = false;
+            if let Some(store) = store.as_ref() {
                 let dropped = store
                     .prune_missing_sessions(utc_now())
                     .map_err(session_store_error)?;
-                if dropped.iter().any(|id| id.trim() == target) {
-                    return Err(ApiError::new(
-                        "SESSION_NOT_FOUND",
-                        format!("会话 {target} 的转录文件已不存在，这条记录已从列表里清除。"),
-                        StatusCode::NOT_FOUND,
-                        None,
-                    ));
-                }
-                // 索引里根本没有这条（0 条的空占位在切走时被内核丢弃、或记录已被删除）：
-                // 同样当场拒绝。拿它去重起内核时，旧内核已经被收掉、新内核又在握手里回
-                // 「未找到会话」，服务会停在「没有内核」的状态，界面上则是一条关不掉的标签。
-                if !store.has_session(&target).map_err(session_store_error)? {
-                    return Err(ApiError::new(
-                        "SESSION_NOT_FOUND",
-                        format!("未找到会话：{target}（这条记录已经不存在，标签可以关掉）"),
-                        StatusCode::NOT_FOUND,
-                        None,
-                    ));
+                let gone = if dropped.iter().any(|id| id.trim() == target) {
+                    Some(format!(
+                        "会话 {target} 的转录文件已不存在，这条记录已从列表里清除。"
+                    ))
+                } else if !store.has_session(&target).map_err(session_store_error)? {
+                    // 索引里根本没有这条（0 条的空占位在切走时被内核丢弃、或记录已被删除）：
+                    // 拿它去重起内核时，旧内核已经被收掉、新内核又在握手里回「未找到会话」，
+                    // 服务会停在「没有内核」的状态，界面上则是一条关不掉的标签。
+                    Some(format!(
+                        "未找到会话：{target}（这条记录已经不存在，标签可以关掉）"
+                    ))
+                } else {
+                    None
+                };
+                match gone {
+                    None => reopen = true,
+                    Some(_) if workspace_root.is_some() => {
+                        eprintln!("[api] 打开工作区时目标会话已不存在，改为新建会话：{target}");
+                    }
+                    Some(message) => {
+                        return Err(ApiError::new(
+                            "SESSION_NOT_FOUND",
+                            message,
+                            StatusCode::NOT_FOUND,
+                            None,
+                        ));
+                    }
                 }
             }
             let mut runner_guard = self
@@ -176,8 +206,11 @@ impl AgentService {
             };
 
             // 旧内核先收干净：进程、工具表与后台任务都要在新内核起来之前让出资源。
+            // 收完要等它真的退出，不能只发一帧就走：内核退出收尾会把「0 条消息的空占位」
+            // 连同转录一起删掉，两个进程同时改 `index.json` 也会互相覆盖。
             if let Some(runner) = runner_guard.as_mut() {
                 runner.shutdown();
+                runner.wait_for_exit(SHUTDOWN_WAIT);
             }
             *runner_guard = None;
 
@@ -220,10 +253,32 @@ impl AgentService {
             }
             // 重起内核的会话块与启动时同源：漏了这两项就会悄悄回到内核默认策略。
             let (memory_root, compaction) = session_config_defaults(&self.options);
-            let target_session = session_id.to_string();
+            // 收完旧内核再确认一次目标还在：它退出时会把「0 条消息的空占位」删掉，
+            // 而空会话正是刚打开工作区时最常见的那一条。不复查就把这个 id 递进
+            // `initialize`，内核只会在握手里回「未找到会话」，也就是「打开工作区」
+            // 报「内核握手失败：内核拒绝握手：会话初始化失败：未找到会话」的那条路。
+            if reopen {
+                let still_there = store
+                    .as_ref()
+                    .map(|store| store.has_session(&target))
+                    .transpose()
+                    .map_err(session_store_error)?
+                    .unwrap_or(false);
+                if !still_there {
+                    eprintln!("[api] 旧内核收尾时丢掉了空会话 {target}，改为新建会话。");
+                    reopen = false;
+                }
+            }
+            // 续跑不上就按「新建会话」起内核：空 id 是内核自己的新建语义。
+            let launch_id = if reopen {
+                target.clone()
+            } else {
+                String::new()
+            };
+            let target_session = launch_id.clone();
             spawner.runner.session = Some(KernelSessionConfig {
                 root: session_root,
-                session_id: session_id.to_string(),
+                session_id: launch_id.clone(),
                 memory_root,
                 workspace_root: Some(workspace.to_string_lossy().to_string()),
                 compaction,
@@ -256,8 +311,9 @@ impl AgentService {
             self.remember_net_approvals();
 
             // 新会话 ID 由内核经 stderr 报出；等不到就沿用请求值（ID 未知不影响回合）。
+            // 新建会话这条路没有「请求值」可沿用，等不到就只能是空串。
             let resolved = if opened.is_empty() {
-                session_id.to_string()
+                launch_id
             } else {
                 opened
             };

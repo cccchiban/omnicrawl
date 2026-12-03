@@ -179,6 +179,9 @@ impl AgentService {
                 }
                 // 审查配置的外部改动：与回合无关，泵顺手在持锁时应用，不必等下一次请求或重启。
                 service.apply_review_config(runner);
+                // 回合在途时挂起的运行期设置（换模型 / 推理强度 / 审批模式）：回合已收尾、
+                // 内核空闲，趁这一拍补发，别等到下一次提交才生效。
+                service.flush_pending_settings_locked(runner);
             });
         }
 
@@ -334,6 +337,9 @@ impl AgentService {
                     None => Err(TurnError::KernelExited),
                 }
             };
+            // 回合在途时被挂起的运行期设置（例如生成中换了模型）：内核此刻空出来了，
+            // 立刻补发，保证下一次提交用的就是新配置——不补发就等于「换了模型还在用旧的」。
+            self.flush_pending_settings();
             if let Ok(mut guard) = self.control.lock() {
                 *guard = None;
             }

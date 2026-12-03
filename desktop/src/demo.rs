@@ -15,6 +15,32 @@ use crate::commands;
 use crate::ui;
 use crate::views::{self, SessionsAction, SettingsAction, SettingsTab, TasksAction, View};
 
+/// 演示用的 system prompt 片段。
+///
+/// 真实那份几万字（模板 + 顾问准则 + 模式区块 + 附加段），出图只截开头几段 + 模式
+/// 区块 + 附加段尾巴，够看清「整段提示词长什么样、在哪结束」。
+const DEMO_SYSTEM_PROMPT: &str = "OmniCrawl 是一个能够长期处理本地项目任务的 Agent。
+
+工作守则：
+- 修改项目开始时，先检索工作日志（`worklog_search`）中关于该项目的相关记录；每完成项目的一个具体更改时，完善工作日志中关于该项目的相关记录（`worklog_write`/`worklog_append`）。
+- 复杂工作开始时先进行 Todo 规划（`update_todos`）；执行过程中不偏离规划，不偏离任务目标。
+- 工作过程中在一阶段完成后请及时更新Todo。
+- 工作开始时，调用工具搜索并读取相关记忆：先用 scope=\"project\" 检索项目级记忆，再用 scope=\"user\" 检索用户级记忆；用户级记忆重要等级最高，项目级记忆最低。
+- 工作完成后，调用工具把工作内容写入记忆，并简短汇报结果报告，包括\"修改文件\"、\"验证结果\"、\"结论\"。
+
+记忆范围规则（由 `memory_search`/`memory_read`/`memory_write` 的 `scope` 参数指定，省略时按 project 处理）：
+- `scope=\"project\"`（绑定工作区）：具体技术事实、架构、配置、约束和可复用的故障排查信息。`scope=\"session\"`（仅当前会话）：目标、约束、决策、文件、状态和后续事项；不得读取跨会话事实。
+- 当前用户指令始终高于所有历史记忆。
+
+Skill 使用协议：
+- Skill 目录不注入上下文：需要时先用 `skill_search` 检索索引（`query` 写任务关键词，`scope` 取 all/project/user/enterprise/path 收窄范围），命中后用 `read` 打开结果里的 `location` 读正文，再按其中的流程执行。
+
+<active_mode_prompt name=\"plan\">
+计划模式：先给出可执行的步骤清单（`update_todos`），每一步说明改哪个文件、验证什么；未经确认不写代码。
+</active_mode_prompt>
+
+回答一律用中文，先说结论；代码改动标出改了哪几行。";
+
 /// 演示用的整页集合。
 pub struct Demo {
     pub view: View,
@@ -29,10 +55,12 @@ pub struct Demo {
     /// 点开的大图（`--lightbox` 出图用）。
     lightbox: Option<crate::lightbox::Lightbox>,
     todo: Vec<(String, bool)>,
-    queue: Vec<String>,
+    queue: Vec<chatview::QueuedLine>,
+    /// 排队列表的展开状态（`--queue=all` 出图用）。
+    queue_state: chatview::QueueState,
     meta: Meta,
     usage: Usage,
-    sessions: Vec<(String, String, String, u64, bool)>,
+    sessions: Vec<crate::backend::SessionRow>,
     /// 顶部标签栏的演示数据（多开的会话 + 一格子代理）。
     tabs: Vec<crate::tabs::Tab>,
     active_tab: usize,
@@ -44,6 +72,9 @@ pub struct Demo {
     snapshot: String,
     rename: String,
     tab: SettingsTab,
+    /// 「提示词管理」的演示数据：几行历史提问 + 搜索词。
+    prompt_history: Vec<(String, String)>,
+    prompt_query: String,
     mcp: String,
     diagnostics: String,
     models: Vec<(String, String, String)>,
@@ -60,6 +91,12 @@ pub struct Demo {
     entity_draft: Option<crate::entityview::Draft>,
     /// 演示页里已经点过一次「删」的那一条（截图看二次确认样式）。
     entity_pending: Option<String>,
+    /// 子代理栏的示例清单（截图用；`None` 就是「还没读到」那一态）。
+    agents: Option<crate::agentview::AgentCatalog>,
+    /// 子代理栏的表单（`--snapshot settings:agents` 里要看到编辑态就填它）。
+    agent_draft: Option<crate::agentview::Draft>,
+    /// 子代理栏里已经点过一次「删」的那一条。
+    agent_pending: Option<String>,
     /// 截图用：打开网络审批弹层时填 (目标, 剩余秒数)。
     net: Option<(String, u64)>,
     /// 输入区的示例附件（拖入文件 / 粘贴路径后的样子）。
@@ -72,6 +109,8 @@ pub struct Demo {
     appearance: Option<Appearance>,
     /// `--git` 出图：塞一份假状态，把右侧 Git 面板撑起来。
     git: Option<crate::git::Panel>,
+    /// `preview` 出图：生成中翻看另一条会话的只读快照。
+    preview: Option<Chat>,
 }
 
 /// 中英混排的思考样张：中文行、纯英文行、中英混排行各来一条，用来看行距是否一致
@@ -293,15 +332,43 @@ impl Demo {
             chat.tool_finished("call-1", true, "命中 3 条工作日志。");
             chat.tool_started(
                 "call-2",
-                "edit_file",
+                // 参数名用内核真实的 `old_text` / `new_text`：样张要能验到「改动整段铺开」，
+                // 而不是退化成一段转义 JSON。
+                "Edit_file",
                 json!({
                     "path": "rust/crates/omnicrawl-host/src/sandbox/windows/handle.rs",
-                    "old_string": "pub fn close(h: *mut c_void) {\n    unsafe { CloseHandle(h) };\n}\n",
-                    "new_string": "pub fn close(h: *mut c_void) {\n    // 句柄由 Handle 独占，调用点不再裸传指针\n    unsafe { CloseHandle(h) };\n}\n"
+                    "old_text": "pub struct Handle(*mut c_void);\n\nimpl Handle {\n    pub fn new(raw: *mut c_void) -> Self {\n        Self(raw)\n    }\n\n    pub fn close(self) {\n        unsafe { CloseHandle(self.0) };\n    }\n}\n",
+                    "new_text": "pub struct Handle(NonNull<c_void>);\n\nimpl Handle {\n    pub fn new(raw: *mut c_void) -> Option<Self> {\n        NonNull::new(raw).map(Self)\n    }\n\n    pub fn raw(&self) -> *mut c_void {\n        self.0.as_ptr()\n    }\n\n    pub fn close(self) {\n        // 句柄由 Handle 独占，调用点不再裸传指针\n        unsafe { CloseHandle(self.0.as_ptr()) };\n    }\n}\n"
                 }),
             );
-            chat.tool_finished("call-2", true, "已替换 1 处。");
-            // 还在写参数的卡片：截图里用来核对「准备中」那一态。
+            chat.tool_finished("call-2", true, "已修改 handle.rs，替换 1 处。");
+            // 普通工具的输出：收起态只露首 2 行 + 省略提示 + 尾 2 行（与 TUI 同一套折叠），
+            // 截图里用来核对「正文铺开、点一下再展开」。
+            chat.tool_started(
+                "call-5",
+                "bash",
+                json!({ "command": "rg -n \"unsafe\" rust/crates/omnicrawl-host/src" }),
+            );
+            chat.tool_finished(
+                "call-5",
+                true,
+                "src/sandbox/windows/handle.rs:14:        unsafe { CloseHandle(self.0.as_ptr()) };\n\
+                 src/sandbox/windows/job.rs:9:    let job = unsafe { CreateJobObjectW(null(), null()) };\n\
+                 src/sandbox/windows/job.rs:23:        unsafe { AssignProcessToJobObject(job, process) };\n\
+                 src/sandbox/windows/job.rs:41:        unsafe { TerminateJobObject(job, 1) };\n\
+                 src/sandbox/windows/pipe.rs:17:    let pipe = unsafe { CreatePipe(&mut read, &mut write, null(), 0) };\n\
+                 src/sandbox/windows/pipe.rs:28:    unsafe { SetHandleInformation(write, HANDLE_FLAG_INHERIT, 0) };\n\
+                 src/sandbox/windows/pipe.rs:52:    unsafe { ReadFile(read, buf.as_mut_ptr(), len, &mut read_len, null()) };\n\
+                 src/sandbox/windows/pipe.rs:66:    unsafe { CloseHandle(read) };\n\
+                 src/sandbox/windows/pipe.rs:67:    unsafe { CloseHandle(write) };\n\
+                 src/sandbox/windows/token.rs:12:    unsafe { OpenProcessToken(process, TOKEN_ALL_ACCESS, &mut token) };\n\
+                 src/sandbox/windows/token.rs:30:    unsafe { GetTokenInformation(token, TokenUser, buf, len, &mut needed) };\n\
+                 src/sandbox/windows/token.rs:44:    unsafe { CloseHandle(token) };\n\
+                 共 12 处。",
+            );
+            // 工具卡默认收起：普通工具只露首尾两行，但文件变更工具的 diff 不折叠——
+            // 这张图里那一整段改动应该是全的，不用点开。
+            // 还在写参数的卡片：截图里用来核对「调用中」那一态。
             chat.tool_call_started("call-3", "write_file");
             chat.tool_arguments(
                 "call-3",
@@ -354,8 +421,12 @@ impl Demo {
             queue: if empty {
                 Vec::new()
             } else {
-                vec!["再按 crate 排个序".to_string()]
+                vec![chatview::QueuedLine {
+                    text: "再按 crate 排个序".to_string(),
+                    images: 0,
+                }]
             },
+            queue_state: chatview::QueueState::default(),
             meta: Meta {
                 model: "claude-sonnet-4.5".to_string(),
                 workspace: "D:\\PythonProject\\Python程序设计\\omnicrawl仓库".to_string(),
@@ -365,30 +436,36 @@ impl Demo {
             usage: Usage {
                 input: 18240,
                 output: 1362,
+                live: 0,
                 rate: Some(38.0),
             },
+            // 按工作区分组靠这个字段：两条在本仓库、一条在另一个项目，时间交错，
+            // 出图能同时看到「最新工作区在前」和「组内新的在上」。
             sessions: vec![
-                (
-                    "20261201-093012-7f3a".to_string(),
-                    "unsafe 用法盘点".to_string(),
-                    "12-01 09:30".to_string(),
-                    24,
-                    true,
-                ),
-                (
-                    "20261130-221144-1c02".to_string(),
-                    "G 盘编译目录迁移".to_string(),
-                    "11-30 22:11".to_string(),
-                    56,
-                    false,
-                ),
-                (
-                    "20261130-101501-9de4".to_string(),
-                    "知识库改成工作日志".to_string(),
-                    "11-30 10:15".to_string(),
-                    88,
-                    false,
-                ),
+                crate::backend::SessionRow {
+                    id: "20261201-093012-7f3a".to_string(),
+                    title: "unsafe 用法盘点".to_string(),
+                    updated: "12-01 09:30".to_string(),
+                    messages: 24,
+                    workspace: "D:\\PythonProject\\Python程序设计\\omnicrawl仓库".to_string(),
+                    current: true,
+                },
+                crate::backend::SessionRow {
+                    id: "20261130-221144-1c02".to_string(),
+                    title: "G 盘编译目录迁移".to_string(),
+                    updated: "11-30 22:11".to_string(),
+                    messages: 56,
+                    workspace: "D:\\PythonProject\\Python程序设计\\astrbot_plugin_web".to_string(),
+                    current: false,
+                },
+                crate::backend::SessionRow {
+                    id: "20261130-101501-9de4".to_string(),
+                    title: "知识库改成工作日志".to_string(),
+                    updated: "11-30 10:15".to_string(),
+                    messages: 88,
+                    workspace: "D:\\PythonProject\\Python程序设计\\omnicrawl仓库".to_string(),
+                    current: false,
+                },
             ],
             tabs: vec![
                 crate::tabs::Tab::session("20261201-093012-7f3a", "unsafe 用法盘点"),
@@ -470,6 +547,25 @@ impl Demo {
                 ("worklog_write".to_string(), false),
             ],
             prompt_append: "回答一律用中文，先说结论；代码改动标出改了哪几行。".to_string(),
+            prompt_history: vec![
+                (
+                    "修复启动侧边栏 git 时会闪过一个命令行窗口的问题".to_string(),
+                    "12-02 21:44".to_string(),
+                ),
+                (
+                    "把设置里本地决策服务设置移动到决策设置区域".to_string(),
+                    "12-02 21:40".to_string(),
+                ),
+                (
+                    "将蓝色光晕和蓝色光标改为淡黄色光晕和淡黄色光标".to_string(),
+                    "12-02 21:30".to_string(),
+                ),
+                (
+                    "修复发送框这里边角有一个凸起的问题".to_string(),
+                    "12-02 21:22".to_string(),
+                ),
+            ],
+            prompt_query: String::new(),
             config: demo_config(),
             config_note: String::new(),
             config_edit: None,
@@ -477,6 +573,9 @@ impl Demo {
             entities,
             entity_draft,
             entity_pending,
+            agents: Some(demo_agents()),
+            agent_draft: None,
+            agent_pending: None,
             net: None,
             attach,
             autostart: true,
@@ -489,7 +588,32 @@ impl Demo {
             ],
             appearance: None,
             git: None,
+            preview: None,
         }
+    }
+
+    /// 截图用：排上几条待发消息，看排队列表（`--queue=fold` 折叠 / `all` 展开）。
+    pub fn queued(mut self, expanded: bool) -> Demo {
+        self.queue = vec![
+            chatview::QueuedLine {
+                text: "先把 desktop/src/app.rs 里队列那条路径理一遍".to_string(),
+                images: 0,
+            },
+            chatview::QueuedLine {
+                text: "再把撤回之后光标落在末尾这件事补个测试".to_string(),
+                images: 2,
+            },
+            chatview::QueuedLine {
+                text: "最后跑一遍 cargo test 和 rustfmt".to_string(),
+                images: 0,
+            },
+            chatview::QueuedLine {
+                text: "顺手把 TUI 那边的措辞对齐一下".to_string(),
+                images: 0,
+            },
+        ];
+        self.queue_state.expanded = expanded;
+        self
     }
 
     /// 截图用：切到子代理那格标签，正文填成「跑了一半」的样子。
@@ -507,6 +631,28 @@ impl Demo {
         self.sub_chat
             .tool_finished("call-1", true, "app.rs:1141  Command::SwitchSession(id)");
         self.sub_chat.push_notice("子代理完成。");
+        self
+    }
+
+    /// 生成中翻看另一条会话：只读快照那一页（照的是 `PreviewSession` 回放的正文）。
+    pub fn preview_tab(mut self) -> Demo {
+        self.active_tab = 1;
+        let mut chat = Chat::new();
+        chat.push_user("把桌面端的会话切换那条路径理一遍，生成中也得能翻别的会话。");
+        chat.push_assistant(
+            "切换要重起内核，而回合在途时内核被独占，所以生成中点别的会话只能读快照：\n正文从磁盘转录回放，回合一结束再真正切过去。",
+        );
+        chat.tool_started(
+            "call-9",
+            "grep",
+            json!({ "pattern": "try_lock", "path": "rust/crates/omnicrawl-api" }),
+        );
+        chat.tool_finished(
+            "call-9",
+            true,
+            "service/sessions.rs:189  kernel_busy(\"生成任务进行中，暂不能切换会话。\")",
+        );
+        self.preview = Some(chat);
         self
     }
 
@@ -539,6 +685,12 @@ impl Demo {
         let mut item = Attachment::new(self.attach.len() + 1, path);
         item.open = open;
         self.attach.push(item);
+        self
+    }
+
+    /// 截图用：往输入框里放一段草稿（`--compose`），看自动长高与命令候选。
+    pub fn with_composer(mut self, text: &str) -> Demo {
+        self.composer = text.to_string();
         self
     }
 
@@ -623,7 +775,13 @@ impl App for Demo {
                 }
                 ui.column().fill().children(|ui| {
                     // 标签栏与真窗口同一处：多开的会话与子代理各占一格。
-                    let _ = crate::tabs::bar(ui, &self.tabs, self.active_tab, self.git.is_some());
+                    let _ = crate::tabs::bar(
+                        ui,
+                        &self.tabs,
+                        self.active_tab,
+                        self.git.is_some(),
+                        ui.window_size().0 - ui::SIDEBAR_WIDTH,
+                    );
                     match self.view {
                         View::Chat => {
                             // 子代理那格只有正文，和真窗口一样不画输入区。
@@ -633,26 +791,34 @@ impl App for Demo {
                             if on_subagent {
                                 chatview::transcript(ui, &mut self.sub_chat, false);
                                 chatview::readonly_footer(ui, false);
+                            } else if let Some(shown) = self.preview.as_mut() {
+                                chatview::transcript(ui, shown, false);
+                                let title = self
+                                    .tabs
+                                    .get(self.active_tab)
+                                    .map(|tab| tab.title.as_str())
+                                    .unwrap_or("会话");
+                                chatview::preview_footer(ui, title);
                             } else {
                                 chatview::transcript(ui, &mut self.chat, false);
-                                let palette = commands::candidates(self.composer.as_str())
-                                    .into_iter()
-                                    .map(|item| (item.name, item.hint))
-                                    .collect::<Vec<_>>();
-                                let _ = chatview::composer(
+                                let palette =
+                                    commands::palette(self.composer.as_str(), &self.skills);
+                                chatview::composer(
                                     ui,
                                     &mut self.composer,
                                     false,
                                     &self.queue,
+                                    &mut self.queue_state,
                                     &palette,
                                     &mut self.attach,
                                     &mut self.palette,
+                                    &self.meta.model,
                                 );
                             }
                         }
                         View::Sessions => {
-                            let rows = self.sessions.clone();
-                            match views::sessions(ui, &rows, &mut self.rename, None) {
+                            // 两个字段互不相干，分开借即可，不必整份复制行数据。
+                            match views::sessions(ui, &self.sessions, &mut self.rename, None) {
                                 SessionsAction::None => {}
                                 _ => {}
                             }
@@ -672,6 +838,10 @@ impl App for Demo {
                                 tool_switches: &self.tool_switches,
                                 tool_error: "",
                                 prompt_append: &mut self.prompt_append,
+                                system_prompt: DEMO_SYSTEM_PROMPT,
+                                prompt_templates: "rust/assets/templates",
+                                prompt_history: &self.prompt_history,
+                                prompt_query: &mut self.prompt_query,
                                 config: &self.config,
                                 config_note: self.config_note.as_str(),
                                 config_edit: &mut self.config_edit,
@@ -679,8 +849,14 @@ impl App for Demo {
                                 entities: &self.entities,
                                 entity_draft: &mut self.entity_draft,
                                 entity_error: "",
+                                entity_error_pane: "",
                                 entity_busy: false,
                                 entity_pending: &mut self.entity_pending,
+                                agents: self.agents.as_ref(),
+                                agent_draft: &mut self.agent_draft,
+                                agent_error: "",
+                                agent_busy: false,
+                                agent_pending: &mut self.agent_pending,
                                 tray: "已挂到通知区（左键显隐 · 右键直达新会话 · 气泡提醒）",
                                 autostart: self.autostart,
                                 onejev: self.onejev.as_str(),
@@ -778,7 +954,10 @@ impl App for Demo {
     }
 }
 
-/// 配置栏的示例数据：抽几段真实存在的键，够检查排版就行。
+/// 配置栏的示例数据：照真实 `config.toml` 的键铺，够检查排版就行。
+///
+/// 键名必须和 `configview::SECTIONS` 对得上，否则截图里落进「其他设置」，
+/// 就等于没验到字段表那条路。
 fn demo_config() -> Vec<crate::configview::ConfigSection> {
     use crate::configview::{ConfigRow, ConfigSection};
     fn row(key: &str, kind: &str, value: &str) -> ConfigRow {
@@ -798,19 +977,122 @@ fn demo_config() -> Vec<crate::configview::ConfigSection> {
                 row("net.policy", "string", "ask"),
                 row("net.allow", "array", "pypi.org、api.deepseek.com"),
                 row("net.deny", "array", ""),
-                row("writable", "array", "C:\\Temp"),
-                row("dry_run", "bool", "关"),
+                row("net.approval_timeout_seconds", "int", "60"),
+                row("net.log_all", "bool", "关"),
+                row("fs.readable", "array", "C:\\Temp"),
+                row("fs.writable", "array", "1 项"),
+                row("limits.max_processes", "int", "64"),
+                row("limits.max_memory_mb", "int", "2048"),
+                row("limits.cpu_rate_percent", "int", "80"),
             ],
         },
         ConfigSection {
             key: "llm".to_string(),
             rows: vec![
-                row("model", "string", "deepseek-v4.1-flash"),
-                row("provider", "string", "deepseek"),
-                row("base_url", "string", "https://api.deepseek.com"),
-                row("api_key", "string", "******"),
-                row("context_window_tokens", "int", "131072"),
-                row("reasoning_effort", "string", "medium"),
+                row("active_model.model_id", "string", "claude-sonnet-4-5"),
+                row("active_model.profile", "string", "anthropic"),
+                row("active_model.protocol", "string", "anthropic"),
+                row("active_model.source", "string", "detected"),
+                row("defaults.request_timeout_seconds", "int", "120"),
+                row("defaults.request_retry_count", "int", "2"),
+                row("defaults.discovery_timeout_seconds", "int", "20"),
+                row("defaults.discovery_cache_ttl_seconds", "int", "3600"),
+                row("defaults.reasoning_effort", "string", "medium"),
+                row("defaults.thinking_type", "string", "auto"),
+                row("defaults.context_window_tokens", "int", "200000"),
+                // 渠道的地址 / Key 归「渠道」栏：这一段里只该出现一句指路。
+                row("profiles.anthropic.api_key", "string", "******"),
+                row(
+                    "profiles.anthropic.base_url",
+                    "string",
+                    "https://api.anthropic.com",
+                ),
+            ],
+        },
+        ConfigSection {
+            key: "tools".to_string(),
+            rows: vec![
+                row("powershell", "bool", "开"),
+                row("bash", "bool", "关"),
+                row("read", "bool", "开"),
+                row("write_file", "bool", "开"),
+                row("edit_file", "bool", "开"),
+                row("glob", "bool", "开"),
+                row("grep", "bool", "开"),
+                row("web_search", "bool", "开"),
+                row("web_fetch", "bool", "开"),
+            ],
+        },
+        ConfigSection {
+            key: "context_compaction".to_string(),
+            rows: vec![
+                row("trigger_context_tokens", "int", "120000"),
+                row("trigger_context_percent", "int", "80"),
+                row("next_user_reserve_tokens", "int", "8000"),
+                row("emergency_context_ratio", "float", "0.95"),
+                row("minimum_turns_between_model_compactions", "int", "2"),
+                row("summary_profile", "string", ""),
+                row("reasoning_effort", "string", "low"),
+                row("recent_turns", "int", "4"),
+                row("target_summary_tokens", "int", "6000"),
+                row("archive_compacted_events", "bool", "开"),
+                row("auto_memory_recall", "bool", "开"),
+                row("preserve_exact_evidence", "bool", "开"),
+                row("allow_cross_provider", "bool", "关"),
+                row("native_gpt", "bool", "关"),
+                row("failure_fallback", "string", "deterministic"),
+            ],
+        },
+        ConfigSection {
+            key: "mcp".to_string(),
+            rows: vec![
+                row("enabled", "bool", "开"),
+                row("default_timeout_seconds", "int", "60"),
+                row("policy.require_confirmation_for_write", "bool", "开"),
+                row("policy.require_confirmation_for_command", "bool", "开"),
+                row("policy.allow_external_network_tools", "bool", "关"),
+                row("policy.audit_log_enabled", "bool", "开"),
+                row("servers.filesystem.enabled", "bool", "开"),
+                row("servers.filesystem.transport", "string", "stdio"),
+                row("servers.filesystem.command", "string", "npx"),
+                row(
+                    "servers.filesystem.args",
+                    "array",
+                    "-y、@modelcontextprotocol/server-filesystem、D:\\",
+                ),
+                row("servers.filesystem.timeout_seconds", "int", "60"),
+                row("servers.filesystem.risk_level", "string", "trusted"),
+                row("servers.filesystem.env", "table", "0 项"),
+                row("servers.github.enabled", "bool", "关"),
+                row("servers.github.transport", "string", "streamable_http"),
+                row(
+                    "servers.github.url",
+                    "string",
+                    "https://api.githubcopilot.com/mcp/",
+                ),
+                row("servers.github.timeout_seconds", "int", "30"),
+                row("servers.github.risk_level", "string", "restricted"),
+                row("servers.github.headers", "table", "1 项"),
+            ],
+        },
+        ConfigSection {
+            key: "ui".to_string(),
+            rows: vec![row("show_thinking", "bool", "开")],
+        },
+        ConfigSection {
+            key: "web_search".to_string(),
+            rows: vec![
+                row("engine", "string", "tavily"),
+                row("tavily_api_key", "string", "******"),
+                row("github_token", "string", ""),
+                row("grok_search_url", "string", "https://api.x.ai/v1/responses"),
+            ],
+        },
+        ConfigSection {
+            key: "memory".to_string(),
+            rows: vec![
+                row("enabled", "bool", "开"),
+                row("forget_after_days", "int", "30"),
             ],
         },
         ConfigSection {
@@ -823,6 +1105,19 @@ fn demo_config() -> Vec<crate::configview::ConfigSection> {
                     "C:\\Users\\Administrator\\.OmniCrawl\\worklog",
                 ),
                 row("flush_seconds", "int", "30"),
+            ],
+        },
+        // 这两段最容易看串：`[suggestion]` 只有一个「建议 Skill」开关，`[skills]` 才是
+        // 额外路径与常驻 Skill。样张里各给一段，用来核对「标题 ↔ 内容」有没有对上。
+        ConfigSection {
+            key: "suggestion".to_string(),
+            rows: vec![row("skills", "bool", "关")],
+        },
+        ConfigSection {
+            key: "skills".to_string(),
+            rows: vec![
+                row("extra_paths", "array", "D:\\skills、D:\\team-skills"),
+                row("resident_skill", "string", ""),
             ],
         },
     ]
@@ -930,4 +1225,66 @@ fn demo_entities() -> Vec<crate::entityview::Pane> {
         fields,
         rows,
     }]
+}
+
+/// 子代理栏的示例清单：三条（项目 / 用户 / 内置各一条），把来源标签与摘要都露出来。
+fn demo_agents() -> crate::agentview::AgentCatalog {
+    use crate::agentview::AgentDefinition;
+    fn agent(
+        name: &str,
+        description: &str,
+        source: &str,
+        model: &str,
+        tools: &[&str],
+        prompt: &str,
+    ) -> AgentDefinition {
+        AgentDefinition {
+            name: name.to_string(),
+            description: description.to_string(),
+            source: source.to_string(),
+            path: format!(
+                "D:\\PythonProject\\Python程序设计\\omnicrawl仓库\\{}\\{name}.md",
+                if source == "user" {
+                    ".agents/agents".to_string()
+                } else {
+                    ".omnicrawl/agents".to_string()
+                }
+            ),
+            model: model.to_string(),
+            tools: tools.iter().map(|tool| (*tool).to_string()).collect(),
+            permission_mode: "standard".to_string(),
+            prompt: prompt.to_string(),
+            prompt_chars: prompt.chars().count(),
+        }
+    }
+    crate::agentview::AgentCatalog {
+        definitions: vec![
+            agent(
+                "code-review",
+                "审查改动的正确性与回归风险，只读不改。",
+                "project",
+                "",
+                &["read", "grep", "git"],
+                "你是代码审查子代理。只读不改：先读改动，再按风险排序给出结论，每条都指到文件与行。",
+            ),
+            agent(
+                "doc-digest",
+                "把长文档压成一页要点，保留出处链接。",
+                "user",
+                "gpt-5.1-mini",
+                &["read", "web_fetch"],
+                "你是文档摘要子代理。按主题分块，每块一句结论加一条出处；不确定的地方直接说不确定。",
+            ),
+            agent(
+                "explore",
+                "在仓库里定位实现：给结论之前先把调用链走通。",
+                "builtin",
+                "",
+                &[],
+                "你是代码探索子代理。从入口一路读到落点，只报能引用的文件与函数。",
+            ),
+        ],
+        diagnostics: Vec::new(),
+        directory: "D:\\PythonProject\\Python程序设计\\omnicrawl仓库\\.omnicrawl\\agents".to_string(),
+    }
 }

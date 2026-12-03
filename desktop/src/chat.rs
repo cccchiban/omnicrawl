@@ -23,7 +23,7 @@ pub struct Tool {
     pub arguments: Value,
     pub ok: Option<bool>,
     pub output: String,
-    /// 是否展开参数与输出。
+    /// 是否展开正文（与 TUI 一样默认收起：只是标题 + 首尾几行，点开才铺全文）。
     pub expanded: bool,
     /// 还在「模型写参数」阶段：卡片先立着，`arguments` 尚未成形。
     pub pending: bool,
@@ -37,6 +37,12 @@ pub struct Block {
     pub kind: Kind,
     pub text: String,
     pub tool: Option<Tool>,
+    /// 非工具块（目前只有思考段）的展开状态：会话流里思考默认收起，只露最新五行，
+    /// 点一下才铺全文。
+    ///
+    /// 工具的展开状态在 `Tool::expanded` 上——那块还要管「参数 / 输出」的正文，
+    /// 两种块各自翻自己的开关，互不牵连。
+    pub expanded: bool,
 }
 
 /// 对话区状态。
@@ -59,16 +65,31 @@ pub struct Chat {
     /// 第二次见同类块时已经准了。
     text_scale: f32,
     tool_scale: f32,
-    /// 每块上一帧实测的高度，用来算一屏能放几块。
-    heights: HashMap<u64, f32>,
+    /// 每块上一帧的高度（实测或估算），外加算它时的正文列宽。
+    ///
+    /// 缓存是长会话能滚得动的关键：一列几百块时，每帧都要按块高累一遍滚动范围，
+    /// 若每次都拿全文重新折行估高，滚轮每动一格就要把整段对话的正文过一遍，
+    /// 越大越卡。算过一次就存下来，之后每帧只是读个数。
+    sizes: HashMap<u64, Cached>,
+    /// 正文列这一帧的可用宽度（已被夹到气泡上限内）：估高按它折行。
+    ///
+    /// 它同时是 `sizes` 的有效宽度——宽度一变，上一帧按旧宽度量到的高度就全作废
+    /// （见 [`Chat::set_layout_width`]）。
+    layout_w: f32,
     /// 视窗下沿离内容末尾多远（像素）。0 表示贴底。
     pub scroll: f32,
     /// 对话区上一帧的高度。
     pub pane_h: f32,
+    /// 视窗是否已经按真实高度排过一帧。
+    ///
+    /// 第一次排到这一格时还没有视窗高度（`pane_h` 只能拿默认值），这一帧先不画正文，
+    /// 等量到真实高度再画：否则会先按 600 排一屏、下一帧再挪到真实高度，窗口越矮
+    /// 这一下跳得越明显。
+    pub laid_out: bool,
     /// 对话区上一帧的矩形 `(x, y, w, h)`：滚轮只在指针位于其中时才动手。
     pub pane: (f32, f32, f32, f32),
-    /// 上一帧各工具卡正文滚动框的矩形：滚轮落在框里就归卡片，对话区让开。
-    tool_bodies: Vec<(f32, f32, f32, f32)>,
+    /// 每块底边离内容底部的距离，按块数复用，别每帧新开一个 Vec（见 [`Chat::window`]）。
+    offsets: Vec<f32>,
 }
 
 /// 块间距，与渲染时的 `gap` 保持一致。
@@ -77,11 +98,74 @@ pub const GAP: f32 = 12.0;
 /// 末尾那块会正好被这圈内边距顶出可视区，尾巴看不见。
 pub const BODY_PAD: f32 = 20.0;
 
-/// 估算用：正文一行能排下多少「汉字宽」。助手消息与工具卡现在收在 760px 的气泡宽度内
-/// （见 `toolcard::BUBBLE_MAX_W`），扣掉正文列与卡片的内边距，落到实处差不多是五十二字。
-const TEXT_COLS: f32 = 52.0;
+/// 正文列最宽：助手消息与工具卡都收在这个气泡宽度内（与 `toolcard::BUBBLE_MAX_W` 同一个数）。
+const TEXT_MAX_W: f32 = crate::toolcard::BUBBLE_MAX_W;
+/// 正文列再窄也不按它估：窄到几十像素时估出来的行数是假的，不如留个下限。
+const TEXT_MIN_W: f32 = 160.0;
+/// 提问气泡自己的宽度上限（`toolcard::draw` 里用户气泡的 `max_w`）。
+const USER_MAX_W: f32 = 620.0;
+/// 估算用：一个汉字在正文列里占的宽度。
+///
+/// 760px 的气泡扣掉两圈内边距，落到实处差不多排五十二字，760 / 52 ≈ 14.6。
+/// 估高只关心「折成几行」，按同一个字宽随窗口宽度算列数就够了——窗口越窄列越少、
+/// 同一段话估得越高，滚动范围才不会缩水。
+const CHAR_W: f32 = 14.6;
 /// 正文行高。
 const BODY_LINE_H: f32 = 22.0;
+
+/// 一块的高度缓存。
+///
+/// `width` 是这条高度对应的正文列宽：窗口宽度一变，[`Chat::set_layout_width`] 会按列数
+/// 比例把它缩到新宽度并改写这里的 `width`，所以正常情况下 `height_of` 不会撞上过时条目
+/// （真撞上就重算一次，兜底）。
+/// `measured` 表示这个数是真量出来的，还是估的——估的值被 `measure` 第一次校正时，
+/// 要把偏差记进校准系数；展开/收起时当场写进去的估高则不该再记一遍。
+#[derive(Clone, Copy)]
+struct Cached {
+    width: f32,
+    height: f32,
+    measured: bool,
+}
+
+/// 一列正文按 `width` 折行能排下多少「汉字宽」。
+fn text_cols(width: f32) -> f32 {
+    (width / CHAR_W).max(8.0)
+}
+
+/// 这块正文按多宽折行：提问气泡有自己的宽度上限与内边距，其余按正文列宽。
+fn text_width_for(kind: Kind, layout_w: f32) -> f32 {
+    match kind {
+        Kind::User => (layout_w.min(USER_MAX_W) - 24.0).max(80.0),
+        _ => layout_w,
+    }
+}
+
+/// 估高模型里「与行数无关」的那一截：上内边距与标题 / 代码块的余量。
+///
+/// [`Chat::set_layout_width`] 按宽度缩放块高时要把它单独拎出来——只有「行」那一截
+/// 会随宽度（列数）变。
+fn estimate_pad(text_scale: f32) -> f32 {
+    26.0 * 1.1 * text_scale
+}
+
+/// 没量过的块估多高（按 `width` 折行）。
+///
+/// 只见过「固定 96」的下场：一条七百字的回复实际七八百像素，估成 96，
+/// 一百二十块的对话总高少算了两万多像素，滚到一半就顶住不动了。
+/// 现在按内容摊行：正文行高 22；工具卡按状态行 + 五行正文框算（展开也是定高）。
+fn compute_estimate(block: &Block, width: f32, text_scale: f32) -> f32 {
+    if block.kind == Kind::Tool {
+        return estimate_tool(block, width);
+    }
+    // 收起的思考段只占一行步骤行；展开的是步骤行 + 全文（收起时只露最新五行 + 提示）。
+    // 估算要跟渲染对上，否则流式推进时滚到它附近会跳。
+    if block.kind == Kind::Thinking {
+        return crate::toolcard::STEP_ROW_H + crate::toolcard::thinking_height(block, width);
+    }
+    let lines = wrap_lines(&block.text, text_cols(width));
+    // 标题、列表、代码块的内边距都比纯文本高，留一点余量（宁大勿小，免得一屏塞太多再回弹）。
+    estimate_pad(text_scale) + lines as f32 * BODY_LINE_H * 1.1 * text_scale
+}
 
 /// 按「一行折成多少汉字宽」估行数：中文一个字算一，西文按半字。
 fn wrap_lines(text: &str, cols: f32) -> usize {
@@ -119,25 +203,19 @@ fn is_wide(ch: char) -> bool {
         | 0xFFE0..=0xFFE6)
 }
 
-/// 工具卡估高：状态行 + （展开时的）五行正文框。
+/// 工具步骤估高：标题行 + 当前展开状态下的正文与图片预览。
 ///
-/// 这里不调 `diff::for_tool`：它是渲染阶段才算的东西，估算每帧都要跑。展开后正文是
-/// 定高滚动框，所以不需要按参数 / 输出的行数摊——估高与实际高度基本重合。
-fn estimate_tool(block: &Block) -> f32 {
+/// 高度直接问 `toolcard`：它按展开状态算的就是要画的那一块，估算与实际对得上，
+/// 展开的那一帧才不会先按收起的高度排一遍、下一帧再改。
+fn estimate_tool(block: &Block, width: f32) -> f32 {
     let Some(tool) = block.tool.as_ref() else {
-        return 96.0;
+        return crate::toolcard::STEP_ROW_H;
     };
-    // 卡片内边距 + 状态行 + 「收起 / 详情」按钮一行。
-    let mut height = 56.0;
     if tool.pending {
-        // 只多一行「正在写的参数」原文。
-        return height + 46.0;
+        // 参数原文的尾巴就在标题摘要里，不再多占一行。
+        return crate::toolcard::STEP_ROW_H;
     }
-    if tool.expanded {
-        // 六是卡片里的 `gap`，正文框自己带内边距。
-        height += crate::toolcard::TOOL_BODY_H + 6.0;
-    }
-    height
+    crate::toolcard::block_height(tool, width)
 }
 
 impl Chat {
@@ -147,13 +225,15 @@ impl Chat {
             next_id: 1,
             streaming: None,
             reasoning: None,
-            heights: HashMap::new(),
+            sizes: HashMap::new(),
+            layout_w: TEXT_MAX_W,
             text_scale: 1.0,
             tool_scale: 1.0,
             scroll: 0.0,
             pane_h: 600.0,
+            laid_out: false,
             pane: (0.0, 0.0, 0.0, 0.0),
-            tool_bodies: Vec::new(),
+            offsets: Vec::new(),
         }
     }
 
@@ -161,15 +241,20 @@ impl Chat {
         &self.blocks
     }
 
+    /// 测试用：第 `index` 块的估高（与渲染时排整列用的是同一个数）。
+    #[cfg(test)]
+    pub fn estimate_for_test(&mut self, index: usize) -> f32 {
+        self.estimate(index)
+    }
+
     /// 清空（切换会话、新建会话、归档之后）。
     pub fn clear(&mut self) {
         self.blocks.clear();
-        self.heights.clear();
+        self.sizes.clear();
         self.next_id = 1;
         self.streaming = None;
         self.reasoning = None;
         self.scroll = 0.0;
-        self.tool_bodies.clear();
     }
 
     /// 补一条完整助手消息（历史回放用，不进流式状态）。
@@ -195,42 +280,56 @@ impl Chat {
     }
 
     /// 记录一块的实测高度。
+    ///
+    /// 记的是「按当前正文列宽量出来的高度」：`width` 存进同一条缓存，宽度一变
+    /// （[`Chat::set_layout_width`] 会清空整张表），旧值不会被下一帧当成本宽度下的真值。
     pub fn measure(&mut self, id: u64, height: f32) {
-        if height > 0.0 {
-            let previous = self.heights.insert(id, height);
-            // 同一块的高度在滚动中出现大跳变，说明量到的是被裁剪后的矩形——内容底
-            // 会随时间越算越短，「滚不到最早」就是这么来的。`OMNI_DEBUG_LAYOUT` 下留痕。
-            if std::env::var_os("OMNI_DEBUG_LAYOUT").is_some() {
-                match previous {
-                    Some(old) if (old - height).abs() > 1.0 => {
-                        crate::log::line(&format!("块 {id} 高度 {old:.0} → {height:.0}"));
+        if height <= 0.0 {
+            return;
+        }
+        let cached = self.sizes.get(&id).copied();
+        let width = cached.map_or(self.layout_w, |entry| entry.width);
+        // 第一次量到这块（之前只有估高，或者压根没算过）：把 实测÷估算 的偏差记进
+        // 校准系数，同类的下一块就准了。展开/收起时直接写进去的估高不算「首次」。
+        let first = cached.is_none_or(|entry| !entry.measured);
+        if std::env::var_os("OMNI_DEBUG_LAYOUT").is_some() {
+            if first {
+                if let Some(index) = self.blocks.iter().position(|block| block.id == id) {
+                    let estimate = match cached {
+                        Some(entry) => entry.height,
+                        None => self.estimate(index),
+                    };
+                    let tool = self.blocks[index].kind == Kind::Tool;
+                    if estimate > 4.0 && height > 4.0 {
+                        let ratio = (height / estimate).clamp(0.1, 10.0);
+                        let scale = if tool {
+                            &mut self.tool_scale
+                        } else {
+                            &mut self.text_scale
+                        };
+                        *scale = *scale * 0.75 + ratio * 0.25;
                     }
-                    None => {
-                        // 首次量到：把 实测÷估算 的偏差记进校准系数，同类的下一块就准了。
-                        if let Some(index) = self.blocks.iter().position(|block| block.id == id) {
-                            let estimate = self.estimate(index);
-                            let tool = self.blocks[index].kind == Kind::Tool;
-                            if estimate > 4.0 && height > 4.0 {
-                                let ratio = (height / estimate).clamp(0.1, 10.0);
-                                let scale = if tool {
-                                    &mut self.tool_scale
-                                } else {
-                                    &mut self.text_scale
-                                };
-                                *scale = *scale * 0.75 + ratio * 0.25;
-                            }
-                            if std::env::var_os("OMNI_DEBUG_LAYOUT").is_some() {
-                                crate::log::line(&format!(
-                                    "块 {id} 首次实测 {height:.0}（估算 {estimate:.0}，系数 {:.2}/{:.2}）",
-                                    self.text_scale, self.tool_scale
-                                ));
-                            }
-                        }
-                    }
-                    _ => {}
+                    crate::log::line(&format!(
+                        "块 {id} 首次实测 {height:.0}（估算 {estimate:.0}，系数 {:.2}/{:.2}）",
+                        self.text_scale, self.tool_scale
+                    ));
+                }
+            } else if let Some(old) = cached {
+                // 同一块的高度在滚动中出现大跳变，说明量到的是被裁剪后的矩形——内容底
+                // 会随时间越算越短，「滚不到最早」就是这么来的。`OMNI_DEBUG_LAYOUT` 下留痕。
+                if (old.height - height).abs() > 1.0 {
+                    crate::log::line(&format!("块 {id} 高度 {:.0} → {height:.0}", old.height));
                 }
             }
         }
+        self.sizes.insert(
+            id,
+            Cached {
+                width,
+                height,
+                measured: true,
+            },
+        );
     }
 
     fn push(&mut self, kind: Kind, text: impl Into<String>) -> u64 {
@@ -241,6 +340,9 @@ impl Chat {
             kind,
             text: text.into(),
             tool: None,
+            // 思考段默认收起，只露最新五行（见 `toolcard::thinking_row`）；工具卡的展开
+            // 状态在 `Tool::expanded` 上，同样默认收起。
+            expanded: false,
         });
         id
     }
@@ -270,6 +372,12 @@ impl Chat {
     ///
     /// 与正文分开存的原因有两条：一是渲染权重不同（弱化、等宽），二是收尾后整段要能
     /// 折叠成一行，不能污染助手正文。
+    ///
+    /// **位置不能只看到达顺序**：有的网关会把 `content` 与 `reasoning_content` 塞进同一批
+    /// 增量，内核按「先正文、后思考」的顺序外发（Python 侧同序，见 `handle_payload`），
+    /// 于是思考会晚于正文到。这时若照「追加到末尾」画，界面上就成了「答案在上、思考在下」。
+    /// 思考永远属于它右边那块正文：正文正在流式增长时，思考插到它**前面**，已经是它前面
+    /// 紧挨着的那块思考就接着写，别把一段思考拆成好几块。
     pub fn append_reasoning(&mut self, delta: &str) {
         if delta.is_empty() {
             return;
@@ -277,8 +385,35 @@ impl Chat {
         if let Some(id) = self.reasoning {
             if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
                 block.text.push_str(delta);
+                // 正文长了，估高作废：不删的话，滚到这块时还按旧的短文本算高度。
+                self.sizes.remove(&id);
                 return;
             }
+        }
+        // 正有一块助手正文在流式增长：思考落到它上面，而不是接着往下排。
+        if let Some(index) = self.streaming_index() {
+            if index > 0 && self.blocks[index - 1].kind == Kind::Thinking {
+                let block = &mut self.blocks[index - 1];
+                block.text.push_str(delta);
+                let id = block.id;
+                self.sizes.remove(&id);
+                self.reasoning = Some(id);
+                return;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            self.blocks.insert(
+                index,
+                Block {
+                    id,
+                    kind: Kind::Thinking,
+                    text: delta.to_string(),
+                    tool: None,
+                    expanded: false,
+                },
+            );
+            self.reasoning = Some(id);
+            return;
         }
         let id = self.push(Kind::Thinking, delta);
         self.reasoning = Some(id);
@@ -290,10 +425,16 @@ impl Chat {
             if let Some(index) = self.blocks.iter().position(|b| b.id == id) {
                 if self.blocks[index].text.trim().is_empty() {
                     self.blocks.remove(index);
-                    self.heights.remove(&id);
+                    self.sizes.remove(&id);
                 }
             }
         }
+    }
+
+    /// 正在流式增长的那块助手正文在块表里的位置（没了就当没有）。
+    fn streaming_index(&self) -> Option<usize> {
+        let id = self.streaming?;
+        self.blocks.iter().position(|block| block.id == id)
     }
 
     /// 助手增量：没有流式块就起一块，有就往后接。
@@ -305,6 +446,7 @@ impl Chat {
         if let Some(id) = self.streaming {
             if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
                 block.text.push_str(delta);
+                self.sizes.remove(&id);
                 return;
             }
         }
@@ -337,16 +479,16 @@ impl Chat {
                 arguments,
                 ok: None,
                 output: String::new(),
-                // 默认展开：正文是定高五行滚动框（见 `toolcard::tool_card`），
-                // 展开不再意味着「铺满整条输出」，所以不必再让用户先点一下才看得见。
-                expanded: true,
+                // 默认收起（与 TUI 一致）：正文只露首尾几行，点开才铺全文。
+                // 文件变更工具的 diff 不折叠，收起态也能把整段改动看全。
+                expanded: false,
                 pending: false,
                 raw_arguments: String::new(),
             });
         }
     }
 
-    /// 模型开始吐一个工具调用（参数还在流里）：先把卡片立起来。
+    /// 模型开始吐一个工具调用（参数还在流里）：先把步骤行立起来。
     pub fn tool_call_started(&mut self, call_id: &str, name: &str) {
         if self.tool_mut(call_id).is_some() {
             return;
@@ -361,7 +503,8 @@ impl Chat {
                 arguments: Value::Null,
                 ok: None,
                 output: String::new(),
-                expanded: true,
+                // 参数还在流里就已经收起：参数一到手，标题摘要跟着更新。
+                expanded: false,
                 pending: true,
                 raw_arguments: String::new(),
             });
@@ -403,13 +546,34 @@ impl Chat {
         }
     }
 
-    /// 切换某张工具卡片的展开状态。
-    pub fn toggle_tool(&mut self, block_id: u64) {
+    /// 切换某一块的展开状态：工具翻参数 / 输出，思考段翻整段推理。
+    ///
+    /// 换状态等于换高度：这块的高度当场改成新状态的估算值，下一帧量到再校正。必须
+    /// 「改」而不是「删」——删掉会被 `measure` 当成首次量到，把估高偏差记进校准系数，
+    /// 连累别的块。不改的话，展开的第一帧还会拿收起时的高度去算位移，内容被顶出视窗、
+    /// 下一帧再弹回来，用户看到的就是整页抽一下。
+    pub fn toggle_block(&mut self, block_id: u64) {
         if let Some(block) = self.blocks.iter_mut().find(|b| b.id == block_id) {
             if let Some(tool) = block.tool.as_mut() {
                 tool.expanded = !tool.expanded;
+            } else {
+                block.expanded = !block.expanded;
             }
         }
+        let Some(index) = self.blocks.iter().position(|block| block.id == block_id) else {
+            return;
+        };
+        let width = self.text_width(index);
+        let height = compute_estimate(&self.blocks[index], width, self.text_scale);
+        self.sizes.insert(
+            block_id,
+            Cached {
+                width,
+                height,
+                // 记成「已知」：展开这一帧的估高不该在下一帧被当成首次实测去校准系数。
+                measured: true,
+            },
+        );
     }
 
     /// 回合收尾：流式块没有正文时用最终结果补齐，随后锁死流式目标。
@@ -419,6 +583,7 @@ impl Chat {
             if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
                 if block.text.is_empty() && !result.is_empty() {
                     block.text = result.to_string();
+                    self.sizes.remove(&id);
                 }
             }
         } else if !result.is_empty() && self.blocks.last().map(|b| b.kind) != Some(Kind::Assistant)
@@ -432,7 +597,7 @@ impl Chat {
     /// 块间距不在外面补：渲染时每个块容器自己带 `pt(GAP)`，间距已经量进块高里了
     /// （见 `chatview::transcript`）。这里再加一次就是每块多算 12px，窗口里几块就
     /// 多算几十像素——整列被抬上去，底部留出一条与块数成正比的空白。
-    pub fn used_height(&self, start: usize, end: usize) -> f32 {
+    pub fn used_height(&mut self, start: usize, end: usize) -> f32 {
         let mut used = 0.0;
         for index in start..end.min(self.blocks.len()) {
             used += self.height_of(index);
@@ -442,35 +607,88 @@ impl Chat {
 
     /// 第 index 块的高度：没量过的按内容估（估得太小会让「最多能滚多远」严重偏低，
     /// 表现就是怎么滚也到不了最早那一块）。
-    fn height_of(&self, index: usize) -> f32 {
-        self.heights
-            .get(&self.blocks[index].id)
-            .copied()
-            .unwrap_or_else(|| self.estimate(index))
+    ///
+    /// 缓存命中就是读个数：长会话每帧都要把整列累一遍，重算折行会把滚轮拖垮。
+    fn height_of(&mut self, index: usize) -> f32 {
+        let id = self.blocks[index].id;
+        let width = self.text_width(index);
+        if let Some(entry) = self.sizes.get(&id) {
+            if (entry.width - width).abs() < 0.5 {
+                return entry.height;
+            }
+        }
+        self.estimate(index)
     }
 
-    /// 没量过的块估多高。
+    /// 这块正文按多宽折行：提问气泡自己有宽度上限，其余按正文列宽。
+    fn text_width(&self, index: usize) -> f32 {
+        text_width_for(self.blocks[index].kind, self.layout_w)
+    }
+
+    /// 按当前宽度估一块的高度，顺手存进缓存（同一帧里再问就是读缓存）。
+    fn estimate(&mut self, index: usize) -> f32 {
+        let width = self.text_width(index);
+        let height = compute_estimate(&self.blocks[index], width, self.text_scale);
+        self.sizes.insert(
+            self.blocks[index].id,
+            Cached {
+                width,
+                height,
+                measured: false,
+            },
+        );
+        height
+    }
+
+    /// 记下这一帧正文列的可用宽度（对话区宽度减去正文列左右内边距，再夹到气泡上限）。
     ///
-    /// 只见过「固定 96」的下场：一条七百字的回复实际七八百像素，估成 96，
-    /// 一百二十块的对话总高少算了两万多像素，滚到一半就顶住不动了。
-    /// 现在按内容摊行：正文行高 22；工具卡按状态行 + 五行正文框算（展开也是定高）。
-    fn estimate(&self, index: usize) -> f32 {
-        let block = &self.blocks[index];
-        if block.kind == Kind::Tool {
-            return estimate_tool(block);
+    /// 宽度一变，块高就得跟着换：同一段话在窄窗里折得更碎、占得更高。这里**不重算折行**，
+    /// 而是按「行数 ≈ 正文宽度倒数」把已有高度成比例放大／缩小——两点考虑：
+    ///
+    /// - 重算要把整段对话的正文过一遍，长会话缩一下窗口就卡一下；
+    /// - 重算出来的数只是估价，而已经量到的高度是实测：留着按比例缩，比丢掉换成估价
+    ///   更接近真实。整列位移靠的是「视窗下面那几百块」的高度和，估价偏几成、
+    ///   块一多就是几十万像素的偏差，缩窗那一帧整屏会跑到看不见的地方去。
+    ///
+    /// 缩放后的块高会在它重新露出来那一帧被实测校正（`measure`），所以误差不会累积。
+    pub fn set_layout_width(&mut self, pane_w: f32) {
+        // 布局收敛的中途会量到 0/1px，也有拿不到宽度的时候（NaN）：这些都不是真宽度，
+        // 拿它们去缩放只会白折腾一遍。
+        if !pane_w.is_finite() || pane_w <= 1.0 {
+            return;
         }
-        let lines = wrap_lines(&block.text, TEXT_COLS);
-        // 标题、列表、代码块的内边距都比纯文本高，留一点余量（宁大勿小，免得一屏塞太多再回弹）。
-        (26.0 + lines as f32 * BODY_LINE_H) * 1.1 * self.text_scale
+        let width = (pane_w - BODY_PAD * 2.0).clamp(TEXT_MIN_W, TEXT_MAX_W);
+        if (width - self.layout_w).abs() < 1.0 {
+            return;
+        }
+        let previous = self.layout_w;
+        let pad = estimate_pad(self.text_scale);
+        self.layout_w = width;
+        for block in &self.blocks {
+            let before = text_width_for(block.kind, previous);
+            let after = text_width_for(block.kind, width);
+            let Some(entry) = self.sizes.get_mut(&block.id) else {
+                continue;
+            };
+            entry.width = after;
+            // 工具步骤行、思考段（只露固定几行、高度封顶）都不随宽度变。
+            if matches!(block.kind, Kind::Tool | Kind::Thinking) || before <= 0.0 {
+                continue;
+            }
+            // 已折好的行数大致按 1/宽度 走，于是「去掉内边距的那一截」整体乘同一个比例。
+            let ratio = (before / after).clamp(0.2, 5.0);
+            let body = (entry.height - pad).max(0.0);
+            entry.height = pad + body * ratio;
+        }
     }
 
     /// 整段对话排出来有多高（含上下内边距）。
-    pub fn content_height(&self) -> f32 {
+    pub fn content_height(&mut self) -> f32 {
         BODY_PAD * 2.0 + self.used_height(0, self.blocks.len())
     }
 
     /// 最多能往前滚多少：内容比视窗高多少就是多少。
-    pub fn max_scroll(&self) -> f32 {
+    pub fn max_scroll(&mut self) -> f32 {
         (self.content_height() - self.pane_h).max(0.0)
     }
 
@@ -492,21 +710,6 @@ impl Chat {
         self.scroll = self.scroll.clamp(0.0, self.max_scroll());
     }
 
-    /// 记下这一帧工具卡正文区的矩形（下一帧判断滚轮归属用）。
-    pub fn set_tool_bodies(&mut self, bodies: Vec<(f32, f32, f32, f32)>) {
-        self.tool_bodies = bodies;
-    }
-
-    /// 指针是否落在某张工具卡的正文滚动框里。
-    ///
-    /// 落在里面时滚轮归卡片自己：cpui 已经把这一格滚轮给了内层滚动容器，
-    /// 对话区再跟着滚一次就成了「滚一下、两处一起动」。
-    pub fn over_tool_body(&self, x: f32, y: f32) -> bool {
-        self.tool_bodies
-            .iter()
-            .any(|&(bx, by, bw, bh)| x >= bx && x <= bx + bw && y >= by && y <= by + bh)
-    }
-
     /// 这一帧要画哪几块、整列往下挪多少像素。
     ///
     /// 块按「离内容底部的距离」排队：视窗底边落在 `scroll` 处，所以整块都在它下面的
@@ -516,7 +719,7 @@ impl Chat {
     /// `shift` 是按「这段内容自己排下来有多高」倒算的：cpui 的 `justify_end` 在内容
     /// 高过容器时是往**下**溢出，跟 CSS 相反，光靠它贴不住底，所以这里自己算偏移，
     /// 把第 `end - 1` 块的底边摆到「视窗底 + `scroll`」减掉它后面那截内容的位置。
-    pub fn window(&self) -> (usize, usize, f32) {
+    pub fn window(&mut self) -> (usize, usize, f32) {
         let len = self.blocks.len();
         if len == 0 {
             return (0, 0, 0.0);
@@ -526,7 +729,12 @@ impl Chat {
         // 每块底边离内容底部的距离，从末尾往前累一次，省得每块都重算。
         // 同样不补 `GAP`：块高里已经含了自己那条上间距，多补一次就会把窗口里、
         // 窗口下每一块都算高一截，偏移跟着整列往上飘。
-        let mut offsets = vec![0.0f32; len];
+        //
+        // 缓冲借出来复用（`mem::take` 绕开「一边算高一边改缓冲」的借用冲突）：
+        // 长会话每帧都按块数开一次 Vec，滚起来就是在分配器里打转。
+        let mut offsets = std::mem::take(&mut self.offsets);
+        offsets.clear();
+        offsets.resize(len, 0.0);
         let mut running = 0.0;
         for index in (0..len).rev() {
             offsets[index] = running;
@@ -552,6 +760,7 @@ impl Chat {
         // 第 `end - 1` 块的底边该落在哪：内容底在「视窗底 + scroll」，再退掉它后面的内容与下内边距。
         let last_bottom = pane + scroll - (offsets[end - 1] + BODY_PAD);
         let shift = last_bottom - (BODY_PAD + used);
+        self.offsets = offsets;
         (start, end, shift)
     }
 }
@@ -589,6 +798,83 @@ mod tests {
     }
 
     #[test]
+    fn steps_start_collapsed_and_toggle_by_block() {
+        let mut chat = Chat::new();
+        chat.tool_started("call-1", "read", json!({ "path": "a.md" }));
+        let tool_id = chat.blocks()[0].id;
+        assert!(
+            !chat.blocks()[0].tool.as_ref().expect("工具").expanded,
+            "工具卡默认收起（与 TUI 一致，正文只露首尾几行）"
+        );
+        chat.toggle_block(tool_id);
+        assert!(chat.blocks()[0].tool.as_ref().expect("工具").expanded);
+
+        chat.push_thinking("先数一遍再核对");
+        let think_id = chat.blocks()[1].id;
+        assert!(!chat.blocks()[1].expanded, "思考默认收起（只露最新五行）");
+        chat.toggle_block(think_id);
+        assert!(chat.blocks()[1].expanded, "点一下铺开全文");
+        chat.toggle_block(think_id);
+        assert!(!chat.blocks()[1].expanded);
+        // 两块的开关互不牵连。
+        assert!(chat.blocks()[0].tool.as_ref().expect("工具").expanded);
+    }
+
+    /// 思考段收起态高度封顶在五行 + 提示行：流式推进时高度不再长，整列不会跳。
+    #[test]
+    fn reasoning_body_caps_at_five_rows() {
+        let text = (1..=20)
+            .map(|n| format!("第 {n} 行"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut block = Block {
+            id: 1,
+            kind: Kind::Thinking,
+            text,
+            tool: None,
+            expanded: false,
+        };
+        let folded = crate::toolcard::thinking_height(&block, 760.0);
+        block.expanded = true;
+        let opened = crate::toolcard::thinking_height(&block, 760.0);
+        assert!(opened > folded, "展开后该铺全文：{folded} → {opened}");
+        // 上下内边距 4 + 正文五行（首行 16 + 折行 4 行 × 18）+ 行距 4 + 提示行 16。
+        let expected = 4.0 + 16.0 + 18.0 * 4.0 + 4.0 + 16.0;
+        assert!(
+            (folded - expected).abs() < 0.01,
+            "收起态只占五行 + 一行提示：{folded}，应为 {expected}"
+        );
+    }
+
+    /// 流式追加时，思考段的高度先长到五行封顶、之后不再变——否则每来一段推理，
+    /// 对话区都要重算滚动范围，整列跟着跳。
+    #[test]
+    fn streaming_reasoning_height_caps_at_five_rows() {
+        let mut chat = Chat::new();
+        chat.append_reasoning("第一行");
+        let mut last = 0.0f32;
+        for step in 2..=12 {
+            chat.append_reasoning(&format!("\n第 {step} 行"));
+            let line = chat.blocks()[0]
+                .text
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .to_string();
+            assert_eq!(line, format!("第 {step} 行"), "增量要接进同一块");
+            let height = chat.estimate_for_test(0);
+            if step > 6 {
+                assert!(
+                    (height - last).abs() < 0.01,
+                    "第 {step} 行之后高度该封顶：{last} → {height}"
+                );
+            }
+            last = height;
+        }
+        assert!(last > 0.0);
+    }
+
+    #[test]
     fn reasoning_has_its_own_block_and_closes_when_text_starts() {
         let mut chat = Chat::new();
         chat.append_reasoning("先数一遍");
@@ -611,6 +897,60 @@ mod tests {
         chat.append_reasoning("   ");
         chat.close_reasoning();
         assert!(chat.blocks().is_empty(), "空思考块不该留一行空壳");
+    }
+
+    /// 思考晚于正文到达（网关把 content 与 reasoning_content 塞进同一批增量、内核先发
+    /// 正文）：思考要落在这块正文**上面**，不能接着往下排成「答案在上、思考在下」。
+    #[test]
+    fn late_reasoning_lands_above_its_answer() {
+        let mut chat = Chat::new();
+        chat.append_delta("先看结论：");
+        chat.append_delta("没有加载到 MCP。");
+        chat.append_reasoning("先查工具表，再核对配置。");
+
+        assert_eq!(chat.blocks().len(), 2);
+        assert_eq!(chat.blocks()[0].kind, Kind::Thinking);
+        assert_eq!(chat.blocks()[1].kind, Kind::Assistant);
+        assert_eq!(chat.blocks()[0].text, "先查工具表，再核对配置。");
+        assert_eq!(chat.blocks()[1].text, "先看结论：没有加载到 MCP。");
+
+        // 后续正文继续接在同一块上，思考也跟着接在它上面那块，不新起一段。
+        chat.append_delta("建议重启会话。");
+        chat.append_reasoning("重启后握手会重新装配工具表。");
+        assert_eq!(chat.blocks().len(), 2);
+        assert_eq!(
+            chat.blocks()[0].text,
+            "先查工具表，再核对配置。重启后握手会重新装配工具表。"
+        );
+        assert_eq!(
+            chat.blocks()[1].text,
+            "先看结论：没有加载到 MCP。建议重启会话。"
+        );
+    }
+
+    /// 工具之后的新一次模型调用：思考在工具卡下面另起一块，不能被并回上一段的思考。
+    #[test]
+    fn reasoning_after_a_tool_stays_below_the_card() {
+        let mut chat = Chat::new();
+        chat.append_reasoning("先列目录");
+        chat.append_delta("我先看看工作区。");
+        chat.tool_started("call-1", "glob", json!({"pattern": "**/*.json"}));
+        chat.tool_finished("call-1", true, "a.json");
+        chat.append_reasoning("找到了配置文件，接着读。");
+        chat.append_delta("配置里没有 aoci。");
+
+        let kinds: Vec<Kind> = chat.blocks().iter().map(|block| block.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Thinking,
+                Kind::Assistant,
+                Kind::Tool,
+                Kind::Thinking,
+                Kind::Assistant
+            ]
+        );
+        assert_eq!(chat.blocks()[3].text, "找到了配置文件，接着读。");
     }
 
     #[test]
@@ -673,18 +1013,19 @@ mod tests {
             chat.measure(id, 100.0);
         }
         // 这段内容自然排下来多高：每块都带自己那圈上间距（已量进块高）。
-        let used = |chat: &Chat, start: usize, end: usize| {
+        let used = |chat: &mut Chat, start: usize, end: usize| {
             let sum: f32 = (start..end).map(|i| chat.height_of(i)).sum();
             sum
         };
         // 末尾那些块（end 之后）离内容底有多远。
-        let tail = |chat: &Chat, end: usize| -> f32 { (end..10).map(|i| chat.height_of(i)).sum() };
+        let tail =
+            |chat: &mut Chat, end: usize| -> f32 { (end..10).map(|i| chat.height_of(i)).sum() };
 
         // 贴底：画到最新一块，内容底（最后一块底 + 下内边距）正好落在视窗底边。
         let (start, end, shift) = chat.window();
         assert_eq!(end, 10);
         assert!(start > 0, "一屏装不下十块");
-        let bottom = shift + BODY_PAD + used(&chat, start, end) + BODY_PAD;
+        let bottom = shift + BODY_PAD + used(&mut chat, start, end) + BODY_PAD;
         assert!(
             (bottom - 220.0).abs() < 0.01,
             "贴底时内容底应在视窗底：{bottom}"
@@ -696,20 +1037,79 @@ mod tests {
         let (start, end, shift) = chat.window();
         assert!((chat.scroll - 150.0).abs() < 0.01, "实际 {}", chat.scroll);
         assert_eq!(end, 9, "滚上去以后最下面那块不该再画");
-        let bottom = shift + BODY_PAD + used(&chat, start, end) + tail(&chat, end) + BODY_PAD;
+        let bottom =
+            shift + BODY_PAD + used(&mut chat, start, end) + tail(&mut chat, end) + BODY_PAD;
         assert!((bottom - (220.0 + 150.0)).abs() < 0.01, "实际 {bottom}");
         assert!(start < end);
 
         // 滚过头要夹在内容高度以内，回到底部偏移归零。
         chat.scroll_by(10_000.0);
-        assert!((chat.scroll - chat.max_scroll()).abs() < 0.01);
+        let max = chat.max_scroll();
+        assert!((chat.scroll - max).abs() < 0.01);
         chat.to_latest();
         assert_eq!(chat.scroll, 0.0);
         let (_, end, _) = chat.window();
         assert_eq!(end, 10);
     }
 
-    /// 滚到最顶要能看见第 0 块：估得太小会让「最多能滚多远」不够，怎么滚都到不了开头。
+    /// 展开 / 收起之后，下一帧的排布必须已经是最终排布：不能先按旧高度排一帧、
+    /// 等量到新高度再挪一次，那一下就是用户看到的「页面抽一下」。
+    #[test]
+    fn toggle_reaches_final_layout_in_one_frame() {
+        let mut chat = Chat::new();
+        chat.pane_h = 400.0;
+        // 正文要够长才会折叠：收起露 5 行、展开铺 12 行，两者差得出来。
+        let output = (1..=12)
+            .map(|n| format!("第 {n} 行"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for round in 0..6 {
+            chat.tool_started(&format!("c{round}"), "bash", json!({ "command": "ls" }));
+            chat.tool_output(&format!("c{round}"), None, &output);
+        }
+        let ids: Vec<u64> = chat.blocks().iter().map(|b| b.id).collect();
+        // 工具卡默认收起：先按收起后的实测高度记一遍。
+        let collapsed: Vec<f32> = (0..ids.len()).map(|i| chat.estimate_for_test(i)).collect();
+        for (id, height) in ids.iter().zip(collapsed.iter()) {
+            chat.measure(*id, *height);
+        }
+        let before = chat.content_height();
+
+        // 展开中间那块：这一帧的总高就得涨到「展开 − 收起」——不能等下一帧量到再改，
+        // 那是用户看到的「整页抽一下」。
+        let target = ids[3];
+        chat.toggle_block(target);
+        let expanded = chat.estimate_for_test(3);
+        assert!(
+            expanded > collapsed[3],
+            "展开后该更高：{} → {expanded}",
+            collapsed[3]
+        );
+        let grown = chat.content_height() - before;
+        let freed = expanded - collapsed[3];
+        assert!(
+            (grown - freed).abs() < 0.51,
+            "展开一块该多占 {freed:.0}px，实际 {grown:.0}px"
+        );
+
+        // 下一帧量到的就是展开后的高度（`toolcard` 的测试保证估高等于实测）：总高不该再变。
+        chat.measure(target, expanded);
+        let settled = chat.content_height();
+        assert!(
+            (settled - (before + freed)).abs() < 0.51,
+            "实测与估高差了 {:.0}px",
+            settled - (before + freed)
+        );
+
+        // 再收起：同样是一帧到位。
+        chat.toggle_block(target);
+        let again = chat.content_height();
+        assert!(
+            (again - before).abs() < 0.51,
+            "收起后总高 {again:.0} 没回到 {before:.0}"
+        );
+    }
+
     #[test]
     fn scrolling_all_the_way_up_reaches_the_first_block() {
         let mut chat = Chat::new();
@@ -724,5 +1124,84 @@ mod tests {
         chat.scroll_by(1_000_000.0);
         let (start, _, _) = chat.window();
         assert_eq!(start, 0, "滚到顶要能画到第一块");
+    }
+
+    /// 窗口变窄，同一段正文要折得更碎：估高必须跟着正文列宽走，否则缩窗后
+    /// 一整段话还按宽窗的行数算，滚动范围凭空缩水、一滚就顶住。
+    #[test]
+    fn narrowing_the_window_estimates_taller_text() {
+        let mut chat = Chat::new();
+        chat.push(Kind::Assistant, "这是一段用来折行的中文正文。".repeat(40));
+        chat.set_layout_width(760.0 + BODY_PAD * 2.0);
+        let wide = chat.height_of(0);
+        chat.set_layout_width(360.0 + BODY_PAD * 2.0);
+        let narrow = chat.height_of(0);
+        assert!(
+            narrow > wide * 1.5,
+            "缩窗后正文该折得更高：{wide:.0} → {narrow:.0}"
+        );
+    }
+
+    /// 宽度一换，已量到的高度要按「行数 ≈ 1/宽度」一起缩，不能原样留用（那样缩窗后
+    /// 正文会互相压在一起），也不能整表丢掉换估价（估价偏几成，整列位移全靠这一列
+    /// 高度，块一多就偏出几十万像素，缩窗那一帧整屏跑飞）。缩完再折回去，量级要能还原。
+    #[test]
+    fn measured_heights_scale_with_the_width() {
+        let mut chat = Chat::new();
+        let id = chat.push(Kind::Assistant, "一段会折行的正文。".repeat(30));
+        chat.measure(id, 400.0);
+        assert_eq!(chat.height_of(0), 400.0, "同宽度下直接用实测值");
+
+        // 760 → 400 的正文列：列数少一半多，高度要跟着长上去。
+        chat.set_layout_width(400.0 + BODY_PAD * 2.0);
+        let narrow = chat.height_of(0);
+        assert!(narrow > 400.0 * 1.5, "缩窗后没长高：{narrow:.0}");
+        assert_ne!(narrow, 400.0, "旧宽度的高度不能原样留用");
+
+        // 折回原宽度：比例是可逆的，量级要回到 400 附近（差的是行数取整那些零头）。
+        chat.set_layout_width(760.0 + BODY_PAD * 2.0);
+        let back = chat.height_of(0);
+        assert!(
+            (back - 400.0).abs() < 40.0,
+            "缩回去没还原：{back:.0} vs 400"
+        );
+    }
+
+    /// 缩窗时贴底不能被打破：偏移为 0 时，无论正文列多窄，内容底都该落在视窗底边。
+    ///
+    /// 先按宽窗排一屏、把露出来的那几块「量」一遍（实测比估高矮两成，真机上估价普遍
+    /// 偏大），再逐档缩窗——整列位移靠的就是这些块高，缩放要是把它们丢了或搞反了，
+    /// 内容底立刻离开视窗底。
+    #[test]
+    fn resizing_keeps_the_bottom_anchored() {
+        let mut chat = Chat::new();
+        chat.pane_h = 300.0;
+        for _ in 0..20 {
+            chat.push(
+                Kind::Assistant,
+                "一段会被折行的中文正文，用来把内容撑高。".repeat(6),
+            );
+        }
+        chat.set_layout_width(760.0 + BODY_PAD * 2.0);
+        let (first, last, _) = chat.window();
+        for index in first..last {
+            let id = chat.blocks()[index].id;
+            let measured = chat.height_of(index) * 0.8;
+            chat.measure(id, measured);
+        }
+        for width in [760.0f32, 520.0, 300.0] {
+            chat.set_layout_width(width + BODY_PAD * 2.0);
+            let (start, end, shift) = chat.window();
+            assert_eq!(end, 20, "宽度 {width} 时贴底视角该画到最新一块");
+            let mut used = 0.0;
+            for index in start..end {
+                used += chat.height_of(index);
+            }
+            let bottom = shift + BODY_PAD + used + BODY_PAD;
+            assert!(
+                (bottom - 300.0).abs() < 0.01,
+                "宽度 {width} 时内容底 {bottom:.1} 没落在视窗底"
+            );
+        }
     }
 }

@@ -176,13 +176,28 @@ impl AgentService {
 
         /// 运行期下发一次 `session.settings`。
         ///
-        /// 内核主循环在跑回合时被占用，`session.settings` 要到回合结束才会被处理，因此这里用
-        /// `try_lock` 快速失败而不是排队等待——否则 HTTP 请求会挂住整段生成时间。
+        /// 内核主循环在跑回合时被占用，`session.settings` 要到回合结束才会被处理，因此
+        /// 这里的规约是「对后续回合生效」：
+        /// - 没有回合在途：直接下发；`try_lock` 只用来区分「事件泵的短暂持锁」与「回合整段持锁」；
+        /// - 回合在途：把这批设置按序挂起，回合收尾（或空闲泵）里补发。
+        ///
+        /// 以前这里一律回 `kernel_busy`，于是「生成中点一下换模型」只弹一条一闪而过的提示，
+        /// 下一轮请求照旧用旧模型——桌面端的「换了模型还在用旧的」正是这条路径。
         pub(super) fn apply_session_settings(&self, params: SessionSettingsParams) -> Result<Value, ApiError> {
-            let mut guard = self
-                .runner
-                .try_lock()
-                .map_err(|_| kernel_busy("生成任务进行中，暂不能下发运行期设置。"))?;
+            let mut guard = match self.runner.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    // 回合整段持锁：挂起，回合收尾补发（同名字段后一条覆盖前一条）。
+                    if self.store.ensure_mutation_allowed().is_err() {
+                        self.defer_settings(params);
+                        return Ok(json!({ "applied": [], "deferred": true }));
+                    }
+                    // 只是事件泵持锁：等它放开即可，不算「忙」。
+                    self.runner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                }
+            };
             match guard.as_mut() {
                 Some(runner) => runner
                     .apply_session_settings(params, &mut |_| {})
@@ -195,6 +210,51 @@ impl AgentService {
                         )
                     }),
                 None => Err(ApiError::service_unavailable()),
+            }
+        }
+
+        /// 把一批运行期设置挂进「回合收尾补发」队列。
+        fn defer_settings(&self, params: SessionSettingsParams) {
+            match self.pending_settings.lock() {
+                Ok(mut queue) => queue.push(params),
+                Err(poisoned) => poisoned.into_inner().push(params),
+            }
+        }
+
+        /// 补发挂起的运行期设置（拿锁版本）；取走即清空，可重复调用。
+        pub(super) fn flush_pending_settings(&self) {
+            let mut guard = match self.runner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let Some(runner) = guard.as_mut() else {
+                return;
+            };
+            self.flush_pending_settings_locked(runner);
+        }
+
+        /// 补发挂起的运行期设置（调用方已持有运行器锁）。
+        ///
+        /// 回合线程在放开运行器锁之后调用它：这样「回合在途时换的模型」一定赶在下一次
+        /// 提交之前落进内核，不会出现「界面说换了、下一次请求还用旧的」。
+        pub(super) fn flush_pending_settings_locked(&self, runner: &mut TurnRunner) {
+            // 「交不交图」是宿主侧的判定，不随 `session.settings` 下发：回合在途时换的模型
+            // 只能先把值记下，到这里才落到运行器上（下一次提交立刻按新模型决定交不交图）。
+            if let Ok(desired) = self.vision_attach.lock() {
+                runner.set_attach_vision_images(*desired);
+            }
+            let pending: Vec<SessionSettingsParams> = {
+                let mut queue = match self.pending_settings.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                std::mem::take(&mut *queue)
+            };
+            for params in pending {
+                if let Err(detail) = runner.apply_session_settings(params, &mut |_| {}) {
+                    // 逐条补发：一条被内核拒掉（例如取值非法）不该吃掉后面那几条。
+                    eprintln!("[api] 挂起的运行期设置补发失败：{detail}");
+                }
             }
         }
 
@@ -231,8 +291,14 @@ impl AgentService {
             self.set_current_model(&llm.model);
             // 宿主侧「交不交图」也必须跟着新模型走：运行器与重起内核用的快照一起更新，
             // 否则新模型看得见图，图片却在 runner 那一层就被拦下了。
+            //
+            // 运行器的锁可能被整段回合占着，这里只记判定值 + `try_lock`：抢到就当场生效，
+            // 抢不到由回合收尾的补发统一落到运行器上（换模型不能为了写一个布尔等一整段生成）。
             let attach = native_vision_effective(llm) || vision_proxy_configured(&self.options.env);
-            if let Ok(mut guard) = self.runner.lock() {
+            if let Ok(mut desired) = self.vision_attach.lock() {
+                *desired = attach;
+            }
+            if let Ok(mut guard) = self.runner.try_lock() {
                 if let Some(runner) = guard.as_mut() {
                     runner.set_attach_vision_images(attach);
                 }
@@ -240,6 +306,16 @@ impl AgentService {
             if let Ok(mut spawner) = self.spawner.lock() {
                 if let Some(spawner) = spawner.as_mut() {
                     spawner.runner.attach_vision_images = attach;
+                    // 重起内核（切会话 / 切工作区）会按 `spawner.runner` 重建运行器并重新
+                    // 握手：只改运行中的那份，换过模型后一重起就退回旧模型与旧窗口
+                    // （审批模式与审查运行期早就按同一条路径同步了）。提示词与工具表由握手
+                    // 重新装配，这里只换模型、渠道与能力。
+                    let prompt = spawner.runner.model.system_prompt.clone();
+                    let mut fresh = kernel_model_config(llm, &prompt);
+                    fresh.context_messages = spawner.runner.model.context_messages.clone();
+                    fresh.tools = spawner.runner.model.tools.clone();
+                    fresh.prompt_cache_identity = spawner.runner.model.prompt_cache_identity.clone();
+                    spawner.runner.model = fresh;
                 }
             }
             Ok(())
@@ -260,10 +336,19 @@ impl AgentService {
 
         /// 运行期切换审批模式（下一次工具批次生效；审批由宿主定调）。
         pub fn set_runtime_approval_mode(&self, mode: ApprovalMode) -> Result<(), ApiError> {
-            let mut guard = self
-                .runner
-                .try_lock()
-                .map_err(|_| kernel_busy("生成任务进行中，暂不能切换审批模式。"))?;
+            // 与 `apply_session_settings` 同一条判据：回合整段持锁才叫「忙」，事件泵的
+            // 短暂持锁等它放开即可——判错一次就是「磁盘改了、内核没改」的错配。
+            let mut guard = match self.runner.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    if self.store.ensure_mutation_allowed().is_err() {
+                        return Err(kernel_busy("生成任务进行中，暂不能切换审批模式。"));
+                    }
+                    self.runner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                }
+            };
             match guard.as_mut() {
                 Some(runner) => {
                     runner.set_approval_mode(mode);
@@ -283,46 +368,48 @@ impl AgentService {
             Ok(())
         }
 
-        /// 运行期切换模型：从配置里取当前 `LlmConfig`，只换模型身份与端点，再走 `apply_model_switch`。
+        /// 运行期切换模型：解析选择 → 下发内核 → 写回配置，三处保持同一口径。
         ///
-        /// 端点来源优先级：`[channels]` 里同 `model_id` 且启用的渠道 → 保持当前端点不变。
-        /// 找不到渠道时不改 `base_url`/`api_key`，让「同一个网关下的另一个模型」这种常见用法
-        /// 直接可用；这也意味着切换不会替用户凭空发明凭据。
+        /// 选择串与 `PUT /models/current` 同语法：`models.toml` 的 key / 别名、`profile/model_id`
+        /// 或裸 `model_id`。解析一律走 `apply_model_selection`——它会给自定义条目换上该模型的
+        /// 窗口、生成参数与能力位，裸 id 则沿用当前 Profile 的端点与凭据（切换不会替用户
+        /// 凭空发明凭据）。
+        ///
+        /// **必须写盘**：只改运行期时，重启桌面端、切会话或切工作区（都会按配置重新握手）
+        /// 就会退回旧模型；设置页与配置栏读的也是磁盘，不写盘等于「切了却不认」。
+        /// 顺序是先下发再落盘：落盘失败时把运行期切回原样，不留「磁盘旧、运行期新」的错配。
         pub fn switch_model(&self, model_id: &str) -> Result<String, ApiError> {
-            let id = model_id.trim();
-            if id.is_empty() {
+            let selection = model_id.trim();
+            if selection.is_empty() {
                 return Err(ApiError::bad_request("INVALID_MODEL", "模型 ID 不能为空。"));
             }
-            self.ensure_mutation_allowed()?;
             let env = self.options.env.clone();
-            let mut llm = omnicrawl_config::models::llm::load_llm_config(&env)
+            // 磁盘上的当前视图：裸 model_id 拿它当底（沿用同一 Profile 的端点与凭据）。
+            let current = load_llm_config(&env)
                 .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
-            if llm.model == id {
-                return Ok(self.current_model());
-            }
-            let channel = omnicrawl_config::models::channels::load_channel_configuration(
-                &env, None, None,
+            // 桌面端「模型」栏的候选来自模型发现，是裸 model_id；聚合网关的模型名自带
+            // `/`（`doubao/doubao-auto`），直接解析会被当成 `profile=doubao`。先归一成
+            // 当前 Profile 的引用，再走同一套解析（见 `qualify_selection`）。
+            let qualified = omnicrawl_config::models::llm_multi::qualify_selection(
+                &env, &current, selection,
+            );
+            let next = omnicrawl_config::models::llm_multi::apply_model_selection(
+                &env, &current, &qualified,
             )
-            .ok()
-            .and_then(|configuration| {
-                configuration
-                    .channels
-                    .into_iter()
-                    .find(|channel| channel.enabled && channel.model_id == id)
-            });
-            llm.model = id.to_string();
-            if let Some(channel) = channel {
-                if !channel.provider.trim().is_empty() {
-                    llm.provider = channel.provider.clone();
-                }
-                if !channel.base_url.trim().is_empty() {
-                    llm.base_url = channel.base_url.clone();
-                }
-                if !channel.api_key.trim().is_empty() {
-                    llm.api_key = channel.api_key.clone();
-                }
+            .map_err(|error| ApiError::bad_request("INVALID_MODEL", error.to_string()))?;
+            // 回合在途时这一批会挂起、由回合收尾补发，因此这里不会因为「正在生成」而丢切换。
+            self.apply_model_switch(&next)?;
+            // 落盘用「解析出来的那份视图」而不是原始选择串：裸 model_id 的 Profile 是推断
+            // 出来的（沿用当前 Profile），交给 `save_llm_model` 重新猜一遍可能猜到另一个
+            // Profile，结果就是「磁盘指向 A 渠道、运行期还在 B 渠道」。
+            if let Err(error) = persist_model_selection(&env, &next, &qualified) {
+                // 落盘失败：运行期不能停在新模型上，否则「磁盘旧、运行期新」重启就回退。
+                let _ = self.apply_model_switch(&current);
+                return Err(ApiError::bad_request(
+                    "INVALID_SETTING",
+                    format!("切换模型失败，已保持原模型：{}", error.message()),
+                ));
             }
-            self.apply_model_switch(&llm)?;
             Ok(self.current_model())
         }
 
@@ -415,6 +502,11 @@ impl AgentService {
                 let _ = self.reload_tool_switches(disabled);
             }
         }
+        // `[llm]` 段（当前模型 / active_model / Profile 凭据与地址）：内核整段回合都按
+        // 握手时的模型配置发请求，不会自己去读盘。改完不推一次，前台请求就还用旧模型。
+        if section == "llm" {
+            self.apply_current_model_from_disk();
+        }
         self.settings_sections()
     }
 
@@ -474,6 +566,14 @@ impl AgentService {
         self.ensure_mutation_allowed()?;
         omnicrawl_config::entities::upsert(&self.options.env, collection, original, &values)
             .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        // 改的可能是「当前模型」自己（模型 id / 渠道 / 窗口）：运行期跟着磁盘走一次。
+        if matches!(
+            collection,
+            omnicrawl_config::entities::Collection::Models
+                | omnicrawl_config::entities::Collection::Channels
+        ) {
+            self.apply_current_model_from_disk();
+        }
         self.entity_view(collection.key())
     }
 
@@ -492,9 +592,36 @@ impl AgentService {
         self.ensure_mutation_allowed()?;
         omnicrawl_config::entities::activate(&self.options.env, collection, key)
             .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        // 模型 / 渠道的「设为当前」就是在换模型：磁盘已经是新值，运行期必须跟上。
+        // 只写盘的话，前台请求会继续用旧模型，直到重起内核才认（桌面端「设为当前」
+        // 之后仍然走旧模型就是这个原因）。其他清单（向量 / 重排 / TTS）不碰模型。
+        if matches!(
+            collection,
+            omnicrawl_config::entities::Collection::Models
+                | omnicrawl_config::entities::Collection::Channels
+        ) {
+            self.apply_current_model_from_disk();
+        }
         self.entity_view(collection.key())
     }
 
+    /// 磁盘上的当前模型 → 运行期（不写盘）。
+    ///
+    /// 给「磁盘已经改好、只差让内核认」的入口用：`设为当前`、以及配置栏直接改 `[llm]`。
+    /// 读不到或解析不出来时保留现有运行期并告警——用户可能正改到一半（缺 Key、Profile 未落）。
+    fn apply_current_model_from_disk(&self) {
+        let env = self.options.env.clone();
+        match load_llm_config(&env) {
+            Ok(llm) => {
+                if let Err(error) = self.apply_model_switch(&llm) {
+                    eprintln!("[api] 配置里的当前模型未能应用到运行期：{}", error.message);
+                }
+            }
+            Err(error) => {
+                eprintln!("[api] 配置里的当前模型读不出来，运行期保持原样：{error}");
+            }
+        }
+    }
 }
 
 /// 设置页认为值得单独列出的配置段（顺序就是界面顺序）。
@@ -508,6 +635,7 @@ const SETTINGS_SECTION_ORDER: &[&str] = &[
     "background",
     "context_compaction",
     "suggestion",
+    "skills",
     "advisor",
     "tool_output_compression",
     "web_search",
@@ -523,7 +651,6 @@ const SETTINGS_SECTION_ORDER: &[&str] = &[
     "memory",
     "worklog",
     "subagents",
-    "session_release",
     "sandbox",
     "mcp",
     "ui",
@@ -632,6 +759,12 @@ fn to_toml_value(value: Value, existing: Option<&TomlValue>) -> Option<TomlValue
                     _ => None,
                 };
             }
+            // 列表字段（`skills.extra_paths`、`sandbox.fs.writable` 等）在界面上是一条
+            // 「a、b」文本；写回时拆成字符串数组。若照原样写成字符串，下一次读取会
+            // 按类型校验失败，等于把配置写坏。
+            if let Some(TomlValue::Array(_)) = existing {
+                return Some(TomlValue::Array(split_list_text(&text)));
+            }
             Some(TomlValue::String(text))
         }
         Value::Number(number) => {
@@ -649,6 +782,17 @@ fn to_toml_value(value: Value, existing: Option<&TomlValue>) -> Option<TomlValue
         )),
         _ => None,
     }
+}
+
+/// 「a、b」或换行分隔的文本 → 字符串数组。
+///
+/// 与桌面端 `render_value` 的「、」拼接对齐；空文本给空数组，用来清空列表字段。
+fn split_list_text(text: &str) -> Vec<TomlValue> {
+    text.split(['、', '\n', '\r'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| TomlValue::String(item.to_string()))
+        .collect()
 }
 
 fn lookup_leaf<'a>(data: &'a TomlTable, section: &str, key: &str) -> Option<&'a TomlValue> {
@@ -671,6 +815,37 @@ impl SecretPlaceholder for TomlValue {
     fn is_secret_placeholder(&self) -> bool {
         matches!(self, TomlValue::String(text) if text == "******")
     }
+}
+
+/// 把一次已解析的模型选择写回配置（`switch_model` 与「设为当前」共用）。
+///
+/// - 旧式单模型（`model_source == "legacy"`）：写 `[llm] model`；
+/// - 其余：写 `[llm.active_model]`，`source` / `key` / `profile` / `model_id` 全部取解析结果，
+///   保证下次握手读出来的就是刚下发的那一份。
+fn persist_model_selection(
+    env: &ConfigEnvironment,
+    next: &LlmConfig,
+    selection: &str,
+) -> Result<std::path::PathBuf, omnicrawl_config::ConfigError> {
+    use omnicrawl_config::models::llm::ActiveModelRef;
+    if next.model_source == "legacy" {
+        return omnicrawl_config::models::model_catalog::save_llm_model(env, selection, None);
+    }
+    // 有 `catalog_key` 才是 models.toml 里的自定义条目；裸 model_id 一律按 detected 落盘
+    // （`apply_model_selection` 的裸 id 分支会保留上一份的 `model_source`，不能直接照抄）。
+    let source = if next.catalog_key.is_empty() {
+        "detected"
+    } else {
+        "custom"
+    };
+    let reference = ActiveModelRef {
+        source: source.to_string(),
+        key: next.catalog_key.clone(),
+        profile: next.profile_id.clone(),
+        model_id: next.model.clone(),
+        protocol: next.protocol.clone(),
+    };
+    omnicrawl_config::models::llm::save_active_model_ref(env, &reference, None)
 }
 
 /// 清单名 → 枚举；认不出就当请求写错。
@@ -735,4 +910,48 @@ fn entity_payload(
         "fields": fields,
         "rows": rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{split_list_text, to_toml_value};
+    use omnicrawl_config::toml::Value as TomlValue;
+    use serde_json::json;
+
+    #[test]
+    fn list_text_splits_on_ideographic_comma_and_newlines() {
+        assert_eq!(
+            split_list_text("D:\\skills、D:\\team-skills"),
+            vec![
+                TomlValue::String("D:\\skills".to_string()),
+                TomlValue::String("D:\\team-skills".to_string()),
+            ]
+        );
+        assert_eq!(
+            split_list_text("a\n b \r\n"),
+            vec![
+                TomlValue::String("a".to_string()),
+                TomlValue::String("b".to_string()),
+            ]
+        );
+        assert!(split_list_text("  ").is_empty());
+    }
+
+    #[test]
+    fn string_written_to_an_array_leaf_stays_an_array() {
+        let existing = TomlValue::Array(vec![TomlValue::String("old".to_string())]);
+        let written = to_toml_value(json!("a、b"), Some(&existing));
+        assert_eq!(
+            written,
+            Some(TomlValue::Array(vec![
+                TomlValue::String("a".to_string()),
+                TomlValue::String("b".to_string()),
+            ]))
+        );
+        // 别的叶子仍是字符串，列表规则不能外溢到普通字段。
+        assert_eq!(
+            to_toml_value(json!("plain"), Some(&TomlValue::String("old".to_string()))),
+            Some(TomlValue::String("plain".to_string()))
+        );
+    }
 }

@@ -87,6 +87,19 @@ impl Attachment {
     }
 }
 
+/// 往列表里挂一个附件：重复路径不重复挂，编号按当前条数连号。
+///
+/// 拖入、粘贴路径、底行「＋」选文件三条入口都走这里，编号口径就只有一份。
+/// 返回是否真的挂上了（路径已经在列表里时返回 `false`，调用方据此决定要不要记日志）。
+pub fn add(list: &mut Vec<Attachment>, path: PathBuf) -> bool {
+    if list.iter().any(|item| item.path == path) {
+        return false;
+    }
+    let index = list.len() + 1;
+    list.push(Attachment::new(index, path));
+    true
+}
+
 /// 取文件名；取不到就退回整条路径。
 pub fn file_name(path: &Path) -> String {
     path.file_name()
@@ -302,6 +315,33 @@ fn decode(path: &Path, max_w: u32, max_h: u32) -> Option<Bitmap> {
     Bitmap::from_rgba(w, h, rgba.into_raw())
 }
 
+/// 预览框的竖直内边距（上下各 8）与标题行到图片之间的间距。
+const PREVIEW_PAD: f32 = 16.0;
+const PREVIEW_GAP: f32 = 6.0;
+/// 标题行的高度：写死是为了「估高」能算出与画出来一模一样的数。
+const PREVIEW_HEAD_H: f32 = 26.0;
+/// 画不出图时那行兜底小字的高度。
+const PREVIEW_FALLBACK_H: f32 = 18.0;
+
+/// 预览框整块的高度（含内边距与标题行）。
+///
+/// 渲染与估高共用这一个数：工具卡展开时块高如果先按估的值排一帧、下一帧再按实测值
+/// 重排，整页会看着抽一下。这里按「缩略图的真实比例」把高度算死，`preview` 再按它
+/// 给容器定高，两边就永远是同一个数。
+pub fn preview_height(path: &Path, max_w: f32, max_h: f32, header: bool) -> f32 {
+    let head = if header { PREVIEW_HEAD_H + PREVIEW_GAP } else { 0.0 };
+    let image = match bitmap(path, 1024, 768) {
+        Some(bitmap) => {
+            let (w, h) = bitmap.size();
+            // 与 `preview` 里同一个缩法：只缩不放，图小于上限就按原尺寸。
+            let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
+            (h as f32 * scale).max(32.0)
+        }
+        None => PREVIEW_FALLBACK_H,
+    };
+    PREVIEW_PAD + head + image
+}
+
 /// 画一张图片预览：可选标题行（文件名 · 摘要 · 复制路径）+ 位图本体，失败给一行兜底文字。
 ///
 /// cpui 没有「图片控件」这层封装，能用的只有 `ui.image(&Bitmap)`，所以缩略、封顶、失败
@@ -311,9 +351,12 @@ fn decode(path: &Path, max_w: u32, max_h: u32) -> Option<Bitmap> {
 pub fn preview(ui: &mut Ui<'_>, path: &Path, max_w: f32, max_h: f32, header: bool) {
     let theme = ui.theme();
     let width = max_w.min(ui.available_width().max(80.0));
+    let height = preview_height(path, width, max_h, header);
     ui.container(
         Style::column()
             .w_fill()
+            // 高度按 `preview_height` 定死：外面按它估块高，这里必须一模一样。
+            .h(height)
             .p(8)
             .gap(6)
             .bg(theme.background)
@@ -321,16 +364,21 @@ pub fn preview(ui: &mut Ui<'_>, path: &Path, max_w: f32, max_h: f32, header: boo
     )
     .children(|ui| {
         if header {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.icon(IconName::FileImage);
-                ui.text(file_name(path)).text_sm().mono().truncate();
-                ui.text(describe(path)).text_sm().muted();
-                ui.spacer();
-                if ui.button("复制路径").small().clicked() {
-                    // cpui 只有写剪贴板这一条路（`Ui::copy_text`），读回来没有接口。
-                    ui.copy_text(path.display().to_string());
-                }
-            });
+            ui.row()
+                .w_fill()
+                .h(PREVIEW_HEAD_H)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    ui.icon(IconName::FileImage);
+                    ui.text(file_name(path)).text_sm().mono().truncate();
+                    ui.text(describe(path)).text_sm().muted();
+                    ui.spacer();
+                    if ui.button("复制路径").small().clicked() {
+                        // cpui 只有写剪贴板这一条路（`Ui::copy_text`），读回来没有接口。
+                        ui.copy_text(path.display().to_string());
+                    }
+                });
         }
         match bitmap(path, 1024, 768) {
             Some(bitmap) => {

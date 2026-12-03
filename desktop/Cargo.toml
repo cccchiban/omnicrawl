@@ -13,7 +13,12 @@ description = "OmniCrawl 桌面客户端（cpui 即时模式 GUI），与 TUI �
 [workspace]
 
 [dependencies]
-# 0.1 系列的最新发布是 0.1.1（README 里的 0.1.2 尚未发布到 crates.io）。
+# cpui 走本地 vendored 副本（`vendor/cpui`，见文件末尾的 `[patch.crates-io]`）：
+# 上游 0.1.2 在「输入法组字 + 光标落在行尾空格之后」时会在 paint.rs 里切片越界崩溃，
+# 本地改了那一处（把组字光标夹进行内）；另外补了一个 `Ui::take_keys`——候选菜单要能从
+# 输入框手里收走 ↑↓，否则 textarea 自己读 `input.keys` 挪光标；再补了 `Ui::scroll_end` /
+# `Container::follow_end`——滚动框能钉在末尾并跟着长（思考段与工具输出只露最新几行，
+# 往回滚就能看以前的）。版本号、依赖与上游一致。
 cpui = "0.1"
 # 工具卡与附件的图片预览：cpui 只接受 `Bitmap`，解码交给自己做。
 # 与 rust/ 工作区里 TUI 的那份配置保持一致（png/jpeg/gif/webp），再加 bmp 方便看快照。
@@ -36,6 +41,8 @@ omnicrawl-onejev = { path = "../rust/crates/omnicrawl-onejev" }
 base64 = "0.22"
 omnicrawl-host = { path = "../rust/crates/omnicrawl-host" }
 serde_json = "1"
+# 提示词历史的时间戳是 unix 秒，要本地化成「07-12 15:03」给人看。
+chrono = "0.4"
 
 # 托盘与开机自启都要直接调 Win32（cpui 不暴露窗口句柄，也没有托盘能力）。
 # `Win32_Graphics_Gdi` 是托盘自绘图标要用的：`CreateDIBSection` 画像素、`CreateIconIndirect` 裹成 HICON。
@@ -61,3 +68,10 @@ windows-sys = { version = "0.61", features = [
     # 建窗时按系统 DPI 把默认尺寸折回逻辑像素，免得窗口比屏幕还高、底部落到屏外。
     "Win32_UI_HiDpi",
 ] }
+
+# 用本地副本替换 crates.io 上的 cpui：`vendor/cpui/src/paint.rs` 里那一处输入法组字的
+# 切片越界是上游 0.1.2 的 bug（组字时按空格 / Shift+字母会把进程打崩），上游还没修。
+# `Ui::take_keys` 是本地补的公开方法（候选菜单收走 ↑↓，textarea 才不会跟着挪光标）。
+# 升级上游时把 vendor 整份换成新版、重新打上这两处补丁即可。
+[patch.crates-io]
+cpui = { path = "vendor/cpui" }

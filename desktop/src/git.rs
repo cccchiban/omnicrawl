@@ -12,6 +12,8 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use cpui::Waker;
+
 /// 读缓存的寿命：改完文件两秒内面板就能跟上。
 const TTL: Duration = Duration::from_secs(2);
 
@@ -135,6 +137,11 @@ pub struct Panel {
     notice: Option<(bool, String)>,
     /// 这一条命令是提交：成功后把输入框清空，失败则留着好改。
     clear_message: bool,
+    /// 界面唤醒器：后台读到东西 / 命令跑完，主动要一帧。
+    ///
+    /// 这程序空闲时一帧都不画，面板里的数据是后台线程送回来的——不叫醒界面，
+    /// 结果就得等用户动一下鼠标才画上去（看起来就像「面板打不开」）。
+    waker: Option<Waker>,
 }
 
 impl Panel {
@@ -155,7 +162,18 @@ impl Panel {
             branches_at: None,
             notice: None,
             clear_message: false,
+            waker: None,
         }
+    }
+
+    /// 每帧登记唤醒器（`app` 每帧传一份新的进来，克隆就是一次 `Arc` 自增）。
+    pub fn attach_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    /// 交给后台线程用：结果到了叫醒界面，别让面板干等鼠标动作。
+    fn waker(&self) -> Option<Waker> {
+        self.waker.clone()
     }
 
     pub fn status(&self) -> Option<&Status> {
@@ -210,8 +228,12 @@ impl Panel {
             self.at = Some(Instant::now());
             let (tx, rx) = mpsc::channel();
             let workspace = workspace.to_string();
+            let waker = self.waker();
             std::thread::spawn(move || {
                 let _ = tx.send(read(&workspace));
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
             });
             self.read_rx = Some(rx);
         }
@@ -220,8 +242,12 @@ impl Panel {
             self.branches_at = Some(Instant::now());
             let (tx, rx) = mpsc::channel();
             let workspace = workspace.to_string();
+            let waker = self.waker();
             std::thread::spawn(move || {
                 let _ = tx.send(read_branches(&workspace));
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
             });
             self.branches_rx = Some(rx);
         }
@@ -243,8 +269,12 @@ impl Panel {
         self.clear_message = matches!(&job, Job::Commit { .. });
         let (tx, rx) = mpsc::channel();
         let workspace = workspace.to_string();
+        let waker = self.waker();
         std::thread::spawn(move || {
             let _ = tx.send(perform(&workspace, &job));
+            if let Some(waker) = waker {
+                waker.wake();
+            }
         });
         self.rx = Some(rx);
     }
@@ -382,8 +412,12 @@ impl Panel {
         self.stat_at = Some(Instant::now());
         let (tx, rx) = mpsc::channel();
         let workspace = workspace.to_string();
+        let waker = self.waker();
         std::thread::spawn(move || {
             let _ = tx.send(read_stat(&workspace));
+            if let Some(waker) = waker {
+                waker.wake();
+            }
         });
         self.stat_rx = Some(rx);
     }
@@ -406,6 +440,7 @@ impl Panel {
             branches_at: Some(Instant::now()),
             notice: None,
             clear_message: false,
+            waker: None,
         }
     }
 }
@@ -744,13 +779,20 @@ fn command(workspace: &str, args: &[String]) -> Command {
     // 要账号密码时立刻失败：面板没有地方让人输，等下去就是卡死。
     command.env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // 每次刷新都弹一个控制台黑框就没法看了。
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    hide_console(&mut command);
     command
+}
+
+/// 不给子进程开控制台窗口。
+///
+/// 发布构建是 GUI 子系统、手上没有控制台，这时每起一个 `git`，Windows 都会替它新建
+/// 一个黑框——侧栏每次刷新都跑 git，就是满屏闪。`CREATE_NO_WINDOW` 让子进程拿一个
+/// 不可见的控制台，窗口不出现，`stdout`/`stderr` 管道照常。
+#[cfg(windows)]
+fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
 }
 
 /// git 本体：优先用 `<prefix>/bin/git.exe`。
@@ -772,7 +814,11 @@ fn git_program() -> &'static str {
 /// `git --exec-path` 是 `<prefix>/libexec/git-core`，真身在同级的 `bin/git.exe`。
 #[cfg(windows)]
 fn real_git() -> Option<String> {
-    let output = Command::new("git").arg("--exec-path").output().ok()?;
+    // 这一下也藏在启动路径上（第一次跑 git 才探路），漏了标志同样是开局闪一下黑框。
+    let mut probe = Command::new("git");
+    probe.arg("--exec-path");
+    hide_console(&mut probe);
+    let output = probe.output().ok()?;
     if !output.status.success() {
         return None;
     }
