@@ -45,15 +45,14 @@ impl Mark {
     }
 }
 
-/// 一个改动文件：展示要「名字 + 目录」，操作要完整路径。
+/// 一个改动文件：展示要「状态字母 + 名字」，操作要完整路径。
 #[derive(Clone, Debug)]
 pub struct Change {
     pub mark: Mark,
     pub name: String,
-    pub dir: String,
-    /// 仓库内相对路径（git 命令直接吃这个）。
+    /// 仓库内相对路径（git 命令直接吃这个）；目录树也是按它的 `/` 一层层分的。
     pub path: String,
-    /// 已进索引：勾选框就是这个状态。
+    /// 已进索引：清单按它分成「已暂存的更改」和「更改」两组。
     pub staged: bool,
 }
 
@@ -120,6 +119,11 @@ pub struct Panel {
     at: Option<Instant>,
     /// 提交信息草稿。
     message: String,
+    /// 清单树里选中的那一行（目录 / 文件的 key）。
+    ///
+    /// cpui 的树是无状态的：展开状态它自己记在 id 上，选中的值得由调用方攥着。刷新
+    /// （每两秒一份新的 `Status`）不清它——同一个文件重画之后还是那一个，不用重点。
+    selected: Option<String>,
     /// 后台任务的结果通道：有值就表示还有一条命令在路上。
     rx: Option<Receiver<Result<String, String>>>,
     /// 后台读状态的通道：`git status` 在大仓库要两百毫秒，不能占着 UI 线程。
@@ -152,6 +156,7 @@ impl Panel {
             error: None,
             at: None,
             message: String::new(),
+            selected: None,
             rx: None,
             read_rx: None,
             stat_rx: None,
@@ -180,8 +185,16 @@ impl Panel {
         self.status.as_ref()
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+    /// 一帧要用的三样一起借出来：错误、清单、树上选中的那一行。
+    ///
+    /// 拆成 `error()` / `status()` / `selected_mut()` 三次调用过不了借用检查——树要把
+    /// 选中项借成 `&mut`，清单同时还得读着。
+    pub fn view(&mut self) -> (Option<&str>, Option<&Status>, &mut Option<String>) {
+        (
+            self.error.as_deref(),
+            self.status.as_ref(),
+            &mut self.selected,
+        )
     }
 
     pub fn notice(&self) -> Option<(bool, &str)> {
@@ -431,6 +444,7 @@ impl Panel {
             error: None,
             at: Some(Instant::now()),
             message: String::new(),
+            selected: None,
             rx: None,
             read_rx: None,
             stat_rx: None,
@@ -529,12 +543,11 @@ fn parse_status(text: &str) -> Status {
             Some(b'u') => 10,
             Some(b'?') => {
                 if let Some(path) = line.get(2..) {
-                    let (name, dir) = split(path);
+                    let path = slashed(path);
                     status.untracked.push(Change {
                         mark: Mark::Untracked,
-                        name,
-                        dir,
-                        path: path.to_string(),
+                        name: name_of(&path),
+                        path,
                         staged: false,
                     });
                 }
@@ -545,12 +558,11 @@ fn parse_status(text: &str) -> Status {
         let Some((mark, staged, path)) = entry(line, fields) else {
             continue;
         };
-        let (name, dir) = split(path);
+        let path = slashed(path);
         let change = Change {
             mark,
-            name,
-            dir,
-            path: path.to_string(),
+            name: name_of(&path),
+            path,
             staged,
         };
         if mark == Mark::Untracked {
@@ -706,13 +718,16 @@ fn classify<'a>(code: &str, path: &'a str) -> (Mark, &'a str) {
     (mark, path)
 }
 
-/// `panel/omnicrawl.ico` → (`omnicrawl.ico`, `panel`)。
-fn split(path: &str) -> (String, String) {
-    let path = path.replace('\\', "/");
-    match path.rsplit_once('/') {
-        Some((dir, name)) => (name.to_string(), dir.to_string()),
-        None => (path, String::new()),
-    }
+/// 路径统一成 `/` 分隔：Windows 上偶尔会冒出反斜杠，目录树按 `/` 分层才分得对。
+///
+/// `git add -- <路径>` 本身两种斜杠都认，所以这里只管显示与分层的口径。
+fn slashed(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+/// `panel/omnicrawl.ico` → `omnicrawl.ico`：树上那一行显示的文件名。
+fn name_of(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
 /// ` 3 files changed, 3187 insertions(+), 524 deletions(-)` → (3187, 524)。
@@ -861,7 +876,6 @@ u UU N... 100644 100644 100644 100644 a a a desktop/conflict.txt
         assert_eq!((app.mark, app.staged), (Mark::Modified, false));
         assert_eq!(app.path, "desktop/src/app.rs");
         assert_eq!(app.name, "app.rs");
-        assert_eq!(app.dir, "desktop/src");
 
         assert!(status.changes[1].staged);
 
@@ -888,7 +902,6 @@ u UU N... 100644 100644 100644 100644 a a a desktop/conflict.txt
         let status = parse_status("1 .M N... 100644 100644 100644 a b desktop/src/my file.rs\n");
         assert_eq!(status.changes[0].path, "desktop/src/my file.rs");
         assert_eq!(status.changes[0].name, "my file.rs");
-        assert_eq!(status.changes[0].dir, "desktop/src");
     }
 
     #[test]
@@ -921,12 +934,11 @@ u UU N... 100644 100644 100644 100644 a a a desktop/conflict.txt
     }
 
     #[test]
-    fn paths_split_into_name_and_dir() {
-        assert_eq!(
-            split("desktop/src/ui.rs"),
-            ("ui.rs".to_string(), "desktop/src".to_string())
-        );
-        assert_eq!(split("README.md"), ("README.md".to_string(), String::new()));
+    fn paths_keep_the_file_name_and_fold_backslashes() {
+        assert_eq!(name_of("desktop/src/ui.rs"), "ui.rs");
+        assert_eq!(name_of("README.md"), "README.md");
+        // 反斜杠的路径也折成 `/`：树按 `/` 分层，文件名也从同一份字符串上取。
+        assert_eq!(slashed("desktop\\src\\ui.rs"), "desktop/src/ui.rs");
     }
 
     #[test]

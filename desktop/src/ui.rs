@@ -2,11 +2,11 @@
 //!
 //! 这里不持有状态，也不发命令：数据由 `app` 传入，用户动作以返回值交回去。
 
-use cpui::{Color, IconName, Rect, Theme, Ui};
+use cpui::{IconName, Rect, TreeUi, Ui};
 
 use crate::app::{Meta, Usage};
 use crate::chrome::TitleAction;
-use crate::git::{Change, Job, Mark, Panel as GitPanel};
+use crate::git::{Change, Job, Panel as GitPanel};
 use crate::views::View;
 
 /// 自绘标题栏的高度：按钮按它居中，拖动区按它算上下边界。
@@ -711,66 +711,86 @@ pub fn git_panel(ui: &mut Ui<'_>, panel: &mut GitPanel) -> GitAction {
                 .px(10)
                 .py(8)
                 .gap(2)
-                .children(|ui| match (panel.error(), panel.status()) {
-                    (Some(err), _) => {
-                        ui.text(err).text_sm().text_color(theme.danger);
-                    }
-                    (None, None) => {
-                        ui.text("正在读取 git 状态…").text_sm().muted();
-                    }
-                    (None, Some(status)) => {
-                        if status.total() == 0 {
-                            ui.text("工作区干净，没有待提交的改动").text_sm().muted();
-                        } else {
-                            if !status.changes.is_empty() {
-                                if let Some(stage) = group_header(
+                .children(|ui| {
+                    let (error, status, selected) = panel.view();
+                    match (error, status) {
+                        (Some(err), _) => {
+                            ui.text(err).text_sm().text_color(theme.danger);
+                        }
+                        (None, None) => {
+                            ui.text("正在读取 git 状态…").text_sm().muted();
+                        }
+                        (None, Some(status)) => {
+                            if status.total() == 0 {
+                                ui.text("工作区干净，没有待提交的改动").text_sm().muted();
+                                return;
+                            }
+                            // 已暂存 / 更改 / 未跟踪：三组各自一棵目录树。分组不是为了好看——
+                            // 树的行里放不下勾选框，「进没进索引」只能靠文件落在哪一组来说。
+                            let staged: Vec<&Change> = status
+                                .changes
+                                .iter()
+                                .filter(|change| change.staged)
+                                .collect();
+                            let unstaged: Vec<&Change> = status
+                                .changes
+                                .iter()
+                                .filter(|change| !change.staged)
+                                .collect();
+                            let untracked: Vec<&Change> = status.untracked.iter().collect();
+                            let mut budget = GIT_ROWS;
+                            // `+N −M` 是整份已跟踪改动（`diff HEAD`）的合计：写在最上面那组的
+                            // 标题上，前面标个「共」——两组各写一个同样的数，反而看不出哪个是哪个。
+                            let mut diff = Some((status.insertions, status.deletions));
+                            if !staged.is_empty() {
+                                let one = change_section(
                                     ui,
-                                    format_args!("更改 {}", status.changes.len()),
-                                    Some((status.insertions, status.deletions)),
-                                    &status.changes,
+                                    format_args!("已暂存的更改 {}", staged.len()),
+                                    diff.take(),
+                                    &staged,
+                                    false,
+                                    selected,
                                     busy,
-                                ) {
-                                    action = GitAction::Run(group_job(&status.changes, stage));
-                                }
-                                for change in status.changes.iter().take(GIT_ROWS) {
-                                    if let Some(job) = file_row(ui, change, busy) {
-                                        action = GitAction::Run(job);
-                                    }
-                                }
-                                if status.changes.len() > GIT_ROWS {
-                                    ui.text(format_args!(
-                                        "… 还有 {} 条",
-                                        status.changes.len() - GIT_ROWS
-                                    ))
-                                    .text_sm()
-                                    .muted();
+                                    &mut budget,
+                                );
+                                if let Some(job) = one {
+                                    action = GitAction::Run(job);
                                 }
                             }
-                            if !status.untracked.is_empty() {
-                                if !status.changes.is_empty() {
+                            if !unstaged.is_empty() {
+                                if !staged.is_empty() {
                                     ui.separator();
                                 }
-                                if let Some(stage) = group_header(
+                                let one = change_section(
                                     ui,
-                                    format_args!("未跟踪的文件 {}", status.untracked.len()),
-                                    None,
-                                    &status.untracked,
+                                    format_args!("更改 {}", unstaged.len()),
+                                    diff.take(),
+                                    &unstaged,
+                                    true,
+                                    selected,
                                     busy,
-                                ) {
-                                    action = GitAction::Run(group_job(&status.untracked, stage));
+                                    &mut budget,
+                                );
+                                if let Some(job) = one {
+                                    action = GitAction::Run(job);
                                 }
-                                for change in status.untracked.iter().take(GIT_ROWS) {
-                                    if let Some(job) = file_row(ui, change, busy) {
-                                        action = GitAction::Run(job);
-                                    }
+                            }
+                            if !untracked.is_empty() {
+                                if !staged.is_empty() || !unstaged.is_empty() {
+                                    ui.separator();
                                 }
-                                if status.untracked.len() > GIT_ROWS {
-                                    ui.text(format_args!(
-                                        "… 还有 {} 条",
-                                        status.untracked.len() - GIT_ROWS
-                                    ))
-                                    .text_sm()
-                                    .muted();
+                                let one = change_section(
+                                    ui,
+                                    format_args!("未跟踪的文件 {}", untracked.len()),
+                                    None,
+                                    &untracked,
+                                    true,
+                                    selected,
+                                    busy,
+                                    &mut budget,
+                                );
+                                if let Some(job) = one {
+                                    action = GitAction::Run(job);
                                 }
                             }
                         }
@@ -863,7 +883,7 @@ fn group_header(
     ui: &mut Ui<'_>,
     title: impl std::fmt::Display,
     diff: Option<(u32, u32)>,
-    changes: &[Change],
+    changes: &[&Change],
     busy: bool,
 ) -> Option<bool> {
     let theme = ui.theme();
@@ -897,6 +917,10 @@ fn group_header(
             if let Some((insertions, deletions)) = diff {
                 let plus = crate::ink::on(&theme, theme.surface, theme.success);
                 let minus = crate::ink::on(&theme, theme.surface, theme.danger);
+                // 「共」：这份增删是整份已跟踪改动的合计（`diff HEAD`），不是这一组的。
+                ui.text("共")
+                    .text_size(11.0)
+                    .text_color(theme.muted_foreground);
                 if insertions > 0 {
                     ui.text(format_args!("+{insertions}"))
                         .text_size(11.0)
@@ -916,7 +940,7 @@ fn group_header(
 ///
 /// 逐个发会被 `Panel::start` 的「上一件没做完就忽略」挡掉大半——那正是「怎么点都选不全」
 /// 的来源。一次带上全部路径，git 自己会跑完。
-fn group_job(changes: &[Change], stage: bool) -> Job {
+fn group_job(changes: &[&Change], stage: bool) -> Job {
     let paths = changes
         .iter()
         .map(|change| change.path.clone())
@@ -928,57 +952,231 @@ fn group_job(changes: &[Change], stage: bool) -> Job {
     }
 }
 
-/// 一行文件：勾选框（暂存）+ 状态字母 + 文件名 + 右侧浮灰的目录。
+/// 一组改动：标题行（整组勾选框 + 名字 + 行数）+ 一棵目录树。
 ///
-/// 返回要跑的动作：勾上就 `add`，取消就 `restore --staged`。
-fn file_row(ui: &mut Ui<'_>, change: &Change, busy: bool) -> Option<Job> {
-    let theme = ui.theme();
+/// `stage` 是这一组「点一下」的方向：已暂存的那组点一下是取消暂存，其余两组是暂存。
+/// 返回这一帧要点的那一条命令（一帧里最多点中一处，谁先中就用谁）。
+fn change_section<'c>(
+    ui: &mut Ui<'_>,
+    title: impl std::fmt::Display,
+    diff: Option<(u32, u32)>,
+    changes: &[&'c Change],
+    stage: bool,
+    selected: &mut Option<String>,
+    busy: bool,
+    budget: &mut usize,
+) -> Option<Job> {
     let mut job = None;
-    let mut checked = change.staged;
-    ui.row()
-        .w_fill()
-        .h(22.0)
-        .gap(6)
-        .items_center()
-        .children(|ui| {
-            if ui.checkbox(&mut checked, "").disabled(busy).changed() {
-                job = Some(if checked {
-                    Job::Stage(vec![change.path.clone()])
-                } else {
-                    Job::Unstage(vec![change.path.clone()])
-                });
+    if let Some(stage_all) = group_header(ui, title, diff, changes, busy) {
+        job = Some(group_job(changes, stage_all));
+    }
+    // 树只画放得下的那些：没被忽略的构建目录能列到几千行，把面板拖死没必要。
+    let shown = changes.len().min(*budget);
+    *budget -= shown;
+    if shown > 0 {
+        let root = tree_of(&changes[..shown]);
+        ui.tree(selected).children(|tree| {
+            for dir in &root.dirs {
+                if let Some(one) = dir_rows(tree, dir, stage, busy) {
+                    job = Some(one);
+                }
             }
-            ui.text(change.mark.letter())
-                .text_size(11.0)
-                .w(11.0)
-                .text_color(mark_ink(&theme, change.mark));
-            ui.text(change.name.as_str()).text_sm().truncate();
-            ui.spacer();
-            if !change.dir.is_empty() {
-                ui.text(change.dir.as_str())
-                    .text_size(11.0)
-                    .text_color(theme.muted_foreground)
-                    .truncate();
+            for change in &root.files {
+                if let Some(one) = file_row(tree, change, stage, busy) {
+                    job = Some(one);
+                }
             }
         });
+    }
+    if shown < changes.len() {
+        ui.text(format_args!("… 还有 {} 条", changes.len() - shown))
+            .text_sm()
+            .muted();
+    }
     job
 }
 
-/// 状态字母的颜色：绿=新增/未跟踪，红=删除/冲突，橙=修改，蓝=改名。
+/// 目录树上的一个目录。字段都是路径的切片，不另存一份字符串。
+struct Dir<'a> {
+    /// 这一段的名字，就是树上那一行显示的字。
+    name: &'a str,
+    /// 仓库内相对路径（根是空串）：树的 key 用它，右键菜单也靠它报数。
+    path: &'a str,
+    dirs: Vec<Dir<'a>>,
+    files: Vec<&'a Change>,
+}
+
+impl Dir<'_> {
+    /// 这个目录（含子目录）下一共有几条改动。
+    fn count(&self) -> usize {
+        self.files.len() + self.dirs.iter().map(Dir::count).sum::<usize>()
+    }
+
+    /// 整目录的路径清单：右键「暂存此目录」要一次性交给 git，不逐个发。
+    fn paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .files
+            .iter()
+            .map(|change| change.path.clone())
+            .collect();
+        for dir in &self.dirs {
+            paths.extend(dir.paths());
+        }
+        paths
+    }
+}
+
+/// 树上的 key：目录与文件各加一个前缀，免得「`a/b` 既是文件又是目录」时撞成同一个 id。
+fn dir_key(path: &str) -> String {
+    format!("d:{path}")
+}
+
+fn file_key(path: &str) -> String {
+    format!("f:{path}")
+}
+
+/// 把一列改动排成目录树，返回一个不显示的根：顶层的目录和文件都挂在它下面。
 ///
-/// 这些色是给按钮底用的，直接当 11px 小字写在 `surface` 上会发飘，先过一遍 `ink::on`。
-fn mark_ink(theme: &Theme, mark: Mark) -> Color {
-    let raw = match mark {
-        Mark::Modified => theme.warning,
-        Mark::Added | Mark::Untracked => theme.success,
-        Mark::Deleted | Mark::Conflict => theme.danger,
-        Mark::Renamed => theme.accent,
+/// 每帧现排一次：几百个路径做个前缀比较，比缓存住再判断什么时候失效省事——`Status`
+/// 每两秒就换一份新的，缓存多半也是白存。
+fn tree_of<'c>(changes: &[&'c Change]) -> Dir<'c> {
+    let mut root = Dir {
+        name: "",
+        path: "",
+        dirs: Vec::new(),
+        files: Vec::new(),
     };
-    crate::ink::on(theme, theme.surface, raw)
+    for &change in changes {
+        let mut here = &mut root;
+        let mut rest = change.path.as_str();
+        // 路径本身就是树的地图：一段段往下走，没有的目录当场建一个。
+        while let Some((head, tail)) = rest.split_once('/') {
+            let at = match here.dirs.iter().position(|dir| dir.name == head) {
+                Some(at) => at,
+                None => {
+                    // 目录的路径是文件路径去掉后面几段：切片借的还是同一份字符串。
+                    let path = &change.path[..change.path.len() - tail.len() - 1];
+                    here.dirs.push(Dir {
+                        name: head,
+                        path,
+                        dirs: Vec::new(),
+                        files: Vec::new(),
+                    });
+                    here.dirs.len() - 1
+                }
+            };
+            let next = &mut here.dirs[at];
+            here = next;
+            rest = tail;
+        }
+        here.files.push(change);
+    }
+    sort_tree(&mut root);
+    root
+}
+
+/// 目录在前、文件在后，各自按名字排（字节序，和 `git status` 列清单的顺序一致）。
+fn sort_tree(dir: &mut Dir<'_>) {
+    dir.dirs.sort_by(|a, b| a.name.cmp(b.name));
+    dir.files
+        .sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    for child in &mut dir.dirs {
+        sort_tree(child);
+    }
+}
+
+/// 一个目录节点：可展开的一组子目录与文件。
+///
+/// 默认展开——面板本来就不高，一进来先看见「改了哪几个文件」才是这张表的本分；想收
+/// 的时候点箭头，展开状态由 cpui 的树按 id 自己记着。
+fn dir_rows(
+    tree: &mut TreeUi<'_, '_, String>,
+    dir: &Dir<'_>,
+    stage: bool,
+    busy: bool,
+) -> Option<Job> {
+    let mut job = None;
+    let response = tree
+        .item(dir_key(dir.path), dir.name)
+        .icon(IconName::Folder)
+        .default_open(true)
+        .children(|tree| {
+            for child in &dir.dirs {
+                if let Some(one) = dir_rows(tree, child, stage, busy) {
+                    job = Some(one);
+                }
+            }
+            for change in &dir.files {
+                if let Some(one) = file_row(tree, change, stage, busy) {
+                    job = Some(one);
+                }
+            }
+        });
+    // 右键整目录：改动散在几十个子目录里时，一个个点文件太慢。
+    let count = dir.count();
+    let label = if stage {
+        "暂存此目录"
+    } else {
+        "取消暂存此目录"
+    };
+    tree.ui().context_menu(&response).children(|ui| {
+        if !busy
+            && ui
+                .menu_item(format_args!("{label}（{count} 个文件）"))
+                .clicked()
+        {
+            job = Some(paths_job(dir.paths(), stage));
+        }
+    });
+    job
+}
+
+/// 一个文件节点：一行 `M app.rs`，前面的字母就是状态（和面板上半段的记号一致）。
+///
+/// 树的行里放不下勾选框，「进没进索引」交给所在的那一组去说（已暂存 / 更改）；单文件
+/// 的暂存改成双击，右键菜单里也有一份同样的——和目录那边是同一套操作。
+fn file_row(
+    tree: &mut TreeUi<'_, '_, String>,
+    change: &Change,
+    stage: bool,
+    busy: bool,
+) -> Option<Job> {
+    let response = tree
+        .item(
+            file_key(&change.path),
+            format_args!("{} {}", change.mark.letter(), change.name),
+        )
+        .icon(IconName::File)
+        .show();
+    let mut job = None;
+    if !busy && response.submitted() {
+        job = Some(paths_job(vec![change.path.clone()], stage));
+    }
+    let label = if stage {
+        "暂存这个文件"
+    } else {
+        "取消暂存这个文件"
+    };
+    tree.ui().context_menu(&response).children(|ui| {
+        if !busy && ui.menu_item(label).clicked() {
+            job = Some(paths_job(vec![change.path.clone()], stage));
+        }
+    });
+    job
+}
+
+/// 暂存 / 取消暂存这几个路径：`stage` 决定方向。
+fn paths_job(paths: Vec<String>, stage: bool) -> Job {
+    if stage {
+        Job::Stage(paths)
+    } else {
+        Job::Unstage(paths)
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::Mark;
 
     /// 整组勾选要并成**一条**命令：逐个发会被「上一件没做完就忽略」挡掉大半，
     /// 表现就是「怎么点都选不全」。
@@ -988,25 +1186,24 @@ mod tests {
             Change {
                 mark: Mark::Modified,
                 name: "app.rs".to_string(),
-                dir: "desktop/src".to_string(),
                 path: "desktop/src/app.rs".to_string(),
                 staged: false,
             },
             Change {
                 mark: Mark::Modified,
                 name: "my file.rs".to_string(),
-                dir: "desktop/src".to_string(),
                 path: "desktop/src/my file.rs".to_string(),
                 staged: false,
             },
         ];
-        match group_job(&changes, true) {
+        let refs: Vec<&Change> = changes.iter().collect();
+        match group_job(&refs, true) {
             Job::Stage(paths) => {
                 assert_eq!(paths, vec!["desktop/src/app.rs", "desktop/src/my file.rs"]);
             }
             other => panic!("整组暂存该走 Stage，实际 {:?}", job_kind(&other)),
         }
-        match group_job(&changes, false) {
+        match group_job(&refs, false) {
             Job::Unstage(paths) => assert_eq!(paths.len(), 2),
             other => panic!("整组取消暂存该走 Unstage，实际 {:?}", job_kind(&other)),
         }
@@ -1030,7 +1227,7 @@ mod tests {
     /// 分组标题那个勾选框要真能点：三态（空 / 半勾 / 勾上）+ 点一下整组翻面。
     #[test]
     fn group_checkbox_is_clickable_and_reports_the_flip() {
-        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+        use cpui::{App, Context, Offscreen, Theme, Ui};
 
         struct Probe {
             changes: Vec<Change>,
@@ -1041,12 +1238,12 @@ mod tests {
         impl App for Probe {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.column().w_fill().p(8).children(|ui| {
-                    let changes = self.changes.clone();
+                    let refs: Vec<&Change> = self.changes.iter().collect();
                     if let Some(stage) = group_header(
                         ui,
-                        format_args!("更改 {}", changes.len()),
+                        format_args!("更改 {}", refs.len()),
                         Some((3, 1)),
-                        &changes,
+                        &refs,
                         self.busy,
                     ) {
                         self.toggled = Some(stage);
@@ -1059,7 +1256,6 @@ mod tests {
             Change {
                 mark: Mark::Modified,
                 name: "app.rs".to_string(),
-                dir: "desktop/src".to_string(),
                 path: "desktop/src/app.rs".to_string(),
                 staged,
             }
@@ -1110,6 +1306,112 @@ mod tests {
             toggled: None,
         };
         assert_eq!(click(&mut probe), None, "忙时不该接受点击");
+    }
+
+    /// 目录树是按路径的 `/` 挂的：目录在前、文件在后，各层都排好序。
+    #[test]
+    fn tree_hangs_changes_under_their_directories() {
+        fn change(path: &str) -> Change {
+            Change {
+                mark: Mark::Modified,
+                name: path.rsplit('/').next().unwrap_or(path).to_string(),
+                path: path.to_string(),
+                staged: false,
+            }
+        }
+
+        let changes = vec![
+            change("desktop/src/ui.rs"),
+            change("desktop/src/app.rs"),
+            change("Cargo.toml"),
+            change("desktop/assets/icon.ico"),
+            change("desktop/src/git/mod.rs"),
+        ];
+        let refs: Vec<&Change> = changes.iter().collect();
+        let root = tree_of(&refs);
+        fn names<'d, 'c>(dirs: &'d [Dir<'c>]) -> Vec<&'c str> {
+            dirs.iter().map(|dir| dir.name).collect()
+        }
+
+        fn files<'d, 'c>(files: &'d [&'c Change]) -> Vec<&'c str> {
+            files.iter().map(|change| change.name.as_str()).collect()
+        }
+
+        // 顶层的文件直接挂在根上；目录排在它们前面。
+        assert_eq!(files(&root.files), vec!["Cargo.toml"]);
+        assert_eq!(names(&root.dirs), vec!["desktop"]);
+        let desktop = &root.dirs[0];
+        assert_eq!(names(&desktop.dirs), vec!["assets", "src"]);
+        // 整目录报数：含子目录里的文件。
+        assert_eq!(desktop.count(), 4);
+        let src = &desktop.dirs[1];
+        assert_eq!(files(&src.files), vec!["app.rs", "ui.rs"]);
+        assert_eq!(names(&src.dirs), vec!["git"]);
+        assert_eq!(src.count(), 3);
+        // 右键「暂存此目录」：一次把三层里的路径都收齐。
+        assert_eq!(
+            src.paths(),
+            vec![
+                "desktop/src/app.rs",
+                "desktop/src/ui.rs",
+                "desktop/src/git/mod.rs"
+            ]
+        );
+    }
+
+    /// 面板画得出来：三组（已暂存 / 更改 / 未跟踪）各是一棵树，连画几帧不该炸，
+    /// 选中项也得跟着 key 走——刷新之后还是那一行。
+    #[test]
+    fn git_panel_draws_a_tree_per_group() {
+        use cpui::{App, Context, Offscreen, Theme, Ui};
+
+        struct Probe {
+            panel: GitPanel,
+        }
+
+        impl App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let _ = git_panel(ui, &mut self.panel);
+            }
+        }
+
+        fn change(mark: Mark, path: &str, staged: bool) -> Change {
+            Change {
+                mark,
+                name: path.rsplit('/').next().unwrap_or(path).to_string(),
+                path: path.to_string(),
+                staged,
+            }
+        }
+
+        let status = crate::git::Status {
+            branch: "main".to_string(),
+            ahead: 1,
+            behind: 0,
+            changes: vec![
+                change(Mark::Modified, "desktop/src/app.rs", true),
+                change(Mark::Modified, "desktop/src/ui.rs", false),
+                change(Mark::Added, "desktop/src/git.rs", true),
+            ],
+            untracked: vec![change(Mark::Untracked, "desktop/assets/icon.ico", false)],
+            insertions: 12,
+            deletions: 3,
+            branches: vec!["main".to_string()],
+        };
+
+        let mut target = Offscreen::new(300.0, 600.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let mut probe = Probe {
+            panel: GitPanel::preview(status),
+        };
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut probe);
+        }
+        // 树没有 state 之外的东西：选中项在面板里存着，刷新（下一份 Status）不清它。
+        *probe.panel.view().2 = Some("f:desktop/src/ui.rs".to_string());
+        ctx.frame(&mut target, &mut probe);
+        let (_, _, selected) = probe.panel.view();
+        assert_eq!(selected.as_deref(), Some("f:desktop/src/ui.rs"));
     }
 
     /// 空闲时点发送、生成中点停止：同一颗钮，两态都得收得到点击。

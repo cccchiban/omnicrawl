@@ -706,14 +706,10 @@ fn sample_git() -> crate::git::Status {
     use crate::git::{Change, Mark, Status};
 
     fn change(mark: Mark, path: &str, staged: bool) -> Change {
-        let (dir, name) = match path.rsplit_once('/') {
-            Some((dir, name)) => (dir.to_string(), name.to_string()),
-            None => (String::new(), path.to_string()),
-        };
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
         Change {
             mark,
             name,
-            dir,
             path: path.to_string(),
             staged,
         }
