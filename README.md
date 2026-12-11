@@ -10,7 +10,7 @@
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 
-OmniCrawl 是纯 Rust 构建的本地 AI 编程终端工作台，提供全屏 TUI 与本地 HTTP/SSE API。它通过「理解目标 → 读取文件 → 搜索文本 → 编辑文件 → 执行命令」的 Agent 循环自动推进任务。工具审批默认采用「自动审查」模式：文件删除、下载执行及高风险 Git 操作交由独立审查模型判定，也可按需切换为逐次人工确认或全部自动批准。
+OmniCrawl 是纯 Rust 构建的本地 AI 编程终端工作台，提供全屏 TUI、Windows 桌面客户端与本地 HTTP/SSE API。它通过「理解目标 → 读取文件 → 搜索文本 → 编辑文件 → 执行命令」的 Agent 循环自动推进任务。工具审批默认采用「自动审查」模式：文件删除、下载执行及高风险 Git 操作交由独立审查模型判定，也可按需切换为逐次人工确认或全部自动批准。
 
 ## 功能特性
 
@@ -32,6 +32,19 @@ omnicrawl                      # 启动全屏 TUI
 
 平台包按 `os/cpu` 自动分发，支持 `@omnicrawl/cli-win32-x64`、`cli-win32-ia32`、`cli-linux-x64`、`cli-linux-arm64-musl`（arm64）与 `cli-linux-arm-musl`（armv7）。
 
+### Windows 桌面端
+
+从 [Releases](https://github.com/cccchiban/omnicrawl/releases/latest) 下载 `OmniCrawl-<版本>-setup.exe`，双击安装即可。
+桌面端与 TUI 是两套独立界面，共用同一套内核、工具表与审批策略；**内核就编在这份二进制里**，
+安装目录只有一个 `omnicrawl-desktop.exe`（外加运行时要读的字体），不需要另装内核或配 `PATH`。
+
+- 多会话标签栏（主会话 + 子代理会话各占一格）、八栏设置页、Git 面板（目录树，可按目录暂存）、
+  Markdown / 公式排版与图片附件预览
+- 系统托盘、关窗入托盘、开机自启；生成中图标转圈，跑完或要审批时变色并冒气泡
+- 不显示控制台窗口；`--probe` 可无界面自检「界面 → 后端 → 内核」这条链
+
+桌面端目前只发 Windows x64 安装包；其他平台用 TUI 或 `omnicrawl api`。
+
 ### 从源码构建
 
 ```powershell
@@ -42,6 +55,14 @@ cargo test --workspace                      # 运行工作区测试
 ```
 
 宿主载荷（含统一入口 `omnicrawl-host`、内核、TUI、API、决策接口与 MCP Server）由 `node packages/cli/scripts/build-host.mjs` 装配，再由 `prepare.mjs` 打包为 npm 产物。交叉编译与各平台前置依赖见 `rust/docs/python-free-build.md`。
+
+桌面端单独一个工作区，编译产物是单文件 `omnicrawl-desktop.exe`（内核已经编进去）：
+
+```powershell
+cd omnicrawl/desktop
+cargo build --release                       # G:\compile\cargo-target\release\omnicrawl-desktop.exe
+.\installer\build.ps1                       # 打安装包：dist\installer\OmniCrawl-<版本>-setup.exe
+```
 
 ## 启动与使用
 
@@ -103,6 +124,7 @@ omnicrawl/
 │   ├── crates/omnicrawl-tts/       # 语音合成
 │   └── assets/docs/                # 内置技术文档（omnicrawl://docs/）
 ├── packages/                   # npm 分发：启动器（平台包在发布时生成）
+├── desktop/                    # Windows 桌面客户端（cpui 即时模式 GUI，内核编进同一份 exe）
 ├── assets/                     # 仓库静态资源（Logo 等）
 └── tests/                      # npm 端到端测试夹具
 ```

@@ -2,7 +2,7 @@
 name = "omnicrawl-desktop"
 # 与 `rust/` 工作区的产品版本同步：内核编进这份二进制之后，桌面端就是产品本身，
 # 两处版本号各写一份只会写歪（exe 的版本资源由 build.rs 从这里取）。
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.91"
 publish = false

@@ -3715,7 +3715,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-api"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "axum",
  "omnicrawl-commands",
@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-cli"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "omnicrawl-compaction",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-commands"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "omnicrawl-config",
@@ -3777,7 +3777,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-compaction"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "omnicrawl-controllers",
@@ -3789,7 +3789,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-config"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "omnicrawl-llm",
  "omnicrawl-protocol",
@@ -3799,7 +3799,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-connectors"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -3819,7 +3819,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-controllers"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "omnicrawl-config",
  "omnicrawl-core",
@@ -3830,7 +3830,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3838,7 +3838,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-decision"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "axum",
  "omnicrawl-config",
@@ -3850,7 +3850,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-desktop"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3868,14 +3868,14 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-extensions"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "omnicrawl-fetch"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "axum",
  "omnicrawl-config",
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-host"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "brotli",
@@ -3920,7 +3920,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-ipc"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "omnicrawl-core",
  "omnicrawl-protocol",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-jsdom"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "boa_engine",
  "ego-tree",
@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-llm"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "omnicrawl-protocol",
  "omnicrawl-version",
@@ -3956,7 +3956,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-mcp"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "omnicrawl-config",
@@ -3969,7 +3969,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-onejev"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "omnicrawl-config",
  "omnicrawl-host",
@@ -3979,7 +3979,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-protocol"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-session"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "libc",
@@ -4000,7 +4000,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-tls"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -4010,7 +4010,7 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-tts"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "omnicrawl-version",
@@ -4022,14 +4022,14 @@ dependencies = [
 
 [[package]]
 name = "omnicrawl-version"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "omnicrawl-workspace"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "libc",
