@@ -284,6 +284,8 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use super::*;
+
     /// 非 Windows 平台没有托盘窗口，进来就是错误。
     pub(super) fn run(_environment: &ConfigEnvironment) -> Result<(), String> {
         Err("当前平台没有托盘后台（只有 Windows 支持）。".to_string())
