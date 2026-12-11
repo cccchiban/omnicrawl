@@ -280,7 +280,11 @@ pub fn pid_is_running(pid: i64) -> bool {
     }
     #[cfg(unix)]
     {
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        // 不能直接 `kill(pid as pid_t, 0)`：超出 i32 的 pid 会回绕成负数，而负数是「进程组 /
+        // 全体进程」的语义（-1 甚至对所有进程发信号），`kill(-1, 0)` 恒返回 0，过期记录会被
+        // 永远判成「还在跑」。PID 在 Linux 上本来就只有 22 位，超出即非法。
+        let pid = pid as libc::pid_t;
+        pid > 0 && unsafe { libc::kill(pid, 0) == 0 }
     }
     #[cfg(not(any(windows, unix)))]
     {
