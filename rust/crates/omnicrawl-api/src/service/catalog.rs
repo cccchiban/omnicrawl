@@ -193,6 +193,28 @@ impl AgentService {
                 .map_err(session_store_error)
         }
 
+        /// 把会话索引里出现过的工作区补进项目列表（`projects.json`）。
+        ///
+        /// 会话本身不写项目表，`ProjectStore::scan_projects` 在生产代码里也没有调用点，
+        /// 不在这里补一次，「项目」栏就永远是空数组，切根功能等于摆设。归并口径与
+        /// `project_overview` 一致：在 git 工作树里的按仓库根聚合，非仓库目录（系统目录、
+        /// 安装目录、构建产物）不登记。当前工作区由 `scan_projects` 的 `current_workspace`
+        /// 兜底，因此刚换过去的目录即使只有一条空会话也会立刻出现在列表里。
+        pub fn sync_projects(&self) -> Result<Vec<ProjectEntry>, ApiError> {
+            let roots: Vec<String> = self
+                .session_store()?
+                .list_sessions()
+                .map_err(session_store_error)?
+                .into_iter()
+                .map(|entry| entry.workspace_root)
+                .collect();
+            let roots = project_roots_from_sessions(&roots);
+            let current = self.workspace_root().to_string_lossy().to_string();
+            self.project_store()?
+                .scan_projects(&roots, Some(&current), None)
+                .map_err(session_store_error)
+        }
+
         /// `GET /projects/overview`：显式项目 + 会话索引稳定目录的只读聚合。
         ///
         /// 会话计数只算有内容的会话：空占位不该把项目的会话数顶上去。
@@ -329,4 +351,51 @@ impl AgentService {
             Ok(deleted)
         }
 
+}
+
+/// 会话工作区 → 项目根：在 git 工作树里的收仓库根，其余丢弃（去重排序）。
+///
+/// 只在某条会话里出现过一次的系统目录、安装目录、构建产物目录不该被登记成「项目」；
+/// 非仓库目录靠 `scan_projects` 的当前工作区兜底进来，或将来走导入接口。
+fn project_roots_from_sessions(workspace_roots: &[String]) -> Vec<String> {
+    let mut roots: Vec<String> = workspace_roots
+        .iter()
+        .filter_map(|root| omnicrawl_session::git_root(root))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+#[cfg(test)]
+mod project_sync_tests {
+    use super::project_roots_from_sessions;
+
+    /// 会话里同时出现仓库子目录、仓库根和普通目录时：只留仓库根一条。
+    #[test]
+    fn session_roots_collapse_to_repository_root() {
+        let base = std::env::temp_dir().join(format!(
+            "omnicrawl-project-roots-{}",
+            std::process::id()
+        ));
+        let repo = base.join("repo");
+        let nested = repo.join("desktop").join("installer");
+        let plain = base.join("plain-dir");
+        std::fs::create_dir_all(repo.join(".git")).expect("建 .git");
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").expect("写 HEAD");
+        std::fs::create_dir_all(&nested).expect("建子目录");
+        std::fs::create_dir_all(&plain).expect("建普通目录");
+
+        let roots = project_roots_from_sessions(&[
+            nested.to_string_lossy().to_string(),
+            repo.to_string_lossy().to_string(),
+            plain.to_string_lossy().to_string(),
+        ]);
+
+        let expected =
+            omnicrawl_session::normalize_project_path(&repo.to_string_lossy()).expect("归一化仓库根");
+        assert_eq!(roots.len(), 1, "子目录归并、非仓库目录不入项目：{roots:?}");
+        assert_eq!(roots[0].to_lowercase(), expected.to_lowercase());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

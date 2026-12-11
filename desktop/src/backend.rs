@@ -1279,23 +1279,25 @@ fn model_rows(service: &AgentService) -> Vec<(String, String, String)> {
 }
 
 /// 项目列表 → 设置页的行（名字, 路径, 是否当前工作区）。
+///
+/// 读之前先按会话索引同步一次：会话不写 `projects.json`，桌面端也没有导入入口，
+/// 不补这一步这一栏永远是空的。同步失败不挡显示，退回只读列表。
 fn project_rows(service: &AgentService) -> Vec<(String, String, bool)> {
-    match service.list_projects() {
-        Ok(entries) => {
-            let current = service.workspace_root().display().to_string();
-            entries
-                .into_iter()
-                .map(|entry| {
-                    let is_current = entry.path == current;
-                    (entry.name, entry.path, is_current)
-                })
-                .collect()
-        }
+    let entries = match service.sync_projects() {
+        Ok(entries) => entries,
         Err(error) => {
-            let _ = error;
-            Vec::new()
+            crate::log::line(&format!("项目同步失败，按只读列表显示：{}", error.message));
+            service.list_projects().unwrap_or_default()
         }
-    }
+    };
+    let current = service.workspace_root().display().to_string();
+    entries
+        .into_iter()
+        .map(|entry| {
+            let is_current = entry.path == current;
+            (entry.name, entry.path, is_current)
+        })
+        .collect()
 }
 
 /// 运行期设置 → 设置页的数据包（`LoadSettings` 与推理强度切换后回读共用）。
