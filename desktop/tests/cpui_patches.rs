@@ -8,6 +8,11 @@
 //!
 //! 第四处是本地加的 `Ui::scroll_end` / `Container::follow_end`：定高的滚动框可以钉在末尾
 //! （会话流的思考段与工具输出只露最新几行、跟着长），往回滚才看以前的内容。
+//!
+//! 第五处是 `app/view.rs` 的 `whole_frame`：从最小化回来那一帧整幅重画。差分渲染只补变更块，
+//! 而系统在最小化时已经收回了窗口那份内容，点任务栏缩下去再点回来就整片黑。这一处要真的
+//! 缩窗口才碰得到，回归测试在 `vendor/cpui` 自己的单测里
+//! （`cargo test` 于 `desktop/vendor/cpui`，`coming_back_from_minimized_paints_whole`）。
 
 use cpui::{App, Context, Key, Offscreen, Theme, Ui};
 

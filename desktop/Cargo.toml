@@ -72,6 +72,10 @@ windows-sys = { version = "0.61", features = [
 # 用本地副本替换 crates.io 上的 cpui：`vendor/cpui/src/paint.rs` 里那一处输入法组字的
 # 切片越界是上游 0.1.2 的 bug（组字时按空格 / Shift+字母会把进程打崩），上游还没修。
 # `Ui::take_keys` 是本地补的公开方法（候选菜单收走 ↑↓，textarea 才不会跟着挪光标）。
-# 升级上游时把 vendor 整份换成新版、重新打上这两处补丁即可。
+# `Ui::scroll_end` / `Container::follow_end` 也是本地补的：滚动框能钉在末尾并跟着长。
+# `app/view.rs` 的 `whole_frame`：从最小化回来那一帧整幅重画——差分渲染只补变更块，
+# 而系统在最小化时已经收走了窗口那份内容，点任务栏缩下去再点回来会整片黑。
+# 升级上游时把 vendor 整份换成新版、重新打上这几处补丁即可（回归测试见
+# `tests/cpui_patches.rs`，以及 `vendor/cpui/src/app/view.rs` 自带的单测）。
 [patch.crates-io]
 cpui = { path = "vendor/cpui" }

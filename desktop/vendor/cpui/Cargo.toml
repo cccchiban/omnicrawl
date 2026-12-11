@@ -37,6 +37,12 @@ keywords = [
 ]
 categories = ["gui"]
 license = "Apache-2.0"
+
+# OmniCrawl 本地改动：这份 vendored 副本单独成一个工作区，才能在这里跑它自己的测试
+# （`cd desktop/vendor/cpui; cargo test`）。不写这段的话，它会被当成 desktop 工作区的
+# 成员目录却不在成员表里，`cargo test` 直接在门口报错。作为路径依赖被 desktop 使用时行为不变。
+[workspace]
+
 repository = "https://github.com/DEEIX-AI/cpui"
 
 [package.metadata.docs.rs]

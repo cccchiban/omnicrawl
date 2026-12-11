@@ -122,6 +122,14 @@ pub(super) struct View {
     /// Zero size because minimized (Windows, which sends no `WindowEvent::Occluded`). Neither draw
     /// nor lay out then, or scroll positions would change.
     minimized: bool,
+    /// OmniCrawl 本地改动：系统手上那份窗口内容已经不在了（最小化回来、被整块盖住再露出），
+    /// 下一帧必须整幅重画、整幅交出去。
+    ///
+    /// 只交差分是不够的：最小化时 Windows 会回收窗口的背面内容，恢复后按差分只补几块，
+    /// 剩下的地方在系统那边就是黑的——点任务栏缩下去再点回来，正文区整块变黑就是这个。
+    /// 渲染器自己的 `GetUpdateRect` 兜底靠不住：winit 先派发 `RedrawRequested`（排队），
+    /// 再调 `DefWindowProc` 去 `BeginPaint`，轮到我们画的时候标记已经被清掉了。
+    whole_frame: bool,
     /// Android: last IME state change and last inset read.
     #[cfg(target_os = "android")]
     pub(super) insets_polled: (Instant, Instant),
@@ -163,6 +171,7 @@ impl View {
             touch: Touch::default(),
             lifted: false,
             minimized: false,
+            whole_frame: false,
             touched: false,
             #[cfg(target_os = "android")]
             insets_polled: (Instant::now(), Instant::now()),
@@ -255,8 +264,17 @@ impl View {
         if self.minimized {
             return None;
         }
-        let View { ctx, surface, .. } = self;
+        // OmniCrawl 本地改动：系统那份内容已经没了的时候，让渲染器丢掉差分、整幅重画。
+        let View {
+            ctx,
+            surface,
+            whole_frame,
+            ..
+        } = self;
         let surface = surface.as_mut()?;
+        if std::mem::take(whole_frame) {
+            surface.renderer.invalidate();
+        }
         if startup {
             shared.mark("first frame started");
         }
@@ -479,11 +497,17 @@ impl View {
         match event {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 // Keep the layout while minimized.
-                let size = self.window().map(|window| window.inner_size());
-                self.minimized = size.is_some_and(|size| size.width == 0 || size.height == 0);
-                if self.minimized {
+                let size = self.window().map(|window| {
+                    let size = window.inner_size();
+                    (size.width, size.height)
+                });
+                let (minimized, back) = sized(self.minimized, size);
+                self.minimized = minimized;
+                if minimized {
                     return;
                 }
+                // 从最小化里回来：窗口那份内容系统已经不替我们留着了，这一帧整幅重画。
+                self.whole_frame |= back;
                 if let Some(surface) = &mut self.surface {
                     surface.renderer.resize();
                 }
@@ -622,6 +646,13 @@ impl View {
                 if let Some(surface) = &mut self.surface {
                     surface.renderer.set_foreground(focused);
                 }
+                if focused {
+                    // OmniCrawl 本地改动：从后台切回前台（点任务栏、Alt+Tab、托盘里叫回来）
+                    // 系统那份内容可能已经被收走，这一帧整幅重画一次再交出去。
+                    // 一帧整画的代价，比「切回来正文区一片黑」小得多。
+                    self.whole_frame = true;
+                    self.redraw();
+                }
                 // On Windows all windows of a thread share one input context: place the
                 // candidates again, as another window may have moved them.
                 if focused && self.ime_area.take().is_some() {
@@ -633,6 +664,8 @@ impl View {
                     surface.renderer.set_occluded(occluded);
                 }
                 if !occluded {
+                    // 被整块盖住再露出来，系统那份内容也可能已经丢了：整幅重画一次。
+                    self.whole_frame = true;
                     self.redraw();
                 }
             }
@@ -781,6 +814,16 @@ fn finish_file_dialog(pending: &mut Option<Arc<Id>>, request: &Arc<Id>) -> Optio
     pending.take_if(|current| Arc::ptr_eq(current, request)).map(|id| *id)
 }
 
+/// Reads a size change: whether the window is minimized now, and whether this frame has to be
+/// painted whole (OmniCrawl 本地改动：从最小化里回来的那一帧).
+///
+/// A minimized window reports a zero size, and Windows throws away what it held for it: the frame
+/// that brings it back cannot lean on the damage declared against the last one.
+fn sized(was_minimized: bool, size: Option<(u32, u32)>) -> (bool, bool) {
+    let minimized = size.is_some_and(|(width, height)| width == 0 || height == 0);
+    (minimized, was_minimized && !minimized)
+}
+
 /// Time between frames at a refresh rate in millihertz. Windows reports 0 or 1 Hz for the
 /// hardware default and Wayland 0 for an unknown rate: use 60 Hz below 20 Hz.
 fn frame_interval(millihertz: Option<u32>) -> Duration {
@@ -833,6 +876,19 @@ mod tests {
         assert_eq!(finish_file_dialog(&mut pending, &old), None);
         assert_eq!(finish_file_dialog(&mut pending, &current), Some(id));
         assert_eq!(finish_file_dialog(&mut pending, &current), None);
+    }
+
+    #[test]
+    fn coming_back_from_minimized_paints_whole() {
+        // 普通改尺寸：差分够用。
+        assert_eq!(sized(false, Some((900, 700))), (false, false));
+        // 最小化：窗口是零尺寸，这一帧什么都不画。
+        assert_eq!(sized(false, Some((0, 0))), (true, false));
+        assert_eq!(sized(true, Some((0, 0))), (true, false));
+        // 回来：系统手上那份内容已经没了，必须整幅重画（否则正文区是黑的）。
+        assert_eq!(sized(true, Some((900, 700))), (false, true));
+        // 窗口已经没了：按「回来」处理，多画一帧也不亏。
+        assert_eq!(sized(true, None), (false, true));
     }
 
     #[test]
