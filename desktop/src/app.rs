@@ -1244,7 +1244,14 @@ impl Desktop {
             tab.unread = true;
         }
 
-        let chat = self.subagent_chats.entry(key).or_insert_with(Chat::new);
+        // 子代理那格第一次出内容：新的一份先接住当前的版式。对话区大小本来就一样，
+        // 不接的话第一次点开这一格要先空一帧、再按默认视窗高重排——切标签时看到的那一下闪。
+        if !self.subagent_chats.contains_key(&key) {
+            let mut chat = Chat::new();
+            chat.adopt_layout(&self.chat);
+            self.subagent_chats.insert(key.clone(), chat);
+        }
+        let chat = self.subagent_chats.get_mut(&key).expect("上面刚补上");
         match name {
             "subagent.turn.text" => chat.append_delta(text("text")),
             "subagent.turn.reasoning" => chat.append_reasoning(text("text")),
@@ -1716,6 +1723,10 @@ impl Desktop {
         let mut chat = Chat::new();
         Self::fill_chat(items, &mut chat);
         if let Some((_, slot)) = self.preview.as_mut() {
+            // 版式（视窗高、宽度、校准系数）从占位上接过来：正文是新的一份，
+            // 不该让它先按默认 600px 排一屏、下一帧再按真实高度重排——那一下就是
+            // 点开别的会话时看到的抽动。
+            chat.adopt_layout(slot);
             *slot = chat;
         }
     }
@@ -1831,7 +1842,11 @@ impl Desktop {
         // 手上有同一格的快照就留着（翻回去不闪一下空白），换个会话才换一份。
         let same = matches!(&self.preview, Some((current, _)) if *current == id);
         if !same {
-            self.preview = Some((id.clone(), Chat::new()));
+            // 占位也接一份版式：对话区大小没变，先按真实视窗高排着，正文到货时
+            // 直接在同一个框里铺开，不用再「空一帧 → 按默认高排 → 再跳一次」。
+            let mut placeholder = Chat::new();
+            placeholder.adopt_layout(&self.chat);
+            self.preview = Some((id.clone(), placeholder));
             self.backend.send(Command::PreviewSession(id));
         }
     }
@@ -1958,8 +1973,11 @@ impl Desktop {
         // 重新点开就是「我改主意了」：摘掉「关过」的记号。
         self.closed_subagents.remove(task);
         // 这一格可能是「跑了一半才点开」：先清空，再请后端把这条任务的过程从头补一遍，
-        // 否则打开就是一片空白，只能看后面新来的那几条。
-        self.subagent_chats.insert(task.to_string(), Chat::new());
+        // 否则打开就是一片空白，只能看后面新来的那几条。清空也要接着当前版式：
+        // 对话区大小没变，先按真实视窗高排着，回放的正文直接铺进同一个框里。
+        let mut chat = Chat::new();
+        chat.adopt_layout(&self.chat);
+        self.subagent_chats.insert(task.to_string(), chat);
         self.backend.send(Command::ReplaySubagent(task.to_string()));
     }
 

@@ -2,6 +2,10 @@
 //!
 //! cpui 的文本只有一种样式，所以「富文本」靠的是结构：标题用字号，代码块用等宽 + 底色，
 //! 引用用底纹，表格用对齐的空格。行内标记在 `markdown` 解析时已经剥掉了。
+//!
+//! 解析很贵（整段扫一遍、逐行切标记），而一帧要画的不止一块，滚动时同一段每帧都要重画。
+//! 所以这里给出 [`Markdown`]：解析 + 代码块高亮切段的结果，缓存一份反复用，
+//! 只有文本真的变了才重算（缓存在 [`crate::visual`] 里按块版本管）。
 
 use cpui::{IconName, Style, Ui};
 
@@ -12,19 +16,55 @@ use crate::markdown::{self, Md};
 /// 代码块最多画多少行（超出的折成一行提示）。
 const CODE_LIMIT: usize = 60;
 
-/// 画一段 Markdown。
+/// 一段解析好的正文：块列表 + 每个代码块切好的高亮片段。
 ///
-/// 块与块之间靠「上内边距」分档：标题大、正文小、围栏块（代码/表格/引用/公式）中等。
-/// 父容器只给了 6px 的 `gap`，标题与上一块的 6px 读起来是粘连的。
-pub fn draw(ui: &mut Ui<'_>, text: &str) {
-    for (index, block) in markdown::parse(text).into_iter().enumerate() {
-        let pad = top_pad(index, &block);
-        if pad <= 0.0 {
-            block_ui(ui, block);
-            continue;
+/// 两样分开存是为了「解析一次，反复画」：`Md::Code` 里的行走线地切颜色，每帧重切一遍
+/// 就是几十个短字符串的分配，而它们只跟文本有关。
+pub struct Markdown {
+    blocks: Vec<Md>,
+    /// 与 `blocks` 一一对应：代码块是逐行切好的高亮片段，其余是空表。
+    code: Vec<Vec<Vec<(String, highlight::Kind)>>>,
+}
+
+impl Markdown {
+    /// 解析一段 Markdown，并把代码块的高亮一次切好。
+    pub fn parse(text: &str) -> Markdown {
+        let blocks = markdown::parse(text);
+        let code = blocks
+            .iter()
+            .map(|block| match block {
+                Md::Code { lines, .. } => lines
+                    .iter()
+                    .take(CODE_LIMIT)
+                    .map(|line| highlight::split(line))
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        Markdown { blocks, code }
+    }
+
+    /// 画出来。
+    ///
+    /// 块与块之间靠「上内边距」分档：标题大、正文小、围栏块（代码/表格/引用/公式）中等。
+    /// 父容器只给了 6px 的 `gap`，标题与上一块的 6px 读起来是粘连的。
+    pub fn draw(&self, ui: &mut Ui<'_>) {
+        for (index, block) in self.blocks.iter().enumerate() {
+            let pad = top_pad(index, block);
+            let spans = self.code.get(index);
+            if pad <= 0.0 {
+                block_ui(ui, block, spans);
+                continue;
+            }
+            ui.container(Style::column().w_fill().pt(pad))
+                .children(|ui| block_ui(ui, block, spans));
         }
-        ui.container(Style::column().w_fill().pt(pad))
-            .children(|ui| block_ui(ui, block));
+    }
+
+    /// 解析出来多少块（测试用）。
+    #[cfg(test)]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
     }
 }
 
@@ -42,7 +82,7 @@ fn top_pad(index: usize, block: &Md) -> f32 {
 }
 
 /// 一个块的画法。
-fn block_ui(ui: &mut Ui<'_>, block: Md) {
+fn block_ui(ui: &mut Ui<'_>, block: &Md, spans: Option<&Vec<Vec<(String, highlight::Kind)>>>) {
     let theme = ui.theme();
     match block {
         Md::Heading(level, body) => {
@@ -64,10 +104,10 @@ fn block_ui(ui: &mut Ui<'_>, block: Md) {
         }
         Md::Bullets(items) => {
             for (indent, task, body) in items {
-                let pad = "  ".repeat(indent.min(4));
+                let pad = "  ".repeat((*indent).min(4));
                 // 任务项画成 cpui 的图标（方框勾 / 空圈），不再把 `[x]` 或 `▣` 原样
                 // 留在句首：字形由图标集给，缩放与基线不跟着字体走。
-                let done = task == Some(true);
+                let done = *task == Some(true);
                 ui.row().w_fill().gap(4).children(|ui| {
                     if !pad.is_empty() {
                         ui.text(pad.clone()).selectable();
@@ -100,7 +140,7 @@ fn block_ui(ui: &mut Ui<'_>, block: Md) {
         }
         Md::Ordered(items) => {
             for (indent, number, body) in items {
-                let pad = "  ".repeat(indent.min(4));
+                let pad = "  ".repeat((*indent).min(4));
                 ui.row().w_fill().gap(0).children(|ui| {
                     ui.text(format_args!("{pad}{number}. ")).selectable();
                     inline(ui, body.as_str());
@@ -133,8 +173,12 @@ fn block_ui(ui: &mut Ui<'_>, block: Md) {
                 if !lang.is_empty() {
                     ui.text(lang.as_str()).text_sm().muted();
                 }
-                for line in lines.iter().take(shown) {
-                    code_line(ui, line);
+                for (index, line) in lines.iter().take(shown).enumerate() {
+                    match spans.and_then(|spans| spans.get(index)) {
+                        Some(spans) => code_spans(ui, spans),
+                        // 缓存缺了这一行（不该发生）：退回现切一遍，内容不能丢。
+                        None => code_line(ui, line),
+                    }
                 }
                 if lines.len() > shown {
                     ui.text(format_args!("… 还有 {} 行", lines.len() - shown))
@@ -318,4 +362,49 @@ fn code_line(ui: &mut Ui<'_>, line: &str) {
                 .text_color(highlight::color(kind, &theme));
         }
     });
+}
+
+/// 一行代码，片段已经切好（缓存里拿的）：这里只上色，不再重新分词。
+fn code_spans(ui: &mut Ui<'_>, spans: &[(String, highlight::Kind)]) {
+    let theme = ui.theme();
+    if spans.is_empty() {
+        ui.text(" ").mono().text_sm();
+        return;
+    }
+    ui.row().w_fill().gap(0).children(|ui| {
+        for (text, kind) in spans {
+            ui.text(text)
+                .mono()
+                .text_sm()
+                .text_color(highlight::color(*kind, &theme));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 缓存里的高亮片段和现切的一致：留着这条，缓存与直绘两条路才不会各说各话。
+    #[test]
+    fn cached_code_spans_match_a_fresh_split() {
+        let markdown =
+            Markdown::parse("说明\n\n```rust\nlet a = 1; // 注释\n\nfn main() {}\n```\n");
+        let spans = markdown.code.get(1).expect("第二块是代码块");
+        assert_eq!(spans.len(), 3, "两行代码 + 一行空行");
+        assert_eq!(spans[0], highlight::split("let a = 1; // 注释"));
+        assert!(spans[1].is_empty(), "空行没有片段，画的时候补一个空格占位");
+        assert_eq!(markdown.block_count(), 2);
+    }
+
+    /// 超过上限的代码不再切：切了也画不出来，白花一次分词。
+    #[test]
+    fn spans_stop_at_the_draw_limit() {
+        let code = (0..(CODE_LIMIT + 10))
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let markdown = Markdown::parse(&format!("```\n{code}\n```\n"));
+        assert_eq!(markdown.code[0].len(), CODE_LIMIT);
+    }
 }

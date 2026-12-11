@@ -41,6 +41,7 @@ mod toolcard;
 mod tray;
 mod ui;
 mod views;
+mod visual;
 
 use cpui::Options;
 

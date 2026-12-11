@@ -20,7 +20,7 @@ use crate::attach;
 use crate::chat::{Block, Kind, Tool};
 use crate::diff::{self, Op, ToolDiff};
 use crate::ink;
-use crate::render_md;
+use crate::visual::VisualCache;
 
 /// 审批弹层里的预览：能还原出 diff 就画 diff（改文件时更直观），否则回落成 JSON。
 pub fn approval_preview(ui: &mut Ui<'_>, name: &str, arguments: &Value) {
@@ -113,8 +113,128 @@ pub struct Drawn {
     pub toggle: Option<u64>,
 }
 
-/// 画一块，返回这一帧的回执（要切换哪块）。
-pub fn draw(ui: &mut Ui<'_>, block: &Block) -> Drawn {
+/// 一张工具卡「画成什么样」：与宽度、主题都无关的那部分先算好。
+///
+/// diff 是全列里最贵的一步（改文件工具的旧文 / 新文要做一次 LCS），以前每帧重算一遍；
+/// 再叠上「输出里有没有图片路径」那次到处 `is_file()` 的探测，滚动时是真的在等磁盘。
+/// 现在按块的版本缓存，只有工具状态变了才重算。
+pub struct Card {
+    /// 标题里的正式工具名。
+    title: String,
+    /// 行首图标。
+    icon: IconName,
+    /// 标题里的参数上下文。
+    detail: String,
+    /// 正文按折叠规则切好的行。
+    body: Body,
+    /// diff 的增删行数（0 就不显示那个徽标）。
+    added: usize,
+    removed: usize,
+    /// 参数 / 输出里提到的图片（最多两张）。
+    shots: Vec<std::path::PathBuf>,
+    /// 这块正文有没有可折叠的东西（与当前展开态无关）。
+    foldable: bool,
+}
+
+/// 一张工具卡的缓存形态。
+pub fn card(tool: &Tool) -> Card {
+    let changes = if tool.pending {
+        None
+    } else {
+        diff::for_tool(&tool.name, &tool.arguments, &tool.output)
+    };
+    let detail = if tool.pending {
+        one_line(tool.raw_arguments.trim())
+    } else {
+        title_context(tool, changes.as_ref())
+    };
+    let body = body_layout(tool, changes.as_ref());
+    let (added, removed) = changes
+        .as_ref()
+        .map_or((0, 0), |changes| (changes.added, changes.removed));
+    Card {
+        title: display_name(&tool.name),
+        icon: tool_icon(&tool.name),
+        detail,
+        foldable: body.foldable,
+        body,
+        added,
+        removed,
+        shots: shot_paths(tool),
+    }
+}
+
+/// 思考段「画成什么样」：按宽度折好的行 + 收起时的那一句摘要。
+pub struct Thought {
+    lines: Vec<String>,
+    /// 收起态标题右侧的摘要（展开态是空的）。
+    first: String,
+    /// 折起来的时候从第几行开始露（前面那些被折掉了）。
+    folded: usize,
+    /// 收起态那行提示的额外高度（短推理没有提示行）。
+    hint: f32,
+    /// 这块正文有没有可折叠的东西（与当前展开态无关）。
+    foldable: bool,
+}
+
+/// 思考段的缓存形态。`width` 是正文列宽，折行按它算。
+pub fn thought(block: &Block, width: f32) -> Thought {
+    let body = block.text.trim();
+    // 空的思考段不画也不占高（`thought_height` 对空行表返回 0）。
+    let lines = if body.is_empty() {
+        Vec::new()
+    } else {
+        reasoning_lines(body, width)
+    };
+    let foldable = lines.len() > REASONING_TAIL;
+    // 摘要只在收起时露：展开后正文自己就在眼前，标题再重复第一句就是两遍。
+    let first = if block.expanded {
+        String::new()
+    } else {
+        let line = body
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        tail_of(line, 120)
+    };
+    let folded = if block.expanded {
+        0
+    } else {
+        lines.len().saturating_sub(REASONING_TAIL)
+    };
+    Thought {
+        lines,
+        first,
+        folded,
+        foldable,
+        hint: if foldable {
+            BODY_ROW_GAP + TEXT_LINE_H
+        } else {
+            0.0
+        },
+    }
+}
+
+/// 思考段的正文高度：展开态铺全文，收起态只留最新五行 + 一行提示。
+///
+/// `chat.rs` 估高与画出来共用同一份缓存，两边的行数与行高是同一个来源，整列不会跳。
+pub fn thought_height(thought: &Thought) -> f32 {
+    if thought.lines.is_empty() {
+        return 0.0;
+    }
+    BODY_PAD_Y + text_block_height(thought.lines.len() - thought.folded) + thought.hint
+}
+
+impl Thought {
+    /// 收起态为真时，正文只画最新的几行。
+    fn total(&self) -> usize {
+        self.lines.len()
+    }
+}
+
+/// 画一块，返回这一帧的回执（要切换哪块）。解析 / diff / 折行的结果从 `visuals` 里取。
+pub fn draw(ui: &mut Ui<'_>, block: &Block, visuals: &mut VisualCache) -> Drawn {
     let theme = ui.theme();
     match block.kind {
         Kind::User => {
@@ -142,6 +262,7 @@ pub fn draw(ui: &mut Ui<'_>, block: &Block) -> Drawn {
         Kind::Assistant => {
             // 左对齐：助手消息贴左边，宽度收在气泡上限内，右边留白——和右对齐的
             // 用户气泡形成左右分栏，一眼能看出哪句是谁说的。
+            let md = visuals.markdown(block.id, block.rev, block.text.as_str());
             ui.row().w_fill().justify_start().children(|ui| {
                 ui.column()
                     .w_fill()
@@ -152,7 +273,7 @@ pub fn draw(ui: &mut Ui<'_>, block: &Block) -> Drawn {
                             ui.icon(IconName::Sparkle);
                             ui.text("OmniCrawl").text_sm().muted();
                         });
-                        render_md::draw(ui, block.text.as_str());
+                        md.draw(ui);
                     });
             });
             Drawn::default()
@@ -178,8 +299,19 @@ pub fn draw(ui: &mut Ui<'_>, block: &Block) -> Drawn {
             });
             Drawn::default()
         }
-        Kind::Tool => tool_row(ui, block),
-        Kind::Thinking => thinking_row(ui, block),
+        Kind::Tool => {
+            let Some(tool) = block.tool.as_ref() else {
+                return Drawn::default();
+            };
+            let card = visuals.card(block.id, block.rev, tool);
+            tool_row(ui, block, card)
+        }
+        Kind::Thinking => {
+            // 思考段按正文列宽折行：这里先按气泡上限夹一下，和 `Chat` 估高用的是同一档宽度。
+            let width = ui.available_width().min(BUBBLE_MAX_W);
+            let thought = visuals.thought(block.id, block.rev, block, width);
+            thinking_row(ui, block, thought)
+        }
     }
 }
 
@@ -317,45 +449,29 @@ const REASONING_TAIL: usize = 5;
 /// 五行，下面挂一行「已折叠，共 N 行」的提示。以前这里是定高滚动框 + `follow_end`，
 /// 滚轮往回翻的下一帧又被拽回末尾——「看不了以前的推理」就是它。现在按估算宽度切出
 /// 末尾几行交给 cpui 画，展开态才铺全文。
-fn thinking_row(ui: &mut Ui<'_>, block: &Block) -> Drawn {
+fn thinking_row(ui: &mut Ui<'_>, block: &Block, thought: &Thought) -> Drawn {
     let theme = ui.theme();
-    let body = block.text.trim();
-    if body.is_empty() {
+    if thought.lines.is_empty() {
         return Drawn::default();
     }
     let mut drawn = Drawn::default();
-    // 摘要只在收起时露：展开后正文自己就在眼前，标题再重复第一句就是两遍。
-    let first = if block.expanded {
-        String::new()
-    } else {
-        let line = body
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("")
-            .trim();
-        tail_of(line, 120)
-    };
+    let lines = thought.lines.as_slice();
     ui.row().w_fill().justify_start().children(|ui| {
         ui.column().w_fill().max_w(BUBBLE_MAX_W).children(|ui| {
-            let lines = reasoning_lines(body, ui.available_width());
             // 只有超过五行的推理才有「收起」这回事：短推理整段都在，不给箭头也不给提示行。
-            let foldable = lines.len() > REASONING_TAIL;
+            let foldable = thought.foldable;
             if step_row(
                 ui,
                 IconName::Lightbulb,
                 "思考",
-                first.as_str(),
+                thought.first.as_str(),
                 theme.muted_foreground,
                 foldable.then_some(block.expanded),
                 |_| {},
             ) {
                 drawn.toggle = Some(block.id);
             }
-            let folded = if block.expanded {
-                0
-            } else {
-                lines.len().saturating_sub(REASONING_TAIL)
-            };
+            let folded = thought.folded;
             let mut hint_clicked = false;
             ui.column()
                 .w_fill()
@@ -373,11 +489,11 @@ fn thinking_row(ui: &mut Ui<'_>, block: &Block) -> Drawn {
                         .text_color(theme.muted_foreground);
                     if foldable {
                         let hint = if block.expanded {
-                            format!("⋯ 思考（已展开，共 {} 行）", lines.len())
+                            format!("⋯ 思考（已展开，共 {} 行）", thought.total())
                         } else {
                             format!(
                                 "⋯ 思考已折叠，仅显示最新 {REASONING_TAIL} 行（共 {} 行）",
-                                lines.len()
+                                thought.total()
                             )
                         };
                         if hint_row(ui, &hint) {
@@ -463,73 +579,47 @@ fn mono_cols(width: f32) -> usize {
     ((usable / MONO_CHAR_W) as usize).max(1)
 }
 
-/// 思考段的正文高度：展开态铺全文，收起态只留最新五行 + 一行提示。
+/// 思考段的正文高度（以前逐帧现算的那份：现在只给测试对着看，生产走 `Thought`）。
 ///
 /// `chat.rs` 估高用同一个函数，差多少整列就跳多少。
+#[cfg(test)]
 pub fn thinking_height(block: &Block, width: f32) -> f32 {
     let body = block.text.trim();
     if body.is_empty() {
         return 0.0;
     }
-    let total = reasoning_lines(body, width).len();
-    let shown = if block.expanded {
-        total
-    } else {
-        total.min(REASONING_TAIL)
-    };
-    // 只有超五行的推理才有那行提示；短推理整段都在，不多占一行。
-    let hint = if total > REASONING_TAIL {
-        BODY_ROW_GAP + TEXT_LINE_H
-    } else {
-        0.0
-    };
-    BODY_PAD_Y + text_block_height(shown) + hint
+    thought_height(&thought(block, width))
 }
 
 /// 工具步骤：一行标题 + 缩进正文，正文按 TUI 的规则折叠。
-fn tool_row(ui: &mut Ui<'_>, block: &Block) -> Drawn {
+fn tool_row(ui: &mut Ui<'_>, block: &Block, card: &Card) -> Drawn {
     let theme = ui.theme();
     let Some(tool) = block.tool.as_ref() else {
         return Drawn::default();
     };
     let mut drawn = Drawn::default();
-    let name = display_name(&tool.name);
-    let icon = tool_icon(&tool.name);
-    // 参数还在流里时没有成形参数，摘要直接铺最后一段原文，让人看见「它在写什么」。
-    let changes = if tool.pending {
-        None
-    } else {
-        diff::for_tool(&tool.name, &tool.arguments, &tool.output)
-    };
-    let detail = if tool.pending {
-        one_line(tool.raw_arguments.trim())
-    } else {
-        title_context(tool, changes.as_ref())
-    };
     let (status_icon, status_label, status_color) = status_of(&theme, tool);
-    let body = body_layout(tool, changes.as_ref());
+    let body = &card.body;
     // 文件变更工具的正文不折叠（TUI 同样豁免）；其余工具按「藏没藏行」决定折不折。
-    let expandable = body.foldable;
+    let expandable = card.foldable;
     let clicked = step_row(
         ui,
-        icon,
-        &name,
-        detail.as_str(),
+        card.icon,
+        card.title.as_str(),
+        card.detail.as_str(),
         status_color,
         expandable.then_some(tool.expanded),
         |ui| {
-            if let Some(changes) = changes.as_ref() {
-                // 零就不写：新建文件时挂一个「−0」只是噪声。
-                if changes.added > 0 {
-                    ui.text(format!("+{}", changes.added))
-                        .text_sm()
-                        .text_color(ink::on(&theme, theme.background, theme.success));
-                }
-                if changes.removed > 0 {
-                    ui.text(format!("−{}", changes.removed))
-                        .text_sm()
-                        .text_color(ink::on(&theme, theme.background, theme.danger));
-                }
+            // 零就不写：新建文件时挂一个「−0」只是噪声。
+            if card.added > 0 {
+                ui.text(format!("+{}", card.added))
+                    .text_sm()
+                    .text_color(ink::on(&theme, theme.background, theme.success));
+            }
+            if card.removed > 0 {
+                ui.text(format!("−{}", card.removed))
+                    .text_sm()
+                    .text_color(ink::on(&theme, theme.background, theme.danger));
             }
             ui.text("·").text_sm().text_color(theme.muted_foreground);
             ui.icon(status_icon).size(12).text_color(status_color);
@@ -569,7 +659,7 @@ fn tool_row(ui: &mut Ui<'_>, block: &Block) -> Drawn {
 
     // 图片类工具（读图、生图、截图）：参数或输出里出现真实存在的图片路径就画出来。
     // 与 TUI 一样，不管展开与否都画——它是这张卡的正文，不是附加信息。
-    for path in shot_paths(tool).iter() {
+    for path in &card.shots {
         attach::preview(ui, path, PREVIEW_W, PREVIEW_H, true);
     }
     drawn
@@ -865,10 +955,9 @@ fn shot_paths(tool: &Tool) -> Vec<std::path::PathBuf> {
 }
 
 /// 工具卡整块的高度（标题 + 正文 + 图片预览）。`chat.rs` 估高时调它，值必须与画出来的一致。
-pub fn block_height(tool: &Tool, width: f32) -> f32 {
+pub fn card_height(card: &Card, width: f32) -> f32 {
     let mut height = STEP_ROW_H;
-    let changes = diff::for_tool(&tool.name, &tool.arguments, &tool.output);
-    let body = body_layout(tool, changes.as_ref());
+    let body = &card.body;
     if !body.head.is_empty() || !body.tail.is_empty() || body.hidden > 0 {
         let cols = mono_cols(width);
         let mut used = BODY_PAD_Y;
@@ -888,10 +977,16 @@ pub fn block_height(tool: &Tool, width: f32) -> f32 {
         }
         height += used;
     }
-    for path in shot_paths(tool) {
-        height += attach::preview_height(&path, PREVIEW_W, PREVIEW_H, true);
+    for path in &card.shots {
+        height += attach::preview_height(path, PREVIEW_W, PREVIEW_H, true);
     }
     height
+}
+
+/// 工具卡高度（不经缓存的那条老路，只留给测试对着看）。
+#[cfg(test)]
+pub fn block_height(tool: &Tool, width: f32) -> f32 {
+    card_height(&card(tool), width)
 }
 
 /// 一行按 `cols` 折下来占几行。
@@ -1475,10 +1570,11 @@ mod tests {
 
         impl App for Probe {
             fn ui(&mut self, ui: &mut Ui<'_>) {
+                let mut visuals = VisualCache::default();
                 let (_, response) = ui
                     .container(Style::column().w(self.width))
                     .children_with_response(|ui| {
-                        draw(ui, &self.block);
+                        draw(ui, &self.block, &mut visuals);
                     });
                 self.drawn = response.rect().h;
             }
@@ -1549,6 +1645,7 @@ mod tests {
                 text: String::new(),
                 tool: Some(card),
                 expanded: false,
+                rev: 1,
             };
             check(block, 760.0);
         }
@@ -1567,6 +1664,7 @@ mod tests {
             text,
             tool: None,
             expanded: false,
+            rev: 1,
         };
         let folded = thinking_height(&block, 760.0);
         block.expanded = true;
@@ -1591,10 +1689,11 @@ mod tests {
 
         impl App for Probe {
             fn ui(&mut self, ui: &mut Ui<'_>) {
+                let mut visuals = VisualCache::default();
                 let (_, response) = ui
                     .container(Style::column().w(760.0))
                     .children_with_response(|ui| {
-                        draw(ui, &self.block);
+                        draw(ui, &self.block, &mut visuals);
                     });
                 self.drawn = response.rect().h;
             }
@@ -1612,6 +1711,7 @@ mod tests {
                 text: long.to_string(),
                 tool: None,
                 expanded,
+                rev: 1,
             };
             let guess = STEP_ROW_H + thinking_height(&block, 760.0);
 
