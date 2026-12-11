@@ -77,6 +77,8 @@ impl Usage {
 ///
 /// - token 用字符估（CJK 一字一 token，其余四字符一 token），与 TUI 同一个口径；
 /// - 只累计「真的在出字」的时间：相邻增量间隔超过 2 秒（工具执行、模型停顿）不计时；
+/// - 例外是「请求发出 → 首字」的首字响应时间：它同样要算进输出时长，
+///   否则首字越慢平均速率反而越高；
 /// - 速率 = 会话累计估算 token ÷ 会话累计输出秒数，回合结束后**保留不归零**，
 ///   这样停下来还能看到刚才跑多快；
 /// - 流中断回滚（`assistant.rollback`）时把本次调用已计入的量撤掉再重算。
@@ -88,21 +90,38 @@ pub struct StreamMeter {
     active: f32,
     /// 上一次增量到达的时刻。
     last: Option<Instant>,
+    /// 请求已发出、还没等到第一段增量的时刻（首字响应时间的起点）。
+    request: Option<Instant>,
     /// 本次调用（自上次 `usage.updated` 以来）的估算量：结算/回滚时要扣回去。
     call: f32,
 }
 
 impl StreamMeter {
+    /// 记下请求发出的时刻：到第一段增量之间是首字响应时间，不按停顿丢弃。
+    fn begin_request(&mut self) {
+        self.begin_request_at(Instant::now());
+    }
+
+    fn begin_request_at(&mut self, now: Instant) {
+        self.request = Some(now);
+    }
+
     /// 收到一段增量：记账、计时，并把新的速率写回 `usage.rate`。
     fn push(&mut self, delta: &str) {
+        self.push_at(delta, Instant::now());
+    }
+
+    fn push_at(&mut self, delta: &str, now: Instant) {
         if delta.is_empty() {
             return;
         }
-        let now = Instant::now();
         let add = estimate_tokens(delta);
         self.tokens += add;
         self.call += add;
-        if let Some(last) = self.last {
+        if let Some(start) = self.request.take() {
+            // 首字响应时间：请求等待不分长短，一律计入输出时长。
+            self.active += now.saturating_duration_since(start).as_secs_f32();
+        } else if let Some(last) = self.last {
             let gap = now.saturating_duration_since(last).as_secs_f32();
             // 2 秒以上的空档是工具执行 / 模型停顿，不算「输出时间」。
             if gap <= 2.0 {
@@ -132,10 +151,13 @@ impl StreamMeter {
     }
 
     /// 流中断：本次调用吐过的字数作废，不留在平均值里。
+    ///
+    /// 回滚后内核会立刻重发请求，所以这里顺带把重试的首字响应时间从此刻起算。
     fn rollback(&mut self) {
         self.tokens = (self.tokens - self.call).max(0.0);
         self.call = 0.0;
         self.last = None;
+        self.request = Some(Instant::now());
     }
 }
 
@@ -171,6 +193,17 @@ mod telemetry_tests {
         meter.push("一段输出");
         assert_eq!(meter.rate(), None);
         assert!(meter.live_tokens() > 0.0);
+    }
+
+    /// 首字响应时间要计入：请求发出后等 2 秒才出第一段，速率应是 2 token ÷ 2 秒。
+    #[test]
+    fn first_token_latency_counts_toward_rate() {
+        let mut meter = StreamMeter::default();
+        let start = Instant::now();
+        meter.begin_request_at(start);
+        meter.push_at("中文", start + std::time::Duration::from_secs(2));
+        let rate = meter.rate().expect("首字到达后应能给出速率");
+        assert!((rate - 1.0).abs() < 0.01, "实际：{rate}");
     }
 
     /// 「输出」把未结算的估算加在权威值上，结算后归位。
@@ -765,6 +798,8 @@ impl Desktop {
                     self.run_started = Some(Instant::now());
                     // 新一轮从零开始累计「本次调用」的估算量；会话平均速率保留。
                     self.stream.settle();
+                    // 请求已经发出：首字响应时间从这一刻起算，不再被当成停顿丢掉。
+                    self.stream.begin_request();
                     self.usage.live = 0;
                 }
                 Update::Event { name, data } => self.apply_event(&name, &data),

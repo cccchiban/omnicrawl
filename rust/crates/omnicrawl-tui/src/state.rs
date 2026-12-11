@@ -346,7 +346,8 @@ impl AppState {
                 }
                 // 思考段也被截断（目标长度回退）：显现游标按新长度收敛，免得停在旧位置。
                 self.settle_reasoning_reveal();
-                self.telemetry.rate.rollback();
+                // 重试请求此刻发出：它的首字响应时间从下一次增量开始计。
+                self.telemetry.rate.rollback(now);
             }
             HostEvent::TokenUsage(payload) => {
                 // 与 Python HUD 同口径（`max(0, int(...))`）：展示层不显示负值，

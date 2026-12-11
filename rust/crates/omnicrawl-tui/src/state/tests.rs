@@ -1774,6 +1774,56 @@ mod tests {
         assert!((value - 10.0 / 0.5).abs() < 0.01, "实际：{value}");
     }
 
+    /// 首字响应时间必须计入：请求发出后等 3 秒才出第一个字，
+    /// 这 3 秒属于等待输出，不能按「待机」丢掉（否则首字越慢速率越高）。
+    #[test]
+    fn rate_estimator_counts_first_token_latency() {
+        let mut rate = RateEstimator::default();
+        let start = Instant::now();
+        rate.begin_request(start);
+        rate.record("一二三四", start + Duration::from_secs(3));
+        let value = rate.value().expect("首字到达后应能给出速率");
+        assert!((value - 4.0 / 3.0).abs() < 0.01, "实际：{value}");
+    }
+
+    /// 回滚重试也是一次新请求：首字响应时间从回滚时刻起算，不再被丢掉。
+    #[test]
+    fn rollback_starts_a_new_first_token_wait() {
+        let mut rate = RateEstimator::default();
+        let start = Instant::now();
+        rate.record("半截", start);
+        rate.rollback(start + Duration::from_secs(1));
+        rate.record("重试", start + Duration::from_secs(5));
+        let value = rate.value().expect("重试首字到达后应能给出速率");
+        // 撤销前半截后只剩「重试」2 个 token，分母是回滚后的 4 秒。
+        assert!((value - 2.0 / 4.0).abs() < 0.01, "实际：{value}");
+    }
+
+    /// 回合起点要接上估算器：只靠 `record` 自己配对，首字那段永远没有分母。
+    #[test]
+    fn begin_turn_counts_the_first_token_wait() {
+        let mut state = state();
+        let now = Instant::now();
+        state.begin_turn(
+            "t1".to_string(),
+            "问".to_string(),
+            Vec::new(),
+            Vec::new(),
+        );
+        state.apply(
+            &HostEvent::Delta(TextPayload {
+                text: "一二三四".into(),
+            }),
+            now + Duration::from_secs(2),
+        );
+        let value = state
+            .telemetry
+            .rate
+            .value()
+            .expect("首字到达后应能给出速率");
+        assert!((value - 2.0).abs() < 0.1, "首字响应时间应计入分母：{value}");
+    }
+
     #[test]
     fn token_estimate_counts_cjk_as_one_token() {
         assert_eq!(estimated_tokens("你好世界"), 4);

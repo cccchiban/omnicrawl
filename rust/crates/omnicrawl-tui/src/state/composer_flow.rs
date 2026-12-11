@@ -29,7 +29,11 @@ impl AppState {
 
     fn start_turn(&mut self, turn_id: String) {
         self.turn = TurnState::Running { turn_id };
-        self.turn_started = Some(Instant::now());
+        let now = Instant::now();
+        self.turn_started = Some(now);
+        // 请求即将发出：从这一刻到第一个增量是首字响应时间，必须算进输出时长，
+        // 否则首字等得越久，速率反而显得越高。
+        self.telemetry.rate.begin_request(now);
         self.status = None;
         self.paused = false;
         self.scroll_from_bottom = 0;

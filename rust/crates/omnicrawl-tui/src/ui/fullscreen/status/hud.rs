@@ -52,8 +52,8 @@ pub fn context_usage_text(input_tokens: i64, context_limit: i64) -> StyledText {
 ///
 /// 字段顺序固定为 上下文占用 ⁕ ↑/↓/† CH% ⁕ t/s，段间用 ⁕ 分隔、内容紧排不补
 /// 固定宽度；缓存率 = 缓存命中的输入 token（†）÷ 本次请求总输入 token（↑），
-/// CA 是 IN 的子集因此不超过 100%。`tokens_per_second` 是会话累计平均速率，
-/// 尚无输出记录时为 0，显示 `-- t/s`。
+/// CA 是 IN 的子集因此不超过 100%。`tokens_per_second` 是会话累计平均速率
+/// （分母含请求发出到首字的等待），尚无输出记录时为 0，显示 `-- t/s`。
 pub fn token_telemetry_text(
     input_tokens: i64,
     output_tokens: i64,
