@@ -20,7 +20,7 @@ crates/omnicrawl-jsdom/src/browser_env/media.rs  1488
 crates/omnicrawl-mcp/src/client.rs  1374
 crates/omnicrawl-api/src/routes/settings.rs  1301
 crates/omnicrawl-llm/src/desensitization/engine.rs  1300
-crates/omnicrawl-host/src/tools/knowledge.rs  1293
+crates/omnicrawl-host/src/tools/worklog.rs  1317
 crates/omnicrawl-connectors/src/telegram/bot.rs  1268
 crates/omnicrawl-session/src/store.rs  1257
 crates/omnicrawl-tui/src/ui/settings/state.rs  1343
