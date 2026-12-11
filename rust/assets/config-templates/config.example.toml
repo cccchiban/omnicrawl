@@ -358,6 +358,10 @@ max_auto_followups = 3
 enabled = false
 # 专用子代理使用的模型；留空或 inherit 表示继承主模型。
 model = ""
+# 桌面子代理是否默认带上父代理的对话作为背景（默认开）。
+# 关闭后它只看到本次 prompt；单次调用仍可传 inherit_context=false 临时关掉，
+# 但这里为 false 时传 true 也打不开——本项是总开关。
+inherit_context = true
 # 单次 computer_use 调用的时间预算（秒），超时会把已完成进度返回给模型。
 timeout_seconds = 600
 # 截图长边上限：同时决定坐标换算比例，越小越省 Token。

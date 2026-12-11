@@ -31,6 +31,11 @@ pub struct ComputerUseConfig {
     pub enabled: bool,
     /// 专用子代理的模型；空串或 `inherit` 表示继承主模型。
     pub model: String,
+    /// 专用子代理是否默认继承父代理的对话（默认开）。
+    ///
+    /// 关掉后子代理只看到本次 `prompt`；单次调用仍可用 `inherit_context=false` 临时关掉，
+    /// 但本项为 false 时传 true 也打不开——配置是总开关。
+    pub inherit_context: bool,
     /// 单次 `computer_use` 调用的时间预算（秒）。
     pub timeout_seconds: f64,
     /// 截图的 `max_dimension`：同时决定换算比例的上限。
@@ -44,6 +49,7 @@ impl Default for ComputerUseConfig {
         Self {
             enabled: false,
             model: String::new(),
+            inherit_context: true,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
             screenshot_max_dimension: DEFAULT_SCREENSHOT_MAX_DIMENSION,
             thinking_effort: DEFAULT_THINKING_EFFORT.to_string(),
@@ -139,6 +145,15 @@ fn parse_section(section: &Table) -> Result<ComputerUseConfig, ConfigError> {
             Some(_) => return Err(ConfigError::new("computer_use.enabled 必须是布尔值。")),
         },
         model: python_str(section.get("model")).trim().to_string(),
+        inherit_context: match section.get("inherit_context") {
+            None => true,
+            Some(Value::Boolean(flag)) => *flag,
+            Some(_) => {
+                return Err(ConfigError::new(
+                    "computer_use.inherit_context 必须是布尔值。",
+                ))
+            }
+        },
         timeout_seconds,
         screenshot_max_dimension,
         thinking_effort: match section.get("thinking_effort") {
@@ -165,6 +180,10 @@ pub fn save_computer_use_config(
     let mut section = Table::new();
     section.insert("enabled".to_string(), Value::Boolean(config.enabled));
     section.insert("model".to_string(), Value::String(config.model.clone()));
+    section.insert(
+        "inherit_context".to_string(),
+        Value::Boolean(config.inherit_context),
+    );
     section.insert(
         "timeout_seconds".to_string(),
         Value::Float(config.timeout_seconds),
@@ -198,6 +217,7 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.effective_model(), None);
         assert!(!config.active());
+        assert!(config.inherit_context, "默认继承父代理对话");
         assert_eq!(config.timeout_seconds, DEFAULT_TIMEOUT_SECONDS);
         assert_eq!(
             config.screenshot_max_dimension,
@@ -265,5 +285,19 @@ mod tests {
         let config = parse_section(&section(&[("enabled", Value::Boolean(true))]))
             .expect("布尔开关应当被接受");
         assert!(config.active());
+    }
+
+    #[test]
+    fn inherit_context_can_be_switched_off_and_rejects_non_bool() {
+        let config = parse_section(&section(&[("inherit_context", Value::Boolean(false))]))
+            .expect("布尔开关应当被接受");
+        assert!(!config.inherit_context);
+
+        let error = parse_section(&section(&[(
+            "inherit_context",
+            Value::String("false".into()),
+        )]))
+        .expect_err("字符串不是布尔值");
+        assert!(error.message().contains("inherit_context"), "{error}");
     }
 }

@@ -199,8 +199,9 @@ const ADVISOR_FIELDS: [FieldSpec; 4] = [
 ];
 
 /// Computer Use 页的字段；顺序与 `app.rs` 读值时的下标一一对应。
-const COMPUTER_USE_FIELDS: [FieldSpec; 5] = [
+const COMPUTER_USE_FIELDS: [FieldSpec; 6] = [
     FieldSpec::flag("启用"),
+    FieldSpec::flag("继承主对话"),
     FieldSpec::int("单次时间预算（秒）"),
     FieldSpec::int("截图长边上限"),
     FieldSpec::enumerated("思考强度", &COMPUTER_USE_THINKING_OPTIONS),
@@ -497,7 +498,7 @@ pub enum FormKind {
     WebSearch,
     /// 抓取引擎：本地直连 / 第三方抓取接口 / 多引擎负载均衡 + 失败回落。
     Fetcher,
-    /// Computer Use：总开关 + 时间预算 + 截图上限 + 桌面模型。
+    /// Computer Use：总开关 + 是否继承主对话 + 时间预算 + 截图上限 + 桌面模型。
     ComputerUse,
     /// 沙盒：开关/模式 + 文件系统 + 网络策略 + 资源限额。
     Sandbox,

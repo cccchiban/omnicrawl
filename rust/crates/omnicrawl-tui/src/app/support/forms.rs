@@ -270,6 +270,7 @@ pub(crate) fn agent_workspace_form_values(config: &AgentWorkspaceConfig) -> Vec<
 pub(crate) fn computer_use_form_values(config: &ComputerUseConfig) -> Vec<FieldValue> {
     vec![
         FieldValue::Flag(config.enabled),
+        FieldValue::Flag(config.inherit_context),
         FieldValue::Text(config.timeout_seconds.to_string()),
         FieldValue::Text(config.screenshot_max_dimension.to_string()),
         FieldValue::Text(config.thinking_effort.clone()),

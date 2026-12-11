@@ -260,8 +260,8 @@
       },
       {
         "name": "computer_use",
-        "description": "是什么：把一个桌面操作目标交给专职 Computer Use 子代理，由它看截图、点鼠标、敲键盘直到完成。怎么做：需要操作 GUI 窗口（点击按钮、填表单、拖拽、切换菜单）时使用；纯命令行或文件操作不用。怎样做：prompt 里可以直接给出 `windows_batch` 步骤脚本（steps 数组，op 有 focus、window、click、drag、stroke、key、type、wait、repeat、expect、shot），子代理会照它批量执行；也可以只写自然语言目标，让子代理自己读控件树再操作。坐标与重复次数由你算清再给，比让子代理摸索省一个数量级的回合。成功返回 JSON（status=completed|blocked|timeout|cancelled|failed，summary，obstacle，screenshots 路径列表，usage）；status=blocked 表示子代理需要你决策，按其 obstacle 补充信息后再调用；超时不代表失败，已完成的操作仍有效。建议：prompt 写清目标与完成判据；桌面同一时刻只能有一个任务，连续调用会排队；可以在 timeout_seconds 收窄本次时间预算；破坏性动作会被子代理先回报确认。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"prompt\": {\"type\": \"string\", \"minLength\": 1}, \"timeout_seconds\": {\"type\": \"number\", \"exclusiveMinimum\": 0, \"maximum\": 3600}}, \"required\": [\"prompt\"], \"additionalProperties\": false}",
+        "description": "是什么：把一个桌面操作目标交给专职 Computer Use 子代理，由它看截图、点鼠标、敲键盘直到完成。怎么做：需要操作 GUI 窗口（点击按钮、填表单、拖拽、切换菜单）时使用；纯命令行或文件操作不用。怎样做：prompt 里可以直接给出 `windows_batch` 步骤脚本（steps 数组，op 有 focus、window、click、drag、stroke、key、type、wait、repeat、expect、shot），子代理会照它批量执行；也可以只写自然语言目标，让子代理自己读控件树再操作。坐标与重复次数由你算清再给，比让子代理摸索省一个数量级的回合。成功返回 JSON（status=completed|blocked|timeout|cancelled|failed，summary，obstacle，screenshots 路径列表，usage）；status=blocked 表示子代理需要你决策，按其 obstacle 补充信息后再调用；超时不代表失败，已完成的操作仍有效。建议：子代理默认继承父代理的对话作为背景（可在设置里关闭），prompt 只需写本次目标与完成判据；确实不想带历史时传 inherit_context=false；桌面同一时刻只能有一个任务，连续调用会排队；可以在 timeout_seconds 收窄本次时间预算；破坏性动作会被子代理先回报确认。",
+        "argument_schema": "{\"type\": \"object\", \"properties\": {\"prompt\": {\"type\": \"string\", \"minLength\": 1}, \"timeout_seconds\": {\"type\": \"number\", \"exclusiveMinimum\": 0, \"maximum\": 3600}, \"inherit_context\": {\"type\": \"boolean\", \"description\": \"是否继承父代理的对话作为背景；缺省跟随配置（默认继承），只在本次不想带历史时传 false。\"}}, \"required\": [\"prompt\"], \"additionalProperties\": false}",
         "requires_confirmation": false,
         "model_output_is_bounded": true,
         "run_in_subprocess": true,

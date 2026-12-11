@@ -2978,10 +2978,10 @@ fn computer_use_model_field_opens_dropdown_with_candidates() {
     goto(&mut state, "computer_use");
     state.handle_key(KeyCode::Enter);
     assert_eq!(state.pane(), Pane::Form(FormKind::ComputerUse));
-    assert_eq!(state.form_field_count(), 5);
+    assert_eq!(state.form_field_count(), 6);
 
-    // 字段顺序：启用 / 时间预算 / 截图上限 / 思考强度 / 桌面模型。
-    for _ in 0..4 {
+    // 字段顺序：启用 / 继承主对话 / 时间预算 / 截图上限 / 思考强度 / 桌面模型。
+    for _ in 0..5 {
         state.handle_key(KeyCode::Down);
     }
     assert_eq!(
@@ -2994,7 +2994,7 @@ fn computer_use_model_field_opens_dropdown_with_candidates() {
 
     state.handle_key(KeyCode::Enter);
     let dropdown = state.dropdown().expect("回车应展开模型候选");
-    assert_eq!(dropdown.field, DropdownField::Form(4));
+    assert_eq!(dropdown.field, DropdownField::Form(5));
     let options = state.dropdown_options();
     assert!(
         !options.is_empty(),

@@ -20,6 +20,10 @@ pub(crate) fn run_computer_use(
         Ok(value) => value,
         Err(detail) => return (false, detail),
     };
+    let inherit_context = match runtime.read_inherit_context(arguments) {
+        Ok(value) => value,
+        Err(detail) => return (false, detail),
+    };
     let model_config = {
         let borrowed = conn.borrow();
         let Some(model) = borrowed.model.clone() else {
@@ -63,7 +67,13 @@ pub(crate) fn run_computer_use(
             "origin_call_id": call_id,
         }),
     );
-    let messages = vec![runtime.task_message(&prompt)];
+    // 父代理的对话：默认作为背景带进子回合，配置或本次调用都能把它关掉。
+    let history = if inherit_context {
+        parent_conversation(conn)
+    } else {
+        Vec::new()
+    };
+    let messages = crate::computer_use::initial_messages(&prompt, &history, inherit_context);
     let cancel = CancelToken::new();
     let child_model = child_config(&model_config, &runtime, &tool_names);
     let runtime = std::sync::Arc::new(runtime);
@@ -104,6 +114,37 @@ pub(crate) fn run_computer_use(
     // 桌面任务不发 `subagent.task.*`：窗口靠收尾事件关闭，否则会一直挂着。
     emit_batch_finished(conn, &batch_id);
     (ok, json_result_text(&payload))
+}
+
+/// 父代理此刻的对话，供桌面子代理继承。
+///
+/// 优先取本轮最近一次模型请求的输入：它含当前用户消息和本轮已经发生的工具往返，
+/// 而 `session.history` 只到上一个回合为止，光靠它子代理看不到这次的任务从哪来。
+/// 压缩后快照会被清空、宿主代答路径也不会写它，这时退回已落盘的会话历史。
+///
+/// 请求快照前面带着宿主给的上下文消息（项目规范、Skill、运行环境）；子回合会用自己的
+/// 那份重新插一遍，因此这里按同一口径剥掉，否则同一段规范会在子请求里出现两次。
+fn parent_conversation(conn: &Rc<RefCell<Conn>>) -> Vec<Value> {
+    let (context, live) = {
+        let borrowed = conn.borrow();
+        let context = borrowed
+            .model
+            .as_ref()
+            .map(|model| model.context_messages.clone())
+            .unwrap_or_default();
+        let live = borrowed.usage.borrow().last_request_messages.clone();
+        (context, live)
+    };
+    // 前缀对不上说明快照来自另一套上下文（回合中途改过设置），宁可不继承也不重复发送。
+    let rest = crate::computer_use::strip_context(&live, &context);
+    if !rest.is_empty() {
+        return rest.to_vec();
+    }
+    conn.borrow()
+        .session
+        .as_ref()
+        .map(|session| session.history.clone())
+        .unwrap_or_default()
 }
 
 /// 跑一个 Computer Use 子回合：与主回合同在一条线程，模型请求直连、工具批次直接借连接。

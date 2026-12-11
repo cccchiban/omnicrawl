@@ -8,6 +8,10 @@
 //! - **可主动停下**：子代理判定受阻时经 `stop_check` 正常结束，状态为 `blocked`。
 //! - **免审**：本工具进宿主自持白名单，子代理内部批次同样不经人工确认。
 //!
+//! 默认还会把父代理的对话作为背景带进子回合（`[computer_use] inherit_context`，单次调用
+//! 可用 `inherit_context=false` 关掉）：桌面任务的目标往往在上下文里，让子代理重述一遍
+//! 既费 Token 又容易丢条件。
+//!
 //! 专职子代理不进 `subagent` 的角色枚举（见 `is_reserved_role`），模型只能经本工具驱动它。
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -99,12 +103,12 @@ impl ComputerUseRuntime {
         Ok((prompt, timeout))
     }
 
-    /// 子代理的初始消息：只有任务指令，系统提示走角色定义。
-    pub fn task_message(&self, prompt: &str) -> Value {
-        json!({
-            "role": "user",
-            "content": format!("<computer_use_task>\n任务：\n{prompt}\n</computer_use_task>"),
-        })
+    /// 本次调用是否继承父代理对话：配置是总开关，参数只能在此基础上关闭。
+    pub fn read_inherit_context(&self, arguments: &Map<String, Value>) -> Result<bool, String> {
+        resolve_inherit_context(
+            self.config.inherit_context,
+            arguments.get("inherit_context"),
+        )
     }
 
     /// 子回合的结果投影：状态 + 摘要 + 截图路径，不含图片本身。
@@ -377,6 +381,58 @@ pub struct ComputerUseOutcome {
     pub tool_outputs: Vec<String>,
 }
 
+/// 子代理的初始消息：继承时以父代理对话开头（只作背景），末尾才是任务指令。
+pub fn initial_messages(prompt: &str, history: &[Value], inherit: bool) -> Vec<Value> {
+    let inherited = inherit && !history.is_empty();
+    let mut messages = if inherited {
+        history.to_vec()
+    } else {
+        Vec::new()
+    };
+    messages.push(task_message(prompt, inherited));
+    messages
+}
+
+/// 子代理的任务消息：系统提示走角色定义，这里只放指令。
+///
+/// 带历史时补一句边界说明：子代理看到的是父代理的对话，不是它自己刚做过的操作，
+/// 不写清楚它会重做一遍已经完成的步骤。
+pub fn task_message(prompt: &str, inherited: bool) -> Value {
+    let note = if inherited {
+        "以上是父代理的对话历史，只作背景：不要重做其中已经完成的操作。\n"
+    } else {
+        ""
+    };
+    json!({
+        "role": "user",
+        "content": format!("<computer_use_task>\n{note}任务：\n{prompt}\n</computer_use_task>"),
+    })
+}
+
+/// 从父请求快照里剥掉宿主上下文（项目规范、Skill、运行环境）。
+///
+/// 子回合会用自己的那份重新插一遍，重复发送只会白烧 Token；前缀对不上说明快照来自
+/// 另一套上下文（回合中途改过设置），这时宁可整段不用，也不发一份可能重复的历史。
+pub fn strip_context<'a>(live: &'a [Value], context: &[Value]) -> &'a [Value] {
+    match live.strip_prefix(context) {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => &[],
+    }
+}
+
+/// 继承开关的解析：配置是总开关，调用参数只能把它关掉，不能反向打开。
+///
+/// 参数缺省按「要继承」处理：默认行为必须与配置默认值一致，否则设置页写着默认开、
+/// 实际却要靠每次调用显式传参才生效。
+pub fn resolve_inherit_context(configured: bool, argument: Option<&Value>) -> Result<bool, String> {
+    let requested = match argument {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(invalid_argument("inherit_context 必须是布尔值。")),
+    };
+    Ok(configured && requested)
+}
+
 pub fn disabled_text() -> String {
     json!({
         "error": {
@@ -434,6 +490,67 @@ mod tests {
         let (status, summary, _, _) = parse_child_report(text);
         assert_eq!(status, "completed");
         assert_eq!(summary, "完成");
+    }
+
+    /// 继承开启：父对话在前，任务指令收尾，并带「只作背景」的边界说明。
+    #[test]
+    fn inherited_history_comes_before_the_task_message() {
+        let history = vec![
+            json!({"role": "user", "content": "把这份表格填好"}),
+            json!({"role": "assistant", "content": "已打开表格"}),
+        ];
+        let messages = initial_messages("点保存", &history, true);
+        assert_eq!(messages.len(), 3, "父对话两条 + 任务一条：{messages:?}");
+        assert_eq!(messages[0], history[0]);
+        assert_eq!(messages[1], history[1]);
+        let task = messages[2]["content"].as_str().expect("任务消息要有正文");
+        assert!(task.contains("只作背景"), "带历史时要有边界说明：{task}");
+        assert!(task.contains("点保存"), "{task}");
+    }
+
+    /// 关闭继承或历史为空：只剩一条任务消息，边界说明也不该出现。
+    #[test]
+    fn fresh_child_sees_only_the_task() {
+        let history = vec![json!({"role": "user", "content": "旧对话"})];
+        for messages in [
+            initial_messages("点保存", &history, false),
+            initial_messages("点保存", &[], true),
+        ] {
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            let task = messages[0]["content"].as_str().expect("任务消息要有正文");
+            assert!(!task.contains("只作背景"), "{task}");
+            assert!(task.contains("点保存"), "{task}");
+        }
+    }
+
+    /// 宿主上下文要从父快照里剥掉；前缀对不上就整段不继承，避免重复发送。
+    #[test]
+    fn context_messages_are_stripped_before_inheritance() {
+        let context = vec![json!({"role": "user", "content": "项目规范"})];
+        let history = vec![json!({"role": "user", "content": "打开记事本"})];
+        let live: Vec<Value> = context.iter().chain(history.iter()).cloned().collect();
+        assert_eq!(strip_context(&live, &context), history.as_slice());
+
+        let other = vec![json!({"role": "user", "content": "另一套规范"})];
+        let mismatched: Vec<Value> = other.iter().chain(history.iter()).cloned().collect();
+        assert!(
+            strip_context(&mismatched, &context).is_empty(),
+            "前缀不符时不继承"
+        );
+    }
+
+    /// 配置是总开关：参数能把继承关掉，但打不开已经关掉的总开关。
+    #[test]
+    fn inherit_switch_is_config_gated() {
+        assert!(resolve_inherit_context(true, None).unwrap_or(false));
+        assert!(resolve_inherit_context(true, Some(&json!(true))).unwrap_or(false));
+        assert!(!resolve_inherit_context(true, Some(&json!(false))).unwrap_or(true));
+        assert!(!resolve_inherit_context(false, None).unwrap_or(true));
+        assert!(
+            !resolve_inherit_context(false, Some(&json!(true))).unwrap_or(true),
+            "配置关掉后参数不能反向打开"
+        );
+        assert!(resolve_inherit_context(true, Some(&json!("false"))).is_err());
     }
 
     /// 白名单直供：主代理不再声明 `windows_*`，子代理的工具也不能因此清空。

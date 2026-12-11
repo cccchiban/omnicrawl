@@ -614,17 +614,19 @@ impl App {
         // 写盘前留一份磁盘原值：重建工具表失败时要把它写回去。
         let previous = configuration.clone();
         configuration.enabled = values.first().map(FieldValue::flag).unwrap_or(false);
-        configuration.timeout_seconds = positive_int(values, 1, "单次时间预算（秒）")? as f64;
-        configuration.screenshot_max_dimension = positive_int(values, 2, "截图长边上限")?;
+        // 字段表：启用 / 继承主对话 / 时间预算 / 截图上限 / 思考强度 / 桌面模型。
+        configuration.inherit_context = values.get(1).map(FieldValue::flag).unwrap_or(true);
+        configuration.timeout_seconds = positive_int(values, 2, "单次时间预算（秒）")? as f64;
+        configuration.screenshot_max_dimension = positive_int(values, 3, "截图长边上限")?;
         configuration.thinking_effort = {
-            let effort = field_text(values, 3).trim().to_string();
+            let effort = field_text(values, 4).trim().to_string();
             if effort.is_empty() {
                 DEFAULT_THINKING_EFFORT.to_string()
             } else {
                 effort
             }
         };
-        configuration.model = field_text(values, 4).trim().to_string();
+        configuration.model = field_text(values, 5).trim().to_string();
         let path = save_computer_use_config(&environment, &configuration, None)
             .map_err(|error| format!("设置未完成：{}", error.message()))?;
         let previous_options = self.registry_options.computer_use;

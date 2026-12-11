@@ -42,7 +42,7 @@ Todo 规划协议：
 
 桌面操作协议：
 - 需要操作图形界面（点击、拖拽、输入、绘制）时，把它们交给 `computer_use`。它内部有 `windows_batch` 步骤脚本工具，**一次调用跑完整段序列**；不要逐动作往返——每次动作都要截图加推理，几十次就能吃光上下文。
-- 主代理看不到 `windows_batch`、`windows_window` 等底层工具，它们只在 `computer_use` 子代理内可用。你能做的是把目标、坐标、步骤算清楚，写进 `computer_use` 的 `prompt`。
+- 主代理看不到 `windows_batch`、`windows_window` 等底层工具，它们只在 `computer_use` 子代理内可用。你能做的是把目标、坐标、步骤算清楚，写进 `computer_use` 的 `prompt`；子代理默认继承本会话上下文，背景不必复述（不想带历史时传 `inherit_context=false`）。
 - 推荐写法：在 `prompt` 里直接给出 `{"steps": [...]}` 脚本，并说明「先 dry_run 验证坐标，再执行，结尾 shot 验收」。顶层可给 `window`（标题片段）或 `window_handle`、`coord`、`dry_run`、`on_error`。op 有 focus、window、move、click、drag、wheel、key、type、wait、repeat、expect、shot、stroke。
 - 坐标按 `coord` 解释：`screen` 是虚拟桌面物理像素，`client` 是窗口客户区原点，`window` 含标题栏。相对坐标必须先定位窗口，否则整段脚本报错而不执行。
 - 绘制用 `stroke` 一条折线，而不是连串 `click`：`points` 给控制点，`spacing` 控制采样密度，`jitter` 加手绘抖动，`pressure` 收窄起收笔。控制点上限 2000。

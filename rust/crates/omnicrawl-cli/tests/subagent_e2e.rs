@@ -1252,6 +1252,11 @@ fn computer_use_runs_dedicated_subagent_without_subagents_switch() {
         child_text.contains("stub-child"),
         "定义里的模型应当生效：{child_text}"
     );
+    // 继承默认开：子回合应带上父代理本轮的用户消息，而不是只拿到一条 prompt。
+    assert!(
+        child_text.contains("帮我点一下保存"),
+        "子代理默认应继承父代理的对话：{child_text}"
+    );
 
     // 4. blocked 是业务结果而非错误：父回合的观察里必须看得到 summary 与截图路径。
     let parent_text = serde_json::to_string(&requests[requests.len() - 1]).unwrap_or_default();
