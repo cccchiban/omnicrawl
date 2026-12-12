@@ -7,10 +7,16 @@
 use omnicrawl_controllers::turn::context_messages::project_instructions_messages;
 use serde_json::Value;
 
-const FIXTURE: &str = include_str!("fixtures/controllers_parity.json");
+fn fixture_text() -> String {
+    std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/controllers_parity.json"
+    ))
+    .expect("读取 fixture")
+}
 
 fn section() -> Value {
-    let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture 不是合法 JSON");
+    let fixture: Value = serde_json::from_str(&fixture_text()).expect("fixture 不是合法 JSON");
     fixture["context_messages"].clone()
 }
 

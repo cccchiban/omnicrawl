@@ -14,10 +14,16 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const FIXTURE: &str = include_str!("fixtures/controllers_parity.json");
+fn fixture_text() -> String {
+    std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/controllers_parity.json"
+    ))
+    .expect("读取 fixture")
+}
 
 fn fixture() -> Value {
-    serde_json::from_str(FIXTURE).expect("fixture 不是合法 JSON")
+    serde_json::from_str(&fixture_text()).expect("fixture 不是合法 JSON")
 }
 
 fn sha256_hex(text: &str) -> String {
