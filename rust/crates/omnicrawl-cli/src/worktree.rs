@@ -81,6 +81,44 @@ fn home_directory() -> PathBuf {
     PathBuf::from(".")
 }
 
+/// dispatch 基线：HEAD + `git status --porcelain` 的脏文件。
+///
+/// `git status` 本身按 `.gitignore` 过滤，论坛层不再另写排除表；这里只负责把
+/// porcelain 行拆成路径（重命名取新路径、去引号）。
+pub fn capture_baseline(
+    root: &Path,
+) -> Result<omnicrawl_controllers::subagents::forum::Baseline, WorktreeError> {
+    use omnicrawl_controllers::subagents::forum::Baseline;
+    let (code, head) = run_git(&["rev-parse", "HEAD"], root, false)?;
+    if code != 0 {
+        return Err(WorktreeError::new(
+            "当前目录不是 git 仓库（rev-parse HEAD 失败），无法记录 dispatch 基线。",
+        ));
+    }
+    let (code, status) = run_git(&["status", "--porcelain"], root, false)?;
+    if code != 0 {
+        return Err(WorktreeError::new("git status --porcelain 失败，无法记录 dispatch 基线。"));
+    }
+    let dirty: Vec<String> = status.lines().filter_map(porcelain_path).collect();
+    Baseline::parse(&json!({"head": head.trim(), "dirty": dirty}))
+        .map_err(|error| WorktreeError::new(error.message()))
+}
+
+/// 一行 porcelain：前两列是状态位，第三列起是路径；重命名取 `->` 后的新路径。
+fn porcelain_path(line: &str) -> Option<String> {
+    let rest = line.get(3..)?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let path = rest.rsplit(" -> ").next().unwrap_or(rest);
+    let path = path.trim().trim_matches('"');
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
 fn run_git(args: &[&str], cwd: &Path, check: bool) -> Result<(i32, String), WorktreeError> {
     let output = Command::new("git")
         .args(args)
@@ -600,6 +638,38 @@ mod tests {
         cleanup_session(&session, true).unwrap();
         let _ = std::fs::remove_dir_all(parent);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 元数据是磁盘上的普通 JSON：被改过的条目不能带着它去递归删除别处。
+    #[test]
+    fn capture_baseline_reads_head_and_skips_ignored() {
+        let repo = setup_repo("baseline");
+        std::fs::write(repo.join("a.txt"), "two\n").expect("改文件");
+        let baseline = capture_baseline(&repo).expect("记录基线");
+        assert_eq!(baseline.head.len(), 40, "HEAD 应是完整提交号");
+        assert!(baseline.dirty.contains(&"a.txt".to_string()), "{:?}", baseline.dirty);
+
+        std::fs::write(repo.join(".gitignore"), "ignored/\n").expect("写 ignore");
+        std::fs::create_dir_all(repo.join("ignored")).expect("建忽略目录");
+        std::fs::write(repo.join("ignored/secret.txt"), "x").expect("写忽略文件");
+        let baseline = capture_baseline(&repo).expect("再次记录");
+        assert!(
+            !baseline.dirty.iter().any(|path| path.contains("ignored")),
+            "gitignore 内的路径不应进 dirty：{:?}",
+            baseline.dirty
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn porcelain_path_prefers_rename_target() {
+        assert_eq!(porcelain_path(" M a.txt"), Some("a.txt".to_string()));
+        assert_eq!(
+            porcelain_path("R  old/a.txt -> new/a.txt"),
+            Some("new/a.txt".to_string())
+        );
+        assert_eq!(porcelain_path("?? \"space name.txt\""), Some("space name.txt".to_string()));
+        assert_eq!(porcelain_path(""), None);
     }
 
     /// 元数据是磁盘上的普通 JSON：被改过的条目不能带着它去递归删除别处。

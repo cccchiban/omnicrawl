@@ -56,6 +56,7 @@ pub mod codes {
     pub const REVIEW_CHECKED_MISSING: &str = "FORUM_REVIEW_CHECKED_MISSING";
     pub const REVIEW_CHECKED_INSUFFICIENT: &str = "FORUM_REVIEW_CHECKED_INSUFFICIENT";
     pub const RESOLUTION_REQUIRED: &str = "FORUM_RESOLUTION_REQUIRED";
+    pub const BASELINE_REQUIRED: &str = "FORUM_BASELINE_REQUIRED";
     pub const LIMIT_REACHED: &str = "FORUM_LIMIT_REACHED";
 }
 
@@ -387,7 +388,93 @@ pub struct Post {
     pub refs: Vec<String>,
     /// 只对 fix 帖有意义：声明的改动文件（已归一化）。结构核对拿它和真实 diff 比。
     pub files: Vec<String>,
+    /// 只对 dispatch 帖有意义：指派人、理由、单号与派发时的基线。
+    pub dispatch: Option<DispatchPayload>,
     pub created_at: f64,
+}
+
+/// 派发时记下的基线：HEAD 与工作区脏文件（`git status` 已按 `.gitignore` 过滤）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Baseline {
+    pub head: String,
+    pub dirty: Vec<String>,
+}
+
+impl Baseline {
+    /// 只接受 `{"head": "...", "dirty": ["..."]}`；dirty 归一化后排重。
+    pub fn parse(value: &Value) -> Result<Self, ForumError> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| ForumError::argument("baseline 必须是对象：{head, dirty}。"))?;
+        let head = object
+            .get("head")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if head.is_empty() {
+            return Err(ForumError::argument("baseline.head 不能为空。"));
+        }
+        if head.len() > 128 {
+            return Err(ForumError::argument("baseline.head 过长（上限 128）。"));
+        }
+        let mut dirty: Vec<String> = string_list(object.get("dirty"))
+            .iter()
+            .map(|path| normalize_repo_path(path))
+            .filter(|path| !path.is_empty())
+            .collect();
+        dirty.sort();
+        dirty.dedup();
+        Ok(Self { head, dirty })
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({"head": self.head, "dirty": self.dirty})
+    }
+}
+
+/// dispatch 帖的结构化内容；`reason` 同时是帖文正文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchPayload {
+    pub assignee: String,
+    pub reason: String,
+    pub issue_ids: Vec<String>,
+    pub baseline: Option<Baseline>,
+}
+
+impl DispatchPayload {
+    pub fn parse(payload: &Value) -> Result<Self, ForumError> {
+        let assignee = required_str(payload, "assignee")?;
+        if !looks_like_task_id(&assignee) {
+            return Err(ForumError::argument(format!(
+                "assignee 必须是任务号（task- + 12 位小写十六进制），收到：{assignee}。"
+            )));
+        }
+        let reason = required_str(payload, "reason")?;
+        let issue_ids = str_list(payload, "issue_ids");
+        if issue_ids.is_empty() {
+            return Err(ForumError::argument(
+                "dispatch 必须带 issue_ids（至少一张单），空派发没有意义。",
+            ));
+        }
+        let baseline = match payload.get("baseline") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(Baseline::parse(value)?),
+        };
+        Ok(Self {
+            assignee,
+            reason,
+            issue_ids,
+            baseline,
+        })
+    }
+}
+
+/// dispatch 时对基线的要求：shared 工作区必须记，worktree 可空（隔离树本身就是基线）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaselinePolicy {
+    Optional,
+    Required,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -741,6 +828,37 @@ impl Forum {
         refs: &[String],
         files: &[String],
     ) -> Result<String, ForumError> {
+        self.post_structured(actor, thread_id, kind, body, refs, files, None)
+    }
+
+    /// 发 dispatch 帖：帖文是 reason，refs 是单号，结构化的基线一并落库。
+    pub fn post_dispatch(
+        &self,
+        actor: &Actor,
+        thread_id: &str,
+        payload: &DispatchPayload,
+    ) -> Result<String, ForumError> {
+        self.post_structured(
+            actor,
+            thread_id,
+            PostKind::Dispatch,
+            &payload.reason,
+            &payload.issue_ids,
+            &[],
+            Some(payload.clone()),
+        )
+    }
+
+    fn post_structured(
+        &self,
+        actor: &Actor,
+        thread_id: &str,
+        kind: PostKind,
+        body: &str,
+        refs: &[String],
+        files: &[String],
+        dispatch: Option<DispatchPayload>,
+    ) -> Result<String, ForumError> {
         if kind.requires_moderator() && !actor.is_moderator() {
             return Err(ForumError::new(
                 codes::PERMISSION_DENIED,
@@ -790,6 +908,7 @@ impl Forum {
             body,
             refs: refs.to_vec(),
             files: declared,
+            dispatch,
             created_at: now,
         });
         Ok(id)
@@ -1522,7 +1641,7 @@ impl ForumOp {
     fn allowed_fields(&self) -> &'static [&'static str] {
         match self {
             Self::OpenThread => &["title"],
-            Self::Dispatch => &["thread_id", "assignee", "reason", "issue_ids"],
+            Self::Dispatch => &["thread_id", "assignee", "reason", "issue_ids", "baseline"],
             Self::Finding => &["thread_id", "title", "body", "severity", "evidence"],
             Self::Fix => &["thread_id", "issue_id", "files", "verify"],
             Self::Review => &["issue_id", "verdict", "checked", "evidence"],
@@ -1594,7 +1713,16 @@ fn check_forum_op(op: &ForumOp, actor: &Actor, payload: &Value) -> Result<(), Fo
                 )));
             }
             text_field(object, "reason", "reason（为什么是它、为什么不复用）")?;
-            optional_string_array(object, "issue_ids")?;
+            if optional_string_array(object, "issue_ids")?.is_empty() {
+                return Err(ForumError::argument(
+                    "dispatch 必须带 issue_ids（至少一张单），空派发没有意义。",
+                ));
+            }
+            if let Some(baseline) = object.get("baseline") {
+                if !baseline.is_null() {
+                    Baseline::parse(baseline)?;
+                }
+            }
         }
         ForumOp::Finding => {
             text_field(object, "thread_id", "thread_id")?;
@@ -1829,6 +1957,19 @@ impl Forum {
         payload: &Value,
         owner_agent: &str,
     ) -> Result<Value, ForumError> {
+        self.apply_with_baseline_policy(actor, op, payload, owner_agent, BaselinePolicy::Optional)
+    }
+
+    /// 同 `apply`，但 dispatch 的基线要求由调用方按工作区模式决定：
+    /// shared 必须带 baseline，worktree 可以空（隔离树本身就是基线）。
+    pub fn apply_with_baseline_policy(
+        &self,
+        actor: &Actor,
+        op: ForumOp,
+        payload: &Value,
+        owner_agent: &str,
+        baseline_policy: BaselinePolicy,
+    ) -> Result<Value, ForumError> {
         match op {
             ForumOp::OpenThread => {
                 let title = required_str(payload, "title")?;
@@ -1837,11 +1978,15 @@ impl Forum {
             }
             ForumOp::Dispatch => {
                 let thread_id = required_str(payload, "thread_id")?;
-                let assignee = required_str(payload, "assignee")?;
-                let reason = required_str(payload, "reason")?;
-                let issue_ids = str_list(payload, "issue_ids");
-                let post_id =
-                    self.post(actor, &thread_id, PostKind::Dispatch, &reason, &issue_ids)?;
+                let dispatch = DispatchPayload::parse(payload)?;
+                if dispatch.baseline.is_none() && baseline_policy == BaselinePolicy::Required {
+                    return Err(ForumError::new(
+                        codes::BASELINE_REQUIRED,
+                        "shared 工作区派发必须带 baseline（head + dirty）：没有基线，事后无法判断是谁改的。",
+                    ));
+                }
+                let issue_ids = dispatch.issue_ids.clone();
+                let post_id = self.post_dispatch(actor, &thread_id, &dispatch)?;
                 // 只推动还开着的单：已指派/已修复的单重复派发不算错，直接跳过。
                 let mut assigned = Vec::new();
                 for issue_id in &issue_ids {
@@ -1854,7 +1999,7 @@ impl Forum {
                     self.transition(
                         actor,
                         issue_id,
-                        Transition::new(IssueStatus::Assigned).assignee(&assignee),
+                        Transition::new(IssueStatus::Assigned).assignee(&dispatch.assignee),
                     )?;
                     assigned.push(issue_id.clone());
                 }

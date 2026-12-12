@@ -74,8 +74,77 @@ pub const LIST_FIELDS: [&str; 2] = ["task_id", "batch_id"];
 /// `subagent_cancel` 允许的字段。
 pub const CANCEL_FIELDS: [&str; 2] = ["task_id", "batch_id"];
 
-pub fn verify_tool_names() -> Vec<String> {
-    let mut names: Vec<String> = READ_ONLY_TOOL_NAMES
+/// 派发判定的事实面。
+///
+/// `thread_active` 与 `global_running` 由调用方提供；两者来源不同（论坛 / 任务管理器）
+/// 可能瞬时不一致，调用方应取「两者取大」，宁可多排一次队。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchInput {
+    pub thread_active: usize,
+    pub global_running: usize,
+    pub max_workers: usize,
+    pub review_backlog: usize,
+    pub dispatch_backlog: usize,
+    pub depends_on_active: bool,
+    /// 同角色、空闲且可复用的任务号；`None` 表示没有可复用对象。
+    pub idle_same_role: Option<String>,
+}
+
+/// `decide_dispatch` 的结论：复用 / 新开 / 排队 / 停。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Reuse { task_id: String },
+    Spawn,
+    Queue { reason: String },
+    Stop { reason: String },
+}
+
+/// 调度判定：顺序固定，先保审核、再保并发，最后才谈复用与新开。
+///
+/// 判定顺序不能换：审核积压时继续派发只会制造更多待审单；线程到顶时新任务
+/// 没有位置可挂；全局并发到顶先排队而不是停。
+pub fn decide_dispatch(input: &DispatchInput) -> Decision {
+    if input.review_backlog > input.dispatch_backlog {
+        return Decision::Stop {
+            reason: format!(
+                "审核积压 {} 已超过待派发 {}：先消化 review，别再开单。",
+                input.review_backlog, input.dispatch_backlog
+            ),
+        };
+    }
+    if input.thread_active >= crate::subagents::forum::MAX_ACTIVE_PER_THREAD {
+        return Decision::Stop {
+            reason: format!(
+                "Thread 内活跃任务 {} 已达上限 {}：等其中一个收尾再派。",
+                input.thread_active,
+                crate::subagents::forum::MAX_ACTIVE_PER_THREAD
+            ),
+        };
+    }
+    if input.global_running >= input.max_workers {
+        return Decision::Queue {
+            reason: format!(
+                "全局并发 {}/{} 已满：排队，等 worker 空出来。",
+                input.global_running, input.max_workers
+            ),
+        };
+    }
+    if input.depends_on_active {
+        return Decision::Queue {
+            reason: "依赖的任务还在跑：排队，等依赖收尾。".to_string(),
+        };
+    }
+    if let Some(task_id) = input.idle_same_role.as_deref() {
+        if !task_id.trim().is_empty() {
+            return Decision::Reuse {
+                task_id: task_id.to_string(),
+            };
+        }
+    }
+    Decision::Spawn
+}
+
+pub fn verify_tool_names() -> Vec<String> {    let mut names: Vec<String> = READ_ONLY_TOOL_NAMES
         .iter()
         .map(|name| (*name).to_string())
         .collect();

@@ -340,6 +340,7 @@ pub(crate) fn run_subagent_tool(
                 conn,
                 arguments,
                 runtime.config.task_retention_minutes as f64 * 60.0,
+                &runtime,
             )
         }
         "subagent_list" | "subagent_cancel" => {
@@ -415,9 +416,10 @@ fn run_forum_tool(
     conn: &Rc<RefCell<Conn>>,
     arguments: &Map<String, Value>,
     retention_seconds: f64,
+    runtime: &SubAgentRuntime,
 ) -> (bool, String) {
     use omnicrawl_controllers::subagents::forum::{
-        validate_forum_op, Actor, Forum, ForumOp,
+        validate_forum_op, Actor, BaselinePolicy, Forum, ForumOp,
     };
     let action = arguments
         .get("action")
@@ -436,10 +438,33 @@ fn run_forum_tool(
     };
     let mut payload = arguments.clone();
     payload.remove("action");
-    let payload = Value::Object(payload);
+    let mut payload = Value::Object(payload);
     let actor = Actor::Moderator;
     if let Some((code, message)) = validate_forum_op(&op, &actor, &payload) {
         return (false, json_result_text(&top_level_error(&code, &message)));
+    }
+    // shared 工作区派发必须带基线：模型没给就在这里补，补不到就拒绝。
+    let mut baseline_policy = BaselinePolicy::Optional;
+    if matches!(op, ForumOp::Dispatch) {
+        baseline_policy = dispatch_baseline_policy(conn, runtime, &payload);
+        if baseline_policy == BaselinePolicy::Required && payload.get("baseline").is_none() {
+            match crate::worktree::capture_baseline(&runtime.workspace_root) {
+                Ok(baseline) => {
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("baseline".to_string(), baseline.to_value());
+                    }
+                }
+                Err(error) => {
+                    return (
+                        false,
+                        json_result_text(&top_level_error(
+                            "FORUM_BASELINE_REQUIRED",
+                            &format!("shared 工作区派发必须带基线，自动记录失败：{error}"),
+                        )),
+                    )
+                }
+            }
+        }
     }
     let forum = {
         let mut borrowed = conn.borrow_mut();
@@ -448,12 +473,41 @@ fn run_forum_tool(
             .get_or_insert_with(|| Forum::new(retention_seconds))
             .clone()
     };
-    match forum.apply(&actor, op, &payload, actor.as_str()) {
+    match forum.apply_with_baseline_policy(&actor, op, &payload, actor.as_str(), baseline_policy) {
         Ok(value) => (true, json_result_text(&value)),
         Err(error) => (
             false,
             json_result_text(&top_level_error(error.code(), error.message())),
         ),
+    }
+}
+
+/// 派发对象的隔离模式决定基线要求：能查到任务且定义是 worktree 才可空，
+/// 其余（含查不到任务）一律按 shared 从严。
+fn dispatch_baseline_policy(
+    conn: &Rc<RefCell<Conn>>,
+    runtime: &SubAgentRuntime,
+    payload: &Value,
+) -> omnicrawl_controllers::subagents::forum::BaselinePolicy {
+    use omnicrawl_controllers::subagents::forum::BaselinePolicy;
+    let assignee = payload
+        .get("assignee")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let agent_type = conn
+        .borrow()
+        .tasks
+        .as_ref()
+        .and_then(|manager| manager.get(assignee, SUBAGENT_OWNER_ID, None))
+        .and_then(|task| task.get("agent_type").and_then(Value::as_str).map(str::to_string));
+    let isolation = agent_type
+        .as_deref()
+        .and_then(|name| runtime.registry.get(name))
+        .map(|definition| definition.isolation.clone());
+    if isolation.as_deref() == Some("worktree") {
+        BaselinePolicy::Optional
+    } else {
+        BaselinePolicy::Required
     }
 }
 

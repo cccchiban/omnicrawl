@@ -455,16 +455,27 @@ fn review_op_requires_checked_when_passing() {
 }
 
 #[test]
-fn dispatch_requires_reason_and_optional_issue_ids() {
+fn dispatch_requires_reason_and_non_empty_issue_ids() {
     let missing_reason = json!({"thread_id": "thread-1", "assignee": TASK_A});
     let error = validate_forum_op(&ForumOp::Dispatch, &moderator(), &missing_reason).unwrap();
     assert_eq!(error.0, "FORUM_ARGUMENT_INVALID");
 
+    // 阶段 E 步骤 14：空派发没有意义，issue_ids 必须有单。
     let empty_issue_ids = json!({
         "thread_id": "thread-1",
         "assignee": TASK_A,
         "reason": "首次派发，无需复用",
         "issue_ids": []
     });
-    assert!(validate_forum_op(&ForumOp::Dispatch, &moderator(), &empty_issue_ids).is_none());
+    let error = validate_forum_op(&ForumOp::Dispatch, &moderator(), &empty_issue_ids).unwrap();
+    assert_eq!(error.0, "FORUM_ARGUMENT_INVALID");
+
+    let valid = json!({
+        "thread_id": "thread-1",
+        "assignee": TASK_A,
+        "reason": "首次派发，无需复用",
+        "issue_ids": ["issue-thread-1-1"],
+        "baseline": {"head": "8be0b25e", "dirty": []}
+    });
+    assert!(validate_forum_op(&ForumOp::Dispatch, &moderator(), &valid).is_none());
 }
