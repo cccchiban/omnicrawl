@@ -1290,6 +1290,21 @@ impl ForumOp {
         }
     }
 
+    /// 工具 `action` 到动作的映射；不认的字符串返回 `None`，由调用方报参数错。
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "open_thread" => Some(Self::OpenThread),
+            "dispatch" => Some(Self::Dispatch),
+            "finding" => Some(Self::Finding),
+            "fix" => Some(Self::Fix),
+            "review" => Some(Self::Review),
+            "close" => Some(Self::Close),
+            "assign" => Some(Self::Assign),
+            "request_close" => Some(Self::RequestClose),
+            _ => None,
+        }
+    }
+
     /// 每个动作允许的字段；多一个都拒，与 `subagent_run` 的参数风格一致。
     fn allowed_fields(&self) -> &'static [&'static str] {
         match self {
@@ -1557,4 +1572,386 @@ fn evidence_field(object: &serde_json::Map<String, Value>) -> Result<Evidence, F
         return Err(ForumError::evidence_required());
     }
     Ok(parsed)
+}
+
+// ===== 动作执行 =====
+//
+// 工具层只做两件事：把 `action` 映射成 `ForumOp`，再 `validate_forum_op` + `apply`。
+// 语义全留在这里，宿主不重复判权限、不自己拼 JSON。
+
+fn required_str(payload: &Value, key: &str) -> Result<String, ForumError> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| ForumError::argument(format!("缺少 {key}。")))
+}
+
+/// 可选字符串数组：缺失、null 或非数组都当空，交给下游按业务判必填。
+fn str_list(payload: &Value, key: &str) -> Vec<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl Forum {
+    /// 执行一个已通过 `validate_forum_op` 的动作。
+    ///
+    /// `owner_agent` 只用于 `open_thread` 记发起方；其余动作从 Issue 反查 Thread。
+    pub fn apply(
+        &self,
+        actor: &Actor,
+        op: ForumOp,
+        payload: &Value,
+        owner_agent: &str,
+    ) -> Result<Value, ForumError> {
+        match op {
+            ForumOp::OpenThread => {
+                let title = required_str(payload, "title")?;
+                let thread_id = self.open_thread(actor, &title, owner_agent)?;
+                Ok(json!({"ok": true, "thread_id": thread_id}))
+            }
+            ForumOp::Dispatch => {
+                let thread_id = required_str(payload, "thread_id")?;
+                let assignee = required_str(payload, "assignee")?;
+                let reason = required_str(payload, "reason")?;
+                let issue_ids = str_list(payload, "issue_ids");
+                let post_id =
+                    self.post(actor, &thread_id, PostKind::Dispatch, &reason, &issue_ids)?;
+                // 只推动还开着的单：已指派/已修复的单重复派发不算错，直接跳过。
+                let mut assigned = Vec::new();
+                for issue_id in &issue_ids {
+                    let open = self
+                        .issue(issue_id)
+                        .is_some_and(|issue| issue.status == IssueStatus::Open);
+                    if !open {
+                        continue;
+                    }
+                    self.transition(
+                        actor,
+                        issue_id,
+                        Transition::new(IssueStatus::Assigned).assignee(&assignee),
+                    )?;
+                    assigned.push(issue_id.clone());
+                }
+                Ok(json!({
+                    "ok": true,
+                    "post_id": post_id,
+                    "assigned": assigned,
+                }))
+            }
+            ForumOp::Finding => {
+                let thread_id = required_str(payload, "thread_id")?;
+                let title = required_str(payload, "title")?;
+                let body = required_str(payload, "body")?;
+                let severity = payload
+                    .get("severity")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2)
+                    .min(3) as u8;
+                let evidence = evidence_field(
+                    payload
+                        .as_object()
+                        .ok_or_else(|| ForumError::argument("参数必须是对象。"))?,
+                )?;
+                let issue_id = self.open_issue(
+                    actor,
+                    &thread_id,
+                    NewIssue {
+                        title: &title,
+                        body: &body,
+                        severity,
+                        evidence,
+                        required_checks: None,
+                    },
+                )?;
+                // Issue 是事实，finding 帖只是时间线：写失败不回滚开单，但要把错误交出去。
+                self.post(
+                    actor,
+                    &thread_id,
+                    PostKind::Finding,
+                    &body,
+                    std::slice::from_ref(&issue_id),
+                )?;
+                Ok(json!({"ok": true, "issue_id": issue_id}))
+            }
+            ForumOp::Review => {
+                let issue_id = required_str(payload, "issue_id")?;
+                let verdict = required_str(payload, "verdict")?;
+                let checked = str_list(payload, "checked");
+                let evidence = str_list(payload, "evidence");
+                let issue = self
+                    .issue(&issue_id)
+                    .ok_or_else(|| ForumError::issue_not_found(&issue_id))?;
+                let body = json!({
+                    "verdict": verdict,
+                    "issue_id": issue_id,
+                    "checked": checked,
+                    "evidence": evidence,
+                })
+                .to_string();
+                let post_id = self.post(
+                    actor,
+                    &issue.thread_id,
+                    PostKind::Review,
+                    &body,
+                    std::slice::from_ref(&issue_id),
+                )?;
+                Ok(json!({"ok": true, "post_id": post_id, "issue_id": issue_id}))
+            }
+            ForumOp::Close => {
+                let issue_id = required_str(payload, "issue_id")?;
+                let resolution = required_str(payload, "resolution")?;
+                let status = self.transition(
+                    actor,
+                    &issue_id,
+                    Transition::new(IssueStatus::Closed).note(&resolution),
+                )?;
+                Ok(json!({"ok": true, "issue_id": issue_id, "status": status.as_str()}))
+            }
+            ForumOp::Assign => {
+                let issue_id = required_str(payload, "issue_id")?;
+                let assignee = required_str(payload, "assignee")?;
+                let status = self.transition(
+                    actor,
+                    &issue_id,
+                    Transition::new(IssueStatus::Assigned).assignee(&assignee),
+                )?;
+                Ok(json!({"ok": true, "issue_id": issue_id, "status": status.as_str()}))
+            }
+            ForumOp::Fix | ForumOp::RequestClose => Err(ForumError::new(
+                codes::PERMISSION_DENIED,
+                "fix / request_close 只能由子代理在收尾的 forum_event 里提交，不能经工具直写。",
+            )),
+        }
+    }
+}
+
+// ===== 收尾尾块：`<forum_event>` =====
+//
+// 子代理没有回主代理的通道，收尾只能回文本。结构化交付因此挂在正文末尾的一个块里，
+// 由宿主解析后剥离：任务结果正文保持干净，论坛拿到该拿的写入。
+//
+// 三个硬约束：只认 `<forum_event>` 包裹块（review 角色本身就输出裸 JSON）；块必须在
+// 正文末尾（否则可能是引用）；条数封顶（findings ≤ 4、fix ≤ 1、request_close ≤ 4）。
+
+/// 一条发现：与 `open_issue` 的入参同形，但全为拥有型字段，便于跨线程传递。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForumFinding {
+    pub title: String,
+    pub body: String,
+    pub severity: u8,
+    pub evidence: Evidence,
+}
+
+/// 一次修复交付：改了什么文件、怎么验证的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForumFix {
+    pub issue_id: String,
+    pub files: Vec<String>,
+    pub verify: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForumEvent {
+    pub findings: Vec<ForumFinding>,
+    pub fix: Option<ForumFix>,
+    pub request_close: Vec<String>,
+}
+
+/// 上限；超限整块丢弃，不做部分采纳。
+pub const MAX_EVENT_FINDINGS: usize = 4;
+pub const MAX_EVENT_CLOSE_REQUESTS: usize = 4;
+
+/// 解析正文末尾的 `<forum_event>`：返回（剥离后的正文，事件）。
+///
+/// 只要块结构成立就剥离，哪怕 JSON 不合法——留着让主代理读到一段坏 JSON 没有意义。
+/// 结构不成立（没有闭合、块不在末尾）时原样返回，调用方按纯文本处理。
+pub fn parse_forum_event(text: &str) -> (String, Option<ForumEvent>) {
+    let Some(start) = text.rfind("<forum_event>") else {
+        return (text.to_string(), None);
+    };
+    let Some(close_rel) = text[start..].find("</forum_event>") else {
+        return (text.to_string(), None);
+    };
+    let close = start + close_rel + "</forum_event>".len();
+    if !text[close..].trim().is_empty() {
+        return (text.to_string(), None);
+    }
+    let body = &text[start + "<forum_event>".len()..start + close_rel];
+    let stripped = text[..start].trim_end().to_string();
+    let Ok(value) = serde_json::from_str::<Value>(body.trim()) else {
+        return (stripped, None);
+    };
+    (stripped, event_from_value(&value))
+}
+
+fn event_from_value(value: &Value) -> Option<ForumEvent> {
+    let object = value.as_object()?;
+    let mut event = ForumEvent::default();
+    if let Some(items) = object.get("findings").and_then(Value::as_array) {
+        if items.len() > MAX_EVENT_FINDINGS {
+            return None;
+        }
+        for item in items {
+            let finding = item.as_object()?;
+            let title = finding.get("title")?.as_str()?.trim().to_string();
+            let body = finding.get("body")?.as_str()?.trim().to_string();
+            if title.is_empty() || body.is_empty() {
+                return None;
+            }
+            let severity = finding
+                .get("severity")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .min(3) as u8;
+            let evidence = evidence_field(finding.get("evidence")?.as_object()?).ok()?;
+            event.findings.push(ForumFinding {
+                title,
+                body,
+                severity,
+                evidence,
+            });
+        }
+    }
+    if let Some(fix) = object.get("fix") {
+        let fix = fix.as_object()?;
+        let issue_id = fix.get("issue_id")?.as_str()?.trim().to_string();
+        if issue_id.is_empty() {
+            return None;
+        }
+        let verify = fix
+            .get("verify")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let files = fix
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|item| clamp_chars(item.trim(), 200))
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        event.fix = Some(ForumFix {
+            issue_id,
+            files,
+            verify,
+        });
+    }
+    if let Some(items) = object.get("request_close").and_then(Value::as_array) {
+        if items.len() > MAX_EVENT_CLOSE_REQUESTS {
+            return None;
+        }
+        for item in items {
+            let issue_id = item.as_str()?.trim().to_string();
+            if issue_id.is_empty() {
+                return None;
+            }
+            event.request_close.push(issue_id);
+        }
+    }
+    if event.findings.is_empty() && event.fix.is_none() && event.request_close.is_empty() {
+        return None;
+    }
+    Some(event)
+}
+
+impl Forum {
+    /// 把一个收尾事件落到论坛上；逐条收集结果说明，单条失败不影响其余条目。
+    ///
+    /// 这里不做权限判断——`post` / `open_issue` / `transition` 各层自己会挡，
+    /// 挡下来的原因原样进 `notes`，由宿主转成事件让主代理看见。
+    pub fn apply_event(&self, actor: &Actor, thread_id: &str, event: &ForumEvent) -> Vec<String> {
+        let mut notes = Vec::new();
+        for finding in &event.findings {
+            let new = NewIssue {
+                title: &finding.title,
+                body: &finding.body,
+                severity: finding.severity,
+                evidence: finding.evidence.clone(),
+                required_checks: None,
+            };
+            match self.open_issue(actor, thread_id, new) {
+                Ok(issue_id) => notes.push(format!("开单 {issue_id}：{}", finding.title)),
+                Err(error) => {
+                    notes.push(format!("开单失败（{}）：{}", error.code(), error.message()))
+                }
+            }
+        }
+        if let Some(fix) = &event.fix {
+            let mut body = String::new();
+            if !fix.files.is_empty() {
+                body.push_str(&format!("改动文件：{}\n", fix.files.join(", ")));
+            }
+            body.push_str(if fix.verify.is_empty() {
+                "（未声明验证方式）"
+            } else {
+                &fix.verify
+            });
+            match self.post(
+                actor,
+                thread_id,
+                PostKind::Fix,
+                &body,
+                std::slice::from_ref(&fix.issue_id),
+            ) {
+                Ok(post_id) => {
+                    notes.push(format!("修复帖 {post_id}（{}）", fix.issue_id));
+                    // 指派后还没动手的单要先进入 fixing，才有资格请求关闭（R2）。
+                    let _ =
+                        self.transition(actor, &fix.issue_id, Transition::new(IssueStatus::Fixing));
+                    match self.transition(
+                        actor,
+                        &fix.issue_id,
+                        Transition::new(IssueStatus::FixedPendingReview),
+                    ) {
+                        Ok(status) => notes.push(format!("{} → {}", fix.issue_id, status.as_str())),
+                        Err(error) => notes.push(format!(
+                            "{} 状态迁移失败（{}）：{}",
+                            fix.issue_id,
+                            error.code(),
+                            error.message()
+                        )),
+                    }
+                }
+                Err(error) => notes.push(format!(
+                    "修复帖失败（{}）：{}",
+                    error.code(),
+                    error.message()
+                )),
+            }
+        }
+        for issue_id in &event.request_close {
+            match self.transition(
+                actor,
+                issue_id,
+                Transition::new(IssueStatus::FixedPendingReview),
+            ) {
+                Ok(status) => notes.push(format!("{issue_id} → {}", status.as_str())),
+                Err(error) => notes.push(format!(
+                    "{issue_id} 请求关闭失败（{}）：{}",
+                    error.code(),
+                    error.message()
+                )),
+            }
+        }
+        notes
+    }
 }

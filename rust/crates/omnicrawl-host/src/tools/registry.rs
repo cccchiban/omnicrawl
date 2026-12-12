@@ -136,6 +136,8 @@ pub const SUBAGENT_RUNNERS: [&str; 5] = [
     "subagent_apply_worktree",
     "subagent_discard_worktree",
 ];
+/// 子代理协作论坛：内核自持（数据在 Conn 里），只在启用子代理时进表。
+pub const FORUM_RUNNER: &str = "forum";
 /// Windows 桌面工具：**不再进主代理工具表**，只供专职 Computer Use 子代理在自己的子回合里
 /// 调用（白名单见 `omnicrawl-cli/src/computer_use.rs`）。桌面模拟操作由专职子代理全权负责，
 /// 主代理只持有 `computer_use(prompt)` 这一个入口。
@@ -391,6 +393,8 @@ impl ToolRegistry {
         // 角色为空时不进表，避免模型看到必然失败的入口。
         if !options.subagent_roles.is_empty() {
             available.extend(SUBAGENT_RUNNERS.iter().map(|name| (*name).to_string()));
+            // 论坛与子代理同生共死：没有角色就没有协作面，不声明这个入口。
+            available.push(FORUM_RUNNER.to_string());
         }
         // `computer_use` 同样由内核自持（子回合需要模型运行时），只受自己的开关约束：
         // 它不受 `[subagents] enabled` 影响，关掉普通子代理不该连坐关掉桌面操作。

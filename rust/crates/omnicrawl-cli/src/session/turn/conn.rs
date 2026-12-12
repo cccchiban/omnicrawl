@@ -61,6 +61,11 @@ pub(crate) struct Conn {
     pub(crate) tool_compaction_batches: usize,
     /// 后台任务管理器：任务表供 `subagent.query` 与工作区切换拦阻查询。
     pub(crate) tasks: Option<SubAgentTaskManager>,
+    /// 子代理协作论坛：主代理开 Thread、派活、审单与关单都落在这里。
+    ///
+    /// 惰性构造：只有真用到 `forum` 工具才建，子连接（`child_connection`）永远是 `None`
+    /// ——子代理只能通过收尾的 `forum_event` 发言，拿不到论坛句柄。
+    pub(crate) forum: Option<omnicrawl_controllers::subagents::forum::Forum>,
     /// 跨回合复用的模型运行时：按构建键缓存最后一个。
     ///
     /// 回合边界原本都会重建运行时，于是出网脱敏的逐消息缓存、屏蔽计划缓存与 ureq
@@ -93,6 +98,7 @@ impl Conn {
             tool_compaction_saved: 0,
             tool_compaction_batches: 0,
             tasks: None,
+            forum: None,
             runtime_cache: None,
             notice: Arc::new(|_: &str| {}),
         }

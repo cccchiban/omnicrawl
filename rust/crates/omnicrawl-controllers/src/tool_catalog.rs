@@ -289,6 +289,14 @@ pub fn build_agent_tools(options: &ToolCatalogOptions<'_>) -> Result<Vec<ToolSpe
         }
     }
 
+    // 论坛是 Rust 侧新增的能力，单独成组：Python 参考实现里没有它，塞进 subagent 组会让
+    // tool-catalog 的 parity 快照整体错位。只有宿主绑定了 `forum` runner 才进表。
+    if has("forum") {
+        for entry in group("forum") {
+            tools.push(ToolSpec::from_entry(entry));
+        }
+    }
+
     if options.memory_enabled {
         for entry in group("memory") {
             tools.push(ToolSpec::from_entry(entry));

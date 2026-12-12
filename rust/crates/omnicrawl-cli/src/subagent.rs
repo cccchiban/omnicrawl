@@ -39,6 +39,13 @@ pub struct PreparedTask {
     pub tool_names: Vec<String>,
     pub context: String,
     pub background: bool,
+    /// 绑定的协作 Thread：由 `subagent_run` 的任务项 `thread_id` 指定。
+    pub thread_id: Option<String>,
+    /// 绑定 Thread 的注入快照（首条任务消息尾块）；没绑定时为 `None`。
+    ///
+    /// 在 `execute_tasks` 派发前从 `Conn` 的论坛取好：`TaskRunner` 闭包不是 `Send`，
+    /// 拿不到连接，注入内容只能提前算。
+    pub thread_snapshot: Option<String>,
 }
 
 impl PreparedTask {
@@ -171,27 +178,56 @@ impl SubAgentRuntime {
                     .get("background")
                     .and_then(Value::as_bool)
                     .unwrap_or(definition.background),
+                thread_id: task
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string),
+                thread_snapshot: None,
             });
         }
         Ok(tasks)
     }
 
     /// 子任务的初始消息：fresh 只有任务指令（系统提示走模型配置），fork 在父快照后追加指令。
+    ///
+    /// 绑定了协作 Thread 的任务在最后再补一条注入：`<thread>` 快照只列指派给本任务号的
+    /// 未关 Issue，子代理因此不需要先读整张论坛表。
     pub fn task_messages(&self, task: &PreparedTask, fork_messages: &[Value]) -> Vec<Value> {
-        if task.context == "fork" && !fork_messages.is_empty() {
-            let mut messages = fork_messages.to_vec();
-            messages.push(fork_task_message(&task.description, &task.prompt));
-            return messages;
-        }
-        vec![json!({
+        task_initial_messages(task, fork_messages)
+    }
+}
+
+/// 初始消息的纯拼装：抽成自由函数只为可单测，语义仍属于 `task_messages`。
+pub(crate) fn task_initial_messages(task: &PreparedTask, fork_messages: &[Value]) -> Vec<Value> {
+    let mut injected = Vec::new();
+    if let Some(snapshot) = &task.thread_snapshot {
+        injected.push(json!({
             "role": "user",
             "content": format!(
-                "<subagent_task>\n描述：{}\n任务：\n{}\n</subagent_task>",
-                task.description, task.prompt
+                "以下是协作论坛里与你这条任务相关的上下文，先读完再动手：\n{snapshot}"
             ),
-        })]
+        }));
     }
+    if task.context == "fork" && !fork_messages.is_empty() {
+        let mut messages = fork_messages.to_vec();
+        messages.push(fork_task_message(&task.description, &task.prompt));
+        messages.extend(injected);
+        return messages;
+    }
+    let mut messages = vec![json!({
+        "role": "user",
+        "content": format!(
+            "<subagent_task>\n描述：{}\n任务：\n{}\n</subagent_task>",
+            task.description, task.prompt
+        ),
+    })];
+    messages.extend(injected);
+    messages
+}
 
+impl SubAgentRuntime {
     /// 子回合的模型配置：只声明该任务被允许的工具，系统提示换成角色定义（fork 继承父提示）。
     pub fn child_model_config(
         &self,
@@ -333,5 +369,57 @@ mod tests {
             child_context_window(&config_with(Some(-1)), "explore", 1_024_000),
             1_024_000
         );
+    }
+
+    fn prepared(context: &str, snapshot: Option<&str>) -> PreparedTask {
+        PreparedTask {
+            batch_id: "batch-000000000001".to_string(),
+            task_id: "task-0123456789ab".to_string(),
+            description: "修轮询".to_string(),
+            prompt: "按 Issue 修".to_string(),
+            agent_type: "fix".to_string(),
+            definition: AgentDefinition::default(),
+            tool_names: Vec::new(),
+            context: context.to_string(),
+            background: false,
+            thread_id: snapshot.map(|_| "thread-1".to_string()),
+            thread_snapshot: snapshot.map(str::to_string),
+        }
+    }
+
+    /// 没绑 Thread 时输出必须与改造前逐字一致：老入口的结果不受论坛影响。
+    #[test]
+    fn fresh_without_snapshot_is_unchanged() {
+        let messages = task_initial_messages(&prepared("fresh", None), &[]);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0]["content"],
+            "<subagent_task>\n描述：修轮询\n任务：\n按 Issue 修\n</subagent_task>"
+        );
+    }
+
+    #[test]
+    fn snapshot_is_appended_after_task_instruction() {
+        let messages = task_initial_messages(
+            &prepared("fresh", Some("<thread id=\"thread-1\" status=\"open\">\n标题：修轮询\n</thread>")),
+            &[],
+        );
+        assert_eq!(messages.len(), 2);
+        let injected = messages[1]["content"].as_str().unwrap();
+        assert!(injected.contains("<thread id=\"thread-1\""), "{injected}");
+        assert!(injected.contains("先读完再动手"), "{injected}");
+    }
+
+    /// fork 的父快照前缀一位都不能动，注入只追加在最后。
+    #[test]
+    fn fork_keeps_prefix_and_appends_snapshot() {
+        let fork = vec![json!({"role": "user", "content": "父对话"})];
+        let messages = task_initial_messages(&prepared("fork", Some("<thread id=\"thread-1\" />")), &fork);
+        assert_eq!(messages[0], fork[0]);
+        assert_eq!(messages.len(), 3);
+        assert!(messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<thread id=\"thread-1\" />"));
     }
 }

@@ -42,7 +42,8 @@ pub const READ_ONLY_BLOCKED_TOOL_NAMES: [&str; 9] = [
 pub const STANDARD_WRITE_TOOL_NAMES: [&str; 4] = ["write_file", "Edit_file", "bash", "powershell"];
 
 /// 任务级允许的字段。
-pub const TASK_FIELDS: [&str; 4] = ["description", "prompt", "subagent_type", "context"];
+pub const TASK_FIELDS: [&str; 5] =
+    ["description", "prompt", "subagent_type", "context", "thread_id"];
 
 /// 只由专属入口驱动的角色：`computer_use` 等自持工具自己创建子回合，
 /// 因此这些角色既不进 `subagent` 的 `subagent_type` 枚举，也不能被显式指定。
@@ -474,6 +475,18 @@ fn validate_task_entry(
             "AGENT_DEFINITION_INVALID".to_string(),
             "context 仅支持 fresh 或 fork。".to_string(),
         ));
+    }
+    if let Some(thread_id) = task.get("thread_id") {
+        let shape_ok = thread_id
+            .as_str()
+            .map(|text| text.trim().starts_with("thread-") && text.trim().len() > 7)
+            .unwrap_or(false);
+        if !shape_ok {
+            return Some((
+                "FORUM_ARGUMENT_INVALID".to_string(),
+                format!("{prefix}.thread_id 必须是 thread-<序号>。"),
+            ));
+        }
     }
     if context == "fork" && !config.allow_fork {
         return Some((

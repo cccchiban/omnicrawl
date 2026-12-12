@@ -7,7 +7,7 @@ use super::model_port::{ActiveAssistantSlot, build_model_runtime, is_empty_reply
 use super::protocol::{PortFailure};
 
 use super::turn::Conn;
-use omnicrawl_controllers::tool_args::is_subagent_tool;
+use omnicrawl_controllers::tool_args::is_kernel_subagent_tool;
 
 /// 工具端口：整批交给宿主执行，按调用顺序取回观察。
 pub(super) struct RemoteTools {
@@ -463,7 +463,7 @@ impl RemoteTools {
             let (ok, output) = run_computer_use(&self.conn, &call.arguments, &call.id);
             return Some(self.local_observation(call, ok, &output));
         }
-        if is_subagent_tool(&call.name) {
+        if is_kernel_subagent_tool(&call.name) {
             let (ok, output) =
                 run_subagent_tool(&call.name, &self.conn, &call.arguments, &call.id);
             return Some(self.local_observation(call, ok, &output));

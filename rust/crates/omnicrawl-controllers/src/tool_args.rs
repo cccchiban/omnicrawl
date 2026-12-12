@@ -365,6 +365,10 @@ pub fn public_tool_arguments(tool_name: &str, arguments: &Map<String, Value>) ->
         return public_windows_desktop_arguments(tool_name, arguments);
     }
 
+    if tool_name == FORUM_TOOL_NAME {
+        return public_forum_arguments(arguments);
+    }
+
     if !is_subagent_tool(tool_name) {
         return Value::Object(arguments.clone());
     }
@@ -453,6 +457,53 @@ pub const SUBAGENT_TOOL_NAMES: [&str; 5] = [
 /// 是否为 SubAgent 家族的工具名。
 pub fn is_subagent_tool(name: &str) -> bool {
     SUBAGENT_TOOL_NAMES.contains(&name)
+}
+
+/// 论坛工具名：主代理用它开 Thread、指派、审单与关单。
+pub const FORUM_TOOL_NAME: &str = "forum";
+
+/// 是否为内核自持的协作工具（SubAgent 家族 + 论坛）。
+pub fn is_kernel_subagent_tool(name: &str) -> bool {
+    is_subagent_tool(name) || name == FORUM_TOOL_NAME
+}
+
+/// 论坛参数投影：只暴露动作与定位键，标题、正文、理由与关单依据只留长度。
+///
+/// 论坛正文会带代码片段与命令输出，原样进事件日志等于绕过脱敏。
+fn public_forum_arguments(arguments: &Map<String, Value>) -> Value {
+    let mut public = Map::new();
+    let action = arguments
+        .get("action")
+        .map(python_text)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    public.insert("action".to_string(), Value::from(action));
+    for key in ["thread_id", "issue_id", "assignee", "verdict"] {
+        let Some(value) = arguments.get(key) else {
+            continue;
+        };
+        let raw = python_text(value);
+        let text = omnicrawl_session::redaction::redact_sensitive_text(raw.trim());
+        if !text.is_empty() {
+            public.insert(key.to_string(), Value::from(truncate_chars(&text, 200)));
+        }
+    }
+    if let Some(ids) = arguments.get("issue_ids").and_then(Value::as_array) {
+        public.insert("issue_count".to_string(), Value::from(ids.len()));
+    }
+    if let Some(checked) = arguments.get("checked").and_then(Value::as_array) {
+        public.insert("checked_count".to_string(), Value::from(checked.len()));
+    }
+    for key in ["title", "body", "reason", "resolution"] {
+        if let Some(text) = arguments.get(key).and_then(Value::as_str) {
+            public.insert(
+                format!("{key}_chars"),
+                Value::from(text.chars().count()),
+            );
+        }
+    }
+    Value::Object(public)
 }
 
 /// 桌面自动化参数投影：输入文本与剪贴板内容只暴露长度。
