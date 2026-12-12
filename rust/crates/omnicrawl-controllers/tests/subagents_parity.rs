@@ -320,6 +320,7 @@ fn builtin_roles_are_discovered_without_any_user_definition() {
         vec![
             "computer-use".to_string(),
             "explore".to_string(),
+            "fix".to_string(),
             "general-purpose".to_string(),
             "plan".to_string(),
             "review".to_string(),
@@ -356,6 +357,7 @@ fn embedded_builtin_roles_cover_missing_template_directory() {
         vec![
             "computer-use".to_string(),
             "explore".to_string(),
+            "fix".to_string(),
             "general-purpose".to_string(),
             "plan".to_string(),
             "review".to_string(),

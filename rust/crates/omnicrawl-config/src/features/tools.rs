@@ -10,7 +10,7 @@ use crate::error::ConfigError;
 use crate::toml::Value;
 
 /// 可开关的内置工具（含条件注册工具；未注册条件下配置开关不会报错）。
-pub const TOOL_SWITCH_KEYS: [&str; 32] = [
+pub const TOOL_SWITCH_KEYS: [&str; 33] = [
     "list",
     "find",
     "read",
@@ -36,6 +36,7 @@ pub const TOOL_SWITCH_KEYS: [&str; 32] = [
     "subagent_cancel",
     "subagent_apply_worktree",
     "subagent_discard_worktree",
+    "forum",
     "update_todos",
     "memory_search",
     "memory_read",

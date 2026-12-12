@@ -1160,6 +1160,40 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// 子代理的只读论坛入口名：干活途中自查有没有人开过同一张单。
+///
+/// 父代理不声明它（用 `subagent_list` 的 `threads`），所以它属于「子代理专属工具」。
+pub const THREAD_READ_TOOL_NAME: &str = "thread_read";
+
+/// 子代理从 Inject 快照之后唯一能主动读的论坛视图：只含未关单。
+pub fn thread_read_view(thread: &Thread, task_id: &str, limit: usize) -> Value {
+    let mut open: Vec<&Issue> = thread
+        .issues
+        .iter()
+        .filter(|issue| issue.status.is_open())
+        .collect();
+    open.sort_by(|a, b| a.severity.cmp(&b.severity).then_with(|| a.id.cmp(&b.id)));
+    let truncated = open.len() > limit;
+    let items: Vec<Value> = open
+        .iter()
+        .take(limit)
+        .map(|issue| issue_digest(issue, Some(task_id)))
+        .collect();
+    let mine: Vec<&str> = open
+        .iter()
+        .filter(|issue| issue.assignee.as_deref() == Some(task_id))
+        .map(|issue| issue.id.as_str())
+        .collect();
+    json!({
+        "thread_id": thread.id,
+        "title": thread.title,
+        "status": thread.status.as_str(),
+        "items": items,
+        "mine": mine,
+        "truncated": truncated,
+    })
+}
+
 /// 给注入与 `subagent_list` 用的最小单条投影。
 pub fn issue_digest(issue: &Issue, for_assignee: Option<&str>) -> Value {
     json!({

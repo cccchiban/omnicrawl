@@ -44,6 +44,8 @@ const TOOL_DISPLAY_ICONS: &[(&str, &str)] = &[
     ("subagent_cancel", "◇"),
     ("subagent_apply_worktree", "◇"),
     ("subagent_discard_worktree", "◇"),
+    ("thread_read", "◇"),
+    ("forum", "◇"),
     ("update_todos", "☑"),
     ("memory_search", "◎"),
     ("memory_read", "◎"),

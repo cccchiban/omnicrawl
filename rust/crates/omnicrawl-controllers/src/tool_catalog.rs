@@ -232,6 +232,24 @@ pub fn windows_tool_specs() -> Vec<ToolSpec> {
         .collect()
 }
 
+/// 子代理专属工具的声明：父代理不声明，只在子回合里按角色白名单补进工具表。
+///
+/// 与 `windows_tool_specs` 同一思路——目录里单独成组，`build_agent_tools` 不读它。
+pub fn subagent_child_tool_specs() -> Vec<ToolSpec> {
+    group("subagent_child")
+        .iter()
+        .map(ToolSpec::from_entry)
+        .collect()
+}
+
+/// 按名字取一条子代理专属工具声明；不在该组时返回 `None`。
+pub fn subagent_child_tool_spec(name: &str) -> Option<ToolSpec> {
+    group("subagent_child")
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some(name))
+        .map(ToolSpec::from_entry)
+}
+
 /// 构建 Agent 可用工具表；执行函数仍由宿主绑定提供。
 ///
 /// `options.disabled_tools` 中的名称（含 MCP 动态工具）不会出现在结果里：模型不可见即

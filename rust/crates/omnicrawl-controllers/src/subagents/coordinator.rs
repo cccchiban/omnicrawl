@@ -13,7 +13,7 @@ use crate::subagents::read_only::READ_ONLY_COMMAND_TOOL_NAMES;
 use crate::subagents::verify::VERIFY_COMMAND_TOOL_NAME;
 
 /// delegated-read-only 可直接继承的只读工具。
-pub const READ_ONLY_TOOL_NAMES: [&str; 9] = [
+pub const READ_ONLY_TOOL_NAMES: [&str; 10] = [
     "list",
     "find",
     "read",
@@ -23,7 +23,14 @@ pub const READ_ONLY_TOOL_NAMES: [&str; 9] = [
     "memory_search",
     "memory_read",
     "memory_expand_related",
+    "thread_read",
 ];
+
+/// 子代理专属工具：父代理不声明，内核在子回合里按角色白名单补声明。
+///
+/// 名单必须与 `tool_catalog::subagent_child` 组一致；这里只用于 `available` 放行，
+/// 真正的 schema 由 `subagent_child_tool_spec` 提供。
+pub const CHILD_ONLY_TOOL_NAMES: [&str; 1] = [crate::subagents::forum::THREAD_READ_TOOL_NAME];
 
 /// 只读 profile 硬拒绝的本地写入口与递归调度。
 pub const READ_ONLY_BLOCKED_TOOL_NAMES: [&str; 9] = [
@@ -223,8 +230,17 @@ pub fn select_profile_tools(
     parent_tools: &[String],
     verify_tools: &[String],
 ) -> ToolSelection {
+    // 子代理专属工具不在父代理的声明里，但角色模板可以点名要它：只补「模板里明确列了」
+    // 的那几个，避免无白名单的只读角色凭空多出一个入口（那会改变既有角色的工具面）。
+    let mut available: Vec<String> = parent_tools.to_vec();
+    for name in CHILD_ONLY_TOOL_NAMES {
+        if definition.tools.iter().any(|item| item == name)
+            && !available.iter().any(|item| item == name)
+        {
+            available.push(name.to_string());
+        }
+    }
     if definition.permission_mode == "explicit-command-allowlist" {
-        let mut available: Vec<String> = parent_tools.to_vec();
         for name in verify_tools {
             if !available.contains(name) {
                 available.push(name.clone());
@@ -233,15 +249,15 @@ pub fn select_profile_tools(
         return filter_profile_tools(definition, &available, &verify_tool_names(), true);
     }
     if definition.permission_mode == "standard" {
-        return filter_profile_tools(definition, parent_tools, &standard_tool_names(), false);
+        return filter_profile_tools(definition, &available, &standard_tool_names(), false);
     }
 
-    let profile: Vec<String> = parent_tools
+    let profile: Vec<String> = available
         .iter()
         .filter(|name| !READ_ONLY_BLOCKED_TOOL_NAMES.contains(&name.as_str()))
         .cloned()
         .collect();
-    let mut selection = filter_profile_tools(definition, parent_tools, &profile, false);
+    let mut selection = filter_profile_tools(definition, &available, &profile, false);
     for name in selection.names.clone() {
         if READ_ONLY_TOOL_NAMES.contains(&name.as_str())
             && !selection.clear_confirmation.contains(&name)

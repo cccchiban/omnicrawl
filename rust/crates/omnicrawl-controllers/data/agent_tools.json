@@ -428,6 +428,17 @@
         "run_in_subprocess": true,
         "runner": "forum"
       }
+    ],
+    "subagent_child": [
+      {
+        "name": "thread_read",
+        "description": "是什么：读取协作 Thread 的未关 Issue 清单，用来自查「这问题是不是已经有人开了」。怎么做：派给你的任务里带了 thread_id 就先用它看一眼，再决定是否重复开单；只读，不写。怎样做：传 thread_id（thread-<序号>）。返回 items（未关单摘要，含 severity/status/code_location）、mine（指派给你的单号）、truncated（是否截断）。建议：开新单前先查；发现范围外的问题只报不修，修复范围严格按你名下的单执行。",
+        "argument_schema": "{\"type\": \"object\", \"properties\": {\"thread_id\": {\"type\": \"string\", \"minLength\": 1, \"pattern\": \"^thread-[0-9]+$\"}}, \"required\": [\"thread_id\"], \"additionalProperties\": false}",
+        "requires_confirmation": false,
+        "model_output_is_bounded": false,
+        "run_in_subprocess": false,
+        "runner": "thread_read"
+      }
     ]
   },
   "group_rules": {

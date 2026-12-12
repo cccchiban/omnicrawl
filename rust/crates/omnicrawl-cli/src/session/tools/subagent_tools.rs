@@ -457,6 +457,52 @@ fn run_forum_tool(
     }
 }
 
+/// `thread_read`：子代理在干活途中自查 Thread 的未关单；只读，不写论坛。
+///
+/// `task_id` 取子回合的 `turn_id`（`BackgroundTools` 按任务号构造），用来标 `mine`。
+pub(crate) fn run_thread_read(
+    conn: &Rc<RefCell<Conn>>,
+    arguments: &Map<String, Value>,
+    task_id: &str,
+) -> (bool, String) {
+    use omnicrawl_controllers::subagents::forum::thread_read_view;
+    let thread_id = arguments
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if thread_id.is_empty() {
+        return (
+            false,
+            json_result_text(&top_level_error(
+                "FORUM_ARGUMENT_INVALID",
+                "缺少 thread_id。",
+            )),
+        );
+    }
+    let Some(forum) = conn.borrow().forum.clone() else {
+        return (
+            false,
+            json_result_text(&top_level_error(
+                "FORUM_THREAD_NOT_FOUND",
+                &format!("未找到 Thread：{thread_id}。"),
+            )),
+        );
+    };
+    let Some(thread) = forum.thread(&thread_id) else {
+        return (
+            false,
+            json_result_text(&top_level_error(
+                "FORUM_THREAD_NOT_FOUND",
+                &format!("未找到 Thread：{thread_id}。"),
+            )),
+        );
+    };
+    let value = thread_read_view(&thread, task_id, 20);
+    (true, json_result_text(&value))
+}
+
 /// 把子代理收尾事件落到论坛上：没绑 Thread 或论坛不存在时只告警，不改任务结果。
 fn apply_forum_event(conn: &Rc<RefCell<Conn>>, task: &PreparedTask, event: &ForumEvent) {
     use omnicrawl_controllers::subagents::forum::Actor;

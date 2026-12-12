@@ -55,7 +55,7 @@ const ALLOWED_ISOLATIONS: [&str; 2] = ["shared", "worktree"];
 /// 与 `rust/assets/templates/subagents/*.md` 是同一批文件，`include_str!` 让单文件
 /// 分发（`omnicrawl-desktop.exe`）不依赖安装目录旁有没有模板，也不怕用户删掉它们。
 /// 磁盘上定位到模板目录时仍以磁盘版本为准，仓库里改完立刻生效、无需重编。
-const EMBEDDED_BUILTIN_SUBAGENTS: [(&str, &str); 6] = [
+const EMBEDDED_BUILTIN_SUBAGENTS: [(&str, &str); 7] = [
     (
         "computer-use",
         include_str!("../../../../../rust/assets/templates/subagents/computer-use.md"),
@@ -63,6 +63,10 @@ const EMBEDDED_BUILTIN_SUBAGENTS: [(&str, &str); 6] = [
     (
         "explore",
         include_str!("../../../../../rust/assets/templates/subagents/explore.md"),
+    ),
+    (
+        "fix",
+        include_str!("../../../../../rust/assets/templates/subagents/fix.md"),
     ),
     (
         "general-purpose",

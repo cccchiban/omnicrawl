@@ -246,6 +246,27 @@ impl SubAgentRuntime {
             })
             .cloned()
             .collect();
+        // 子代理专属工具（`thread_read` 等）不在父代理的声明里：按任务白名单从目录补声明。
+        // 不补这一步，角色模板点名要的工具会永远调不到。
+        let declared: Vec<String> = config
+            .tools
+            .iter()
+            .filter_map(|item| {
+                item.pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        for name in &task.tool_names {
+            if declared.iter().any(|item| item == name) {
+                continue;
+            }
+            if let Some(spec) = omnicrawl_controllers::tool_catalog::subagent_child_tool_spec(name) {
+                config.tools.push(
+                    omnicrawl_controllers::tool_declarations::declaration(&spec),
+                );
+            }
+        }
         config.system_prompt = if task.context == "fork" {
             model_config.system_prompt.clone()
         } else {

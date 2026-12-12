@@ -240,15 +240,15 @@
   },
   {
    "name": "bogus",
-   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1abogus\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002"
+   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1abogus\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002"
   },
   {
    "name": "project_bogus",
-   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1aproject_bogus\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002"
+   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1aproject_bogus\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002"
   },
   {
    "name": "",
-   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1a\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002"
+   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1a\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002"
   }
  ],
  "tools_keys": [
@@ -277,6 +277,7 @@
   "subagent_cancel",
   "subagent_apply_worktree",
   "subagent_discard_worktree",
+  "forum",
   "update_todos",
   "memory_search",
   "memory_read",
@@ -311,6 +312,7 @@
   "subagent_cancel": true,
   "subagent_apply_worktree": true,
   "subagent_discard_worktree": true,
+  "forum": true,
   "update_todos": true,
   "memory_search": true,
   "memory_read": true,
@@ -347,6 +349,7 @@
     "subagent_cancel": true,
     "subagent_apply_worktree": true,
     "subagent_discard_worktree": true,
+  "forum": true,
     "update_todos": true,
     "memory_search": true,
     "memory_read": true,
@@ -388,6 +391,7 @@
     "subagent_cancel": true,
     "subagent_apply_worktree": true,
     "subagent_discard_worktree": true,
+  "forum": true,
     "update_todos": true,
     "memory_search": true,
     "memory_read": true,
@@ -436,6 +440,7 @@
     "subagent_cancel": true,
     "subagent_apply_worktree": true,
     "subagent_discard_worktree": true,
+  "forum": true,
     "update_todos": true,
     "memory_search": false,
     "memory_read": true,
@@ -467,7 +472,7 @@
    }
   },
   {
-   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1abogus\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002",
+   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1abogus\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002",
    "name": "\u975e\u6cd5\u5de5\u5177\u540d",
    "config": {
     "tools": {
@@ -508,7 +513,7 @@
    }
   },
   {
-   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1abogus\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002",
+   "error": "tools \u914d\u7f6e\u4e0d\u652f\u6301\u5de5\u5177\uff1abogus\u3002\u53ef\u7528\uff1alist, find, read, read_image, grep, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit\u3002",
    "text_after": "[tools]\nlist = true\n",
    "name": "\u975e\u6cd5\u540d\u4e0d\u5199\u76d8",
    "switches": {
