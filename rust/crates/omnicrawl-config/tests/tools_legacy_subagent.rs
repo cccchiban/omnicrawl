@@ -50,7 +50,11 @@ fn legacy_subagent_key_enables_every_split_tool() {
     );
     // 旧键读不出来时这里会直接 Err —— 那正是桌面端「没有读到 [tools] 配置」的成因。
     let switches = tools::load_tool_switches(&env, None).expect("旧键不该让整段失败");
-    assert_eq!(switches.len(), 32, "整段读到的是全量开关表");
+    assert_eq!(
+        switches.len(),
+        tools::TOOL_SWITCH_KEYS.len(),
+        "整段读到的是全量开关表"
+    );
     assert!(
         switches_with(&switches, &SUBAGENT_TOOLS),
         "subagent = true 应摊到 5 个现行键上"

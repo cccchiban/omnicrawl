@@ -15,6 +15,9 @@ use omnicrawl_controllers::subagents::coordinator::{
 };
 use omnicrawl_controllers::subagents::definitions::{AgentDefinition, AgentDefinitionRegistry};
 use omnicrawl_controllers::subagents::orchestration::fork_task_message;
+use omnicrawl_controllers::subagents::verify::{
+    verify_command_tool_spec, WorkspaceKind, VERIFY_COMMAND_TOOL_NAME,
+};
 use omnicrawl_ipc::bridge::KernelModelConfig;
 use omnicrawl_session::redaction::redact_sensitive_text;
 use serde_json::{json, Map, Value};
@@ -76,6 +79,9 @@ pub struct SubAgentExecution {
 pub struct SubAgentRuntime {
     pub config: SubAgentConfig,
     pub registry: AgentDefinitionRegistry,
+    /// 会话工作区根（判定 `verify_command` 检查表的依据）。
+    pub workspace_root: PathBuf,
+    pub workspace_kind: WorkspaceKind,
 }
 
 impl SubAgentRuntime {
@@ -88,7 +94,13 @@ impl SubAgentRuntime {
         let mut registry = AgentDefinitionRegistry::with_located_builtin(Some(home));
         let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         registry.discover(&workspace);
-        Ok(Self { config, registry })
+        let workspace_kind = WorkspaceKind::detect(&workspace);
+        Ok(Self {
+            config,
+            registry,
+            workspace_root: workspace,
+            workspace_kind,
+        })
     }
 
     pub fn enabled(&self) -> bool {
@@ -265,6 +277,23 @@ impl SubAgentRuntime {
                 config.tools.push(
                     omnicrawl_controllers::tool_declarations::declaration(&spec),
                 );
+            }
+        }
+        // `verify_command` 不在工具目录里：枚举按工作区生成，只能在这里补声明。
+        if task.tool_names.iter().any(|name| name == VERIFY_COMMAND_TOOL_NAME)
+            && !config.tools.iter().any(|item| {
+                item.pointer("/function/name").and_then(Value::as_str)
+                    == Some(VERIFY_COMMAND_TOOL_NAME)
+            })
+        {
+            if let Ok(spec) = verify_command_tool_spec(
+                self.workspace_kind,
+                "python3",
+                self.config.verify_command_timeout_seconds,
+            ) {
+                config
+                    .tools
+                    .push(omnicrawl_controllers::tool_declarations::declaration(&spec));
             }
         }
         config.system_prompt = if task.context == "fork" {

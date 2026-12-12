@@ -468,6 +468,10 @@ impl RemoteTools {
                 run_thread_read(&self.conn, &call.arguments, &self.turn_id);
             return Some(self.local_observation(call, ok, &output));
         }
+        if call.name == omnicrawl_controllers::subagents::verify::VERIFY_COMMAND_TOOL_NAME {
+            let (ok, output) = run_verify_command(&self.conn, &call.arguments);
+            return Some(self.local_observation(call, ok, &output));
+        }
         if is_kernel_subagent_tool(&call.name) {
             let (ok, output) =
                 run_subagent_tool(&call.name, &self.conn, &call.arguments, &call.id);
@@ -529,6 +533,7 @@ pub(crate) use subagent_tools::run_computer_use;
 pub(crate) use subagent_tools::run_subagent_tool;
 pub(crate) use subagent_tools::run_task_in_isolation;
 pub(crate) use subagent_tools::run_thread_read;
+pub(crate) use subagent_tools::run_verify_command;
 pub(crate) use subagent_tools::subagent_failure_code;
 pub(crate) use subagent_tools::{subagent_query_value, subagent_query_on_conn};
 pub(crate) use task_execution::execute_tasks;

@@ -385,6 +385,8 @@ pub struct Post {
     pub author: Actor,
     pub body: String,
     pub refs: Vec<String>,
+    /// 只对 fix 帖有意义：声明的改动文件（已归一化）。结构核对拿它和真实 diff 比。
+    pub files: Vec<String>,
     pub created_at: f64,
 }
 
@@ -546,6 +548,20 @@ impl ReviewPayload {
         }
         Ok(())
     }
+}
+
+/// 工具层入口：review 帖落库前先解析并按 Issue 的 `required_checks` 校验。
+///
+/// 关单时 `transition` 还会再校验一次；这里是「写坏帖之前就挡住」的那道。
+pub fn validate_review_post(
+    payload: &Value,
+    required_checks: usize,
+) -> Result<ReviewPayload, ForumError> {
+    let review = ReviewPayload::parse(&payload.to_string()).ok_or_else(|| {
+        ForumError::argument("review 帖必须是 JSON 对象，至少含 verdict、issue_id、evidence。")
+    })?;
+    review.validate(required_checks)?;
+    Ok(review)
 }
 
 fn string_list(value: Option<&Value>) -> Vec<String> {
@@ -712,6 +728,19 @@ impl Forum {
         body: &str,
         refs: &[String],
     ) -> Result<String, ForumError> {
+        self.post_with_files(actor, thread_id, kind, body, refs, &[])
+    }
+
+    /// 发帖并声明改动文件；只有 fix 帖需要 `files`，结构核对靠它比对真实 diff。
+    pub fn post_with_files(
+        &self,
+        actor: &Actor,
+        thread_id: &str,
+        kind: PostKind,
+        body: &str,
+        refs: &[String],
+        files: &[String],
+    ) -> Result<String, ForumError> {
         if kind.requires_moderator() && !actor.is_moderator() {
             return Err(ForumError::new(
                 codes::PERMISSION_DENIED,
@@ -728,6 +757,13 @@ impl Forum {
         if body.is_empty() {
             return Err(ForumError::argument("帖文正文不能为空。"));
         }
+        let mut declared: Vec<String> = files
+            .iter()
+            .map(|path| normalize_repo_path(path))
+            .filter(|path| !path.is_empty())
+            .collect();
+        declared.sort();
+        declared.dedup();
         let mut state = self.lock();
         let now = now_seconds();
         let thread = state
@@ -753,6 +789,7 @@ impl Forum {
             author: actor.clone(),
             body,
             refs: refs.to_vec(),
+            files: declared,
             created_at: now,
         });
         Ok(id)
@@ -1291,6 +1328,148 @@ pub fn thread_snapshot(thread: &Thread, task_id: &str) -> String {
     }
 }
 
+// ===== 层级一：结构核对 =====
+//
+// 纯函数，不碰论坛状态：调用方把 Issue、它的 fix 帖与真实 diff 事实传进来，
+// 拿回一串可分类的违规。这一层只保证「单子真的对应到一次改动」，不保证改得对。
+
+pub const FIX_NOT_ASSIGNEE: &str = "FIX_NOT_ASSIGNEE";
+pub const FIX_SCOPE_MISMATCH: &str = "FIX_SCOPE_MISMATCH";
+pub const FIX_LOCATION_UNTOUCHED: &str = "FIX_LOCATION_UNTOUCHED";
+
+/// 真实 diff 的事实面。
+///
+/// `collected = false` 表示没有可靠来源（shared 模式还没记 baseline）：此时只核对
+/// fix 帖归属，不判文件范围——用「没数据」去判越界会误伤所有任务。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffFacts {
+    pub collected: bool,
+    pub files: Vec<String>,
+}
+
+impl DiffFacts {
+    pub fn new<I: IntoIterator<Item = String>>(files: I) -> Self {
+        let mut files: Vec<String> = files
+            .into_iter()
+            .map(|path| normalize_repo_path(&path))
+            .filter(|path| !path.is_empty())
+            .collect();
+        files.sort();
+        files.dedup();
+        Self {
+            collected: true,
+            files,
+        }
+    }
+
+    /// 没有 diff 来源：只做归属核对。
+    pub fn unknown() -> Self {
+        Self::default()
+    }
+
+    /// 路径是否落在本次 diff 里；允许绝对路径与相对路径互为后缀。
+    pub fn covers(&self, path: &str) -> bool {
+        let target = normalize_repo_path(path);
+        if target.is_empty() {
+            return false;
+        }
+        self.files
+            .iter()
+            .any(|file| *file == target || file.ends_with(&format!("/{target}")) || target.ends_with(&format!("/{file}")))
+    }
+}
+
+/// 一条结构违规；`code` 是稳定字符串，上层按它分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// 层级一：机器核对 fix 帖与真实 diff。
+///
+/// 三项检查对应三种「关单但没干活」：帖不是执行方发的、改动范围与声明不符、
+/// 问题定位的文件根本没被碰。
+pub fn structural_check(issue: &Issue, fix_post: Option<&Post>, facts: &DiffFacts) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    let Some(post) = fix_post else {
+        violations.push(Violation {
+            code: FIX_NOT_ASSIGNEE,
+            detail: format!("{} 没有 fix 帖。", issue.id),
+        });
+        return violations;
+    };
+    let assignee = issue.assignee.as_deref().unwrap_or_default();
+    if assignee.is_empty() || post.author.task_id() != Some(assignee) {
+        violations.push(Violation {
+            code: FIX_NOT_ASSIGNEE,
+            detail: format!(
+                "fix 帖作者是 {}，Issue 的 assignee 是 {}。",
+                post.author.as_str(),
+                if assignee.is_empty() { "（未指派）" } else { assignee }
+            ),
+        });
+    }
+    if !post.refs.iter().any(|item| item == &issue.id) {
+        violations.push(Violation {
+            code: FIX_NOT_ASSIGNEE,
+            detail: format!("fix 帖没有挂到 {} 上。", issue.id),
+        });
+    }
+    if !facts.collected {
+        return violations;
+    }
+    if post.files != facts.files {
+        let missing: Vec<&String> = post
+            .files
+            .iter()
+            .filter(|file| !facts.files.contains(file))
+            .collect();
+        let extra: Vec<&String> = facts
+            .files
+            .iter()
+            .filter(|file| !post.files.contains(file))
+            .collect();
+        violations.push(Violation {
+            code: FIX_SCOPE_MISMATCH,
+            detail: format!(
+                "声明 {} 个文件、实际改动 {} 个；声明了但没改：{}；改了但没声明：{}。",
+                post.files.len(),
+                facts.files.len(),
+                if missing.is_empty() {
+                    "无".to_string()
+                } else {
+                    missing.iter().map(|file| file.as_str()).collect::<Vec<_>>().join("、")
+                },
+                if extra.is_empty() {
+                    "无".to_string()
+                } else {
+                    extra.iter().map(|file| file.as_str()).collect::<Vec<_>>().join("、")
+                },
+            ),
+        });
+    }
+    if let Some(location) = issue.evidence.code_location.as_deref() {
+        let target = location.split(':').next().unwrap_or_default().trim();
+        if !target.is_empty() && !facts.covers(target) {
+            violations.push(Violation {
+                code: FIX_LOCATION_UNTOUCHED,
+                detail: format!("Issue 定位在 {target}，本次 diff 没有碰它。"),
+            });
+        }
+    }
+    violations
+}
+
+/// 统一的路径归一化：反斜杠转正斜杠、去 `./` 前缀、去首尾空白。
+fn normalize_repo_path(path: &str) -> String {
+    let mut text = path.trim().replace('\\', "/");
+    while let Some(rest) = text.strip_prefix("./") {
+        text = rest.to_string();
+    }
+    text.trim_end_matches('/').to_string()
+}
+
 // ===== 工具入口契约 =====
 //
 // 论坛有三层闸：`validate_forum_op`（动作白名单 + 字段形状，工具入口前）、`Forum::post` /
@@ -1728,13 +1907,15 @@ impl Forum {
                 let issue = self
                     .issue(&issue_id)
                     .ok_or_else(|| ForumError::issue_not_found(&issue_id))?;
-                let body = json!({
+                let body_value = json!({
                     "verdict": verdict,
                     "issue_id": issue_id,
                     "checked": checked,
                     "evidence": evidence,
-                })
-                .to_string();
+                });
+                // 坏 review 帖不应先落库再在关单时才炸：入口就按 Issue 的要求校验。
+                validate_review_post(&body_value, issue.required_checks)?;
+                let body = body_value.to_string();
                 let post_id = self.post(
                     actor,
                     &issue.thread_id,
@@ -1939,12 +2120,13 @@ impl Forum {
             } else {
                 &fix.verify
             });
-            match self.post(
+            match self.post_with_files(
                 actor,
                 thread_id,
                 PostKind::Fix,
                 &body,
                 std::slice::from_ref(&fix.issue_id),
+                &fix.files,
             ) {
                 Ok(post_id) => {
                     notes.push(format!("修复帖 {post_id}（{}）", fix.issue_id));

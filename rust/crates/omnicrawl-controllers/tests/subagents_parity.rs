@@ -23,8 +23,9 @@ use omnicrawl_controllers::subagents::recovery::{
     rebuild_task_snapshots_from_session_events, LifecycleEvent,
 };
 use omnicrawl_controllers::subagents::verify::{
-    parse_verify_arguments, verify_checks, verify_command_description, verify_command_schema,
-    VERIFY_COMMAND_TOOL_NAME,
+    parse_verify_arguments, parse_verify_arguments_for, verify_checks, verify_checks_for,
+    verify_command_description, verify_command_schema, verify_command_schema_for,
+    verify_command_tool_spec, WorkspaceKind, VERIFY_COMMAND_TOOL_NAME,
 };
 use serde_json::{json, Value};
 
@@ -563,6 +564,69 @@ fn verify_checks_and_arguments_match_python() {
             }
         }
     }
+
+    // 阶段 D 步骤 12：同一套断言按工作区再来一遍（Python 基线不动）。
+    let rust_checks = verify_checks_for(WorkspaceKind::Rust, "<PYTHON>");
+    let rust_ids: Vec<&str> = rust_checks
+        .iter()
+        .map(|check| check.identifier.as_str())
+        .collect();
+    assert_eq!(
+        rust_ids,
+        vec!["cargo_tests", "cargo_fmt_check", "git_diff_check"]
+    );
+    assert_eq!(
+        rust_checks[0].argv,
+        vec!["cargo", "test", "--workspace", "--quiet"]
+    );
+    assert_eq!(
+        rust_checks[1].argv,
+        vec!["cargo", "fmt", "--all", "--", "--check"]
+    );
+    assert_eq!(
+        rust_checks[2].argv,
+        vec!["git", "diff", "--check"]
+    );
+
+    let rust_schema: Value = serde_json::from_str(
+        &verify_command_schema_for(WorkspaceKind::Rust, "<PYTHON>", 120).expect("rust schema"),
+    )
+    .expect("rust schema 不是 JSON");
+    assert_eq!(
+        rust_schema["properties"]["check"]["enum"],
+        json!(["cargo_tests", "cargo_fmt_check", "git_diff_check"])
+    );
+
+    // Rust 工作区不认 Python 检查标识，也不认 Python 工作区的标识。
+    let python_only = json!({"check": "unit_tests"});
+    assert!(parse_verify_arguments_for(WorkspaceKind::Rust, &python_only, "<PYTHON>", 120).is_err());
+    assert!(parse_verify_arguments_for(WorkspaceKind::Python, &json!({"check": "cargo_tests"}), "<PYTHON>", 120).is_err());
+    let (check, timeout) =
+        parse_verify_arguments_for(WorkspaceKind::Rust, &json!({"check": "cargo_fmt_check"}), "<PYTHON>", 120)
+            .expect("cargo_fmt_check 应可用");
+    assert_eq!(check.identifier, "cargo_fmt_check");
+    assert_eq!(timeout, 120);
+
+    // 子代理声明同样按 kind 生成：名字固定、枚举跟表走、不需要确认。
+    let spec = verify_command_tool_spec(WorkspaceKind::Rust, "<PYTHON>", 120).expect("tool spec");
+    assert_eq!(spec.name, VERIFY_COMMAND_TOOL_NAME);
+    assert!(!spec.requires_confirmation);
+    assert!(spec.argument_schema.contains("cargo_tests"));
+    assert!(!spec.argument_schema.contains("unit_tests"));
+
+    // 工作区判定：本仓库根没有 Cargo.toml，靠 rust/Cargo.toml 认出来。
+    let root = repo_root();
+    assert_eq!(WorkspaceKind::detect(&root), WorkspaceKind::Rust);
+    assert_eq!(WorkspaceKind::detect(&root.join("rust")), WorkspaceKind::Rust);
+    assert_eq!(
+        WorkspaceKind::command_root(&WorkspaceKind::Rust, &root),
+        root.join("rust")
+    );
+    assert_eq!(
+        WorkspaceKind::detect(&root.join("designs")),
+        WorkspaceKind::Rust,
+        "子目录调用时仍按当前根判定（designs 无 Cargo.toml，但根有 rust/Cargo.toml）"
+    );
 }
 
 #[test]
