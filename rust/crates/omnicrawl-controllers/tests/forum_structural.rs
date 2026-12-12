@@ -4,9 +4,11 @@
 //! 归属（谁发的、挂在哪张单上）、范围（声明文件 == 实际 diff）、定位（Issue 指的文件被碰过）。
 
 use omnicrawl_controllers::subagents::{
-    structural_check, Actor, DiffFacts, Evidence, Forum, Issue, IssueStatus, NewIssue, Post,
-    PostKind, Transition, FIX_LOCATION_UNTOUCHED, FIX_NOT_ASSIGNEE, FIX_SCOPE_MISMATCH,
+    structural_check, Actor, DiffFacts, Evidence, Forum, ForumEvent, ForumFix, ForumOp, Issue,
+    IssueStatus, NewIssue, Post, PostKind, Transition, FIX_LOCATION_UNTOUCHED, FIX_NOT_ASSIGNEE,
+    FIX_SCOPE_MISMATCH,
 };
+use serde_json::json;
 
 const TASK_A: &str = "task-0123456789ab";
 const TASK_B: &str = "task-ba9876543210";
@@ -215,4 +217,160 @@ fn absolute_path_covers_relative_location() {
     // 范围会因为路径形态不同而报警，但定位检查必须认出是同一个文件。
     let codes = codes(&issue, Some(&post), &facts);
     assert!(!codes.contains(&FIX_LOCATION_UNTOUCHED));
+}
+
+#[test]
+fn close_without_fix_post_is_refused() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue_id) = setup(&forum);
+    let review = json!({
+        "issue_id": issue_id,
+        "verdict": "pass",
+        "checked": ["1. 已核", "2. 已核"],
+        "evidence": ["rust/src/a.rs:1"]
+    });
+    forum
+        .apply(&moderator(), ForumOp::Review, &review, "run-1")
+        .expect("review 落库");
+    let close = json!({"issue_id": issue_id, "resolution": "核过"});
+    let error = forum
+        .apply(&moderator(), ForumOp::Close, &close, "run-1")
+        .expect_err("没有 fix 帖不能关单");
+    assert_eq!(error.code(), "FORUM_FIX_POST_REQUIRED");
+    assert_eq!(forum.issue(&issue_id).unwrap().status, IssueStatus::Fixing);
+    let _ = thread;
+}
+
+// ===== 接线：apply_event 在进入待审前先跑层级一 =====
+
+fn fix_event(issue_id: &str, files: &[&str]) -> ForumEvent {
+    ForumEvent {
+        fix: Some(ForumFix {
+            issue_id: issue_id.to_string(),
+            files: files.iter().map(|file| (*file).to_string()).collect(),
+            verify: "cargo test -p demo".to_string(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn event_with_matching_facts_moves_issue_to_pending_review() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue_id) = setup(&forum);
+    let facts = DiffFacts::new(vec!["rust/src/a.rs".to_string()]);
+
+    let notes =
+        forum.apply_event_with_facts(&task(TASK_A), &thread, &fix_event(&issue_id, &["rust/src/a.rs"]), &facts);
+    assert!(
+        notes.iter().any(|note| note.contains("fixed_pending_review")),
+        "{notes:?}"
+    );
+    assert_eq!(
+        forum.issue(&issue_id).unwrap().status,
+        IssueStatus::FixedPendingReview
+    );
+}
+
+#[test]
+fn event_with_extra_changed_file_stays_fixing() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue_id) = setup(&forum);
+    let facts = DiffFacts::new(vec![
+        "rust/src/a.rs".to_string(),
+        "rust/src/unrelated.rs".to_string(),
+    ]);
+
+    let notes =
+        forum.apply_event_with_facts(&task(TASK_A), &thread, &fix_event(&issue_id, &["rust/src/a.rs"]), &facts);
+    assert!(
+        notes.iter().any(|note| note.contains(FIX_SCOPE_MISMATCH)),
+        "{notes:?}"
+    );
+    assert_eq!(forum.issue(&issue_id).unwrap().status, IssueStatus::Fixing);
+    // fix 帖仍然落库：证据不能因为不合规被丢掉。
+    assert!(last_fix(&forum, &thread).files.contains(&"rust/src/a.rs".to_string()));
+}
+
+#[test]
+fn event_that_never_touched_the_location_stays_fixing() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue_id) = setup(&forum);
+    let facts = DiffFacts::new(vec!["rust/src/b.rs".to_string()]);
+
+    let notes =
+        forum.apply_event_with_facts(&task(TASK_A), &thread, &fix_event(&issue_id, &["rust/src/b.rs"]), &facts);
+    assert!(
+        notes.iter().any(|note| note.contains(FIX_LOCATION_UNTOUCHED)),
+        "{notes:?}"
+    );
+    assert_eq!(forum.issue(&issue_id).unwrap().status, IssueStatus::Fixing);
+}
+
+#[test]
+fn event_without_facts_falls_back_to_authorship_only() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue_id) = setup(&forum);
+
+    let notes = forum.apply_event(&task(TASK_A), &thread, &fix_event(&issue_id, &["rust/src/a.rs"]));
+    assert!(
+        notes.iter().any(|note| note.contains("fixed_pending_review")),
+        "{notes:?}"
+    );
+    assert_eq!(
+        forum.issue(&issue_id).unwrap().status,
+        IssueStatus::FixedPendingReview
+    );
+}
+
+#[test]
+fn request_close_with_mismatched_facts_is_rejected() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue_id) = setup(&forum);
+    post_fix(&forum, &thread, &issue_id, &["rust/src/a.rs"]);
+    let facts = DiffFacts::new(vec!["rust/src/b.rs".to_string()]);
+    let event = ForumEvent {
+        request_close: vec![issue_id.clone()],
+        ..Default::default()
+    };
+
+    let notes = forum.apply_event_with_facts(&task(TASK_A), &thread, &event, &facts);
+    assert!(
+        notes.iter().any(|note| note.contains("请求关闭失败")),
+        "{notes:?}"
+    );
+    assert_eq!(forum.issue(&issue_id).unwrap().status, IssueStatus::Fixing);
+}
+
+#[test]
+fn thread_load_counts_active_review_and_open() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue_id) = setup(&forum);
+    let load = forum.thread_load(&thread).unwrap();
+    assert_eq!((load.active, load.review, load.open), (1, 0, 0));
+
+    let _open = forum
+        .open_issue(
+            &moderator(),
+            &thread,
+            NewIssue::new("还没派", "正文", evidence()),
+        )
+        .expect("open issue");
+    let load = forum.thread_load(&thread).unwrap();
+    assert_eq!((load.active, load.review, load.open), (1, 0, 1));
+
+    post_fix(&forum, &thread, &issue_id, &["rust/src/a.rs"]);
+    forum
+        .transition(
+            &task(TASK_A),
+            &issue_id,
+            Transition::new(IssueStatus::FixedPendingReview),
+        )
+        .expect("进入待审");
+    let load = forum.thread_load(&thread).unwrap();
+    assert_eq!((load.active, load.review, load.open), (1, 1, 1));
+
+    // 本批任务自己名下的单不算：spawn 前不能拿自己的单挡自己。
+    let load = forum.thread_load_excluding(&thread, &[TASK_A]).unwrap();
+    assert_eq!((load.active, load.review, load.open), (0, 0, 1));
 }

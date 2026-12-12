@@ -104,6 +104,41 @@ pub fn capture_baseline(
         .map_err(|error| WorktreeError::new(error.message()))
 }
 
+/// 相对 dispatch 基线的改动文件集合（shared 模式的结构核对来源）。
+///
+/// 取 `git diff --name-only <head>`（已提交 + 未提交的跟踪文件）与未跟踪文件的并集，
+/// 再减去基线时就已存在的脏文件：那些不是这次任务改的。代价是「派发前就脏、派发后
+/// 又被改」的文件会被漏掉——baseline 只存了路径，没有内容摘要，分不清前后。
+pub fn diff_since_baseline(
+    root: &Path,
+    baseline: &omnicrawl_controllers::subagents::forum::Baseline,
+) -> Result<Vec<String>, WorktreeError> {
+    let (code, tracked) = run_git(&["diff", "--name-only", &baseline.head], root, false)?;
+    if code != 0 {
+        return Err(WorktreeError::new(format!(
+            "git diff {} 失败，无法计算 dispatch 后的改动。",
+            baseline.head
+        )));
+    }
+    let (code, untracked) = run_git(&["ls-files", "--others", "--exclude-standard"], root, false)?;
+    if code != 0 {
+        return Err(WorktreeError::new(
+            "git ls-files 失败，无法列出未跟踪文件。",
+        ));
+    }
+    let mut files: Vec<String> = tracked
+        .lines()
+        .chain(untracked.lines())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !baseline.dirty.iter().any(|dirty| dirty == line))
+        .map(str::to_string)
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 /// 一行 porcelain：前两列是状态位，第三列起是路径；重命名取 `->` 后的新路径。
 fn porcelain_path(line: &str) -> Option<String> {
     let rest = line.get(3..)?.trim();
@@ -658,6 +693,23 @@ mod tests {
             "gitignore 内的路径不应进 dirty：{:?}",
             baseline.dirty
         );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn diff_since_baseline_excludes_pre_dirty_and_sees_new_files() {
+        let repo = setup_repo("diff-baseline");
+        std::fs::write(repo.join("dirty.txt"), "pre\n").expect("写派发前脏文件");
+        let baseline = capture_baseline(&repo).expect("记录基线");
+        assert!(baseline.dirty.contains(&"dirty.txt".to_string()));
+
+        // 派发后只改 a.txt 并新增 c.txt；dirty.txt 没动过，不应算成本次改动。
+        std::fs::write(repo.join("a.txt"), "two\n").expect("改文件");
+        std::fs::write(repo.join("c.txt"), "new\n").expect("新增文件");
+        let files = diff_since_baseline(&repo, &baseline).expect("做差集");
+        assert!(files.contains(&"a.txt".to_string()), "{files:?}");
+        assert!(files.contains(&"c.txt".to_string()), "{files:?}");
+        assert!(!files.contains(&"dirty.txt".to_string()), "{files:?}");
         let _ = std::fs::remove_dir_all(&repo);
     }
 

@@ -443,6 +443,22 @@ fn run_forum_tool(
     if let Some((code, message)) = validate_forum_op(&op, &actor, &payload) {
         return (false, json_result_text(&top_level_error(&code, &message)));
     }
+    let forum = {
+        let mut borrowed = conn.borrow_mut();
+        borrowed
+            .forum
+            .get_or_insert_with(|| Forum::new(retention_seconds))
+            .clone()
+    };
+    // 背压先于落库：审核积压或 Thread 到顶时，dispatch 本身就该被挡住。
+    if matches!(op, ForumOp::Dispatch) {
+        if let Some(reason) = dispatch_stop_reason(conn, runtime, &forum, &payload) {
+            return (
+                false,
+                json_result_text(&top_level_error("FORUM_DISPATCH_STOPPED", &reason)),
+            );
+        }
+    }
     // shared 工作区派发必须带基线：模型没给就在这里补，补不到就拒绝。
     let mut baseline_policy = BaselinePolicy::Optional;
     if matches!(op, ForumOp::Dispatch) {
@@ -466,19 +482,54 @@ fn run_forum_tool(
             }
         }
     }
-    let forum = {
-        let mut borrowed = conn.borrow_mut();
-        borrowed
-            .forum
-            .get_or_insert_with(|| Forum::new(retention_seconds))
-            .clone()
-    };
     match forum.apply_with_baseline_policy(&actor, op, &payload, actor.as_str(), baseline_policy) {
         Ok(value) => (true, json_result_text(&value)),
         Err(error) => (
             false,
             json_result_text(&top_level_error(error.code(), error.message())),
         ),
+    }
+}
+
+/// dispatch 前的背压判定：审核积压优先于新派发，Thread 活跃数到顶就停。
+///
+/// `Queue` 不挡：派发只是把单挂到已存在的任务上，真正排队由任务管理器负责。
+fn dispatch_stop_reason(
+    conn: &Rc<RefCell<Conn>>,
+    runtime: &SubAgentRuntime,
+    forum: &omnicrawl_controllers::subagents::forum::Forum,
+    payload: &Value,
+) -> Option<String> {
+    use omnicrawl_controllers::subagents::coordinator::{decide_dispatch, Decision, DispatchInput};
+    let thread_id = payload
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let load = forum.thread_load(thread_id)?;
+    let (running, queued) = {
+        let borrowed = conn.borrow();
+        borrowed
+            .tasks
+            .as_ref()
+            .map(|manager| {
+                let load = manager.load(SUBAGENT_OWNER_ID, None);
+                (load.running, load.queued)
+            })
+            .unwrap_or((0, 0))
+    };
+    let input = DispatchInput {
+        thread_active: load.active,
+        global_running: running + queued,
+        max_workers: runtime.config.model_request_concurrency as usize,
+        review_backlog: load.review,
+        dispatch_backlog: load.open,
+        depends_on_active: false,
+        idle_same_role: None,
+    };
+    match decide_dispatch(&input) {
+        Decision::Stop { reason } => Some(reason),
+        _ => None,
     }
 }
 
@@ -706,7 +757,14 @@ fn tail_chars(text: &str, limit: usize) -> String {
 }
 
 /// 把子代理收尾事件落到论坛上：没绑 Thread 或论坛不存在时只告警，不改任务结果。
-fn apply_forum_event(conn: &Rc<RefCell<Conn>>, task: &PreparedTask, event: &ForumEvent) {
+///
+/// `facts` 是层级一的结构核对来源；带 `collected=false` 时只核对 fix 帖归属。
+fn apply_forum_event(
+    conn: &Rc<RefCell<Conn>>,
+    task: &PreparedTask,
+    event: &ForumEvent,
+    facts: &omnicrawl_controllers::subagents::forum::DiffFacts,
+) {
     use omnicrawl_controllers::subagents::forum::Actor;
     let Some(thread_id) = task.thread_id.as_deref() else {
         notify_notice(
@@ -723,7 +781,7 @@ fn apply_forum_event(conn: &Rc<RefCell<Conn>>, task: &PreparedTask, event: &Foru
         return;
     };
     let actor = Actor::Task(task.task_id.clone());
-    for note in forum.apply_event(&actor, thread_id, event) {
+    for note in forum.apply_event_with_facts(&actor, thread_id, event, facts) {
         emit_subagent_event(
             conn,
             "subagent.forum.event",
@@ -733,6 +791,75 @@ fn apply_forum_event(conn: &Rc<RefCell<Conn>>, task: &PreparedTask, event: &Foru
                 "note": note,
             }),
         );
+    }
+}
+
+/// 层级一需要的 diff 事实：worktree 用产物清单，shared 用 dispatch 基线做差集。
+///
+/// 拿不到可靠来源时退回 `DiffFacts::unknown()`（只核对归属），并把原因告诉主代理：
+/// 用「没数据」去判文件范围会误伤所有任务。
+fn structural_facts(
+    conn: &Rc<RefCell<Conn>>,
+    task: &PreparedTask,
+    artifacts: &Option<Result<WorktreeArtifacts, crate::worktree::WorktreeError>>,
+    workspace: &std::path::Path,
+) -> omnicrawl_controllers::subagents::forum::DiffFacts {
+    use omnicrawl_controllers::subagents::forum::DiffFacts;
+    match artifacts {
+        Some(Ok(artifacts)) => DiffFacts::new(artifacts.changed_files.clone()),
+        Some(Err(error)) => {
+            notify_notice(
+                conn,
+                &format!(
+                    "{} 的 worktree 产物收集失败（{}），结构核对只查 fix 帖归属。",
+                    task.task_id,
+                    error.message()
+                ),
+            );
+            DiffFacts::unknown()
+        }
+        None => shared_structural_facts(conn, task, workspace),
+    }
+}
+
+/// shared 模式：按该任务最近一次 dispatch 的 baseline 算改动文件。
+fn shared_structural_facts(
+    conn: &Rc<RefCell<Conn>>,
+    task: &PreparedTask,
+    workspace: &std::path::Path,
+) -> omnicrawl_controllers::subagents::forum::DiffFacts {
+    use omnicrawl_controllers::subagents::forum::DiffFacts;
+    let Some(thread_id) = task.thread_id.as_deref() else {
+        return DiffFacts::unknown();
+    };
+    let baseline = conn
+        .borrow()
+        .forum
+        .clone()
+        .and_then(|forum| forum.latest_dispatch_baseline(thread_id, &task.task_id));
+    let Some(baseline) = baseline else {
+        notify_notice(
+            conn,
+            &format!(
+                "{} 没有可用的 dispatch baseline，结构核对只查 fix 帖归属。",
+                task.task_id
+            ),
+        );
+        return DiffFacts::unknown();
+    };
+    match crate::worktree::diff_since_baseline(workspace, &baseline) {
+        Ok(files) => DiffFacts::new(files),
+        Err(error) => {
+            notify_notice(
+                conn,
+                &format!(
+                    "{} 计算 dispatch 后改动失败（{}），结构核对只查 fix 帖归属。",
+                    task.task_id,
+                    error.message()
+                ),
+            );
+            DiffFacts::unknown()
+        }
     }
 }
 
@@ -866,7 +993,7 @@ pub(crate) fn run_task_in_isolation(
         .as_ref()
         .map(|session| session.worktree_path.to_string_lossy().to_string())
         .unwrap_or_else(|| workspace.to_string_lossy().to_string());
-    let result = match run_background_task(
+    let outcome = run_background_task(
         runtime,
         model_config,
         task,
@@ -875,7 +1002,10 @@ pub(crate) fn run_task_in_isolation(
         cancel,
         Some(&root),
         stream_conversation,
-    ) {
+    );
+    // 产物先收：层级一要用 worktree 的真实改动清单，晚收就只能退回归属核对。
+    let artifacts = session.as_ref().map(crate::worktree::collect_artifacts);
+    let result = match outcome {
         Ok(execution) => {
             // 收尾尾块：先剥离再当结果正文，事件落到论坛上。解析失败只告警，
             // 「子代理没按格式交付」是质量问题，不是任务失败。
@@ -888,7 +1018,8 @@ pub(crate) fn run_task_in_isolation(
                 );
             }
             if let Some(event) = &event {
-                apply_forum_event(conn, task, event);
+                let facts = structural_facts(conn, task, &artifacts, workspace);
+                apply_forum_event(conn, task, event, &facts);
             }
             let execution = SubAgentExecution {
                 final_text: text,
@@ -906,7 +1037,7 @@ pub(crate) fn run_task_in_isolation(
             omnicrawl_controllers::subagents::coordinator::cancelled_payload(&view, &message),
         Err((code, message)) => failure_payload(&view, &code, &message, None),
     };
-    let result = match session.as_ref().map(crate::worktree::collect_artifacts) {
+    let result = match artifacts {
         Some(Ok(artifacts)) => attach_worktree_artifacts(result, &artifacts),
         Some(Err(error)) => attach_worktree_note(
             result,

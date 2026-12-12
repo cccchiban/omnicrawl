@@ -26,6 +26,12 @@ fn list_keeps_running_completed_failed_and_cancelled_tasks() {
     manager.spawn("owner", "session", &[SubAgentTaskSpec::new("task-running", "running", "review", "batch-running")], worker.clone(), None).unwrap();
     assert_eq!(running.recv_timeout(Duration::from_secs(2)).unwrap(), "task-running");
     manager.spawn("owner", "session", &[SubAgentTaskSpec::new("task-queued", "queued", "review", "batch-queued")], worker, None).unwrap();
+    // 并发上限 1：一个在跑、一个在队；负载只数自己 owner/session 的任务。
+    let load = manager.load("owner", Some("session"));
+    assert_eq!(load.running, 1, "{load:?}");
+    assert_eq!(load.queued, 1, "{load:?}");
+    assert_eq!(load.max_workers, 1, "{load:?}");
+    assert_eq!(manager.load("other", Some("session")).running, 0);
     let tasks = manager.list("owner", Some("session"));
     assert_eq!(tasks.len(), 4);
     for (id, status) in [("task-done", "completed"), ("task-failed", "failed"), ("task-running", "running"), ("task-queued", "queued")] {

@@ -400,6 +400,16 @@ pub struct Baseline {
     pub dirty: Vec<String>,
 }
 
+/// Thread 负载：活跃 Issue、待审 Issue、待派发 Issue。
+///
+/// `active` 含 `assigned` / `fixing` / `fixed_pending_review`：这三种都占着一个任务位。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThreadLoad {
+    pub active: usize,
+    pub review: usize,
+    pub open: usize,
+}
+
 impl Baseline {
     /// 只接受 `{"head": "...", "dirty": ["..."]}`；dirty 归一化后排重。
     pub fn parse(value: &Value) -> Result<Self, ForumError> {
@@ -1145,6 +1155,60 @@ impl Forum {
 
     pub fn thread(&self, thread_id: &str) -> Option<Thread> {
         self.lock().threads.get(thread_id).cloned()
+    }
+
+    /// Thread 的负载快照；用于 spawn 前的背压判定。
+    ///
+    /// `excluding` 是本批即将创建的任务号：它们名下的 Issue 已经算在 `active` 里，
+    /// 但对应的 worker 还没起来，不能拿自己的单把自己挡回去。
+    pub fn thread_load_excluding(
+        &self,
+        thread_id: &str,
+        excluding: &[&str],
+    ) -> Option<ThreadLoad> {
+        let state = self.lock();
+        let thread = state.threads.get(thread_id)?;
+        let mut load = ThreadLoad::default();
+        for issue in &thread.issues {
+            let own = issue
+                .assignee
+                .as_deref()
+                .is_some_and(|assignee| excluding.contains(&assignee));
+            if own {
+                continue;
+            }
+            if matches!(
+                issue.status,
+                IssueStatus::Assigned | IssueStatus::Fixing | IssueStatus::FixedPendingReview
+            ) {
+                load.active += 1;
+            }
+            match issue.status {
+                IssueStatus::FixedPendingReview => load.review += 1,
+                IssueStatus::Open => load.open += 1,
+                _ => {}
+            }
+        }
+        Some(load)
+    }
+
+    /// 不排除任何任务号的负载快照。
+    pub fn thread_load(&self, thread_id: &str) -> Option<ThreadLoad> {
+        self.thread_load_excluding(thread_id, &[])
+    }
+
+    /// 该任务在这个 Thread 最近一次 dispatch 落下的基线；没有就返回 `None`。
+    pub fn latest_dispatch_baseline(&self, thread_id: &str, assignee: &str) -> Option<Baseline> {
+        let state = self.lock();
+        let thread = state.threads.get(thread_id)?;
+        thread
+            .posts
+            .iter()
+            .rev()
+            .filter(|post| post.kind == PostKind::Dispatch)
+            .filter_map(|post| post.dispatch.as_ref())
+            .find(|dispatch| dispatch.assignee == assignee)
+            .and_then(|dispatch| dispatch.baseline.clone())
     }
 
     /// 结束 Thread：只有主代理能结；`resolved` 还要求所有 Issue 都已关。
@@ -2073,6 +2137,12 @@ impl Forum {
             ForumOp::Close => {
                 let issue_id = required_str(payload, "issue_id")?;
                 let resolution = required_str(payload, "resolution")?;
+                // 关单前至少确认 fix 帖存在且归属正确；范围与定位在 fix 入口已经卡过。
+                if let Some((_code, detail)) =
+                    self.structural_violation(&issue_id, &DiffFacts::unknown())
+                {
+                    return Err(ForumError::new(codes::FIX_POST_REQUIRED, detail));
+                }
                 let status = self.transition(
                     actor,
                     &issue_id,
@@ -2238,7 +2308,24 @@ impl Forum {
     ///
     /// 这里不做权限判断——`post` / `open_issue` / `transition` 各层自己会挡，
     /// 挡下来的原因原样进 `notes`，由宿主转成事件让主代理看见。
+    ///
+    /// 没有 diff 事实时只核对 fix 帖归属（兼容旧调用点）；宿主应优先调用
+    /// [`Forum::apply_event_with_facts`]，否则范围与定位两层不会被检查。
     pub fn apply_event(&self, actor: &Actor, thread_id: &str, event: &ForumEvent) -> Vec<String> {
+        self.apply_event_with_facts(actor, thread_id, event, &DiffFacts::unknown())
+    }
+
+    /// 带 diff 事实的收尾事件：fix / request_close 先过层级一，再进待审。
+    ///
+    /// 结构核对不过时保留 fix 帖与 `fixing` 状态，只把违规码写进说明：
+    /// 帖子本身是证据，不能因为不合规就丢掉；主代理看到说明后决定退回还是补派。
+    pub fn apply_event_with_facts(
+        &self,
+        actor: &Actor,
+        thread_id: &str,
+        event: &ForumEvent,
+        facts: &DiffFacts,
+    ) -> Vec<String> {
         let mut notes = Vec::new();
         for finding in &event.findings {
             let new = NewIssue {
@@ -2278,18 +2365,27 @@ impl Forum {
                     // 指派后还没动手的单要先进入 fixing，才有资格请求关闭（R2）。
                     let _ =
                         self.transition(actor, &fix.issue_id, Transition::new(IssueStatus::Fixing));
-                    match self.transition(
-                        actor,
-                        &fix.issue_id,
-                        Transition::new(IssueStatus::FixedPendingReview),
-                    ) {
-                        Ok(status) => notes.push(format!("{} → {}", fix.issue_id, status.as_str())),
-                        Err(error) => notes.push(format!(
-                            "{} 状态迁移失败（{}）：{}",
-                            fix.issue_id,
-                            error.code(),
-                            error.message()
-                        )),
+                    if let Some((code, detail)) = self.structural_violation(&fix.issue_id, facts) {
+                        notes.push(format!(
+                            "{} 结构核对未过（{}）：{}；停在 fixing，未进入待审。",
+                            fix.issue_id, code, detail
+                        ));
+                    } else {
+                        match self.transition(
+                            actor,
+                            &fix.issue_id,
+                            Transition::new(IssueStatus::FixedPendingReview),
+                        ) {
+                            Ok(status) => {
+                                notes.push(format!("{} → {}", fix.issue_id, status.as_str()))
+                            }
+                            Err(error) => notes.push(format!(
+                                "{} 状态迁移失败（{}）：{}",
+                                fix.issue_id,
+                                error.code(),
+                                error.message()
+                            )),
+                        }
                     }
                 }
                 Err(error) => notes.push(format!(
@@ -2300,6 +2396,10 @@ impl Forum {
             }
         }
         for issue_id in &event.request_close {
+            if let Some((code, detail)) = self.structural_violation(issue_id, facts) {
+                notes.push(format!("{issue_id} 请求关闭失败（{code}）：{detail}"));
+                continue;
+            }
             match self.transition(
                 actor,
                 issue_id,
@@ -2314,5 +2414,17 @@ impl Forum {
             }
         }
         notes
+    }
+
+    /// 层级一的入口：取当前 Issue 与它的 fix 帖，返回第一条违规。
+    fn structural_violation(&self, issue_id: &str, facts: &DiffFacts) -> Option<(String, String)> {
+        let issue = self.issue(issue_id)?;
+        let thread = self.thread(&issue.thread_id)?;
+        let assignee = issue.assignee.clone().unwrap_or_default();
+        let fix_post = thread.fix_post_for(issue_id, &assignee);
+        structural_check(&issue, fix_post, facts)
+            .into_iter()
+            .next()
+            .map(|violation| (violation.code.to_string(), violation.detail))
     }
 }

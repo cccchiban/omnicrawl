@@ -132,6 +132,14 @@ pub type TaskRunner =
 pub type TaskObserver = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub type IdleCallback = Box<dyn FnOnce() + Send>;
 
+/// 当前任务管理器的负载快照；`queued` 已经纳入队列、等 worker 空出来。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskLoad {
+    pub running: usize,
+    pub queued: usize,
+    pub max_workers: usize,
+}
+
 /// 管理一个 Agent 范围内的后台任务。
 pub struct SubAgentTaskManager {
     inner: Arc<Inner>,
@@ -364,6 +372,33 @@ impl SubAgentTaskManager {
 
     pub fn retention_seconds(&self) -> f64 {
         self.inner.retention_seconds
+    }
+
+    /// 该 owner/session 的负载：只数自己名下的任务，避免别的会话把闸门顶住。
+    pub fn load(&self, owner_id: &str, session_id: Option<&str>) -> TaskLoad {
+        let state = self.inner.lock();
+        let mut running = 0;
+        let mut queued = 0;
+        for task in state.tasks.values() {
+            if task.owner_id != owner_id {
+                continue;
+            }
+            if let Some(session_id) = session_id {
+                if task.session_id != session_id {
+                    continue;
+                }
+            }
+            match task.status.as_str() {
+                "running" => running += 1,
+                "queued" => queued += 1,
+                _ => {}
+            }
+        }
+        TaskLoad {
+            running,
+            queued,
+            max_workers: state.max_workers,
+        }
     }
 
     /// 登记并后台执行任务，返回安全的 batch/task ID 投影。

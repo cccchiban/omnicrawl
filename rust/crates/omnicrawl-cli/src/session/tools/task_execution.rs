@@ -2,8 +2,67 @@ use super::*;
 use super::subagent_tools::{emit_subagent_event, SUBAGENT_OWNER_ID};
 use crate::session::protocol::Inbound;
 use crate::session::subagent_dispatch::{child_connection, wait_for_tasks, ChildFrame};
-use omnicrawl_controllers::subagents::coordinator::PreparedTaskView;
+use omnicrawl_controllers::subagents::coordinator::{
+    decide_dispatch, Decision, DispatchInput, PreparedTaskView,
+};
 use omnicrawl_controllers::subagents::tasks::{is_terminal, SubAgentTaskSpec, TaskObserver, TaskRunner};
+
+/// 创建 worker 前的派发闸：审核积压与 Thread 上限在入队前就挡；并发满仍交给管理器排队。
+///
+/// 本批任务自己名下的 Issue 先从 `active` 里排除：它们对应的 worker 还没起来，
+/// 不能拿自己的单把自己挡回去。`Queue` 不拦——任务管理器本来就会按 `max_workers` 排队。
+fn enforce_dispatch_gate(
+    conn: &Rc<RefCell<Conn>>,
+    tasks: &[PreparedTask],
+    session_id: &str,
+    max_workers: usize,
+) -> Result<(), (String, String)> {
+    let (running, queued) = {
+        let borrowed = conn.borrow();
+        borrowed
+            .tasks
+            .as_ref()
+            .map(|manager| {
+                let load = manager.load(SUBAGENT_OWNER_ID, Some(session_id));
+                (load.running, load.queued)
+            })
+            .unwrap_or((0, 0))
+    };
+    let forum = conn.borrow().forum.clone();
+    let excluding: Vec<&str> = tasks.iter().map(|task| task.task_id.as_str()).collect();
+    let mut admitted: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for task in tasks {
+        // 只读角色（review / verify）不生产新改动：审核积压时正需要它们，不能被闸门挡住。
+        if task.definition.permission_mode == "delegated-read-only" {
+            continue;
+        }
+        let thread_id = task.thread_id.as_deref();
+        let load = thread_id.and_then(|thread_id| {
+            forum
+                .as_ref()
+                .and_then(|forum| forum.thread_load_excluding(thread_id, &excluding))
+        });
+        let admitted_here = thread_id
+            .and_then(|thread_id| admitted.get(thread_id).copied())
+            .unwrap_or(0);
+        let input = DispatchInput {
+            thread_active: load.map(|load| load.active).unwrap_or(0) + admitted_here,
+            global_running: running + queued,
+            max_workers,
+            review_backlog: load.map(|load| load.review).unwrap_or(0),
+            dispatch_backlog: load.map(|load| load.open).unwrap_or(0),
+            depends_on_active: false,
+            idle_same_role: None,
+        };
+        if let Decision::Stop { reason } = decide_dispatch(&input) {
+            return Err(("SUBAGENT_DISPATCH_STOPPED".to_string(), reason));
+        }
+        if let Some(thread_id) = thread_id {
+            *admitted.entry(thread_id).or_default() += 1;
+        }
+    }
+    Ok(())
+}
 
 /// 一批任务的执行入口：登记进任务管理器，前台等全部落定，后台立即返回任务编号。
 pub(crate) fn execute_tasks(
@@ -33,6 +92,11 @@ pub(crate) fn execute_tasks(
     let workers = runtime.config.model_request_concurrency as usize;
 
     let prepared: Arc<Vec<PreparedTask>> = Arc::new(tasks);
+    if let Err((code, message)) =
+        enforce_dispatch_gate(conn, prepared.as_slice(), &session_id, workers)
+    {
+        return Err((code, message));
+    }
     let planned = Arc::clone(&prepared);
     let worker_runtime = runtime.clone();
     let worker_model = model_config.clone();
