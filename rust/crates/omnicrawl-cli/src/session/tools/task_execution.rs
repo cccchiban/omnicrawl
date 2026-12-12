@@ -1,11 +1,13 @@
-use super::*;
 use super::subagent_tools::{emit_subagent_event, SUBAGENT_OWNER_ID};
+use super::*;
 use crate::session::protocol::Inbound;
 use crate::session::subagent_dispatch::{child_connection, wait_for_tasks, ChildFrame};
 use omnicrawl_controllers::subagents::coordinator::{
     decide_dispatch, Decision, DispatchInput, PreparedTaskView,
 };
-use omnicrawl_controllers::subagents::tasks::{is_terminal, SubAgentTaskSpec, TaskObserver, TaskRunner};
+use omnicrawl_controllers::subagents::tasks::{
+    is_terminal, SubAgentTaskSpec, TaskObserver, TaskRunner,
+};
 
 /// 创建 worker 前的派发闸：审核积压与 Thread 上限在入队前就挡；并发满仍交给管理器排队。
 ///

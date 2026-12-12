@@ -1161,11 +1161,7 @@ impl Forum {
     ///
     /// `excluding` 是本批即将创建的任务号：它们名下的 Issue 已经算在 `active` 里，
     /// 但对应的 worker 还没起来，不能拿自己的单把自己挡回去。
-    pub fn thread_load_excluding(
-        &self,
-        thread_id: &str,
-        excluding: &[&str],
-    ) -> Option<ThreadLoad> {
+    pub fn thread_load_excluding(&self, thread_id: &str, excluding: &[&str]) -> Option<ThreadLoad> {
         let state = self.lock();
         let thread = state.threads.get(thread_id)?;
         let mut load = ThreadLoad::default();
