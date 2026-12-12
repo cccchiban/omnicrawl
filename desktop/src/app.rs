@@ -768,6 +768,9 @@ impl Desktop {
                 Update::Failed(detail) => {
                     crate::log::line(&format!("失败：{detail}"));
                     self.chat.push_error(&detail);
+                    // 后端 / 内核没了：这一轮不会再有工具结果，卡片统一收口。
+                    self.chat
+                        .close_running_tools("工具调用在回合结束前未收到结果。");
                     if self.banner.is_none() {
                         self.banner = Some(detail.clone());
                     }
@@ -808,6 +811,10 @@ impl Desktop {
                         self.run_id = None;
                     }
                     self.running = false;
+                    // 兜底：`run.completed` / `run.failed` 事件漏掉时也把卡片收口，
+                    // 不能因为一条事件没到就永远转圈。
+                    self.chat
+                        .close_running_tools("工具调用在回合结束前未收到结果。");
                     let spent = self
                         .run_started
                         .take()
@@ -1056,6 +1063,9 @@ impl Desktop {
                     .tool_finished(text("tool_call_id"), ok, text("output"));
             }
             "todo.updated" => {
+                // `update_todos` 成功不产生 `tool.completed`（清单改由这条事件承载）：
+                // 流式阶段立起来的卡片在这里就地收口成成功，否则永远停在「调用中」。
+                self.chat.settle_tools(Some("update_todos"), true, "");
                 self.todo.clear();
                 if let Some(items) = data.get("todos").and_then(Value::as_array) {
                     for item in items {
@@ -1076,6 +1086,9 @@ impl Desktop {
             }
             "run.completed" => {
                 self.chat.finish(text("result"));
+                // 回合已结束：仍停在「调用中」的卡片拿不到结果了，统一收口。
+                self.chat
+                    .close_running_tools("工具调用在回合结束前未收到结果。");
                 self.status = "就绪".to_string();
                 self.todo.clear();
                 // 速率**不归零**：TUI 的规矩是「回合结束后平均值保留」，停下来还能看到
@@ -1090,11 +1103,16 @@ impl Desktop {
                     other => other,
                 };
                 self.chat.push_error(message);
+                // 失败收尾：还挂着的工具卡同样收口，别留着转圈。
+                self.chat
+                    .close_running_tools("工具调用在回合结束前未收到结果。");
                 crate::log::line(&format!("回合失败：{message}"));
                 self.status = "出错".to_string();
             }
             "run.cancelled" => {
                 self.chat.push_notice("已取消本次生成。");
+                self.chat
+                    .close_running_tools("工具调用在回合结束前未收到结果。");
                 self.status = "就绪".to_string();
             }
             "status.changed" => {
@@ -1271,13 +1289,21 @@ impl Desktop {
             }
             "subagent.task.completed" => {
                 chat.finish("");
+                chat.close_running_tools("工具调用在回合结束前未收到结果。");
                 chat.push_notice("子代理完成。");
             }
-            "subagent.task.failed" => chat.push_error("子代理失败。"),
+            "subagent.task.failed" => {
+                chat.close_running_tools("工具调用在回合结束前未收到结果。");
+                chat.push_error("子代理失败。")
+            }
             "subagent.task.cancelled" | "subagent.task.approval_cancelled" => {
+                chat.close_running_tools("工具调用在回合结束前未收到结果。");
                 chat.push_notice("子代理已取消。");
             }
-            "subagent.batch.finished" | "subagent.task.finished" => chat.finish(""),
+            "subagent.batch.finished" | "subagent.task.finished" => {
+                chat.close_running_tools("工具调用在回合结束前未收到结果。");
+                chat.finish("");
+            }
             _ => {}
         }
 
@@ -2715,6 +2741,8 @@ impl App for Desktop {
 
         let theme = ui.theme();
         let mut next_view: Option<View> = None;
+        // 正在等内核换会话：正文先盖一层「正在切换」，别让旧会话一直挂在那里。
+        let switching = self.tab_switch.is_some();
         let mut cancel = false;
         let mut send = false;
         let mut tab_action = tabs::Action::None;
@@ -2992,6 +3020,9 @@ impl App for Desktop {
                                     }
                                     None => {
                                         chatview::transcript(ui, chat, *status == "正在启动内核…");
+                                        // 切会话要重起内核，旧正文会留到 `Update::History` 到货；
+                                        // 这一层等待遮罩让「已经点动了」当场可见。
+                                        chatview::switch_scrim(ui, chat, switching);
                                         let palette =
                                             commands::palette(composer.as_str(), skills.as_slice());
                                         let queue_rows = queue

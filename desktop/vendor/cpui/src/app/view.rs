@@ -122,11 +122,12 @@ pub(super) struct View {
     /// Zero size because minimized (Windows, which sends no `WindowEvent::Occluded`). Neither draw
     /// nor lay out then, or scroll positions would change.
     minimized: bool,
-    /// OmniCrawl 本地改动：系统手上那份窗口内容已经不在了（最小化回来、被整块盖住再露出），
+    /// OmniCrawl 本地改动：系统手上那份窗口内容已经不在了（最小化回来），
     /// 下一帧必须整幅重画、整幅交出去。
     ///
     /// 只交差分是不够的：最小化时 Windows 会回收窗口的背面内容，恢复后按差分只补几块，
     /// 剩下的地方在系统那边就是黑的——点任务栏缩下去再点回来，正文区整块变黑就是这个。
+    /// 普通重新聚焦、被遮挡再露出都不打这个标记：内容还在，重画只会像整页刷新。
     /// 渲染器自己的 `GetUpdateRect` 兜底靠不住：winit 先派发 `RedrawRequested`（排队），
     /// 再调 `DefWindowProc` 去 `BeginPaint`，轮到我们画的时候标记已经被清掉了。
     whole_frame: bool,
@@ -646,13 +647,12 @@ impl View {
                 if let Some(surface) = &mut self.surface {
                     surface.renderer.set_foreground(focused);
                 }
-                if focused {
-                    // OmniCrawl 本地改动：从后台切回前台（点任务栏、Alt+Tab、托盘里叫回来）
-                    // 系统那份内容可能已经被收走，这一帧整幅重画一次再交出去。
-                    // 一帧整画的代价，比「切回来正文区一片黑」小得多。
-                    self.whole_frame = true;
-                    self.redraw();
-                }
+                // OmniCrawl 本地改动：普通重新聚焦（Alt+Tab、从托盘里叫回来、再点一次
+                // exe）不再整幅重画。Windows 的窗口内容由 DWM 留着，整幅重画只会让整页
+                // 看起来「自己刷新了一遍」。
+                //
+                // 真正会丢内容的只有最小化：回来那一帧由 `Resized` 里的 `whole_frame`
+                // 标（见 `sized`）；被整块盖住再露出也不重画（见下面的 `Occluded`）。
                 // On Windows all windows of a thread share one input context: place the
                 // candidates again, as another window may have moved them.
                 if focused && self.ime_area.take().is_some() {
@@ -663,11 +663,11 @@ impl View {
                 if let Some(surface) = &mut self.surface {
                     surface.renderer.set_occluded(occluded);
                 }
-                if !occluded {
-                    // 被整块盖住再露出来，系统那份内容也可能已经丢了：整幅重画一次。
-                    self.whole_frame = true;
-                    self.redraw();
-                }
+                // OmniCrawl 本地改动：被盖住再露出来不再主动整幅重画。
+                // 从托盘里 `SW_HIDE` 再 `SW_SHOW` 也叫「被遮挡」，以前这里每次都重画，
+                // 重新打开就像页面自己刷新了一遍。Windows 的 soft 后端在遮挡时不回收
+                // 缓冲区（`set_occluded` 是空实现），内容还在；真正会丢内容的最小化
+                // 回来由 `Resized` 里的 `whole_frame` 兜（见 `sized`）。
             }
             WindowEvent::HoveredFile(_) => {
                 self.ctx.input.file_hover = true;

@@ -13,6 +13,9 @@
 //! 而系统在最小化时已经收回了窗口那份内容，点任务栏缩下去再点回来就整片黑。这一处要真的
 //! 缩窗口才碰得到，回归测试在 `vendor/cpui` 自己的单测里
 //! （`cargo test` 于 `desktop/vendor/cpui`，`coming_back_from_minimized_paints_whole`）。
+//!
+//! 第六处是 `TextInput::multiline_fit`：多行输入框按真实折行进长（2–10 行），不再由调用方
+//! 用固定列数估行。composer 以前把六行中文估成十二行、封顶十行，框底空出一大片。
 
 use cpui::{App, Context, Key, Offscreen, Theme, Ui};
 
@@ -104,6 +107,57 @@ fn taken_arrow_keys_leave_the_caret_alone() {
     assert_eq!(shot(true, true), rest, "↑ 被收走时光标不该跟着上移");
     // 没被收走：光标挪到第一行，画面必然不同——上一条断言才有意义。
     assert_ne!(shot(false, true), rest, "↑ 没被收走时该把光标挪走");
+}
+
+/// `TextInput::multiline_fit`：多行输入框按真实折行行数长高，2–10 行夹住。
+///
+/// composer 以前用固定 78 列估折行，实际编辑区能放一百多列：六行中文被估成十二行、
+/// 封顶十行，框底空出四行——用户报的「输入多行，底部有大片空白」。
+#[test]
+fn multiline_fit_follows_the_wrapped_rows() {
+    struct Fit {
+        text: String,
+        rows: Option<u32>,
+        height: f32,
+    }
+
+    impl App for Fit {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let area = match self.rows {
+                Some(rows) => ui.textarea(&mut self.text).multiline(rows),
+                None => ui.textarea(&mut self.text).multiline_fit(2, 10),
+            };
+            self.height = area.response().rect().h;
+        }
+    }
+
+    let height = |text: &str, rows: Option<u32>| {
+        let mut target = Offscreen::new(600.0, 600.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let mut app = Fit {
+            text: text.to_string(),
+            rows,
+            height: 0.0,
+        };
+        // 头一帧只量宽，第二帧才按真实宽度折行。
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        app.height
+    };
+
+    // 一行正文：只留两行（最小值），和固定两行一样高。
+    assert_eq!(height("一行", None), height("一行", Some(2)));
+    // 四千字：封顶十行，和固定十行一样高。
+    let long = "字".repeat(4000);
+    assert_eq!(height(&long, None), height(&long, Some(10)));
+    // 中等长度：比两行高、比十行矮——行数是真的按宽度折出来的。
+    let middle = "字".repeat(120);
+    let (fit, two, ten) = (
+        height(&middle, None),
+        height(&middle, Some(2)),
+        height(&middle, Some(10)),
+    );
+    assert!(fit > two && fit < ten, "fit={fit} two={two} ten={ten}");
 }
 
 /// `Ui::scroll_end` / `Container::follow_end`：定高的滚动框开在末尾（最新几行），

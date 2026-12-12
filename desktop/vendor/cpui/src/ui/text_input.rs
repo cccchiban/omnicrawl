@@ -33,6 +33,8 @@ pub struct TextInput<'v> {
     placeholder: Range<u32>,
     width: Sizing,
     rows: Option<u32>,
+    /// `(min, max)` rows for a multiline input that follows the wrapped text; `None` is fixed.
+    fit: Option<(u32, u32)>,
     autofocus: bool,
     /// No frame or padding: the editable part of a combobox, which draws the frame.
     bare: bool,
@@ -85,6 +87,7 @@ impl<'a> Ui<'a> {
             placeholder: 0..0,
             width: Sizing::FILL,
             rows: None,
+            fit: None,
             autofocus: false,
             bare: false,
             password: false,
@@ -193,6 +196,20 @@ impl Element<'_, '_, TextInput<'_>> {
     /// ```
     pub fn multiline(self, rows: u32) -> Self {
         self.with(|i| i.rows = Some(rows.max(1)))
+    }
+
+    /// Grows with the wrapped text, between `min` and `max` rows.
+    ///
+    /// The height follows the visual lines the text wraps into at the input's width, instead of
+    /// reserving a fixed number of rows a short text does not use. Enter inserts a line break.
+    /// Like any wrapping, it needs a laid-out width and settles on the next frame.
+    pub fn multiline_fit(self, min: u32, max: u32) -> Self {
+        let min = min.max(1);
+        let max = max.max(min);
+        self.with(|i| {
+            i.rows = Some(max);
+            i.fit = Some((min, max));
+        })
     }
 
     /// Takes the focus when first shown.
@@ -338,6 +355,7 @@ impl Widget for TextInput<'_> {
             placeholder,
             width,
             rows,
+            fit,
             autofocus,
             bare,
             password,
@@ -511,7 +529,13 @@ impl Widget for TextInput<'_> {
         let ring = ui.ctx.animate(id, 1, if focused { 1.0 } else { 0.0 });
         let invalid = ui.invalid;
         let advance = editor.layout.advance;
-        let height = line + advance * (rows.unwrap_or(1) - 1) as f32;
+        // A fixed input shows `rows`; a fitting one shows the visual lines the text just wrapped
+        // into at this width, clamped to its range.
+        let shown = match fit {
+            Some((min, max)) => (editor.lines.len().max(1) as u32).clamp(min, max),
+            None => rows.unwrap_or(1),
+        };
+        let height = line + advance * (shown - 1) as f32;
         let framed = |base: Style| {
             base.w(width)
                 .h(height + 2.0 * pad.1)

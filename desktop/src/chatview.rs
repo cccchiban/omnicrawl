@@ -3,10 +3,10 @@
 //! 对话区自己管滚动：`Chat::window` 按实测块高挑出盖住视窗的那几块，整列再挪一个
 //! `shift`。cpui 的滚动容器没有「贴底」接口，用它会丢掉「新消息永远在最下面」。
 
-use cpui::{Color, FileDialog, IconName, Key, Place, Style, Ui};
+use cpui::{Color, CursorIcon, FileDialog, IconName, Key, Place, Style, Ui};
 
 use crate::attach::{self, Attachment, Kind};
-use crate::chat::{Chat, BODY_PAD, GAP};
+use crate::chat::{Chat, FoldAnchor, BODY_PAD, GAP};
 use crate::toolcard;
 use crate::ui;
 
@@ -80,6 +80,8 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
     {
         chat.scroll_by(-wheel);
     }
+    // 滚动条按下 / 拖动先落地，再排这一帧的正文：拖到哪一帧就跟到哪，不顺延一帧。
+    scrollbar_drag(ui, chat);
     // 流式输出还在往下长的时候，`scroll` 是「离底部多远」，所以视野会随着新内容往上走一截。
     // 这里不做自动补偿：块高是第一帧量出来的估值，补偿会跟着估值一起抖，
     // 反而不如让用户自己再滚一下稳。
@@ -96,8 +98,9 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
     // 溢出，但那是 `fill` 的既定行为，不叠抖动）。
     let pane_style = Style::column().fill().min_h(MIN_PANE_H).overflow_hidden();
     let (start, end, shift) = chat.window();
-    let mut measured: Vec<(usize, u64, f32)> = Vec::new();
-    let mut toggle: Option<u64> = None;
+    let mut measured: Vec<(usize, u64, f32, cpui::Rect)> = Vec::new();
+    // 点了哪一块的标题 / 正文：折叠后靠当前帧的排版把它的屏幕位置钉住。
+    let mut toggle: Option<(u64, FoldAnchor)> = None;
     let mut body_box = (0.0f32, 0.0f32);
 
     let pane = ui.container(pane_style).children_with_response(|ui| {
@@ -158,15 +161,17 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
                 // 间距挂在容器内，块量出来的高度就与它在窗口里排第几个无关，
                 // 滚动时不会再出现「同一块 44 一会 56」这种跳动。
                 let style = Style::column().w_fill().pt(GAP);
+                let mut hit: Option<(u64, FoldAnchor)> = None;
                 let (_, response) = ui.key(block.id, |ui| {
                     ui.container(style).children_with_response(|ui| {
                         let drawn = toolcard::draw(ui, block, visuals);
-                        if let Some(id) = drawn.toggle {
-                            toggle = Some(id);
-                        }
+                        hit = drawn.toggle;
                     })
                 });
-                measured.push((index, block.id, response.rect().h));
+                if let Some(hit) = hit {
+                    toggle = Some(hit);
+                }
+                measured.push((index, block.id, response.rect().h, response.rect()));
             }
         });
         let rect = body_resp.rect();
@@ -181,6 +186,26 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
         chat.pane_h = rect.h;
         chat.laid_out = true;
     }
+    // 万一锚点 / 块高把整列排到了视窗外，别把空白留在屏幕上：
+    // 退到最新位置再画一帧。正常修复后的路径不会走到这里。
+    let body_top = body_box.0;
+    let body_bottom = body_box.0 + body_box.1;
+    if !chat.is_empty()
+        && body_box.1 > 1.0
+        && (body_top >= rect.y + rect.h - 1.0 || body_bottom <= rect.y + 1.0)
+        && (chat.scroll > 0.5 || chat.view_anchor_active())
+    {
+        crate::log::line(&format!(
+            "正文整列落在视窗外（顶 {body_top:.1} 底 {body_bottom:.1}，窗顶 {:.1} 窗底 {:.1}），退回最新位置",
+            rect.y,
+            rect.y + rect.h
+        ));
+        chat.jump_to_latest();
+        ui.request_repaint();
+    }
+    // `body_box` 是这一趟排版量出来的；先记窗口签名，再去 `settle` 夹偏移。
+    // 顺序反过来的话，`settle` 刚改过 `scroll`，签名就和这份矩形对不上。
+    let settled = chat.window_settled(start, end);
     // 内容可能刚变短（估高被实测校准、工具卡收起）：把偏移夹回还能滚的范围。
     chat.settle();
     let bottom = body_box.0 + body_box.1;
@@ -202,86 +227,230 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
             chat.blocks().len(),
         ));
     }
-    for (index, id, height) in measured {
-        chat.measure_at(index, id, height);
+    let height_before_measure = chat.content_height();
+    let used_overscan = chat.overscan_active();
+    for (index, id, height, block_rect) in &measured {
+        // 只量完整落在视窗里的块。长块展开后块顶可能在视窗上方很远，
+        // `response.rect()` 这时只回一段被裁过的高度；拿它覆盖真实高度，
+        // 下一帧就会把锚点判失效，正文整段消失。让这种块保持估高。
+        let fully_visible = block_rect.y >= rect.y - 0.5
+            && block_rect.y + block_rect.h <= rect.y + rect.h + 0.5;
+        if fully_visible {
+            chat.measure_at(*index, *id, *height);
+        }
     }
+    // 窗口里可能有「太高、只露一截」的块（最典型是会话最后那条长回复）：它不满足
+    // 完整可见，量不到实测高度，估高与真实高度的差就全留在会话底部。正文列这一帧的
+    // 实际高度已经把窗口内所有块都排过一遍，拿它校正未实测块，底部就不会再空一截。
+    // 只在窗口与上一帧完全一致时做：`body_resp` 是上一趟布局的矩形，滚动那一帧
+    // 起止块已经换了，两组数字不能相减。
+    let reconciled = settled && chat.reconcile_window_height(start, end, body_box.1);
+    if reconciled {
+        chat.settle();
+        ui.request_repaint();
+    }
+    let height_after_measure = chat.content_height();
+    // 预画带这一帧已经用完：先收掉，免得下一帧再画一屏。
+    // 如果这一帧确实把一些块从估高量成了实测，再补一帧让可见区域按新高度落位；
+    // 不补的话只会差几像素，不会留下整块空白。
+    chat.clear_overscan();
+    let height_before_toggle = chat.content_height();
     // 宽度以真正排出来的视窗为准，放在 `measure` 之后：这一帧量到的高度是按**旧**宽度
     // 排出来的，先按旧宽度记下来，再交给 `set_layout_width` 按新旧列数比例缩到新宽度。
     // 窄窗里同一段话折得更碎，块高跟着放大，下一帧的位移才不会按旧高度把正文压在一起；
     // 反过来先改宽度再记高度，就会把旧宽度的高度打上新宽度的标签，缩放反而把误差放大。
     chat.set_layout_width(rect.w);
-    if let Some(id) = toggle {
-        chat.toggle_block(id);
+    let toggled = toggle.is_some();
+    if let Some((id, anchor)) = toggle {
+        // 用这一帧真正排出来的块高算屏幕位置，不用 `Response::rect` 的上一帧缓存：
+        // 长块折叠那一帧 `shift` 已经变了，必须按当前排版钉，位置才对得上。
+        if let Some(index) = chat.blocks().iter().position(|block| block.id == id) {
+            if let Some(top) = chat.block_top_in_view(start, index, shift) {
+                chat.toggle_block_at_screen(id, anchor, rect.y + top);
+            }
+        }
+    }
+    // 展开 / 收起会让块高和偏移都变，实测值又要下一帧才回来：这里主动再排一帧。
+    // 不请求的话，点完那帧如果只画出半屏，就要等人再动鼠标才补上——看起来就是
+    // 「展开后折叠，下面几个组件半天加载不出来」。
+    let measured_changed = (height_after_measure - height_before_measure).abs() > 0.5;
+    let toggled_changed = (chat.content_height() - height_before_toggle).abs() > 0.5;
+    if toggled
+        || toggled_changed
+        || (used_overscan && measured_changed)
+        || (chat.view_anchor_active() && measured_changed)
+    {
+        ui.request_repaint();
     }
     // 滚动条最后画：这一帧的块高、总高、位移都定下来了，拇指的位置和长度才对得上。
     scrollbar(ui, chat, (chat.scroll - scroll_before).abs() > 0.5);
 }
 
-/// 滚动条的宽度、离边距离、最短长度与「算摸到」的宽度（逻辑像素）。
-const BAR_W: f32 = 6.0;
-const BAR_INSET: f32 = 3.0;
-const BAR_MIN: f32 = 28.0;
-/// 条本身只有 6px，指针不用压得那么准。
-const BAR_HIT: f32 = 12.0;
-/// 滚动停下、指针离开之后，条还留多久再开始收。
-const BAR_LINGER: f32 = 1.0;
+/// 切会话时盖在正文上的等待层：旧正文留着（切失败还要退回来看），但当场告诉人
+/// 「正在切」——内核重起要等旧进程退干净，不能让人盯着上一段正文以为按钮没反应。
+///
+/// 只盖正文区，输入区仍露在外面；半透明底用主题 surface 色，深浅两套都能压住旧正文，
+/// 又不会像整页清空那样突兀。
+pub fn switch_scrim(ui: &mut Ui<'_>, chat: &Chat, on: bool) {
+    if !on {
+        return;
+    }
+    let (x, y, w, h) = chat.pane;
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let theme = ui.theme();
+    ui.overlay(Place::At(x, y)).w(w).h(h).children(|ui| {
+        ui.container(
+            Style::column()
+                .w(w)
+                .h(h)
+                .items_center()
+                .justify_center()
+                .bg(theme.surface.alpha(0.92)),
+        )
+        .children(|ui| {
+            ui.row().gap(8).items_center().children(|ui| {
+                ui.spinner();
+                ui.text("正在切换会话…").text_sm().muted();
+            });
+        });
+    });
+}
 
-/// 会话正文右侧的白色滚动条：滚一下就出现、指针搁在上面就一直显示，静默一秒后淡出。
+/// 滚动条尺寸与 cpui 自带滚动条一致：6px 宽、离边 2px、最短 24px。
+/// 自带条只有 6px 命中区，这里另留 12px 的透明抓取带，鼠标不用压得那么准。
+const BAR_W: f32 = 6.0;
+const BAR_INSET: f32 = 2.0;
+const BAR_MIN: f32 = 24.0;
+const BAR_HIT: f32 = 12.0;
+
+/// 滚动条按下 / 拖动：在正文排布之前处理，拖到哪一帧画面就跟到哪，不再慢一帧。
 ///
-/// cpui 自带的滚动条长在 `ui.scroll()` 里，而对话区是自己按偏移画的（见 [`transcript`]），
-/// 所以这条得自己铺：`overlay` 画在正文之上，位置按视窗矩形推。淡入淡出交给 `ui.animate`，
-/// 它按主题的动效时长缓动，过渡没走完自己会继续要帧。
+/// 命中用上一帧记下的 [`Chat::bar_hot`]（抓取带是否算摸到），与 cpui 的 `hot` 同一套
+/// 「上一帧命中」语义：被弹层盖住时带子不是 hot，按下去也不会跑回正文里抢滚动。
+fn scrollbar_drag(ui: &Ui<'_>, chat: &mut Chat) {
+    // 图片灯箱盖在正文上：底下的条不该再抢按下。
+    if crate::lightbox::is_open() {
+        chat.bar_drag = None;
+        return;
+    }
+    let (x, y, w, h) = chat.pane;
+    let max = chat.max_scroll();
+    if !chat.laid_out || max <= 0.5 || h <= 1.0 {
+        chat.bar_drag = None;
+        return;
+    }
+    let Some((px, py)) = ui.pointer() else {
+        // 指针拖出窗口：松手事件可能根本收不到，先放开，别让它一直挂在条上。
+        chat.bar_drag = None;
+        return;
+    };
+    let in_band = px >= x + w - BAR_HIT && px <= x + w && py >= y && py <= y + h;
+    if ui.input().pressed && chat.bar_hot && in_band {
+        let (top, len) = thumb(h, max, chat.scroll);
+        let thumb_top = y + top;
+        let on_thumb = py >= thumb_top && py <= thumb_top + len;
+        let grab = if on_thumb { py - thumb_top } else { len / 2.0 };
+        chat.bar_drag = Some(grab);
+        if !on_thumb {
+            // 轨道空白处按下：拇指中心立刻对准指针，不用等鼠标先动一下。
+            drag_bar(chat, py, grab, y, h, max);
+        }
+    }
+    match chat.bar_drag {
+        Some(grab) if ui.input().down => drag_bar(chat, py, grab, y, h, max),
+        // 松手（或右 / 中键把按下态断掉）：拖动结束，滚动量已经落在 `chat.scroll` 上。
+        Some(_) => chat.bar_drag = None,
+        None => {}
+    }
+}
+
+/// 会话正文右侧的滚动条：视觉与设置页（cpui 的 `ui.scroll()`）同一套——6px 宽、
+/// 离边 2px、最短 24px，用主题前景色，常态 0.3、指针压在拇指上或拖动时 0.5；
+/// 指针在正文区域里、刚滚过、或正在拖动时淡入，离开后淡出。
 ///
-/// 静默那一秒里没有别的帧进来，条就会一直挂着：所以「等到点」要单独在后台叫自己一次
-/// （一段静默只排一次，见 `Chat::bar_wake`）。
+/// 对话区不是 `ui.scroll()`（自己按偏移画，见 [`transcript`]），所以条要自己铺；
+/// 但颜色、尺寸、显隐规则都对齐自带条，两处观感才一致。
+///
+/// **按住拖动**：视觉上的拇指只有 6px 宽，鼠标根本按不准。所以右边留了一条 12px 的
+/// 透明「抓取带」，整条带子都算摸到条：拇指画在带子里当普通子容器（不参与命中），
+/// 按下、拖动都交给带子这一层处理。带子每帧都在，条淡出的时候也能一把抓住；它同时
+/// 挡住了这一小条上的正文选中，按下不会变成选字。
 fn scrollbar(ui: &mut Ui<'_>, chat: &mut Chat, scrolled: bool) {
     let (x, y, w, h) = chat.pane;
     let max = chat.max_scroll();
-    // 还没按真实视窗排过、或者内容一屏装得下：没有条可画，把上一轮的账也清掉。
+    // 还没按真实视窗排过、或者内容一屏装得下：没有条可画，把上一轮的状态也清掉。
     if !chat.laid_out || max <= 0.5 || h <= 1.0 {
-        chat.bar_seen = None;
-        chat.bar_wake = None;
+        chat.bar_hot = false;
+        chat.bar_drag = None;
         return;
     }
-    let now = ui.elapsed().as_secs_f32();
-    let hovered = ui
-        .pointer()
-        .is_some_and(|(px, py)| px >= x + w - BAR_HIT && px <= x + w && py >= y && py <= y + h);
-    if hovered || scrolled {
-        chat.bar_seen = Some(now);
-        // 重新露面了：上回排的那次唤醒不用再管。
-        chat.bar_wake = None;
-    }
-    let lingering = chat.bar_seen.is_some_and(|at| now - at < BAR_LINGER);
-    if lingering && !hovered && !scrolled {
-        if chat.bar_wake.is_none() {
-            let left = (BAR_LINGER - (now - chat.bar_seen.unwrap_or(now))).max(0.0);
-            let waker = ui.waker();
-            chat.bar_wake = Some(now + left);
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs_f32(left));
-                waker.wake();
-            });
-        }
-    } else if chat.bar_wake.is_some_and(|at| now >= at) {
-        chat.bar_wake = None;
-    }
-    let want = if hovered || scrolled || lingering {
+    let pointer = ui.pointer();
+    // 与 cpui 的 `hot_scroll` 一样：指针在正文区域里就露条，而不是只认右侧那 12px。
+    let over_pane =
+        pointer.is_some_and(|(px, py)| px >= x && px <= x + w && py >= y && py <= y + h);
+    let dragging = chat.bar_drag.is_some();
+    let want = if over_pane || scrolled || dragging {
         1.0
     } else {
         0.0
     };
     let alpha = ui.animate("chat-scrollbar", want);
-    if alpha <= 0.01 {
+    let (top, len) = thumb(h, max, chat.scroll);
+    let over_thumb = pointer.is_some_and(|(px, py)| {
+        px >= x + w - BAR_W - BAR_INSET
+            && px <= x + w - BAR_INSET
+            && py >= y + top
+            && py <= y + top + len
+    });
+    let strength = if over_thumb || dragging { 0.5 } else { 0.3 };
+    let color = ui.theme().foreground.alpha(strength * alpha);
+
+    // 抓取带：盖住右边 12px，拇指画在里面。子容器不注册成 widget，命中都在带子上。
+    let (_, lane) = ui
+        .overlay(Place::At(x + w - BAR_HIT, y))
+        .w(BAR_HIT)
+        .h(h)
+        .children_with_response(|ui| {
+            if alpha <= 0.01 {
+                return;
+            }
+            let bar = Style::column()
+                .w(BAR_W)
+                .h(len)
+                .offset(BAR_HIT - BAR_W - BAR_INSET, top)
+                .bg(color)
+                .rounded(BAR_W / 2.0);
+            ui.container(bar).children(|_| {});
+        });
+    // 下一帧的按下判定用这一帧的命中：正文排布早于画条，只能这样把「上一帧命中」
+    // 传过去（与 cpui 的 hot 同一套时序）。
+    chat.bar_hot = lane.hovered();
+    if dragging {
+        ui.set_cursor(CursorIcon::Grabbing);
+    } else if lane.hovered() {
+        ui.set_cursor(CursorIcon::Grab);
+    }
+}
+
+/// 拖动滚动条：把指针位置反算成「离底部多远」（`chat.scroll` 的语义）。
+///
+/// 拇指长度只跟视窗与内容总高有关，拖动时不变；可走的行程是 `轨道 - 拇指`，
+/// 指针压住的那一点（`grab`）在行程上占多少比例，滚动量就取这个比例的补数。
+fn drag_bar(chat: &mut Chat, pointer_y: f32, grab: f32, y: f32, h: f32, max: f32) {
+    // 一拖滚动条就离开折叠锚点：用户要的是滚到某个位置，不是继续钉着刚才那块。
+    chat.clear_view_anchor();
+    let track = (h - BAR_INSET * 2.0).max(1.0);
+    let len = thumb(h, max, chat.scroll).1;
+    let span = (track - len).max(0.0);
+    if span <= 0.0 {
+        chat.scroll = 0.0;
         return;
     }
-    let (top, len) = thumb(h, max, chat.scroll);
-    let strength = if hovered { 0.9 } else { 0.65 };
-    ui.overlay(Place::At(x + w - BAR_W - BAR_INSET, y + top))
-        .w(BAR_W)
-        .h(len)
-        .bg(Color::hex(0xffffff).alpha(strength * alpha))
-        .rounded(BAR_W / 2.0);
+    let top = (pointer_y - grab).clamp(y + BAR_INSET, y + BAR_INSET + span);
+    let from_top = (top - (y + BAR_INSET)) / span;
+    chat.scroll = ((1.0 - from_top) * max).clamp(0.0, max);
 }
 
 /// 拇指的上下位置与长度：视窗高 `h`、最多能滚 `max`、当前离底部 `scroll`。
@@ -418,22 +587,6 @@ const MIN_PANE_H: f32 = 120.0;
 /// 输入框最少 / 最多几行：内容多了往上长，到 10 行封顶。
 const COMPOSER_MIN_ROWS: u32 = 2;
 const COMPOSER_MAX_ROWS: u32 = 10;
-/// 估折行用：一行大概放得下多少个半角字符。
-const WRAP_COLS: usize = 78;
-
-/// 显示宽度：中文按 2 格算，和 `render_md` 里的口径一致。
-fn display_cols(line: &str) -> usize {
-    line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
-}
-
-/// 输入框这一帧该有几行：显式换行 + 按宽度估出来的折行，夹在 2–10 行。
-fn composer_rows(text: &str) -> u32 {
-    let mut rows = 0usize;
-    for line in text.split('\n') {
-        rows += 1 + display_cols(line).saturating_sub(1) / WRAP_COLS;
-    }
-    (rows as u32).clamp(COMPOSER_MIN_ROWS, COMPOSER_MAX_ROWS)
-}
 
 /// 附件名收短一点：芯片里放不下整条路径。
 fn short_name(name: &str, limit: usize) -> String {
@@ -460,8 +613,9 @@ fn input_changed(previous: &str, current: &str) -> bool {
 /// 版式照 Codex 客户端（桌面版 composer）抄：候选 popup 贴在输入框上沿，输入框是一张
 /// 24px 圆角的浮起卡片（1px 描边 + 极淡投影），里面分两层——上面是正文编辑区，下面
 /// 一条底行：左侧键位提示，右侧模型名、字数与发送键，发送键是一颗实心圆形上箭头，
-/// 落在框内的右下角。输入框随内容长高（2–10 行），附件做成芯片排在框上方，
-/// 不再一条一行地占掉半屏。
+/// 落在框内的右下角。输入框随内容长高（2–10 行）：行数由 `multiline_fit` 按编辑区
+/// 真实折行量出来，不再用固定列数估——估多了框底就会空出一大片。附件做成芯片排在
+/// 框上方，不再一条一行地占掉半屏。
 pub fn composer(
     ui: &mut Ui<'_>,
     text: &mut String,
@@ -876,8 +1030,6 @@ pub fn composer(
                     .shadow(14.0, 2.0, theme.shadow),
             )
             .children(|ui| {
-                // 行数得在借出 `text` 之前算好：`textarea` 拿着 `&mut String`，链上再借一次会撞车。
-                let rows = composer_rows(text);
                 ui.stack().w_fill().children(|ui| {
                     // 编辑区：这层裁剪容器用 -6 的内边距把自己四周撑大，textarea 于是比裁剪框
                     // 大一圈，它自带的 1px 描边（画在矩形内侧）、焦点环和 8px 圆角弧全落在裁剪
@@ -904,7 +1056,7 @@ pub fn composer(
                                 ui.key(("editor", anchor), |ui| {
                                     editor = Some(
                                         ui.textarea(text)
-                                            .multiline(rows)
+                                            .multiline_fit(COMPOSER_MIN_ROWS, COMPOSER_MAX_ROWS)
                                             .placeholder(
                                                 "问点什么…  / 命令 · 拖入文件或粘贴路径加附件",
                                             )
@@ -1034,12 +1186,242 @@ mod tests {
         assert_eq!(len, BAR_MIN, "几百屏的会话里拇指也不该缩没");
     }
 
-    /// 滚动条整条命：滚一下露出来、指针搁在上面不掉、离开静默一秒后淡出到看不见。
-    ///
-    /// 离屏跑帧，帧时间钉在 `input.time` 上（`ui.elapsed` 就是从它算的），所以这里的
-    /// 「一秒」是算出来的，测试不用真睡。亮度量的是视窗右侧那条 6px 竖带。
+    /// 切会话的等待遮罩要真盖住正文：旧正文不再孤零零挂着，人一眼能看出「在切」。
     #[test]
-    fn scrollbar_appears_on_wheel_and_fades_a_second_after_leaving() {
+    fn switching_covers_the_transcript() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+
+        struct Scene {
+            chat: Chat,
+            switching: bool,
+        }
+
+        impl App for Scene {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.container(Style::column().w(600.0).h(400.0))
+                    .children(|ui| {
+                        transcript(ui, &mut self.chat, false);
+                        switch_scrim(ui, &self.chat, self.switching);
+                    });
+            }
+        }
+
+        let mut chat = Chat::new();
+        chat.push_user("上一段会话");
+        chat.push_assistant(&"这段正文在切换时要被遮住，切失败还得退回来看。".repeat(8));
+        let mut target = Offscreen::new(600.0, 400.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let mut app = Scene {
+            chat,
+            switching: false,
+        };
+        for _ in 0..8 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let (px, py, pw, ph) = app.chat.pane;
+        assert!(
+            pw > 100.0 && ph > 100.0,
+            "正文区得先量出来：{px},{py},{pw},{ph}"
+        );
+
+        let before = target.snapshot().pixels.clone();
+        app.switching = true;
+        ctx.frame(&mut target, &mut app);
+        let after = target.snapshot().pixels.clone();
+
+        // 遮罩盖住大半屏：正文区里明显变色的像素得占多数。
+        let width = target.snapshot().width as usize;
+        let mut changed = 0usize;
+        for y in py as usize..(py + ph) as usize {
+            for x in px as usize..(px + pw) as usize {
+                if before[y * width + x] != after[y * width + x] {
+                    changed += 1;
+                }
+            }
+        }
+        let pane = (pw * ph) as usize;
+        assert!(
+            changed * 4 > pane * 3,
+            "等待层该盖住正文区大半：{changed}/{pane}"
+        );
+    }
+
+    /// 从正文底部展开一段比视窗高很多倍的思考：块顶会被钉到视窗上方很远，
+    /// 但正文仍然必须真的画出来。之前整段会话消失，就是这条路径把绘制区推到了视窗外。
+    #[test]
+    fn a_tall_thought_expanded_from_its_bottom_still_paints() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+        use std::collections::HashSet;
+
+        struct Scene {
+            chat: Chat,
+        }
+
+        impl App for Scene {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.container(Style::column().w(760.0).h(560.0))
+                    .children(|ui| transcript(ui, &mut self.chat, false));
+            }
+        }
+
+        let mut chat = Chat::new();
+        chat.push_user("看这段推理");
+        // 视窗上面先放一屏多的块：真实长会话里被点的块几乎都不会落在 start=0 的窗口，
+        // 锚点必须按窗口局部坐标算，不能拿整篇内容的绝对块顶。
+        for round in 0..40 {
+            chat.push_assistant(&format!("上方正文 {round}"));
+        }
+        chat.push_thinking(
+            &(1..=431)
+                .map(|n| format!("第 {n} 行推理，长度够它折成好几行。"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let thought = chat.blocks().last().expect("思考块").id;
+        let mut target = Offscreen::new(760.0, 560.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let mut app = Scene { chat };
+        for _ in 0..10 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let (px, py, pw, ph) = app.chat.pane;
+        assert!(pw > 100.0 && ph > 100.0, "正文区得先量出来：{px},{py},{pw},{ph}");
+
+        app.chat
+            .toggle_block_at_screen(thought, FoldAnchor::Bottom, py + ph - 40.0);
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let shot = target.snapshot();
+        let width = shot.width as usize;
+        let bg = shot.pixels[(py as usize + 5) * width + px as usize + 5];
+        let mut colors = HashSet::new();
+        let mut painted = 0usize;
+        for y in py as usize..(py + ph) as usize {
+            for x in px as usize..(px + pw) as usize {
+                let pixel = shot.pixels[y * width + x];
+                colors.insert(pixel);
+                if pixel != bg {
+                    painted += 1;
+                }
+            }
+        }
+        let pane = (pw * ph) as usize;
+        assert!(colors.len() > 8, "展开后正文区只剩 {} 种颜色", colors.len());
+        assert!(
+            painted * 50 > pane,
+            "展开后正文区几乎全空：只有 {painted}/{pane} 个像素不是背景"
+        );
+
+        // 再点一次收起：长块缩回几行，钉底边会把块顶推到视窗下面；
+        // 收起路径必须改钉顶边并让下面的正文补上来，不能再出现整段空白。
+        app.chat
+            .toggle_block_at_screen(thought, FoldAnchor::Bottom, py + ph - 40.0);
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let shot = target.snapshot();
+        let width = shot.width as usize;
+        let bg = shot.pixels[(py as usize + 5) * width + px as usize + 5];
+        let mut colors = HashSet::new();
+        let mut painted = 0usize;
+        for y in py as usize..(py + ph) as usize {
+            for x in px as usize..(px + pw) as usize {
+                let pixel = shot.pixels[y * width + x];
+                colors.insert(pixel);
+                if pixel != bg {
+                    painted += 1;
+                }
+            }
+        }
+        assert!(colors.len() > 8, "收起后正文区只剩 {} 种颜色", colors.len());
+        assert!(
+            painted * 50 > pane,
+            "收起后正文区几乎全空：只有 {painted}/{pane} 个像素不是背景"
+        );
+    }
+
+    /// 长回复贴底后，往上滚一格只该挪一格的量；再滚回底要能真的到底，
+    /// 不能因为按实高校正把总高改小 / 改大而跳走或卡在半路。
+    #[test]
+    fn a_tall_last_message_scrolls_normally_and_reaches_the_bottom() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+
+        struct Scene {
+            chat: Chat,
+        }
+
+        impl App for Scene {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.container(Style::column().w(760.0).h(560.0))
+                    .children(|ui| transcript(ui, &mut self.chat, false));
+            }
+        }
+
+        fn last_painted_row(target: &Offscreen, px: f32, py: f32, pw: f32, ph: f32) -> usize {
+            let shot = target.snapshot();
+            let width = shot.width as usize;
+            let bg = shot.pixels[(py as usize + ph as usize - 3) * width + px as usize + 3];
+            let mut last = 0;
+            for y in py as usize..(py + ph) as usize {
+                for x in px as usize..(px + pw) as usize {
+                    if shot.pixels[y * width + x] != bg {
+                        last = y;
+                    }
+                }
+            }
+            last
+        }
+
+        let mut chat = Chat::new();
+        for round in 0..30 {
+            chat.push_user(&format!("第 {round} 问"));
+            chat.push_assistant("短回复。");
+        }
+        chat.push_assistant(
+            &(1..=60)
+                .map(|n| format!("第 {n} 段：这是最后一条很长的回复，用来验证滚动和贴底。"))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
+        let mut target = Offscreen::new(760.0, 560.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let mut app = Scene { chat };
+        for _ in 0..14 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let (px, py, pw, ph) = app.chat.pane;
+        assert!(app.chat.max_scroll() > 800.0, "样张得够长");
+        assert!(app.chat.scroll.abs() < 0.5, "打开时应贴底");
+        let bottom_gap = (py + ph) as usize - last_painted_row(&target, px, py, pw, ph);
+        assert!(bottom_gap <= 70, "贴底后不该留 {}px 空白", bottom_gap);
+
+        // 往上滚一格：只挪这一格的量，不能整段跳到别处。
+        ctx.input.pointer = Some((px + pw * 0.5, py + ph * 0.5));
+        ctx.input.scroll = -240.0;
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            (200.0..=600.0).contains(&app.chat.scroll),
+            "上滚一格跳了 {}px",
+            app.chat.scroll
+        );
+
+        // 再滚回底：必须回到 0，最后一行重新贴住输入框。
+        ctx.input.scroll = 10_000.0;
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        assert!(app.chat.scroll.abs() < 0.5, "滚不回底：{}", app.chat.scroll);
+        let bottom_gap = (py + ph) as usize - last_painted_row(&target, px, py, pw, ph);
+        assert!(bottom_gap <= 70, "回到最新后仍有 {}px 空白", bottom_gap);
+    }
+
+    /// 滚动条整条命：滚一下露出来、指针在正文里就不掉、压在拇指上更实、离开就淡出。
+    ///
+    /// 显隐规则对齐设置页（cpui 的 `hot_scroll`）：指针只要还在正文区域里，条就一直挂着，
+    /// 不再自己数一秒静默；真离开后按主题动效（0.12 秒）淡出。
+    #[test]
+    fn scrollbar_stays_while_the_pointer_is_in_the_transcript() {
         use cpui::{App, Context, Offscreen, Style, Theme, Ui};
         use std::time::{Duration, Instant};
 
@@ -1109,39 +1491,38 @@ mod tests {
             run(&mut ctx, &mut app, &mut target, at);
         }
         let shown = brightest(&target, x0, x1, y0, y1);
-        assert!(shown > 120, "滚一下就得露出来：{shown}");
+        assert!(shown > 55, "滚一下就得露出来：{shown}");
 
-        // 松手不动：静默一秒之内还挂着（指针也没压在条上）。
+        // 松手不动、指针还搁在正文里：条一直显示（设置页的 `hot_scroll` 就是这样）。
         for _ in 0..10 {
             at += 0.05;
             run(&mut ctx, &mut app, &mut target, at);
         }
         let kept = brightest(&target, x0, x1, y0, y1);
-        assert!(kept > 120, "静默一秒内条不该消失：{kept}");
+        assert!(kept > 55, "指针在正文里时条不该消失：{kept}");
 
-        // 指针挪到条上：不滚也一直显示，而且比平时更实（0.9 对 0.65）。
-        ctx.input.pointer = Some((px + pw - 4.0, py + ph * 0.5));
+        // 指针压在拇指上：常态 0.3 → 0.5，比平时更实。
+        let (top, len) = thumb(ph, app.chat.max_scroll(), app.chat.scroll);
+        ctx.input.pointer = Some((px + pw - 5.0, py + top + len * 0.5));
         at += 0.05;
         run(&mut ctx, &mut app, &mut target, at);
         let hovered = brightest(&target, x0, x1, y0, y1);
-        assert!(hovered > shown + 20, "压在条上要更实：{hovered} 对 {shown}");
+        assert!(
+            hovered > shown + 20,
+            "压在拇指上要更实：{hovered} 对 {shown}"
+        );
 
-        // 指针离开正文区域，一秒之后开始淡出。
-        ctx.input.pointer = Some((10.0, 10.0));
+        // 指针离开正文区域（挪到窗口外）：按主题动效淡出，很快收干净。
+        ctx.input.pointer = Some((px + pw + 40.0, py + ph + 40.0));
         let mut series = Vec::new();
-        for _ in 0..40 {
-            at += 0.05;
+        for _ in 0..12 {
+            at += 0.03;
             run(&mut ctx, &mut app, &mut target, at);
             series.push(brightest(&target, x0, x1, y0, y1));
         }
         assert!(
-            series[17] > 120,
-            "离开后快到一秒时还该在：{:?}",
-            &series[..20]
-        );
-        assert!(
             *series.last().unwrap() < 40,
-            "一秒之后要收干净：{:?}",
+            "离开后要收干净：{:?}",
             &series[..]
         );
         assert!(
@@ -1153,6 +1534,182 @@ mod tests {
             fading > 0,
             "要有中间那几帧，说明是淡出而不是一下子没：{series:?}"
         );
+    }
+
+    /// 滚动条按住就能拖：按下拇指、往上拖，正文跟着往前翻；松手停在拖到的位置。
+    ///
+    /// 以前只画了 6px 的视觉条，没有任何按下/拖动处理——滚轮能用，鼠标按住没反应。
+    #[test]
+    fn dragging_the_bar_scrolls_the_transcript() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+        use std::time::{Duration, Instant};
+
+        struct Scene {
+            chat: Chat,
+        }
+
+        impl App for Scene {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.container(Style::column().w(600.0).h(400.0))
+                    .children(|ui| transcript(ui, &mut self.chat, false));
+            }
+        }
+
+        let body = "拖动用例：这段正文够长，内容一定高过视窗。".repeat(40);
+        let mut chat = Chat::new();
+        for round in 0..8 {
+            chat.push_user(&format!("第 {round} 问"));
+            chat.push_assistant(&body);
+        }
+
+        let mut target = Offscreen::new(600.0, 400.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let epoch = Instant::now();
+        let mut app = Scene { chat };
+        let mut at = 0.0f32;
+        let run = |ctx: &mut Context, app: &mut Scene, target: &mut Offscreen, at: f32| {
+            ctx.input.time = Some(epoch + Duration::from_secs_f32(at));
+            ctx.frame(target, app);
+        };
+        // 起帧：视窗高度、块高都要几帧才量准。
+        for frame in 0..8 {
+            at = frame as f32 / 60.0;
+            run(&mut ctx, &mut app, &mut target, at);
+        }
+        let (px, py, pw, ph) = app.chat.pane;
+        let max = app.chat.max_scroll();
+        assert!(max > 600.0, "样张得够长才滚得动");
+        // 先离开底部：拇指在轨道中间，待会儿按上去。
+        app.chat.scroll = max * 0.5;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+
+        let (top, len) = thumb(ph, max, app.chat.scroll);
+        let lane_x = px + pw - 6.0;
+        let thumb_y = py + top + len * 0.5;
+        // 先悬停一帧，让命中带成为 hot：下一帧的按下才会落到它身上。
+        ctx.input.pointer = Some((lane_x, thumb_y));
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        assert!(app.chat.bar_drag.is_some(), "按在拇指上要抓住条");
+        let grabbed = app.chat.scroll;
+
+        // 按住往上拖 120px：内容跟着往回翻。
+        let up = thumb_y - 120.0;
+        ctx.input.pointer = Some((lane_x, up));
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        assert!(
+            app.chat.scroll > grabbed + 50.0,
+            "往上拖要往回翻：{} → {}",
+            grabbed,
+            app.chat.scroll
+        );
+
+        // 松手：拖动结束，滚动量留在原处。
+        let landed = app.chat.scroll;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        assert!(app.chat.bar_drag.is_none(), "松手要放开条");
+        assert!(
+            (app.chat.scroll - landed).abs() < 60.0,
+            "松手不该把滚动位置弹回去"
+        );
+    }
+
+    /// 拖动条要跟手：拖到哪一帧，正文就按新偏移排到哪一帧，不能晚一帧。
+    ///
+    /// 旧实现把拖动放在画完正文之后，同一帧里正文还是旧位置，要再要一帧才动——
+    /// 按住条拖时画面会「追着指针慢半拍」。这里只跑拖动的那一帧：正文区域必须当场变样。
+    #[test]
+    fn dragging_the_bar_moves_the_transcript_in_the_same_frame() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+        use std::time::{Duration, Instant};
+
+        struct Scene {
+            chat: Chat,
+        }
+
+        impl App for Scene {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.container(Style::column().w(600.0).h(400.0))
+                    .children(|ui| transcript(ui, &mut self.chat, false));
+            }
+        }
+
+        let body = "跟手用例：这段正文够长，内容一定高过视窗。".repeat(40);
+        let mut chat = Chat::new();
+        for round in 0..8 {
+            chat.push_user(&format!("第 {round} 问"));
+            chat.push_assistant(&body);
+        }
+        let mut app = Scene { chat };
+        let mut target = Offscreen::new(600.0, 400.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let epoch = Instant::now();
+        let mut at = 0.0;
+        let mut run = |ctx: &mut Context, app: &mut Scene, target: &mut Offscreen, at: f32| {
+            ctx.input.time = Some(epoch + Duration::from_secs_f32(at));
+            ctx.frame(target, app);
+        };
+        for frame in 0..8 {
+            at = frame as f32 / 60.0;
+            run(&mut ctx, &mut app, &mut target, at);
+        }
+        let (px, py, pw, ph) = app.chat.pane;
+        let max = app.chat.max_scroll();
+        assert!(max > 600.0, "样张得够长才滚得动");
+        app.chat.scroll = max * 0.5;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        let before = target.snapshot();
+        let (bw, bh) = (before.width as usize, before.height as usize);
+        let before_pixels = before.pixels.to_vec();
+
+        let (top, len) = thumb(ph, max, app.chat.scroll);
+        let lane_x = px + pw - 6.0;
+        let thumb_y = py + top + len * 0.5;
+        // 先悬停一帧，让抓取带成为 hot（按下判定用的是上一帧命中）。
+        ctx.input.pointer = Some((lane_x, thumb_y));
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        // 按住拇指。
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        assert!(app.chat.bar_drag.is_some(), "按在拇指上要抓住条");
+
+        // 同一帧里往上拖 200px：正文必须当场换到新位置。
+        ctx.input.pointer = Some((lane_x, thumb_y - 200.0));
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        let after = target.snapshot();
+        let (aw, ah) = (after.width as usize, after.height as usize);
+        let after_pixels = after.pixels.to_vec();
+        assert_eq!(bw, aw);
+        assert_eq!(bh, ah);
+        let width = bw;
+        let mut moved = false;
+        for y in (py as usize + 20)..((py + ph) as usize - 20) {
+            for x in (px as usize + 20)..((px + pw) as usize - 30) {
+                if before_pixels[y * width + x] != after_pixels[y * width + x] {
+                    moved = true;
+                    break;
+                }
+            }
+            if moved {
+                break;
+            }
+        }
+        assert!(moved, "拖动的那一帧正文就得动，不能等下一帧");
     }
 
     /// 排队摘要：只取首行、空白压成一个空格，带图的缀上张数。
@@ -1226,19 +1783,68 @@ mod tests {
         assert_eq!(app.text, "撤回我！", "撤回之后接着打，字要接在末尾");
     }
 
-    /// 输入框按内容长高：空着两行，折行按显示宽度算，最多十行。
+    /// 输入框按内容长高：真正折行几行就几行（2–10 行），由 `multiline_fit` 量。
+    ///
+    /// 这里钉的是「别把框撑到十行」：六行正文的 composer 必须比四千字（封顶十行）的矮。
     #[test]
-    fn composer_grows_with_wraps_and_stops_at_ten() {
-        assert_eq!(composer_rows(""), COMPOSER_MIN_ROWS);
-        assert_eq!(composer_rows("一行"), COMPOSER_MIN_ROWS);
-        // 80 个汉字 = 160 格，按 78 格一行折成三行。
-        assert_eq!(composer_rows(&"字".repeat(80)), 3);
-        // 显式换行也算一行。
-        assert_eq!(composer_rows("a\nb"), 2);
-        // 再长也只到十行，剩下的交给输入框自己滚。
-        assert_eq!(composer_rows(&"字".repeat(4000)), COMPOSER_MAX_ROWS);
-    }
+    fn composer_follows_the_wrapped_rows_instead_of_reserving_ten() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
 
+        struct Harness {
+            text: String,
+            queue_state: QueueState,
+            attach: Vec<Attachment>,
+            palette_state: PaletteState,
+            height: f32,
+        }
+
+        impl App for Harness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let (_, area) = ui
+                    .container(Style::column().w(900.0))
+                    .children_with_response(|ui| {
+                        composer(
+                            ui,
+                            &mut self.text,
+                            false,
+                            &[],
+                            &mut self.queue_state,
+                            &[],
+                            &mut self.attach,
+                            &mut self.palette_state,
+                            "auto",
+                        );
+                    });
+                self.height = area.rect().h;
+            }
+        }
+
+        let height = |text: String| {
+            let mut target = Offscreen::new(900.0, 900.0, 1.0).unwrap();
+            let mut ctx = Context::new(Theme::dark());
+            let mut app = Harness {
+                text,
+                queue_state: QueueState::default(),
+                attach: Vec::new(),
+                palette_state: PaletteState::default(),
+                height: 0.0,
+            };
+            // 头一帧只量宽，第二帧才按真实宽度折行。
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            app.height
+        };
+
+        // 六行，每行不到编辑区宽度的一半：按真实折行只占六行。
+        let six = "这是一行中文，用来量输入框的高度。\n".repeat(6);
+        // 四千字：封顶十行。
+        let capped = "字".repeat(4000);
+        let (short, long) = (height(six), height(capped));
+        assert!(
+            short + 40.0 < long,
+            "六行正文不该按十行留白：short={short} long={long}"
+        );
+    }
     /// 芯片里的文件名按字符数（不是字节）收短。
     #[test]
     fn attachment_names_are_shortened_by_chars() {

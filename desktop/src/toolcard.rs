@@ -17,7 +17,7 @@ use cpui::{Color, IconName, Style, Theme, Ui};
 use serde_json::Value;
 
 use crate::attach;
-use crate::chat::{Block, Kind, Tool};
+use crate::chat::{Block, FoldAnchor, Kind, Tool};
 use crate::diff::{self, Op, ToolDiff};
 use crate::ink;
 use crate::visual::VisualCache;
@@ -109,8 +109,8 @@ const PREVIEW_MAX: usize = 2;
 /// 一块画完之后的回执。
 #[derive(Default)]
 pub struct Drawn {
-    /// 点了哪一块的步骤行 / 省略提示行（展开状态由 `Chat::toggle_block` 翻）。
-    pub toggle: Option<u64>,
+    /// 点了哪一块的步骤行 / 正文 / 省略提示行，以及该把哪条边钉住。
+    pub toggle: Option<(u64, FoldAnchor)>,
 }
 
 /// 一张工具卡「画成什么样」：与宽度、主题都无关的那部分先算好。
@@ -469,17 +469,18 @@ fn thinking_row(ui: &mut Ui<'_>, block: &Block, thought: &Thought) -> Drawn {
                 foldable.then_some(block.expanded),
                 |_| {},
             ) {
-                drawn.toggle = Some(block.id);
+                drawn.toggle = Some((block.id, FoldAnchor::Top));
             }
             let folded = thought.folded;
             let mut hint_clicked = false;
-            ui.column()
+            let (_, body_resp) = ui
+                .column()
                 .w_fill()
                 .pl(BODY_INDENT)
                 .pr(6)
                 .py(2)
                 .gap(BODY_ROW_GAP)
-                .children(|ui| {
+                .children_with_response(|ui| {
                     let shown = lines[folded..].join("\n");
                     // 正文整体当一个文本节点：逐行拆开会各排各的基线网格，
                     // 中文行挤在一起、英文行却空出一截。
@@ -501,12 +502,35 @@ fn thinking_row(ui: &mut Ui<'_>, block: &Block, thought: &Thought) -> Drawn {
                         }
                     }
                 });
+            // 点推理正文本身也能展开 / 收起：标题行太窄，翻旧推理时不必再瞄准它。
+            // 短推理没有折叠态，不给这个交互。
+            if foldable {
+                if body_resp.hovered() {
+                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                }
+                if body_resp.clicked() {
+                    let rect = body_resp.rect();
+                    drawn.toggle =
+                        Some((block.id, fold_anchor(ui.input().pointer, rect.y, rect.h)));
+                }
+            }
             if hint_clicked {
-                drawn.toggle = Some(block.id);
+                drawn.toggle = Some((block.id, FoldAnchor::Bottom));
             }
         });
     });
     drawn
+}
+
+/// 点正文时钉哪条边：上半截钉顶边（内容往下长），下半截钉底边（内容往上长），
+/// 这样被点的那一行不会因为展开 / 收起跑出视窗。
+fn fold_anchor(pointer: Option<(f32, f32)>, top: f32, height: f32) -> FoldAnchor {
+    let y = pointer.map_or(top + height * 0.5, |(_, y)| y);
+    if y > top + height * 0.5 {
+        FoldAnchor::Bottom
+    } else {
+        FoldAnchor::Top
+    }
 }
 
 /// 一行「点我展开 / 已折叠」的提示：整行可点，悬停铺浅底。
@@ -627,18 +651,19 @@ fn tool_row(ui: &mut Ui<'_>, block: &Block, card: &Card) -> Drawn {
         },
     );
     if clicked && expandable {
-        drawn.toggle = Some(block.id);
+        drawn.toggle = Some((block.id, FoldAnchor::Top));
     }
 
     let mut hint_clicked = false;
     if !body.head.is_empty() || !body.tail.is_empty() || body.hidden > 0 {
-        ui.column()
+        let (_, body_resp) = ui
+            .column()
             .w_fill()
             .pl(BODY_INDENT)
             .pr(6)
             .py(2)
             .gap(BODY_ROW_GAP)
-            .children(|ui| {
+            .children_with_response(|ui| {
                 for row in &body.head {
                     draw_row(ui, row);
                 }
@@ -652,9 +677,20 @@ fn tool_row(ui: &mut Ui<'_>, block: &Block, card: &Card) -> Drawn {
                     draw_row(ui, row);
                 }
             });
+        // 整块输出都能点：收起态点一下展开，展开态点一下收起。只有真有折叠内容的卡
+        // 才给这个交互——文件变更卡本来就不折，点了没变化反而像坏了。
+        if expandable {
+            if body_resp.hovered() {
+                ui.set_cursor(cpui::CursorIcon::Pointer);
+            }
+            if body_resp.clicked() {
+                let rect = body_resp.rect();
+                drawn.toggle = Some((block.id, fold_anchor(ui.input().pointer, rect.y, rect.h)));
+            }
+        }
     }
     if hint_clicked {
-        drawn.toggle = Some(block.id);
+        drawn.toggle = Some((block.id, FoldAnchor::Bottom));
     }
 
     // 图片类工具（读图、生图、截图）：参数或输出里出现真实存在的图片路径就画出来。
@@ -1727,5 +1763,206 @@ mod tests {
                 app.drawn
             );
         }
+    }
+
+    /// 点工具输出正文（不是标题、也不是「点击展开」提示行）就要切换展开态。
+    #[test]
+    fn clicking_the_tool_body_toggles_the_card() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+        use std::time::{Duration, Instant};
+
+        struct Probe {
+            block: Block,
+            toggle: Option<(u64, FoldAnchor)>,
+        }
+
+        impl App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let mut visuals = VisualCache::default();
+                let (_, _) = ui
+                    .container(Style::column().w(760.0))
+                    .children_with_response(|ui| {
+                        let drawn = {
+                            let block = &self.block;
+                            draw(ui, block, &mut visuals)
+                        };
+                        // 一帧里可能跑多趟布局：点击只在第一趟可见，后面几趟 `clicked`
+                        // 已经清掉。累加着记，别让后一趟把点击回执覆盖成 `None`。
+                        self.toggle = self.toggle.or(drawn.toggle);
+                    });
+            }
+        }
+
+        let mut card = tool("bash", json!({ "command": "ls" }));
+        card.output = (1..=40)
+            .map(|n| format!("第 {n} 行输出"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block = Block {
+            id: 7,
+            kind: Kind::Tool,
+            text: String::new(),
+            tool: Some(card),
+            expanded: false,
+            rev: 1,
+        };
+
+        let mut target = Offscreen::new(760.0, 400.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let epoch = Instant::now();
+        let mut app = Probe {
+            block,
+            toggle: None,
+        };
+        let mut at = 0.0f32;
+        let run = |ctx: &mut Context, app: &mut Probe, target: &mut Offscreen, at: f32| {
+            ctx.input.time = Some(epoch + Duration::from_secs_f32(at));
+            ctx.frame(target, app);
+        };
+        for frame in 0..3 {
+            at = frame as f32 / 60.0;
+            run(&mut ctx, &mut app, &mut target, at);
+        }
+
+        // 悬停一帧让正文容器成为 hot，再按下、松开：正文第一行的位置。
+        let body_point = (120.0, 34.0);
+        ctx.input.pointer = Some(body_point);
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        // 点击在松开后的下一帧才可见（`ctx.clicked` 在帧末结算）。
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        assert_eq!(app.toggle.map(|(id, _)| id), Some(7), "点正文该请求展开");
+
+        // 展开后再点同一个位置：请求收起。
+        app.block.tool.as_mut().unwrap().expanded = true;
+        app.block.rev += 1;
+        app.toggle = None;
+        for _ in 0..3 {
+            at += 0.02;
+            run(&mut ctx, &mut app, &mut target, at);
+        }
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        assert_eq!(app.toggle.map(|(id, _)| id), Some(7), "再点正文该请求收起");
+    }
+
+    /// 点思考正文本身也要能展开 / 收起：标题行和提示行之外再多一个落点。
+    #[test]
+    fn clicking_the_thinking_body_toggles_it() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+        use std::time::{Duration, Instant};
+
+        struct Probe {
+            block: Block,
+            toggle: Option<(u64, FoldAnchor)>,
+        }
+
+        impl App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let mut visuals = VisualCache::default();
+                let (_, _) = ui
+                    .container(Style::column().w(760.0))
+                    .children_with_response(|ui| {
+                        let drawn = {
+                            let block = &self.block;
+                            draw(ui, block, &mut visuals)
+                        };
+                        // 一帧里可能跑多趟布局：点击只在第一趟可见，后面几趟 `clicked`
+                        // 已经清掉。累加着记，别让后一趟把点击回执覆盖成 `None`。
+                        self.toggle = self.toggle.or(drawn.toggle);
+                    });
+            }
+        }
+
+        let text = (1..=12)
+            .map(|n| format!("第 {n} 行推理，够长才会折叠。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block = Block {
+            id: 9,
+            kind: Kind::Thinking,
+            text,
+            tool: None,
+            expanded: false,
+            rev: 1,
+        };
+
+        let mut target = Offscreen::new(760.0, 400.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let epoch = Instant::now();
+        let mut app = Probe {
+            block,
+            toggle: None,
+        };
+        let mut at = 0.0f32;
+        let run = |ctx: &mut Context, app: &mut Probe, target: &mut Offscreen, at: f32| {
+            ctx.input.time = Some(epoch + Duration::from_secs_f32(at));
+            ctx.frame(target, app);
+        };
+        for frame in 0..3 {
+            at = frame as f32 / 60.0;
+            run(&mut ctx, &mut app, &mut target, at);
+        }
+
+        let body_point = (120.0, 34.0);
+        ctx.input.pointer = Some(body_point);
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        // 点击在松开后的下一帧才可见（`ctx.clicked` 在帧末结算）。
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        assert_eq!(
+            app.toggle.map(|(id, _)| id),
+            Some(9),
+            "点思考正文该请求展开"
+        );
+
+        app.block.expanded = true;
+        app.block.rev += 1;
+        app.toggle = None;
+        for _ in 0..3 {
+            at += 0.02;
+            run(&mut ctx, &mut app, &mut target, at);
+        }
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        at += 0.02;
+        run(&mut ctx, &mut app, &mut target, at);
+        assert_eq!(
+            app.toggle.map(|(id, _)| id),
+            Some(9),
+            "再点思考正文该请求收起"
+        );
     }
 }
