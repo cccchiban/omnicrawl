@@ -3,7 +3,6 @@
 use super::*;
 use omnicrawl_controllers::subagents::forum::{parse_forum_event, ForumEvent};
 
-
 /// 内核自持的 `computer_use`：把桌面目标交给专职子代理，按时间收敛并回报结果。
 ///
 /// 与 `subagent` 的三个差异都落在这里：桌面独占（全程持锁）、不设步数上限（靠
@@ -1203,11 +1202,11 @@ pub(crate) fn emit_subagent_event(conn: &Rc<RefCell<Conn>>, name: &str, payload:
 pub(crate) fn emit_batch_finished(conn: &Rc<RefCell<Conn>>, batch_id: &str) {
     // 批次结束顺带报一次论坛欠账与 Thread 概览：主代理下一轮就知道「有几张单等着我审」，
     // 子代理窗口也能在收尾帧画出 Thread 分栏。
-    let (open, pending, threads, threads_truncated) = {
+    let (open, pending, threads, threads_truncated, posts) = {
         let borrowed = conn.borrow();
         let (open, pending) = forum_issue_counts(&borrowed);
         let (threads, truncated) = forum_threads_projection(&borrowed);
-        (open, pending, threads, truncated)
+        (open, pending, threads, truncated, forum_posts_projection(&borrowed))
     };
     emit_subagent_event(
         conn,
@@ -1219,6 +1218,7 @@ pub(crate) fn emit_batch_finished(conn: &Rc<RefCell<Conn>>, batch_id: &str) {
             "issues_pending_review": pending,
             "threads": threads,
             "threads_truncated": threads_truncated,
+            "posts": posts,
         }),
     );
 }
@@ -1239,6 +1239,49 @@ fn forum_threads_projection(conn: &Conn) -> (Value, bool) {
         .map(|thread| thread_summary(thread, THREAD_SUMMARY_CHARS))
         .collect();
     (Value::Array(items), truncated)
+}
+
+/// 窗口右栏的 Post 流：按时间取最近 60 条，正文截到 240 字符。
+///
+/// 和 Thread 摘要分开投影：摘要进模型上下文，Post 只给窗口看，不占工具结果预算。
+fn forum_posts_projection(conn: &Conn) -> Value {
+    const MAX_POSTS: usize = 60;
+    const MAX_BODY_CHARS: usize = 240;
+    let Some(forum) = conn.forum.as_ref() else {
+        return Value::Array(Vec::new());
+    };
+    let threads = forum.threads();
+    let mut posts: Vec<&omnicrawl_controllers::subagents::forum::Post> = threads
+        .iter()
+        .flat_map(|thread| thread.posts.iter())
+        .collect();
+    posts.sort_by(|left, right| {
+        left.created_at
+            .partial_cmp(&right.created_at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let start = posts.len().saturating_sub(MAX_POSTS);
+    let items: Vec<Value> = posts[start..]
+        .iter()
+        .map(|post| {
+            json!({
+                "thread_id": post.thread_id,
+                "post_id": post.id,
+                "kind": post.kind.as_str(),
+                "author": post.author.as_str(),
+                "body": clip_chars(&post.body, MAX_BODY_CHARS),
+            })
+        })
+        .collect();
+    Value::Array(items)
+}
+
+/// 按字符截断（不是字节）：中文正文不能从半个字切开。
+fn clip_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    text.chars().take(limit).collect::<String>() + "…"
 }
 
 /// 论坛欠账统计：未关单数、等待复核单数。

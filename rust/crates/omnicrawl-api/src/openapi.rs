@@ -213,7 +213,7 @@ fn paths() -> Map<String, Value> {
             "get",
             op(
                 "subagents",
-                "列出当前会话可见的后台任务",
+                "列出当前会话可见的后台任务、论坛 Thread 与截断标记",
                 "200",
                 None,
                 &[],
