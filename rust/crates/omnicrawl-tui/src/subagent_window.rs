@@ -81,6 +81,8 @@ enum Entry {
     Retry(String),
     /// 重试前撤销已经显示的半截正文（`subagent.turn.rollback`）。
     Rollback,
+    /// 论坛 Thread 概览（批次收尾载荷里的 `threads`）；窗口据此决定要不要开左分栏。
+    Threads(serde_json::Value),
     /// 整个批次收尾：窗口据此自动关闭。
     BatchFinished,
 }
@@ -140,6 +142,13 @@ impl SubagentWindows {
                 return Delivery::Ignored;
             };
             self.finished.insert(batch_id.clone());
+            // 收尾载荷里的 Thread 概览先落一行：窗口进程据此画左分栏。空数组不写，
+            // 免得窗口为「没有 Thread」开一块空白。
+            if let Some(threads) = payload.get("threads").and_then(serde_json::Value::as_array) {
+                if !threads.is_empty() {
+                    let _ = append_entry(stream, &Entry::Threads(serde_json::Value::Array(threads.clone())));
+                }
+            }
             return match append_entry(stream, &Entry::BatchFinished) {
                 Ok(()) => Delivery::Appended,
                 Err(_) => Delivery::Ignored,
@@ -365,6 +374,7 @@ fn entry_to_json(entry: &Entry) -> serde_json::Value {
         Entry::Reasoning(text) => serde_json::json!({ "kind": "reasoning", "text": text }),
         Entry::Retry(message) => serde_json::json!({ "kind": "retry", "text": message }),
         Entry::Rollback => serde_json::json!({ "kind": "rollback" }),
+        Entry::Threads(threads) => serde_json::json!({ "kind": "threads", "threads": threads }),
         Entry::BatchFinished => serde_json::json!({ "kind": "batch.finished" }),
         Entry::ToolStarted {
             call_id,
@@ -418,6 +428,12 @@ fn entry_from_json(line: &str) -> Option<Entry> {
         "reasoning" => Some(Entry::Reasoning(text("text"))),
         "retry" => Some(Entry::Retry(text("text"))),
         "rollback" => Some(Entry::Rollback),
+        "threads" => Some(Entry::Threads(
+            value
+                .get("threads")
+                .cloned()
+                .unwrap_or(serde_json::Value::Array(Vec::new())),
+        )),
         "batch.finished" => Some(Entry::BatchFinished),
         "tool.started" => Some(Entry::ToolStarted {
             call_id: text("call_id"),
@@ -751,6 +767,8 @@ fn wait_for_stream(stream: &Path) -> Result<File, String> {
 #[derive(Default)]
 struct Rendered {
     tasks: Vec<TaskLine>,
+    /// 批次收尾时带来的 Thread 概览；非空时窗口开左分栏。
+    threads: Vec<serde_json::Value>,
     /// 已经写过终态提示的任务，避免同一终态被重复上报时刷屏。
     settled: std::collections::HashSet<String>,
     /// 批次已经收尾：窗口画完最后一帧后自动关闭。
@@ -830,6 +848,9 @@ fn consume(rendered: &mut Rendered, state: &mut crate::state::AppState, line: &s
         Entry::Rollback => {
             state.subagent_rollback();
         }
+        Entry::Threads(threads) => {
+            rendered.threads = threads.as_array().cloned().unwrap_or_default();
+        }
         Entry::BatchFinished => {
             rendered.finished = true;
         }
@@ -866,7 +887,21 @@ fn draw(
         state.set_status(Some(title));
     }
     terminal
-        .draw(|frame| crate::ui::render(frame, state, None))
+        .draw(|frame| {
+            // Thread 概览非空才开左分栏：默认批次没有论坛内容，界面保持原样。
+            let area = frame.area();
+            if rendered.threads.is_empty() || area.width < 90 {
+                crate::ui::render(frame, state, None);
+            } else {
+                let [left, right] = ratatui::layout::Layout::horizontal([
+                    ratatui::layout::Constraint::Length(38),
+                    ratatui::layout::Constraint::Fill(1),
+                ])
+                .areas(area);
+                render_threads(frame, left, &rendered.threads);
+                crate::ui::render_in(frame, right, state, None);
+            }
+        })
         .map_err(|error| format!("写窗口内容失败：{error}"))?;
     // 窗口不接输入，但页面上有个空输入框：把隐藏的终端光标挪到它的插入点，
     // 免得停在会话区末尾（与主窗口同一处理，见 `main::settle_terminal_cursor`）。
@@ -877,6 +912,80 @@ fn draw(
             .map_err(|error| format!("定位终端光标失败：{error}"))?;
     }
     Ok(())
+}
+
+/// 左侧 Thread 分栏：只画概览（Thread 标题、状态、未关单），点选留给后续版本。
+///
+/// 数据来自批次收尾载荷里的 `threads`（`thread_summary` 形状）；没有数据时调用方
+/// 根本不会进这个函数，界面保持原样。
+fn render_threads(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    threads: &[serde_json::Value],
+) {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![Span::styled(
+        format!("Thread 记录 · {}", threads.len()),
+        Style::default().add_modifier(Modifier::BOLD),
+    )]));
+    lines.push(Line::from(""));
+    for thread in threads {
+        let text = |key: &str| {
+            thread
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        };
+        let id = text("id");
+        let title = text("title");
+        let status = text("status");
+        let open = thread
+            .get("open_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let closed = thread
+            .get("closed_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        lines.push(Line::from(vec![
+            Span::styled("● ", Style::default()),
+            Span::styled(id.to_string(), Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(" [{status}] {title}")),
+        ]));
+        lines.push(Line::from(format!("  未关 {open} · 已关 {closed}")));
+        if let Some(issues) = thread.get("issues").and_then(serde_json::Value::as_array) {
+            for issue in issues.iter().take(8) {
+                let field = |key: &str| {
+                    issue
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                };
+                let severity = issue
+                    .get("severity")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                lines.push(Line::from(format!(
+                    "  - {} P{severity} {} {}",
+                    field("id"),
+                    field("status"),
+                    field("title")
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .title(" Threads ");
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 /// 状态行文本：批次标题 + 任务进度。
@@ -1299,6 +1408,83 @@ mod tests {
             Delivery::Ignored
         );
         assert!(!windows.is_opened("batch-x"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_finished_writes_threads_before_finishing() {
+        let root = temp_root("threads");
+        let mut windows = SubagentWindows::new();
+        let created = payload(&[
+            ("batch_id", serde_json::json!("batch-t")),
+            ("origin_call_id", serde_json::json!("call_t")),
+        ]);
+        windows.deliver(&root, None, "subagent.batch.created", &created);
+
+        let finished = payload(&[
+            ("batch_id", serde_json::json!("batch-t")),
+            (
+                "threads",
+                serde_json::json!([
+                    {
+                        "id": "thread-1",
+                        "title": "修复轮询",
+                        "status": "open",
+                        "open_count": 1,
+                        "closed_count": 2,
+                        "issues": [{
+                            "id": "issue-thread-1-1",
+                            "title": "超时返回空",
+                            "severity": 1,
+                            "status": "assigned"
+                        }]
+                    }
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            windows.deliver(&root, None, "subagent.batch.finished", &finished),
+            Delivery::Appended
+        );
+
+        let text = std::fs::read_to_string(root.join("batch-t.jsonl")).expect("流水可读");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let Some(Entry::Threads(threads)) = entry_from_json(lines[0]) else {
+            panic!("第一行应是 Threads：{}", lines[0]);
+        };
+        assert_eq!(threads.as_array().map(|items| items.len()), Some(1));
+        assert_eq!(entry_from_json(lines[1]), Some(Entry::BatchFinished));
+
+        // 窗口进程消费后，Rendered 拿到同一份概览。
+        let mut rendered = Rendered::default();
+        let mut state = window_state();
+        for line in &lines {
+            consume(&mut rendered, &mut state, line);
+        }
+        assert_eq!(rendered.threads.len(), 1);
+        assert!(rendered.finished);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_threads_writes_only_batch_finished() {
+        let root = temp_root("threads-empty");
+        let mut windows = SubagentWindows::new();
+        let created = payload(&[
+            ("batch_id", serde_json::json!("batch-e")),
+            ("origin_call_id", serde_json::json!("call_e")),
+        ]);
+        windows.deliver(&root, None, "subagent.batch.created", &created);
+        let finished = payload(&[
+            ("batch_id", serde_json::json!("batch-e")),
+            ("threads", serde_json::json!([])),
+        ]);
+        windows.deliver(&root, None, "subagent.batch.finished", &finished);
+
+        let text = std::fs::read_to_string(root.join("batch-e.jsonl")).expect("流水可读");
+        assert_eq!(text.lines().count(), 1, "空 Thread 不该多写一行：{text}");
+        assert!(!text.contains("\"threads\""));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

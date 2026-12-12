@@ -64,6 +64,22 @@ impl AgentService {
                 .unwrap_or_default())
         }
 
+        /// `GET /subagents` 的完整投影：任务 + 论坛 Thread（与 `subagent_list` 同形状）。
+        pub fn list_subagent_overview(&self) -> Result<Value, ApiError> {
+            let value = self.subagent_query("list", "")?;
+            if subagent_unavailable_in(&value) {
+                return Err(subagent_unavailable());
+            }
+            Ok(json!({
+                "tasks": value.get("tasks").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+                "threads": value.get("threads").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+                "threads_truncated": value
+                    .get("threads_truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }))
+        }
+
         /// `GET /subagents/{task_id}`：任务不可见时返回 `None`（路由按 404 回答）。
         pub fn get_subagent_task(&self, task_id: &str) -> Result<Option<Value>, ApiError> {
             let value = self.subagent_query("get", task_id)?;

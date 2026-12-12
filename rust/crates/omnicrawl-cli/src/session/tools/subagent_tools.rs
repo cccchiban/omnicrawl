@@ -1070,10 +1070,13 @@ pub(crate) fn emit_subagent_event(conn: &Rc<RefCell<Conn>>, name: &str, payload:
 /// 只在批次真的跑完之后发一次；`computer_use` 这类不发 `subagent.task.*` 的入口
 /// 也靠它关窗，否则窗口会一直停在「已完成」的状态上等用户手动关。
 pub(crate) fn emit_batch_finished(conn: &Rc<RefCell<Conn>>, batch_id: &str) {
-    // 批次结束顺带报一次论坛欠账：主代理下一轮就知道「有几张单等着我审」。
-    let (open, pending) = {
+    // 批次结束顺带报一次论坛欠账与 Thread 概览：主代理下一轮就知道「有几张单等着我审」，
+    // 子代理窗口也能在收尾帧画出 Thread 分栏。
+    let (open, pending, threads, threads_truncated) = {
         let borrowed = conn.borrow();
-        forum_issue_counts(&borrowed)
+        let (open, pending) = forum_issue_counts(&borrowed);
+        let (threads, truncated) = forum_threads_projection(&borrowed);
+        (open, pending, threads, truncated)
     };
     emit_subagent_event(
         conn,
@@ -1083,6 +1086,8 @@ pub(crate) fn emit_batch_finished(conn: &Rc<RefCell<Conn>>, batch_id: &str) {
             "status": "finished",
             "issues_open": open,
             "issues_pending_review": pending,
+            "threads": threads,
+            "threads_truncated": threads_truncated,
         }),
     );
 }

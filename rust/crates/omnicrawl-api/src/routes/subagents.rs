@@ -65,10 +65,10 @@ async fn stream_subagent_events(
     Ok(response)
 }
 
-/// `GET /subagents`：当前会话可见的后台任务。
+/// `GET /subagents`：当前会话可见的后台任务与论坛 Thread（与 `subagent_list` 同形状）。
 async fn list_subagents(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
-    let tasks = state.service()?.list_subagent_tasks()?;
-    Ok(data(Value::Array(tasks)))
+    let overview = state.service()?.list_subagent_overview()?;
+    Ok(data(overview))
 }
 
 /// `GET /subagents/{task_id}`：其他会话的任务统一不可见。
