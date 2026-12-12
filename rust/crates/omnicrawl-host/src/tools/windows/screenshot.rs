@@ -17,7 +17,9 @@ use super::super::paths::WorkspacePaths;
 use super::args::{
     ensure_allowed_keys, last_error, read_bounded_int, read_coordinates, read_window_handle,
 };
+use super::capture::{self, CaptureMethod};
 use super::ffi;
+use super::target::Target;
 use super::window::describe_window;
 
 pub const DEFAULT_MAX_DIMENSION: i64 = 2_048;
@@ -32,7 +34,7 @@ const MAX_MODEL_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
 const TARGETS: [&str; 3] = ["desktop", "region", "window"];
 
-const ALLOWED_KEYS: [&str; 7] = [
+const ALLOWED_KEYS: [&str; 8] = [
     "target",
     "window_handle",
     "x",
@@ -40,6 +42,7 @@ const ALLOWED_KEYS: [&str; 7] = [
     "width",
     "height",
     "max_dimension",
+    "method",
 ];
 
 /// 一次桌面工具的产物：给模型的 JSON 文本与随结果注入的截图。
@@ -67,12 +70,7 @@ pub fn windows_screenshot(
     arguments: &Map<String, Value>,
 ) -> Result<DesktopOutcome, ToolError> {
     let request = read_request(arguments)?;
-    let snapshot = capture_snapshot(
-        paths,
-        &request.target,
-        &request.bounds,
-        request.max_dimension,
-    )?;
+    let snapshot = capture_snapshot(paths, &request)?;
     Ok(DesktopOutcome {
         output: python_dumps(&snapshot.payload, 2),
         images: vec![snapshot.attachment],
@@ -84,13 +82,30 @@ pub fn active_window_snapshot(paths: &WorkspacePaths) -> Result<Snapshot, ToolEr
     let desktop = virtual_desktop_bounds()?;
     let foreground = unsafe { ffi::GetForegroundWindow() } as isize;
     if let Some((bounds, window)) = foreground_window(foreground, &desktop) {
-        let mut snapshot = capture_snapshot(paths, "window", &bounds, SNAPSHOT_MAX_DIMENSION)?;
+        let mut snapshot = capture_region_snapshot(paths, "window", &bounds, SNAPSHOT_MAX_DIMENSION)?;
         if let Value::Object(map) = &mut snapshot.payload {
             map.insert("window".to_string(), window);
         }
         return Ok(snapshot);
     }
-    capture_snapshot(paths, "desktop", &desktop, SNAPSHOT_MAX_DIMENSION)
+    capture_region_snapshot(paths, "desktop", &desktop, SNAPSHOT_MAX_DIMENSION)
+}
+
+/// 指定目标的确认截图：后台操作传目标句柄，前台操作传 `None`。
+///
+/// 后台操作必须截**目标窗口**而不是前台窗口：用户正在打游戏时，前台截图
+/// 只会截到游戏画面，模型会误判自己的点击没有生效。
+pub fn target_snapshot(
+    paths: &WorkspacePaths,
+    handle: Option<isize>,
+) -> Result<Snapshot, ToolError> {
+    match handle {
+        Some(handle) => {
+            let target = Target::resolve(handle)?;
+            capture_window_snapshot(paths, &target, CaptureMethod::Auto, SNAPSHOT_MAX_DIMENSION)
+        }
+        None => active_window_snapshot(paths),
+    }
 }
 
 /// 把当前画面挂到一次桌面操作的结果上。
@@ -100,9 +115,18 @@ pub fn snapshot_attachments(
     paths: &WorkspacePaths,
     payload: &mut Value,
 ) -> Vec<ToolImageAttachment> {
+    snapshot_attachments_for(paths, payload, None)
+}
+
+/// 指定目标窗口的确认截图：后台操作截目标窗口，前台操作传 `None`。
+pub fn snapshot_attachments_for(
+    paths: &WorkspacePaths,
+    payload: &mut Value,
+    handle: Option<isize>,
+) -> Vec<ToolImageAttachment> {
     // 动作发出后界面还要重绘一帧：不等待就会截到动作之前的画面。
     std::thread::sleep(SNAPSHOT_SETTLE);
-    match active_window_snapshot(paths) {
+    match target_snapshot(paths, handle) {
         Ok(snapshot) => {
             if let Value::Object(map) = payload {
                 map.insert("screenshot".to_string(), snapshot.payload);
@@ -155,6 +179,9 @@ struct CaptureRequest {
     target: String,
     bounds: Map<String, Value>,
     max_dimension: i64,
+    method: CaptureMethod,
+    /// `target=window` 时的目标句柄；其余目标为 `None`。
+    window: Option<isize>,
 }
 
 fn read_request(arguments: &Map<String, Value>) -> Result<CaptureRequest, ToolError> {
@@ -168,46 +195,41 @@ fn read_request(arguments: &Map<String, Value>) -> Result<CaptureRequest, ToolEr
         MAX_SCREENSHOT_DIMENSION,
         true,
     )?;
+    let method = CaptureMethod::parse(arguments.get("method"))?;
     let desktop = virtual_desktop_bounds()?;
 
-    let bounds = match target.as_str() {
+    let (bounds, window) = match target.as_str() {
         "desktop" => {
-            reject_present_keys(arguments, &["window_handle"])?;
+            reject_present_keys(arguments, &["window_handle", "method"])?;
             // 不传区域参数即整个虚拟桌面；传了就当桌面内的裁剪窗口。
-            desktop_region(arguments, &desktop)?
+            (desktop_region(arguments, &desktop)?, None)
         }
         "region" => {
-            reject_present_keys(arguments, &["window_handle"])?;
+            reject_present_keys(arguments, &["window_handle", "method"])?;
             let (x, y) = read_coordinates(arguments, true)?;
             let (x, y) = (x.expect("必填 x"), y.expect("必填 y"));
             let width = read_bounded_int(arguments, "width", 0, 1, 100_000, true)?;
             let height = read_bounded_int(arguments, "height", 0, 1, 100_000, true)?;
-            bounds_from_xywh(x, y, width, height)?
+            (bounds_from_xywh(x, y, width, height)?, None)
         }
         _ => {
             reject_present_keys(arguments, &["x", "y", "width", "height"])?;
             let handle = read_window_handle(arguments)?;
-            let window = describe_window(handle)?;
-            if window["is_minimized"].as_bool().unwrap_or(false) {
-                return Err(ToolError::new("目标窗口已最小化；请先恢复窗口后再截图。"));
+            // 这里不再取「窗口矩形与桌面的交集」：后台取帧按窗口自己的尺寸来，
+            // 窗口有一半在屏幕外也照样能截到完整内容。
+            let resolved = Target::resolve(handle)?;
+            if resolved.minimized {
+                return Err(ToolError::new(
+                    "目标窗口已最小化：后台取帧拿不到内容，请先恢复窗口（不需要切到前台）。",
+                ));
             }
-            let bounds = &window["bounds"];
-            let window_bounds = bounds_from_xywh(
-                bounds["left"].as_i64().unwrap_or(0),
-                bounds["top"].as_i64().unwrap_or(0),
-                bounds["width"].as_i64().unwrap_or(0),
-                bounds["height"].as_i64().unwrap_or(0),
+            let bounds = bounds_from_xywh(
+                resolved.window_left,
+                resolved.window_top,
+                resolved.width(),
+                resolved.height(),
             )?;
-            // GetWindowRect 可能包含落在虚拟桌面外的 DWM 边框（最大化窗口常见）：
-            // 取可见交集，完全不可见才失败。
-            match intersect_bounds(&window_bounds, &desktop) {
-                Some(bounds) => bounds,
-                None => {
-                    return Err(ToolError::new(
-                        "目标窗口当前完全位于虚拟桌面之外，无法截图。",
-                    ))
-                }
-            }
+            (bounds, Some(handle))
         }
     };
 
@@ -215,11 +237,94 @@ fn read_request(arguments: &Map<String, Value>) -> Result<CaptureRequest, ToolEr
         target,
         bounds,
         max_dimension,
+        method,
+        window,
     })
 }
 
 /// 抓一张 PNG 并同时产出结果元数据与视觉附件。
 fn capture_snapshot(
+    paths: &WorkspacePaths,
+    request: &CaptureRequest,
+) -> Result<Snapshot, ToolError> {
+    match request.window {
+        Some(handle) => {
+            let target = Target::resolve(handle)?;
+            capture_window_snapshot(paths, &target, request.method, request.max_dimension)
+        }
+        None => capture_region_snapshot(
+            paths,
+            &request.target,
+            &request.bounds,
+            request.max_dimension,
+        ),
+    }
+}
+
+/// 按窗口取帧：PrintWindow 优先，空白帧退回屏幕裁剪。
+fn capture_window_snapshot(
+    paths: &WorkspacePaths,
+    target: &Target,
+    method: CaptureMethod,
+    max_dimension: i64,
+) -> Result<Snapshot, ToolError> {
+    let captured = capture::capture_window(target, method)?;
+    let source_width = captured.width;
+    let source_height = captured.height;
+    if source_width * source_height > MAX_SCREENSHOT_SOURCE_PIXELS {
+        return Err(ToolError::new(format!(
+            "截图源区域不能超过 {MAX_SCREENSHOT_SOURCE_PIXELS} 像素。"
+        )));
+    }
+
+    let output_path = new_screenshot_path(paths, "window")?;
+    let result = write_window_png(&captured, &output_path, max_dimension);
+    let (image_width, image_height, byte_count) = match result {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = std::fs::remove_file(&output_path);
+            return Err(error);
+        }
+    };
+    let bytes = std::fs::read(&output_path)
+        .map_err(|error| ToolError::new(format!("读取截图文件失败：{error}")))?;
+
+    let mut payload = captured.meta();
+    payload["target"] = Value::from("window");
+    payload["path"] = Value::from(display_path(paths, &output_path));
+    payload["source_bounds"] = json!({
+        "left": captured.origin_x,
+        "top": captured.origin_y,
+        "right": captured.origin_x + source_width,
+        "bottom": captured.origin_y + source_height,
+        "width": source_width,
+        "height": source_height,
+    });
+    payload["image"] = json!({
+        "media_type": "image/png",
+        "width": image_width,
+        "height": image_height,
+        "bytes": byte_count,
+        "scaled": image_width != source_width || image_height != source_height,
+    });
+    payload["window"] = target.to_json();
+
+    Ok(Snapshot {
+        payload,
+        attachment: ToolImageAttachment {
+            media_type: "image/png".to_string(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            filename: output_path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            detail: String::new(),
+        },
+    })
+}
+
+/// 区域截图（桌面/屏幕裁剪）：与旧路径完全一致。
+fn capture_region_snapshot(
     paths: &WorkspacePaths,
     target: &str,
     source_bounds: &Map<String, Value>,
@@ -535,6 +640,100 @@ fn capture_png(
         (None, Some(failure)) => Err(failure),
         (None, None) => Err(ToolError::new("截图失败。")),
     }
+}
+
+/// 窗口帧的落盘：等比缩放 → PNG；超过内联上限时继续按 0.75 缩小。
+fn write_window_png(
+    captured: &capture::Captured,
+    output_path: &Path,
+    max_dimension: i64,
+) -> Result<(i64, i64, u64), ToolError> {
+    let mut width = captured.width;
+    let mut height = captured.height;
+    let (target_width, target_height) = fit_dimensions(width, height, max_dimension);
+    let mut pixels = if (target_width, target_height) != (width, height) {
+        let resized = resize_rgba(&captured.pixels, width, height, target_width, target_height);
+        width = target_width;
+        height = target_height;
+        resized
+    } else {
+        captured.pixels.clone()
+    };
+
+    loop {
+        let bytes = save_rgba_png(output_path, &pixels, width, height)?;
+        if bytes <= MAX_MODEL_IMAGE_BYTES {
+            return Ok((width, height, bytes));
+        }
+        if width.max(height) <= MIN_MODEL_IMAGE_DIMENSION {
+            return Err(ToolError::new(
+                "截图 PNG 超过视觉模型的安全内联大小限制，且无法继续缩小。",
+            ));
+        }
+        let next_width = (python_round(width as f64 * 0.75) as i64).max(1);
+        let next_height = (python_round(height as f64 * 0.75) as i64).max(1);
+        if (next_width, next_height) == (width, height) {
+            return Err(ToolError::new("截图无法继续缩小到模型可接受大小。"));
+        }
+        pixels = resize_rgba(&pixels, width, height, next_width, next_height);
+        width = next_width;
+        height = next_height;
+    }
+}
+
+/// RGBA 区域平均缩放：缩小到一半时比最近邻少锯齿，界面文字仍可辨认。
+fn resize_rgba(pixels: &[u8], width: i64, height: i64, target_width: i64, target_height: i64) -> Vec<u8> {
+    let mut output = vec![0u8; (target_width * target_height * 4).max(4) as usize];
+    if width <= 0 || height <= 0 || target_width <= 0 || target_height <= 0 {
+        return output;
+    }
+    for target_y in 0..target_height {
+        let y0 = target_y * height / target_height;
+        let y1 = (((target_y + 1) * height / target_height).max(y0 + 1)).min(height);
+        for target_x in 0..target_width {
+            let x0 = target_x * width / target_width;
+            let x1 = (((target_x + 1) * width / target_width).max(x0 + 1)).min(width);
+            let mut sums = [0u32; 4];
+            let mut count = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let index = ((y * width + x) * 4) as usize;
+                    for channel in 0..4 {
+                        sums[channel] += pixels.get(index + channel).copied().unwrap_or(0) as u32;
+                    }
+                    count += 1;
+                }
+            }
+            let offset = ((target_y * target_width + target_x) * 4) as usize;
+            for channel in 0..4 {
+                output[offset + channel] = (sums[channel] / count.max(1)) as u8;
+            }
+        }
+    }
+    output
+}
+
+fn save_rgba_png(
+    output_path: &Path,
+    pixels: &[u8],
+    width: i64,
+    height: i64,
+) -> Result<u64, ToolError> {
+    let file = std::fs::File::create(output_path)
+        .map_err(|error| ToolError::new(format!("创建截图文件失败：{error}")))?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|error| ToolError::new(format!("写入 PNG 头失败：{error}")))?;
+    writer
+        .write_image_data(pixels)
+        .map_err(|error| ToolError::new(format!("写入 PNG 数据失败：{error}")))?;
+    drop(writer);
+    std::fs::metadata(output_path)
+        .map(|meta| meta.len())
+        .map_err(|error| ToolError::new(format!("读取截图大小失败：{error}")))
 }
 
 /// 位图句柄守卫：无论成功失败都要 DeleteObject。

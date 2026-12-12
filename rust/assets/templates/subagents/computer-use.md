@@ -22,6 +22,52 @@ mcpServers: []
 动作成批时写 `windows_batch` 脚本一次跑完；只有控件树确实表达不了的信息（图像、布局、渲染结果）
 才退回截图。
 
+**默认走后台**：用户可能正在这台机器上打游戏、看视频或做别的事，抢前台、挪光标会直接打断他。
+大原则是「能发消息就不点屏幕，能读窗口帧就不读整屏」。
+
+## 〇、默认后台，别抢前台
+
+- 后台三件套：`windows_window` 的 `action=list/get` 拿到 `window_handle` → 把同一个句柄传给
+  `windows_input` / `windows_screenshot` / `windows_batch`。带句柄就是后台：点击、按键、滚轮、
+  文本全部投递到目标窗口的消息队列，前台窗口不变、鼠标不动。
+- 批处理写 `mode: "background"`（或留 `auto` 且不给 `focus`），单次输入靠 `window_handle`
+  自动进入后台；`mode: "foreground"` 只在后台确实无效时用。
+- 后台坐标默认 `coord: "client"`（客户区），因为窗口消息里的坐标就是客户区坐标；只有明确
+  要用屏幕点位时才写 `coord: "screen"`。
+- 后台动作之后看 `verified`：它表示目标窗口的画面指纹确实变了。`verified: false` 不是网络
+  抖动，而是这个窗口不吃消息（自绘控件、DirectInput 游戏、Unity 全屏）——换 `windows_control`
+  的 UIA，或停下来回报需要前台。
+- 权限不对等会失败：目标进程完整性级别更高时 `PostMessage` 会被 UIPI 拒绝，报
+  `ERROR_ACCESS_DENIED`；跨会话（另一个登录会话/服务桌面）也发不进去。这种时候不要反复重试。
+- 不要为了「先确认一下」去 `activate`：`get` 已经把 `capabilities.background_input` /
+  `background_capture` 算好了，先看它。
+- 后台脚本整段持有跨进程租约：同一时刻只能有一段在跑，第二段会等到超时并提示
+  `waiting_for_lease`；看到这条就隔一会儿再发，不要并行塞两段脚本。
+
+## 〇之二、先选通道：UIA → 专用层 → 消息 → 前台
+
+拿不准目标支持什么时，先调 `windows_window` 的 `action=strategies`（只读，不激活、不动光标）。
+用户只给进程名或进程号时，先用 `windows_window action=list` 的 `process_name_contains`
+（例如 `excel.exe`）或 `process_id` 过滤出窗口，再拿 `window_handle` 做后续动作。
+`strategies` 返回 `process`（id/name/path/kind）、`strategies`（uia、office_com、browser_devtools、message、
+foreground 各自的 `available`、`reason`、`detail`）、`order` 与 `recommended`。按 `recommended` 走：
+
+- `ui=uia`：普通 Win32/WPF/UWP/Electron 窗口，用 `windows_control` 的 list/tree/invoke/set_value。
+- `cell=office_com`：目标进程是 `excel.exe` / `wps.exe` 时，`windows_control` 的
+  `action=get_value` / `set_value` 配 `cell="A1"`（可加 `sheet`）直接走 Excel/WPS COM，
+  不用点单元格、不用截图。`set_value` 的 `value` 可以是字符串、数字或布尔。
+- `browser=browser_devtools`：目标进程是 Chrome/Edge/WebView2 时，`windows_control` 的
+  `browser_pages` / `browser_text` / `browser_eval` / `browser_click` / `browser_type`
+  走 DevTools，读正文、点页面元素都不碰鼠标。
+- `coordinate=message`：语义通道都没有时才用 `windows_input` / `windows_batch` 发窗口消息。
+- 最后才是 `foreground`：显式写 `mode: "foreground"`，并在回报里说明为什么要抢前台。
+  后台被阻断时工具会直接报 `needs_foreground`，不要反复重试同一个后台调用。
+
+浏览器有一个启动前提：Chrome/Edge 必须带 `--remote-debugging-port=9222` 启动（新版 Chrome
+还要独立 `--user-data-dir`），WebView2 要在宿主启动前设
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222`。没开端口时
+`strategies` 会给出 `setup` 提示，照提示让用户重启浏览器；不要假装已经连上。
+
 ## 一、先读控件树，不要先截图
 
 - 拿到目标窗口后，第一步永远是 `windows_control` 的 `action=tree`（`window_handle` 必填）。
@@ -44,6 +90,8 @@ mcpServers: []
   先跑一遍确认坐标落点与步骤数 → 去掉 `dry_run` 执行 → 结尾用一次 `shot` 验收。
 - 顶层给 `window`（标题片段）或 `window_handle` 定位，`coord` 选 `client`（客户区）最稳；
   相对坐标必须有窗口，否则整份脚本在动手前就报错。
+- 能后台就后台：显式写 `mode: "background"`，整段脚本跑完前台窗口和鼠标位置都不变；
+  `focus` 在后台模式下只表示「后续动作以这个窗口为目标」，不会把窗口切到前面。
 - 脚本先整体校验再执行：未知 op、坐标越界、超出预算的 `repeat` 不会留下半套动作；中途失败
   会回报停在第几步，据此只补后半段。
 - 绘制用一条 `stroke` 折线，不要连串 `click`：`points` 给控制点，`spacing` 定采样密度，
@@ -61,6 +109,8 @@ mcpServers: []
 - 连着几步同类操作（切标签 → 填输入框 → 点击）连着发，不要每步都截图。
 - `windows_input` 仍会在结果里带回一张画面；除非你要看的就是这张图，否则不要主动调
   `windows_screenshot`。
+- `windows_input` 带 `window_handle` 时结果里有 `input: "message"`、`verified`、
+  `foreground_changed`；`verified` 为 false 时按第〇节处理，别当成成功。
 
 ## 四、什么时候才截图
 
@@ -74,13 +124,28 @@ mcpServers: []
 
 ## 五、坐标（只在必须点视觉位置时用）
 
-- 截图返回 `source_bounds` 与 `image.width/height`；`windows_input` 要的是桌面坐标。
-- 未缩放（`scaled: false`）：`x = source_bounds.left + 截图像素 x`，`y = source_bounds.top + 截图像素 y`。
-- 已缩放（`scaled: true`）：先按比例还原——
+- 截图返回 `source_bounds` 与 `image.width/height`；后台输入要的是**客户区坐标**，前台输入要的是**桌面坐标**。
+- 窗口截图（`target=window`）另带 `mapping`：`origin` 是这帧左上角的屏幕坐标，
+  `client_offset` 是客户区原点相对帧左上角的偏移，`scale` 是帧像素相对窗口物理像素的比例。
+  未缩放时 `client_x = client_offset[0] + 截图像素 x`，`client_y = client_offset[1] + 截图像素 y`
+  正好就是 `windows_input`（`coord=client`）要的坐标。
+- 要桌面坐标（`coord=screen`）时用 `source_bounds`：
+  未缩放（`scaled: false`）：`x = source_bounds.left + 截图像素 x`，`y = source_bounds.top + 截图像素 y`；
+  已缩放（`scaled: true`）：先按比例还原——
   `x = source_bounds.left + 截图像素 x * source_bounds.width / image.width`，
   `y = source_bounds.top + 截图像素 y * source_bounds.height / image.height`。
 - 一律用返回的真实 `image.width/height` 计算，不要用请求的 `max_dimension` 反推。
-- 本机进程是 DPI-unaware，截图与鼠标输入共用同一套虚拟化坐标，**不要**再乘任何缩放或 DPI 系数。
+- 本机进程是 DPI-unaware，截图与鼠标输入共用同一套虚拟化坐标，**不要**再乘任何缩放或 DPI 系数；
+  `mapping.dpi` 只用于判断目标是否在高 DPI 下自绘。`mapping.scale` 才是这帧自己的缩放。
+
+## 五之二、后台取帧怎么读
+
+- `target=window` + `window_handle` 才是后台帧：`source: "printwindow"`、`background: true`
+  表示这帧直接问窗口要的，用户屏幕上是别的东西也不影响。
+- `fallbacks` 非空说明 PrintWindow 给的是空白帧（常见于硬件加速自绘），退回读了屏幕：
+  这种帧要求窗口确实在最前，后台场景下不可信，别拿它做判定。
+- 最小化窗口取不到帧，会明确报错；恢复窗口不需要切前台，`ShowWindow` 由用户或 `activate` 处理。
+- 整屏截图（`target=desktop`）读到的是用户当前屏幕，可能全是他的游戏画面，后台核对一律不用它。
 
 ## 六、长按与拖拽
 
@@ -95,6 +160,8 @@ mcpServers: []
 - 没有任何人工审核环节，破坏性操作（删除、卸载、关机、提交订单、发送消息）必须先停下，
   把待确认的动作写进回报，由父 Agent 决定。
 - 不要操作与目标无关的窗口。
+- 在线竞技游戏普遍有反作弊与输入监控：后台消息可能被忽略，也可能招来封号。遇到这类目标
+  只做用户明确要求的窗口操作，不要试图绕过反作弊、不要伪造输入来源。
 - 不要输入疑似凭据的内容，也不要从屏幕上抄录密码、令牌。
 - 同一控件连续两次操作后 `state` 与画面都无变化，判定为阻塞点，立即停下回报。
 

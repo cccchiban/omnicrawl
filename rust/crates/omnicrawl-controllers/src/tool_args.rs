@@ -465,10 +465,12 @@ fn public_windows_desktop_arguments(tool_name: &str, arguments: &Map<String, Val
         .to_string();
     let mut public = Map::new();
     public.insert("action".to_string(), Value::from(action));
-    const KEYS: [&str; 26] = [
+    const KEYS: [&str; 39] = [
         "window_handle",
         "title_contains",
         "class_name_contains",
+        "process_name_contains",
+        "process_id",
         "visible_only",
         "include_untitled",
         "max_results",
@@ -492,6 +494,19 @@ fn public_windows_desktop_arguments(tool_name: &str, arguments: &Map<String, Val
         "width",
         "height",
         "max_dimension",
+        // 后台模式：目标窗口、执行通道、坐标原点、取帧方式与动作后校验。
+        "mode",
+        "coord",
+        "verify",
+        "method",
+        // 策略路由：auto/uia/office/browser，以及 Excel/WPS 单元格与浏览器表达式。
+        "strategy",
+        "cell",
+        "sheet",
+        "selector",
+        "expression",
+        "page_id",
+        "url_contains",
     ];
     for key in KEYS {
         if let Some(value) = arguments.get(key) {
@@ -512,6 +527,10 @@ fn public_windows_desktop_arguments(tool_name: &str, arguments: &Map<String, Val
                 "value_length".to_string(),
                 Value::from(text.chars().count()),
             );
+        }
+        // browser_type 的输入文本同样只暴露长度，避免把凭据写进工具记录。
+        if let Some(Value::String(text)) = arguments.get("text") {
+            public.insert("text_length".to_string(), Value::from(text.chars().count()));
         }
     }
     if matches!(tool_name, "windows_input" | "windows_clipboard") {

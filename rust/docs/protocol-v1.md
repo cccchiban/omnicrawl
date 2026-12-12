@@ -416,7 +416,8 @@ AgentLoopObservation  {"tool_call": <ToolCall>, "result": <ToolResult>,
 `subagent_run` 的可用角色来自内核读到的 `~/.OmniCrawl/subagents.toml` 与四层定义目录——项目
 `.omnicrawl/agents`、项目兼容 `.agents/agents`、用户 `~/.OmniCrawl/agents`、
 随二进制分发的内置 `templates/subagents`（可执行文件祖先里的
-`rust/assets/templates/subagents` 或已发布载荷的 `omnicrawl/templates/subagents`）——下的
+`rust/assets/templates/subagents` 或已发布载荷的 `omnicrawl/templates/subagents`；两处都没有时
+改用编译期内嵌的同一批模板，单文件桌面端因此不依赖安装目录旁的文件）——下的
 Markdown 定义；未启用时工具仍在表里，调用会得到
 `SUBAGENT_DISABLED` 的稳定错误。宿主只负责把角色名填进工具声明的 `enum`，两侧取同一份
 四层发现结果。

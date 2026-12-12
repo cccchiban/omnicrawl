@@ -3,7 +3,7 @@
 //! 每次成功动作后附带一张当前画面截图：模型核对点击/输入效果不必再单独截图。
 
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omnicrawl_controllers::json::python_dumps;
 use serde_json::{json, Map, Value};
@@ -12,9 +12,12 @@ use super::super::error::ToolError;
 use super::super::paths::WorkspacePaths;
 use super::args::{
     ensure_allowed_keys, last_error, read_action, read_bounded_int, read_coordinates,
+    read_optional_text,
 };
 use super::ffi;
-use super::screenshot::{snapshot_attachments, DesktopOutcome};
+use super::message::{self, CoordSpace, InputMode, Session};
+use super::screenshot::{snapshot_attachments_for, DesktopOutcome};
+use super::target::Target;
 
 const MAX_INPUT_TEXT_CHARS: i64 = 4_096;
 /// 单次按住的最长时长：更久的按住只会把指针卡在按下状态。
@@ -22,7 +25,7 @@ const MAX_HOLD_MS: i64 = 10_000;
 /// 一次 `actions` 里最多的动作数：够拼「输入网址 + 回车」这类短序列，又不至于变脚本。
 const MAX_ACTIONS: usize = 20;
 
-const ALLOWED_KEYS: [&str; 12] = [
+const ALLOWED_KEYS: [&str; 17] = [
     "action",
     "actions",
     "x",
@@ -35,6 +38,21 @@ const ALLOWED_KEYS: [&str; 12] = [
     "keys",
     "presses",
     "text",
+    "window_handle",
+    "mode",
+    "coord",
+    "verify",
+    // 与 windows_control 对齐的通道名：只接受 message/foreground，不会假装有 UIA 输入。
+    "strategy",
+];
+/// `actions` 模式下允许出现在顶层的参数：它们描述的是「发往哪个窗口」，不是某个动作本身。
+const TOP_LEVEL_KEYS: [&str; 6] = [
+    "actions",
+    "window_handle",
+    "mode",
+    "coord",
+    "verify",
+    "strategy",
 ];
 
 /// 没有按键处于按下状态。
@@ -49,9 +67,88 @@ pub fn windows_input(
     paths: &WorkspacePaths,
     arguments: &Map<String, Value>,
 ) -> Result<DesktopOutcome, ToolError> {
-    let mut payload = operation(arguments)?;
+    let mode = resolve_mode(arguments)?;
+    let target = optional_target(arguments)?;
+    let background = target.is_some() && mode != InputMode::Foreground;
+    if mode == InputMode::Message && target.is_none() {
+        return Err(ToolError::new(
+            "mode=message 需要 window_handle：后台输入必须有明确的目标窗口。",
+        ));
+    }
+    if background {
+        let capabilities = target
+            .as_ref()
+            .map(Target::capabilities)
+            .unwrap_or(Value::Null);
+        if capabilities.get("background_input").and_then(Value::as_bool) != Some(true) {
+            let blockers = capabilities
+                .get("blockers")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            return Err(ToolError::new(format!(
+                "needs_foreground：后台消息通道不可用（blockers={}）。要么改用 mode=foreground 并接受切换前台，要么换一个同会话、同完整性级别的窗口。",
+                serde_json::to_string(&blockers).unwrap_or_else(|_| "[]".to_string())
+            )));
+        }
+    }
+
+    let verify = super::args::read_bool(arguments, "verify", true)?;
+    let before = if background && verify {
+        target.as_ref().and_then(message::fingerprint)
+    } else {
+        None
+    };
+    let started = Instant::now();
+    let foreground_before = unsafe { ffi::GetForegroundWindow() } as isize;
+    // 后台操作跨进程互斥：同一时刻只允许一段脚本「取帧 + 动作 + 校验」。
+    let _lease = if background {
+        Some(super::lease::DesktopLease::acquire(
+            super::lease::DEFAULT_LEASE_TIMEOUT_MS,
+        )?)
+    } else {
+        None
+    };
+
+    let mut payload = match (&target, background) {
+        (Some(target), true) => operation_background(target, arguments)?,
+        _ => operation(arguments)?,
+    };
+
+    // 后台调用无论能不能校验，结果里都要能看出「走的是哪条通道、发给谁」；
+    // 只有 `verified` 会因为取不到 before 帧而缺席（写成 null，而不是假装成功）。
+    if let (Some(target), true) = (target.as_ref(), background) {
+        let verified = match before {
+            Some(before) => Value::Bool(message::wait_for_change(
+                target,
+                before,
+                Duration::from_millis(280),
+            )),
+            None => Value::Null,
+        };
+        if let Value::Object(map) = &mut payload {
+            map.insert("input".to_string(), Value::from("message"));
+            map.insert("verified".to_string(), verified);
+            map.insert(
+                "window".to_string(),
+                Value::from(super::window::format_window_handle(target.handle)),
+            );
+        }
+    }
+
+    let foreground_after = unsafe { ffi::GetForegroundWindow() } as isize;
+    if let Value::Object(map) = &mut payload {
+        map.insert(
+            "foreground_changed".to_string(),
+            Value::Bool(foreground_after != foreground_before),
+        );
+        map.insert(
+            "elapsed_ms".to_string(),
+            Value::from(started.elapsed().as_millis() as i64),
+        );
+    }
+
     let images = if changes_screen(arguments) {
-        snapshot_attachments(paths, &mut payload)
+        snapshot_attachments_for(paths, &mut payload, target.as_ref().map(|item| item.handle))
     } else {
         Vec::new()
     };
@@ -59,6 +156,43 @@ pub fn windows_input(
         output: python_dumps(&payload, 2),
         images,
     })
+}
+
+/// `strategy` 与 `mode` 指向同一组通道，只是命名跟 `windows_control` 对齐。
+/// 输入没有 UIA 语义通道，所以 `uia/office/browser` 在这里必须明确拒绝。
+fn resolve_mode(arguments: &Map<String, Value>) -> Result<InputMode, ToolError> {
+    let mode = InputMode::parse(arguments.get("mode"))?;
+    let Some(strategy) = read_optional_text(arguments, "strategy", 32)? else {
+        return Ok(mode);
+    };
+    let normalized = strategy.to_ascii_lowercase();
+    let strategy_mode = match normalized.as_str() {
+        "auto" | "" => return Ok(mode),
+        "message" => InputMode::Message,
+        "foreground" => InputMode::Foreground,
+        other => {
+            return Err(ToolError::new(format!(
+                "windows_input 的 strategy 只支持 auto、message、foreground，不支持 {other}；鼠标键盘没有 UIA/COM 输入通道。"
+            )))
+        }
+    };
+    if mode != InputMode::Auto && mode != strategy_mode {
+        return Err(ToolError::new(
+            "mode 与 strategy 冲突：二者只能指向同一个输入通道。",
+        ));
+    }
+    Ok(strategy_mode)
+}
+
+/// 目标窗口是可选的：不给就退回旧的前台语义，旧调用一个字都不用改。
+fn optional_target(arguments: &Map<String, Value>) -> Result<Option<Target>, ToolError> {
+    match arguments.get("window_handle") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => {
+            let handle = super::args::read_window_handle(arguments)?;
+            Target::resolve(handle).map(Some)
+        }
+    }
 }
 
 fn operation(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
@@ -91,6 +225,20 @@ fn changes_screen(arguments: &Map<String, Value>) -> bool {
 /// 存在的理由是「输入网址 + 回车」这类成对操作：拆成两次调用会在中间被别的事件
 /// 插队（焦点被抢、弹窗出现），也白白多一次模型往返。
 fn run_actions(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
+    let plans = plan_actions(arguments)?;
+    let mut results = Vec::new();
+    for (index, plan) in plans.into_iter().enumerate() {
+        let mut payload = execute_plan(plan)?;
+        if let Value::Object(map) = &mut payload {
+            map.insert("index".to_string(), Value::from(index));
+        }
+        results.push(payload);
+    }
+    Ok(json!({"action": "actions", "count": results.len(), "results": results}))
+}
+
+/// `actions` 的解析与整串校验：参数错误必须在发出任何事件之前暴露。
+fn plan_actions(arguments: &Map<String, Value>) -> Result<Vec<Plan>, ToolError> {
     let Some(Value::Array(items)) = arguments.get("actions") else {
         return Err(ToolError::new("actions 必须是动作对象数组。"));
     };
@@ -99,11 +247,11 @@ fn run_actions(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
             "actions 与 action 不能同时提供：顶层 action 只用于单个动作。",
         ));
     }
-    // 顶层除 actions 外不再接受别的按键：动作参数一律写在各自的元素里。
+    // 顶层只放「发往哪个窗口」这类参数，动作参数一律写在各自的元素里。
     let mut stray: Vec<&str> = arguments
         .keys()
         .map(String::as_str)
-        .filter(|key| *key != "actions")
+        .filter(|key| !TOP_LEVEL_KEYS.contains(key))
         .collect();
     stray.sort_unstable();
     if !stray.is_empty() {
@@ -132,15 +280,7 @@ fn run_actions(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
             .map_err(|error| ToolError::new(format!("actions[{index}] 失败：{}", error.message)))?;
         plans.push(plan);
     }
-    let mut results = Vec::new();
-    for (index, plan) in plans.into_iter().enumerate() {
-        let mut payload = execute_plan(plan)?;
-        if let Value::Object(map) = &mut payload {
-            map.insert("index".to_string(), Value::from(index));
-        }
-        results.push(payload);
-    }
-    Ok(json!({"action": "actions", "count": results.len(), "results": results}))
+    Ok(plans)
 }
 
 /// 一个待执行的动作：解析与校验都在这一步完成，执行阶段不再报参数错误。
@@ -354,6 +494,51 @@ fn execute_plan(plan: Plan) -> Result<Value, ToolError> {
             // 不回显文本，避免输入密码、令牌等内容被工具结果或会话记录持久化。
             Ok(json!({"action": "type_text", "text_length": length}))
         }
+    }
+}
+
+/// 后台执行：动作全部走目标窗口的消息队列，全程不碰前台与光标。
+fn operation_background(
+    target: &Target,
+    arguments: &Map<String, Value>,
+) -> Result<Value, ToolError> {
+    ensure_allowed_keys(arguments, &ALLOWED_KEYS)?;
+    let space = CoordSpace::parse(arguments.get("coord"))?;
+    let mut session = Session::new(target, space);
+    match arguments.get("actions") {
+        None | Some(Value::Null) => execute_plan_message(&mut session, plan_action(arguments)?),
+        Some(_) => {
+            let plans = plan_actions(arguments)?;
+            let mut results = Vec::new();
+            for (index, plan) in plans.into_iter().enumerate() {
+                let mut payload = execute_plan_message(&mut session, plan)?;
+                if let Value::Object(map) = &mut payload {
+                    map.insert("index".to_string(), Value::from(index));
+                }
+                results.push(payload);
+            }
+            Ok(json!({"action": "actions", "count": results.len(), "results": results}))
+        }
+    }
+}
+
+/// 与 `execute_plan` 一一对应，只是把落点从 RIT 换成目标窗口的消息队列。
+fn execute_plan_message(session: &mut Session, plan: Plan) -> Result<Value, ToolError> {
+    match plan {
+        Plan::Move { x, y } => session.move_to(x, y),
+        Plan::Click {
+            x,
+            y,
+            button,
+            clicks,
+            hold_ms,
+        } => session.click(x, y, &button, clicks, hold_ms),
+        Plan::Press { position, button } => session.press(position, &button),
+        Plan::Release => session.release(),
+        Plan::Scroll { position, delta } => session.wheel(position, delta),
+        Plan::Key { key, presses } => session.keys(std::slice::from_ref(&key), presses),
+        Plan::Hotkey { keys } => session.keys(&keys, 1),
+        Plan::TypeText { text, .. } => session.text(&text),
     }
 }
 
@@ -732,7 +917,7 @@ fn normalise_virtual_key(value: Option<&Value>) -> Result<String, ToolError> {
 }
 
 /// Python `VIRTUAL_KEY_CODES` 的等价查表（含数字、字母与 F1–F24）。
-fn virtual_key_code(key: &str) -> Option<u32> {
+pub(super) fn virtual_key_code(key: &str) -> Option<u32> {
     let named = match key {
         "backspace" => 0x08,
         "tab" => 0x09,
@@ -865,6 +1050,28 @@ mod tests {
             "{}",
             error.message
         );
+
+        // 鼠标键盘没有 UIA/COM 通道：策略名不能假装有。
+        let error = input(json!({"action": "move", "x": 1, "y": 1, "strategy": "uia"}))
+            .expect_err("uia 策略应当被拒绝");
+        assert!(
+            error.message.starts_with("windows_input 的 strategy 只支持"),
+            "{}",
+            error.message
+        );
+
+        let error = input(json!({
+            "action": "move",
+            "x": 1,
+            "y": 1,
+            "mode": "foreground",
+            "strategy": "message"
+        }))
+        .expect_err("mode 与 strategy 冲突应当被拒绝");
+        assert_eq!(
+            error.message,
+            "mode 与 strategy 冲突：二者只能指向同一个输入通道。"
+        );
     }
 
     #[test]
@@ -994,5 +1201,32 @@ mod tests {
             .collect();
         let error = input(json!({ "actions": items })).expect_err("动作数量应当有上限");
         assert_eq!(error.message, "actions 最多 20 个动作。");
+    }
+
+    /// 工具入口的后台闭环：点一下自建窗口，结果必须自带通道/校验/前台三件事。
+    #[test]
+    #[ignore = "需要真实桌面：建一个窗口并走 windows_input 的后台分支"]
+    fn a_background_click_reports_the_message_channel() {
+        let window = super::super::test_support::TestWindow::spawn("OmniCrawlInputBackground");
+        let handle = super::super::window::format_window_handle(window.handle);
+        let outcome = input(json!({
+            "action": "click",
+            "x": 12,
+            "y": 18,
+            "window_handle": handle,
+            "coord": "client",
+        }))
+        .expect("后台点击应当成功");
+        let payload: Value = serde_json::from_str(&outcome.output).expect("结果是 JSON");
+
+        assert_eq!(payload["input"], "message");
+        assert_eq!(payload["window"], handle);
+        assert_eq!(payload["foreground_changed"], false);
+        // 自建窗口不重绘、也可能取不到 before 帧：verified 允许 null，
+        // 但绝不能缺失或假装成功。
+        assert!(payload.get("verified").is_some(), "结果必须带 verified");
+        assert!(payload["verified"].is_boolean() || payload["verified"].is_null());
+        assert_eq!(window.count(ffi::WM_LBUTTONDOWN), 1);
+        assert_eq!(window.count(ffi::WM_LBUTTONUP), 1);
     }
 }

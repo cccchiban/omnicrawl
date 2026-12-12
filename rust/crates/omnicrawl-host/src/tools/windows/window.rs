@@ -13,14 +13,18 @@ use super::args::{
 };
 use super::ffi;
 use super::screenshot::{snapshot_attachments, DesktopOutcome};
+use super::strategy;
+use super::target::Target;
 
 const MAX_WINDOW_RESULTS: i64 = 100;
 
-const ALLOWED_KEYS: [&str; 7] = [
+const ALLOWED_KEYS: [&str; 9] = [
     "action",
     "window_handle",
     "title_contains",
     "class_name_contains",
+    "process_name_contains",
+    "process_id",
     "visible_only",
     "include_untitled",
     "max_results",
@@ -44,10 +48,12 @@ pub fn windows_window(
 
 fn operation(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
     ensure_allowed_keys(arguments, &ALLOWED_KEYS)?;
-    let action = read_action(arguments, &["list", "get", "activate"])?;
+    let action = read_action(arguments, &["list", "get", "activate", "bind", "strategies"])?;
     if action == "list" {
         let title_contains = read_optional_text(arguments, "title_contains", 512)?;
         let class_name_contains = read_optional_text(arguments, "class_name_contains", 512)?;
+        let process_name_contains = read_optional_text(arguments, "process_name_contains", 260)?;
+        let process_id = read_bounded_int(arguments, "process_id", 0, 0, u32::MAX as i64, true)?;
         let visible_only = read_bool(arguments, "visible_only", true)?;
         let include_untitled = read_bool(arguments, "include_untitled", false)?;
         let max_results =
@@ -61,7 +67,16 @@ fn operation(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
                     .as_str()
                     .unwrap_or_default()
                     .to_lowercase();
+                let process_name = item["process"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
                 if visible_only && !item["is_visible"].as_bool().unwrap_or(true) {
+                    return false;
+                }
+                if process_id > 0
+                    && item["process"]["id"].as_u64() != Some(process_id as u64)
+                {
                     return false;
                 }
                 if !include_untitled && title.is_empty() {
@@ -74,6 +89,11 @@ fn operation(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
                 }
                 if let Some(needle) = &class_name_contains {
                     if !class_name.contains(&needle.to_lowercase()) {
+                        return false;
+                    }
+                }
+                if let Some(needle) = &process_name_contains {
+                    if !process_name.contains(&needle.to_lowercase()) {
                         return false;
                     }
                 }
@@ -91,12 +111,36 @@ fn operation(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
         }));
     }
 
+    if action == "strategies" {
+        // 只探测、不动目标：UIA/COM/DevTools 都走只读查询，前台与光标保持原样。
+        let handle = read_window_handle(arguments)?;
+        let target = Target::resolve(handle)?;
+        let mut payload = strategy::describe(&target);
+        if let Value::Object(map) = &mut payload {
+            map.insert("action".to_string(), Value::from("strategies"));
+            map.insert("window".to_string(), target.to_json());
+        }
+        return Ok(payload);
+    }
+
     let handle = read_window_handle(arguments)?;
     let mut details = describe_window(handle)?;
     if action == "activate" {
         activate_window(handle)?;
         if let Value::Object(map) = &mut details {
             map.insert("activated".to_string(), Value::Bool(true));
+        }
+    } else if action == "bind" {
+        // 绑定只是把目标记下来，不做任何窗口操作：随后的 windows_input / windows_batch
+        // 带着这个句柄就能在后台干活，前台窗与光标都不动。
+        if let Value::Object(map) = &mut details {
+            map.insert("bound".to_string(), Value::Bool(true));
+            map.insert(
+                "hint".to_string(),
+                Value::from(
+                    "把 window_handle 传给 windows_input（mode=auto）、windows_screenshot 或 windows_batch（mode=background），操作不会切前台。",
+                ),
+            );
         }
     }
     Ok(json!({"action": action, "window": details}))
@@ -127,62 +171,21 @@ unsafe extern "system" fn visit_window(hwnd: ffi::Hwnd, _param: ffi::Lparam) -> 
 }
 
 pub fn describe_window(handle: isize) -> Result<Value, ToolError> {
-    let hwnd = handle as ffi::Hwnd;
-    if unsafe { ffi::IsWindow(hwnd) } == 0 {
-        return Err(ToolError::new(format!(
-            "无效或已关闭的 window_handle：{}。",
-            format_window_handle(handle)
-        )));
+    // 统一走 `Target`：窗口详情里直接给出会话、完整性级别、DPI、cloaked 与
+    // 「能不能后台操作」的结论，模型不用再去猜为什么消息没反应。
+    let target = Target::resolve(handle)?;
+    let mut payload = target.to_json();
+    if let Value::Object(map) = &mut payload {
+        map.insert(
+            "is_maximized".to_string(),
+            Value::Bool(unsafe { ffi::IsZoomed(handle as ffi::Hwnd) } != 0),
+        );
+        map.insert(
+            "is_foreground".to_string(),
+            Value::Bool(target.is_foreground()),
+        );
     }
-    let mut rect = ffi::Rect::default();
-    if unsafe { ffi::GetWindowRect(hwnd, &mut rect) } == 0 {
-        return Err(last_error("读取窗口位置失败"));
-    }
-    let title = window_text(hwnd);
-    let class_name = window_class(hwnd);
-    let mut process_id: u32 = 0;
-    unsafe { ffi::GetWindowThreadProcessId(hwnd, &mut process_id) };
-    let foreground = unsafe { ffi::GetForegroundWindow() } as isize;
-
-    Ok(json!({
-        "window_handle": format_window_handle(handle),
-        "title": title,
-        "class_name": class_name,
-        "process_id": process_id,
-        "is_visible": unsafe { ffi::IsWindowVisible(hwnd) } != 0,
-        "is_minimized": unsafe { ffi::IsIconic(hwnd) } != 0,
-        "is_maximized": unsafe { ffi::IsZoomed(hwnd) } != 0,
-        "is_foreground": foreground == handle,
-        "bounds": {
-            "left": rect.left,
-            "top": rect.top,
-            "right": rect.right,
-            "bottom": rect.bottom,
-            "width": rect.right - rect.left,
-            "height": rect.bottom - rect.top,
-        },
-    }))
-}
-
-fn window_text(hwnd: ffi::Hwnd) -> String {
-    let length = unsafe { ffi::GetWindowTextLengthW(hwnd) }.max(0) as usize;
-    let mut buffer = vec![0u16; length + 1];
-    unsafe { ffi::GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
-    utf16_to_string(&buffer)
-}
-
-fn window_class(hwnd: ffi::Hwnd) -> String {
-    let mut buffer = vec![0u16; 512];
-    unsafe { ffi::GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
-    utf16_to_string(&buffer)
-}
-
-fn utf16_to_string(buffer: &[u16]) -> String {
-    let end = buffer
-        .iter()
-        .position(|value| *value == 0)
-        .unwrap_or(buffer.len());
-    String::from_utf16_lossy(&buffer[..end])
+    Ok(payload)
 }
 
 pub fn format_window_handle(handle: isize) -> String {
@@ -375,6 +378,37 @@ mod tests {
         assert_eq!(parsed["action"], "list");
         assert!(parsed["matched_count"].as_i64().unwrap_or(0) >= 0);
         assert!(parsed["windows"].is_array());
+        // 策略路由依赖进程事实：列表里每个窗口都要带 name/path/kind，不能只有 PID。
+        if let Some(first) = parsed["windows"].as_array().and_then(|items| items.first()) {
+            assert!(
+                first["process"]["name"].as_str().is_some(),
+                "窗口缺少进程名：{first}"
+            );
+            assert!(
+                first["process"]["kind"].as_str().is_some(),
+                "窗口缺少应用类型：{first}"
+            );
+        }
+    }
+
+    #[test]
+    fn strategies_reports_the_foreground_window_without_activating() {
+        let handle = unsafe { ffi::GetForegroundWindow() } as isize;
+        if handle == 0 {
+            return;
+        }
+        let outcome = window(json!({"action": "strategies", "window_handle": handle}))
+            .expect("策略探测应当成功");
+        let parsed: Value = serde_json::from_str(&outcome.output).expect("结果是 JSON");
+        assert_eq!(parsed["action"], "strategies");
+        assert!(parsed["process"]["kind"].is_string());
+        assert!(parsed["strategies"]["uia"].is_object());
+        assert!(parsed["recommended"]["ui"].is_string());
+        assert_eq!(
+            unsafe { ffi::GetForegroundWindow() } as isize,
+            handle,
+            "strategies 是只读探测，不能改变前台"
+        );
     }
 
     #[test]
@@ -385,7 +419,7 @@ mod tests {
         let error = window(json!({"action": "close"})).expect_err("不支持的 action 应当被拒绝");
         assert_eq!(
             error.message,
-            "action 不支持：close。可用值：activate、get、list。"
+            "action 不支持：close。可用值：activate、bind、get、list、strategies。"
         );
 
         let error = window(json!({"action": "get", "window_handle": "zz"}))

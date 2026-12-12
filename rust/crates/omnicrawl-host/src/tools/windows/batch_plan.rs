@@ -134,17 +134,82 @@ pub struct Plan {
     pub default_origin: Origin,
     /// 顶层 `dry_run`。
     pub dry_run: bool,
+    /// 执行通道：后台（窗口消息）还是前台（SendInput）。
+    pub mode: BatchMode,
     pub steps: Vec<Op>,
 }
 
-const TOP_KEYS: [&str; 6] = [
+/// 脚本执行通道。
+///
+/// `Auto` 的判定：脚本里有目标窗口、且没有任何 `focus` 步骤，就走后台；
+/// 只要显式要求过聚焦，说明作者要的就是前台语义，保持旧行为。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchMode {
+    Auto,
+    Background,
+    Foreground,
+}
+
+impl BatchMode {
+    pub const VALUES: [&'static str; 3] = ["auto", "background", "foreground"];
+
+    fn parse(value: Option<&Value>) -> Result<Self, ToolError> {
+        let raw = match value {
+            None | Some(Value::Null) => return Ok(Self::Auto),
+            Some(Value::String(text)) => text.trim().to_lowercase(),
+            Some(other) => {
+                return Err(ToolError::new(format!(
+                    "mode 必须是字符串，当前为 {}。",
+                    super::args::argument_text(Some(other))
+                )))
+            }
+        };
+        match raw.as_str() {
+            "auto" => Ok(Self::Auto),
+            "background" => Ok(Self::Background),
+            "foreground" => Ok(Self::Foreground),
+            _ => Err(ToolError::new(format!(
+                "mode 不支持：{raw}。可用值：{}。",
+                Self::VALUES.join("、")
+            ))),
+        }
+    }
+}
+
+const TOP_KEYS: [&str; 8] = [
     "steps",
     "window",
     "window_handle",
     "coord",
     "dry_run",
     "on_error",
+    "mode",
+    // 与 windows_input/controls 对齐的通道名；批处理只有消息与前台两种落点。
+    "strategy",
 ];
+
+fn read_mode(arguments: &Map<String, Value>) -> Result<BatchMode, ToolError> {
+    let mode = BatchMode::parse(arguments.get("mode"))?;
+    let Some(strategy) = read_optional_text(arguments.get("strategy"), "strategy")? else {
+        return Ok(mode);
+    };
+    let strategy_mode = match strategy.to_ascii_lowercase().as_str() {
+        "auto" | "" => return Ok(mode),
+        "message" | "background" => BatchMode::Background,
+        "foreground" => BatchMode::Foreground,
+        other => {
+            return Err(ToolError::new(format!(
+                "windows_batch 的 strategy 只支持 auto、message/background、foreground，不支持 {other}；批处理没有 UIA/COM 步骤。"
+            )))
+        }
+    };
+    if mode != BatchMode::Auto && mode != strategy_mode {
+        return Err(ToolError::new(
+            "mode 与 strategy 冲突：二者只能指向同一个执行通道。",
+        ));
+    }
+    Ok(strategy_mode)
+}
 
 /// 解析整份脚本。参数错误一次性报出，绝不留下执行了一半的序列。
 pub fn parse(arguments: &Map<String, Value>) -> Result<Plan, ToolError> {
@@ -152,6 +217,7 @@ pub fn parse(arguments: &Map<String, Value>) -> Result<Plan, ToolError> {
 
     let default_origin = read_origin(arguments.get("coord"), Origin::Screen)?;
     let dry_run = read_bool(arguments.get("dry_run"), false, "dry_run")?;
+    let mode = read_mode(arguments)?;
     let default_on_error = read_on_error(arguments.get("on_error"), OnError::Abort)?;
 
     let Some(Value::Array(raw_steps)) = arguments.get("steps") else {
@@ -197,6 +263,7 @@ pub fn parse(arguments: &Map<String, Value>) -> Result<Plan, ToolError> {
     Ok(Plan {
         default_origin,
         dry_run,
+        mode,
         steps,
     })
 }
@@ -845,6 +912,41 @@ mod tests {
             error.message.contains("click 步骤不支持参数"),
             "{}",
             error.message
+        );
+    }
+
+    #[test]
+    fn strategy_maps_to_batch_mode_and_rejects_semantic_channels() {
+        let parsed = plan(json!({
+            "steps": [{"op": "wait", "ms": 1}],
+            "strategy": "foreground"
+        }))
+        .expect("foreground 策略应当解析");
+        assert_eq!(parsed.mode, BatchMode::Foreground);
+
+        let parsed = plan(json!({
+            "steps": [{"op": "wait", "ms": 1}],
+            "strategy": "message"
+        }))
+        .expect("message 策略应当解析");
+        assert_eq!(parsed.mode, BatchMode::Background);
+
+        let error = plan(json!({
+            "steps": [{"op": "wait", "ms": 1}],
+            "strategy": "uia"
+        }))
+        .expect_err("批处理没有 UIA 通道");
+        assert!(error.message.contains("只支持 auto"), "{}", error.message);
+
+        let error = plan(json!({
+            "steps": [{"op": "wait", "ms": 1}],
+            "mode": "foreground",
+            "strategy": "message"
+        }))
+        .expect_err("通道冲突应当被拒绝");
+        assert_eq!(
+            error.message,
+            "mode 与 strategy 冲突：二者只能指向同一个执行通道。"
         );
     }
 

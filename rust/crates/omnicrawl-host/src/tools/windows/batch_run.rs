@@ -9,9 +9,13 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::super::error::ToolError;
-use super::batch_plan::{self, sampled_count, Offset, OnError, Op, Origin, Plan};
+use super::batch_plan::{self, sampled_count, BatchMode, Offset, OnError, Op, Origin, Plan};
+use super::capture::{self, CaptureMethod};
 use super::ffi;
 use super::input::{self, Step};
+use super::lease::{self, DesktopLease};
+use super::message::{CoordSpace, Session};
+use super::target::Target;
 use super::window;
 
 /// 执行期的一处状态：脚本当前指向哪个窗口，以及两套原点。
@@ -20,7 +24,10 @@ use super::window;
 /// 因此单步写 `coord` 换原点是有效的。
 struct Frame {
     handle: Option<isize>,
+    target: Option<Target>,
     origins: Option<window::WindowOrigins>,
+    /// 后台模式：动作走窗口消息，不碰前台与光标。
+    background: bool,
 }
 
 /// 一步执行的结果：是否命中，以及给模型看的简短描述。
@@ -35,19 +42,51 @@ struct Sample {
 }
 
 impl Frame {
-    fn new() -> Self {
+    fn new(background: bool) -> Self {
         Self {
             handle: None,
+            target: None,
             origins: None,
+            background,
         }
     }
 
     /// 换到另一个窗口：重取两套原点，之后的窗口相对坐标都按新窗口算。
     fn retarget(&mut self, handle: isize) -> Result<(), ToolError> {
         let origins = window::window_origins(handle)?;
+        // 后台模式需要完整性级别、DPI、cloaked 这些事实；解析失败就退回前台通道，
+        // 而不是让整段脚本在半途失去目标。
+        self.target = if self.background {
+            let target = Target::resolve(handle)?;
+            let capabilities = target.capabilities();
+            if capabilities.get("background_input").and_then(Value::as_bool) != Some(true) {
+                let blockers = capabilities
+                    .get("blockers")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                return Err(ToolError::new(format!(
+                    "needs_foreground：窗口 {} 的后台消息通道不可用（blockers={}）。改用 mode/strategy=foreground，或换同会话窗口。",
+                    window::format_window_handle(handle),
+                    serde_json::to_string(&blockers).unwrap_or_else(|_| "[]".to_string())
+                )));
+            }
+            Some(target)
+        } else {
+            None
+        };
         self.handle = Some(handle);
         self.origins = Some(origins);
         Ok(())
+    }
+
+    /// 一次后台动作的会话；没有目标窗口时明确报错。
+    fn session(&self) -> Result<Session<'_>, ToolError> {
+        let target = self.target.as_ref().ok_or_else(|| {
+            ToolError::new(
+                "后台模式需要先指定目标窗口：顶层给 window 或 window_handle，脚本才能把消息发进去。",
+            )
+        })?;
+        Ok(Session::new(target, CoordSpace::Screen))
     }
 
     /// 把脚本坐标换成虚拟桌面物理像素：原点取自坐标本身。
@@ -77,13 +116,33 @@ pub struct Report {
     pub notes: Vec<String>,
     pub samples: Vec<Value>,
     pub shots: Vec<String>,
+    /// `background` / `foreground`：给结果与截图定位用。
+    pub mode: &'static str,
+    /// 脚本最终指向的窗口（后台模式截它的图）。
+    pub target: Option<isize>,
 }
 
 /// 执行整份计划。`expect` 不成立时按各自的 `on_error` 决定是否停下。
 pub fn run(plan: &Plan) -> Result<Report, ToolError> {
     let dry_run = plan.dry_run;
     let total = expanded_len(&plan.steps);
-    let mut frame = Frame::new();
+    let background = match plan.mode {
+        BatchMode::Background => true,
+        BatchMode::Foreground => false,
+        // 自动判定：有目标窗口且没有显式 focus，就走后台。写了 focus 的脚本
+        // 说明作者要的就是前台语义，保持旧行为。
+        BatchMode::Auto => {
+            contains_op(&plan.steps, |op| matches!(op, Op::Window { .. }))
+                && !contains_op(&plan.steps, |op| matches!(op, Op::Focus))
+        }
+    };
+    // 后台脚本整段持有租约：中间被别的脚本插进来会把坐标与校验全部打乱。
+    let _lease = if background && !dry_run {
+        Some(DesktopLease::acquire(lease::DEFAULT_LEASE_TIMEOUT_MS)?)
+    } else {
+        None
+    };
+    let mut frame = Frame::new(background);
     let mut report = Report {
         completed: 0,
         total,
@@ -91,6 +150,8 @@ pub fn run(plan: &Plan) -> Result<Report, ToolError> {
         notes: Vec::new(),
         samples: Vec::new(),
         shots: Vec::new(),
+        mode: if background { "background" } else { "foreground" },
+        target: None,
     };
 
     for op in &plan.steps {
@@ -99,7 +160,19 @@ pub fn run(plan: &Plan) -> Result<Report, ToolError> {
             break;
         }
     }
+    report.target = frame.handle;
     Ok(report)
+}
+
+/// 递归判断脚本里有没有某类步骤（`repeat` 的成员也算）。
+fn contains_op(steps: &[Op], predicate: fn(&Op) -> bool) -> bool {
+    steps.iter().any(|op| {
+        predicate(op)
+            || match op {
+                Op::Repeat { body, .. } => contains_op(body, predicate),
+                _ => false,
+            }
+    })
 }
 
 /// 执行一步；返回 `Some(位置)` 表示这里停下（`expect` 未命中且策略为 abort）。
@@ -129,6 +202,12 @@ fn run_op(
             };
             if dry_run {
                 StepOutcome::note_only("预演：跳过聚焦".to_string())
+            } else if frame.background {
+                // 后台模式的「聚焦」只意味着后续动作有目标，不是把窗口切到前台。
+                StepOutcome::note_only(format!(
+                    "后台模式：目标 {}（不切换前台）",
+                    window::format_window_handle(handle)
+                ))
             } else {
                 window::focus_window(handle)?;
                 std::thread::sleep(Duration::from_millis(
@@ -178,23 +257,31 @@ fn run_op(
         Op::Move { at } => {
             let (x, y) = frame.resolve(*at)?;
             if !dry_run {
-                input::run_steps(&[Step::Move { x, y }])?;
+                if frame.background {
+                    frame.session()?.move_to(x, y)?;
+                } else {
+                    input::run_steps(&[Step::Move { x, y }])?;
+                }
             }
             StepOutcome::note_only(format!("移动到 ({x}, {y})"))
         }
         Op::Click { at, button, clicks } => {
             let (x, y) = frame.resolve(*at)?;
             if !dry_run {
-                let mut steps = vec![Step::Move { x, y }];
-                for _ in 0..*clicks {
-                    steps.push(Step::Down {
-                        button: button.clone(),
-                    });
-                    steps.push(Step::Up {
-                        button: button.clone(),
-                    });
+                if frame.background {
+                    frame.session()?.click(x, y, button, *clicks, 0)?;
+                } else {
+                    let mut steps = vec![Step::Move { x, y }];
+                    for _ in 0..*clicks {
+                        steps.push(Step::Down {
+                            button: button.clone(),
+                        });
+                        steps.push(Step::Up {
+                            button: button.clone(),
+                        });
+                    }
+                    input::run_steps(&steps)?;
                 }
-                input::run_steps(&steps)?;
             }
             StepOutcome::note_only(format!("{button} 点击 ({x}, {y}) ×{clicks}"))
         }
@@ -207,57 +294,86 @@ fn run_op(
             let (from_x, from_y) = frame.resolve(*from)?;
             let (to_x, to_y) = frame.resolve(*to)?;
             if !dry_run {
-                let mut steps = vec![
-                    Step::Move {
-                        x: from_x,
-                        y: from_y,
-                    },
-                    Step::Down {
+                if frame.background {
+                    let mut session = frame.session()?;
+                    session.press(Some((from_x, from_y)), button)?;
+                    let segments = (*interpolate).max(1);
+                    for index in 1..=segments {
+                        let ratio = index as f64 / segments as f64;
+                        session.move_to(lerp(from_x, to_x, ratio), lerp(from_y, to_y, ratio))?;
+                    }
+                    session.release()?;
+                } else {
+                    let mut steps = vec![
+                        Step::Move {
+                            x: from_x,
+                            y: from_y,
+                        },
+                        Step::Down {
+                            button: button.clone(),
+                        },
+                    ];
+                    // 一步到位是「拖拽」；中间补点才是「拖着走」，很多画布应用只认后者。
+                    let segments = (*interpolate).max(1);
+                    for index in 1..=segments {
+                        let ratio = index as f64 / segments as f64;
+                        steps.push(Step::Move {
+                            x: lerp(from_x, to_x, ratio),
+                            y: lerp(from_y, to_y, ratio),
+                        });
+                    }
+                    steps.push(Step::Up {
                         button: button.clone(),
-                    },
-                ];
-                // 一步到位是「拖拽」；中间补点才是「拖着走」，很多画布应用只认后者。
-                let segments = (*interpolate).max(1);
-                for index in 1..=segments {
-                    let ratio = index as f64 / segments as f64;
-                    steps.push(Step::Move {
-                        x: lerp(from_x, to_x, ratio),
-                        y: lerp(from_y, to_y, ratio),
                     });
+                    input::run_steps(&steps)?;
                 }
-                steps.push(Step::Up {
-                    button: button.clone(),
-                });
-                input::run_steps(&steps)?;
             }
             StepOutcome::note_only(format!(
                 "{button} 拖拽 ({from_x}, {from_y}) → ({to_x}, {to_y}) 分 {interpolate} 段"
             ))
         }
         Op::Wheel { at, delta } => {
-            let mut steps = Vec::new();
-            if let Some(at) = at {
-                let (x, y) = frame.resolve(*at)?;
-                steps.push(Step::Move { x, y });
-            }
-            steps.push(Step::Wheel { delta: *delta });
-            if !dry_run {
-                input::run_steps(&steps)?;
+            if frame.background {
+                let position = match at {
+                    Some(at) => Some(frame.resolve(*at)?),
+                    None => None,
+                };
+                if !dry_run {
+                    frame.session()?.wheel(position, *delta)?;
+                }
+            } else {
+                let mut steps = Vec::new();
+                if let Some(at) = at {
+                    let (x, y) = frame.resolve(*at)?;
+                    steps.push(Step::Move { x, y });
+                }
+                steps.push(Step::Wheel { delta: *delta });
+                if !dry_run {
+                    input::run_steps(&steps)?;
+                }
             }
             StepOutcome::note_only(format!("滚轮 {delta}"))
         }
         Op::Key { keys, presses } => {
             if !dry_run {
-                input::run_steps(&[Step::Key {
-                    keys: keys.clone(),
-                    presses: *presses,
-                }])?;
+                if frame.background {
+                    frame.session()?.keys(keys, *presses)?;
+                } else {
+                    input::run_steps(&[Step::Key {
+                        keys: keys.clone(),
+                        presses: *presses,
+                    }])?;
+                }
             }
             StepOutcome::note_only(format!("按键 {} ×{presses}", keys.join("+")))
         }
         Op::Type { text } => {
             if !dry_run {
-                input::run_steps(&[Step::Text { text: text.clone() }])?;
+                if frame.background {
+                    frame.session()?.text(text)?;
+                } else {
+                    input::run_steps(&[Step::Text { text: text.clone() }])?;
+                }
             }
             StepOutcome {
                 matched: true,
@@ -279,7 +395,11 @@ fn run_op(
                 .collect::<Result<_, _>>()?;
             let samples = resample(&resolved, *spacing, *jitter, *pressure);
             if !dry_run {
-                draw_stroke(&samples, button, *step_delay_ms)?;
+                if frame.background {
+                    draw_stroke_message(frame, &samples, button, *step_delay_ms)?;
+                } else {
+                    draw_stroke(&samples, button, *step_delay_ms)?;
+                }
             }
             StepOutcome::note_only(format!(
                 "{button} 描边 {} 个控制点 → {} 个采样点，间距 {spacing}",
@@ -295,7 +415,14 @@ fn run_op(
         }
         Op::Expect { probe, on_error } => {
             let (x, y) = frame.resolve(probe.offset)?;
-            let sample = read_pixel(x, y)?;
+            // 后台模式下屏幕像素属于用户（可能是游戏），必须从目标窗口的帧里取样。
+            let sample = match (frame.background, frame.target.as_ref()) {
+                (true, Some(target)) => match sampler_from_frame(target, x, y) {
+                    Some(sample) => sample,
+                    None => read_pixel(x, y)?,
+                },
+                _ => read_pixel(x, y)?,
+            };
             let distance = channel_distance(sample.color, probe.color);
             let matched = distance <= probe.tolerance as i64;
             report.samples.push(json!({
@@ -358,6 +485,35 @@ impl StepOutcome {
 /// 一次提交上万个移动事件，目标应用会丢事件、笔迹断成折线；每点提交一次又慢到不可用
 /// （一次系统调用一次睡眠）。分块是两者的折中：块内连成线，块间给应用时间跟手。
 const STROKE_CHUNK: usize = 8;
+
+/// 后台描边：整段走目标窗口的消息队列，分块停顿的节奏与前台版本一致。
+fn draw_stroke_message(
+    frame: &Frame,
+    samples: &[(i64, i64)],
+    button: &str,
+    step_delay_ms: i64,
+) -> Result<(), ToolError> {
+    let mut session = frame.session()?;
+    if let Some((x, y)) = samples.first() {
+        session.move_to(*x, *y)?;
+    }
+    session.press(None, button)?;
+    for (index, (x, y)) in samples.iter().enumerate() {
+        session.move_to(*x, *y)?;
+        let end_of_chunk = (index + 1) % STROKE_CHUNK == 0;
+        if end_of_chunk && index + 1 < samples.len() && step_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(step_delay_ms as u64));
+        }
+    }
+    session.release()?;
+    Ok(())
+}
+
+/// 从目标窗口的帧里取一个像素：后台 `expect` 的正确取样源。
+fn sampler_from_frame(target: &Target, x: i64, y: i64) -> Option<Sample> {
+    let frame = capture::capture_window(target, CaptureMethod::Auto).ok()?;
+    frame.pixel_at_screen(x, y).map(|color| Sample { color })
+}
 
 fn draw_stroke(samples: &[(i64, i64)], button: &str, step_delay_ms: i64) -> Result<(), ToolError> {
     let mut steps = Vec::with_capacity(samples.len() + 2);
@@ -570,7 +726,7 @@ mod tests {
 
     #[test]
     fn screen_origin_needs_no_window() {
-        let frame = Frame::new();
+        let frame = Frame::new(false);
         let (x, y) = frame
             .resolve(Offset {
                 x: 15,
@@ -583,7 +739,7 @@ mod tests {
 
     #[test]
     fn window_relative_coordinates_without_a_window_are_refused() {
-        let frame = Frame::new();
+        let frame = Frame::new(false);
         let error = frame
             .resolve(Offset {
                 x: 1,
@@ -649,5 +805,71 @@ mod tests {
             body: vec![Op::Focus, Op::Wait { ms: 1 }],
         }];
         assert_eq!(expanded_len(&plan), 6);
+    }
+
+    /// 端到端验收：50 步后台脚本跑完，前台窗口与指针一动不动。
+    ///
+    /// 这是「工作游戏两不误」的核心承诺，只有真桌面能验证：
+    /// 脚本走消息投递，目标是自建窗口；跑完必须同时满足四件事——
+    /// 每一步都执行了、目标真的收到了 50 次按下、`GetForegroundWindow` 没变、
+    /// `GetCursorPos` 没变。任何一条不成立，就说明后台路径偷偷抢了前台。
+    #[test]
+    #[ignore = "需要真实桌面：建一个窗口并跑 50 步后台脚本"]
+    fn a_background_script_leaves_the_foreground_and_cursor_alone() {
+        let window = super::super::test_support::TestWindow::spawn("OmniCrawlBackgroundBatch");
+
+        let foreground_before = unsafe { ffi::GetForegroundWindow() } as isize;
+        let mut before = ffi::Point { x: 0, y: 0 };
+        assert_ne!(
+            unsafe { ffi::GetCursorPos(&mut before) },
+            0,
+            "读不到当前指针坐标"
+        );
+
+        let steps: Vec<Value> = (0..50)
+            .map(|index| json!({"op": "click", "at": [10 + index % 5, 20]}))
+            .collect();
+        let arguments = json!({
+            "window_handle": format!("0x{:X}", window.handle),
+            "mode": "background",
+            // 后台输入的落点是客户区：不写 coord 时顶层默认 screen，窗口一有边框就会偏。
+            "coord": "client",
+            "steps": steps,
+        })
+        .as_object()
+        .expect("参数对象")
+        .clone();
+        let plan = batch_plan::parse(&arguments).expect("后台脚本应当解析成功");
+        let report = run(&plan).expect("后台脚本应当跑完");
+
+        assert_eq!(report.mode, "background", "必须走后台通道");
+        // 顶层 window_handle 会先摊成一条 window 预置步骤，所以是 50 次点击 + 1。
+        assert_eq!(report.total, 51, "总步数应当包含预置的定位步骤");
+        assert_eq!(report.completed, report.total);
+        assert_eq!(report.stopped_at, None);
+        assert_eq!(report.target, Some(window.handle));
+
+        // 消息是异步的：等目标线程把队列泵完再数。
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            window.count(ffi::WM_LBUTTONDOWN),
+            50,
+            "目标窗口没有收到全部按下消息"
+        );
+        assert_eq!(window.count(ffi::WM_LBUTTONUP), 50);
+
+        let foreground_after = unsafe { ffi::GetForegroundWindow() } as isize;
+        assert_eq!(
+            foreground_after, foreground_before,
+            "后台脚本改变了前台窗口：之前 {foreground_before:#X}，之后 {foreground_after:#X}，目标 {:#X}",
+            window.handle
+        );
+        let mut after = ffi::Point { x: 0, y: 0 };
+        assert_ne!(unsafe { ffi::GetCursorPos(&mut after) }, 0);
+        assert_eq!(
+            (after.x, after.y),
+            (before.x, before.y),
+            "后台脚本移动了用户的指针"
+        );
     }
 }

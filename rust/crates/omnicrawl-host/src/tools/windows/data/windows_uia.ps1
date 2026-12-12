@@ -294,7 +294,21 @@ try {
     $condition = New-SearchCondition $request
     $matchCount = 0
 
-    if ([string]$request.action -eq "list") {
+    if ([string]$request.action -eq "probe") {
+        # 策略探测：只回答「有没有 UIA、窗口根节点长什么样、有没有子节点」，
+        # 不搜控件、不等待，避免策略层为了探路把整棵大树遍历一遍。
+        $children = $root.FindAll(
+            [System.Windows.Automation.TreeScope]::Children,
+            [System.Windows.Automation.Condition]::TrueCondition
+        )
+        $result = [PSCustomObject]@{
+            action = "probe"
+            target = Get-ElementSummary $root
+            child_count = [int]$children.Count
+            has_children = [bool]($children.Count -gt 0)
+        }
+    }
+    elseif ([string]$request.action -eq "list") {
         $matches = $root.FindAll(
             [System.Windows.Automation.TreeScope]::Descendants,
             $condition

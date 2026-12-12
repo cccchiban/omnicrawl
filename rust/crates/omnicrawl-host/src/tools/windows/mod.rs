@@ -17,7 +17,13 @@ mod batch_plan;
 #[cfg(windows)]
 mod batch_run;
 #[cfg(windows)]
+mod browser;
+#[cfg(windows)]
+mod capture;
+#[cfg(windows)]
 pub mod clipboard;
+#[cfg(windows)]
+mod com;
 #[cfg(windows)]
 mod control;
 #[cfg(windows)]
@@ -25,7 +31,17 @@ mod ffi;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod lease;
+#[cfg(windows)]
+mod message;
+#[cfg(windows)]
 pub mod screenshot;
+#[cfg(windows)]
+mod strategy;
+#[cfg(windows)]
+mod target;
+#[cfg(all(windows, test))]
+mod test_support;
 #[cfg(windows)]
 mod window;
 

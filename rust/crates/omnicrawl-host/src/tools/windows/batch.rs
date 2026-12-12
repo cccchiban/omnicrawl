@@ -21,17 +21,19 @@ use super::super::paths::WorkspacePaths;
 use super::args::ensure_allowed_keys;
 use super::batch_plan;
 use super::batch_run;
-use super::screenshot::{snapshot_attachments, DesktopOutcome};
+use super::screenshot::{snapshot_attachments_for, DesktopOutcome};
 
 const MAX_NOTES: usize = 40;
 
-const ALLOWED_KEYS: [&str; 6] = [
+const ALLOWED_KEYS: [&str; 8] = [
     "steps",
     "window",
     "window_handle",
     "coord",
     "dry_run",
     "on_error",
+    "mode",
+    "strategy",
 ];
 
 pub fn windows_batch(
@@ -45,6 +47,7 @@ pub fn windows_batch(
     let mut payload = json!({
         "action": "batch",
         "dry_run": plan.dry_run,
+        "mode": report.mode,
         "step_count": report.total,
         "completed": report.completed,
         "stopped_at": report.stopped_at,
@@ -57,7 +60,13 @@ pub fn windows_batch(
     let images = if plan.dry_run {
         Vec::new()
     } else {
-        snapshot_attachments(paths, &mut payload)
+        // 后台脚本截目标窗口：用户可能正在前台打游戏，截前台只会截到无关画面。
+        let handle = if report.mode == "background" {
+            report.target
+        } else {
+            None
+        };
+        snapshot_attachments_for(paths, &mut payload, handle)
     };
 
     Ok(DesktopOutcome {
