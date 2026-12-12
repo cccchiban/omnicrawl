@@ -338,6 +338,49 @@ fn builtin_roles_are_discovered_without_any_user_definition() {
 }
 
 #[test]
+fn embedded_builtin_roles_cover_missing_template_directory() {
+    // 单文件分发（桌面端）旁边没有 templates/subagents：内置层应退回编译期内嵌副本。
+    let paths = Paths::new("embedded-builtin");
+    let base = paths.child("embedded-builtin");
+    let mut registry =
+        AgentDefinitionRegistry::new(base.join("missing-builtin"), Some(base.join("home")));
+    registry.discover(&base.join("ws"));
+    let mut names: Vec<String> = registry
+        .list_all()
+        .iter()
+        .map(|item| item.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "computer-use".to_string(),
+            "explore".to_string(),
+            "general-purpose".to_string(),
+            "plan".to_string(),
+            "review".to_string(),
+            "verify".to_string(),
+        ],
+        "磁盘上没有模板目录时，内嵌角色应全部被发现"
+    );
+    assert!(
+        registry
+            .list_all()
+            .iter()
+            .all(|item| item.source == "builtin"),
+        "来源应记成内置层"
+    );
+    assert!(
+        registry.list_all().iter().all(|item| item
+            .source_path
+            .as_ref()
+            .is_some_and(|path| norm(&path.to_string_lossy()).starts_with("<内嵌>/subagents/"))),
+        "内嵌角色应使用伪路径标注来源"
+    );
+    std::fs::remove_dir_all(&paths.root).ok();
+}
+
+#[test]
 fn discovery_matches_python() {
     let paths = Paths::new("discover");
     let base = paths.child("discover");

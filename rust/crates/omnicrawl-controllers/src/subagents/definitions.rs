@@ -4,6 +4,9 @@
 //! 扫描顺序「离项目越近优先级越高」，首次出现的名称获胜：项目 `.omnicrawl`、项目兼容
 //! `.agents`、用户与包内内置三层。
 //!
+//! 内置层优先读可执行文件旁的 `templates/subagents`；单文件分发（桌面端）旁边没有这个
+//! 目录时，退到编译期内嵌的同一批模板，内置角色不会整层消失。
+//!
 //! frontmatter 只解析 Agent 定义真正用到的 YAML 子集：顶层映射、块列表、折叠/字面标量、
 //! 行内 `[]`/`{}`、引号与注释；语义按 PyYAML `safe_load` 对齐。
 
@@ -46,6 +49,38 @@ const ALLOWED_PERMISSION_MODES: [&str; 3] = [
 ];
 const ALLOWED_GIT_MODES: [&str; 2] = ["readonly", "full"];
 const ALLOWED_ISOLATIONS: [&str; 2] = ["shared", "worktree"];
+
+/// 编进二进制的内置角色模板：`(角色名, 定义全文)`。
+///
+/// 与 `rust/assets/templates/subagents/*.md` 是同一批文件，`include_str!` 让单文件
+/// 分发（`omnicrawl-desktop.exe`）不依赖安装目录旁有没有模板，也不怕用户删掉它们。
+/// 磁盘上定位到模板目录时仍以磁盘版本为准，仓库里改完立刻生效、无需重编。
+const EMBEDDED_BUILTIN_SUBAGENTS: [(&str, &str); 6] = [
+    (
+        "computer-use",
+        include_str!("../../../../../rust/assets/templates/subagents/computer-use.md"),
+    ),
+    (
+        "explore",
+        include_str!("../../../../../rust/assets/templates/subagents/explore.md"),
+    ),
+    (
+        "general-purpose",
+        include_str!("../../../../../rust/assets/templates/subagents/general-purpose.md"),
+    ),
+    (
+        "plan",
+        include_str!("../../../../../rust/assets/templates/subagents/plan.md"),
+    ),
+    (
+        "review",
+        include_str!("../../../../../rust/assets/templates/subagents/review.md"),
+    ),
+    (
+        "verify",
+        include_str!("../../../../../rust/assets/templates/subagents/verify.md"),
+    ),
+];
 
 /// 创建子执行时冻结的角色定义快照。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -106,7 +141,7 @@ impl AgentDefinitionDiagnostic {
 /// 按「离项目越近优先级越高」规则构建不可变定义索引。
 #[derive(Debug, Clone)]
 pub struct AgentDefinitionRegistry {
-    /// 内置角色目录；`None` 表示这份二进制旁没有随包分发的模板（内置层为空）。
+    /// 内置角色目录；`None` 表示这份二进制旁没有随包分发的模板，发现时改用内嵌副本。
     builtin_directory: Option<PathBuf>,
     home_directory: PathBuf,
     index: BTreeMap<String, AgentDefinition>,
@@ -121,7 +156,8 @@ impl AgentDefinitionRegistry {
         Self::from_builtin(Some(builtin_directory.into()), home_directory)
     }
 
-    /// 内置目录按 [`locate_builtin_directory`] 自行定位；定位不到时只剩项目层与用户层。
+    /// 内置目录按 [`locate_builtin_directory`] 自行定位；定位不到时内置层用内嵌副本，
+    /// 项目层与用户层不受影响。
     pub fn with_located_builtin(home_directory: Option<PathBuf>) -> Self {
         Self::from_builtin(locate_builtin_directory(), home_directory)
     }
@@ -155,12 +191,20 @@ impl AgentDefinitionRegistry {
                 self.home_directory.join(".OmniCrawl").join("agents"),
             ),
         ];
-        // 内置层是随二进制分发的模板目录：这份二进制旁没有它就只剩项目层与用户层。
+        // 内置层是随二进制分发的模板目录；目录不存在时不再留空，改用编译期内嵌副本。
+        let has_disk_builtin = self
+            .builtin_directory
+            .as_ref()
+            .map(|path| path.is_dir())
+            .unwrap_or(false);
         if let Some(builtin) = self.builtin_directory.as_ref() {
             directories.push(("builtin", builtin.clone()));
         }
         for (source, directory) in directories {
             self.scan_directory(&directory, source);
+        }
+        if !has_disk_builtin {
+            self.scan_embedded_builtin();
         }
     }
 
@@ -259,6 +303,11 @@ impl AgentDefinitionRegistry {
             }
         };
 
+        self.insert_definition(definition, real_key);
+    }
+
+    /// 按「先到先得」收一条定义，同名时留高优先级来源并记一条冲突诊断。
+    fn insert_definition(&mut self, definition: AgentDefinition, path_key: String) {
         if let Some(existing) = self.index.get(&definition.name) {
             let winner_path = match &existing.source_path {
                 Some(path) => display_path(path),
@@ -269,13 +318,36 @@ impl AgentDefinitionRegistry {
                     "Agent 定义名称 \"{}\" 冲突，保留高优先级来源。",
                     definition.name
                 ),
-                real_key.clone(),
+                path_key.clone(),
                 winner_path,
-                real_key,
+                path_key,
             ));
             return;
         }
         self.index.insert(definition.name.clone(), definition);
+    }
+
+    /// 磁盘上没有内置模板目录时的兜底：解析 [`EMBEDDED_BUILTIN_SUBAGENTS`]。
+    ///
+    /// `source_path` 记成 `<内嵌>/subagents/<name>.md` 这种伪路径：这些定义不落盘，
+    /// 界面能一眼看出它不是文件；内置层本来也不允许删除，不需要真实可写路径。
+    fn scan_embedded_builtin(&mut self) {
+        for (name, text) in EMBEDDED_BUILTIN_SUBAGENTS {
+            let label = PathBuf::from(format!("<内嵌>/subagents/{name}.md"));
+            let definition =
+                match parse_agent_definition_text(text, &label, "builtin", Some(label.clone())) {
+                    Ok(definition) => definition,
+                    Err(error) => {
+                        self.diagnostics.push(AgentDefinitionDiagnostic::invalid(
+                            error.message(),
+                            display_path(&label),
+                        ));
+                        continue;
+                    }
+                };
+            let key = display_path(&label);
+            self.insert_definition(definition, key);
+        }
     }
 }
 
@@ -310,11 +382,29 @@ pub fn parse_agent_definition(path: &Path, source: &str) -> Result<AgentDefiniti
         }
     };
 
-    let (frontmatter_text, body) = split_frontmatter(&text, &file_path)?;
+    let source_path = resolve_strict(path).unwrap_or_else(|_| resolve_path(path));
+    parse_agent_definition_text(&text, &file_path, source, Some(source_path))
+}
+
+/// 解析已经读进内存的定义文本：磁盘文件与内嵌模板共用同一条解析路径。
+fn parse_agent_definition_text(
+    text: &str,
+    path: &Path,
+    source: &str,
+    source_path: Option<PathBuf>,
+) -> Result<AgentDefinition, AgentError> {
+    if text.len() > MAX_DEFINITION_FILE_BYTES {
+        return Err(AgentError::new(format!(
+            "Agent 定义文件大小超过 {MAX_DEFINITION_FILE_BYTES} 字节：{}",
+            display_path(path)
+        )));
+    }
+
+    let (frontmatter_text, body) = split_frontmatter(text, path)?;
     if body.chars().count() > MAX_SYSTEM_PROMPT_CHARS {
         return Err(AgentError::new(format!(
             "Agent 定义正文超过 {MAX_SYSTEM_PROMPT_CHARS} 字符：{}",
-            display_path(&file_path)
+            display_path(path)
         )));
     }
 
@@ -323,13 +413,13 @@ pub fn parse_agent_definition(path: &Path, source: &str) -> Result<AgentDefiniti
         Ok(None) => {
             return Err(AgentError::new(format!(
                 "Agent 定义 frontmatter 必须是对象：{}",
-                display_path(&file_path)
+                display_path(path)
             )))
         }
         Err(error) => {
             return Err(AgentError::new(format!(
                 "Agent 定义 YAML 解析失败：{}，{error}",
-                display_path(&file_path)
+                display_path(path)
             )))
         }
     };
@@ -344,47 +434,41 @@ pub fn parse_agent_definition(path: &Path, source: &str) -> Result<AgentDefiniti
         return Err(AgentError::new(format!(
             "Agent 定义包含未知字段：{}（{}）",
             unknown.join(", "),
-            display_path(&file_path)
+            display_path(path)
         )));
     }
 
-    let name = required_string(&raw, "name", &file_path, 64)?.to_lowercase();
+    let name = required_string(&raw, "name", path, 64)?.to_lowercase();
     if !matches_name_pattern(&name) {
         return Err(AgentError::new(format!(
             "Agent 定义 name 只能使用小写字母、数字和单连字符：{name}（{}）",
-            display_path(&file_path)
+            display_path(path)
         )));
     }
-    let description = required_string(&raw, "description", &file_path, 300)?;
-    let tools = string_tuple(&raw, "tools", &file_path)?;
-    let disallowed_tools = string_tuple(&raw, "disallowedTools", &file_path)?;
-    let model = optional_string(&raw, "model", "inherit", &file_path, 200)?;
-    let permission_mode = optional_string(
-        &raw,
-        "permissionMode",
-        "delegated-read-only",
-        &file_path,
-        64,
-    )?;
+    let description = required_string(&raw, "description", path, 300)?;
+    let tools = string_tuple(&raw, "tools", path)?;
+    let disallowed_tools = string_tuple(&raw, "disallowedTools", path)?;
+    let model = optional_string(&raw, "model", "inherit", path, 200)?;
+    let permission_mode = optional_string(&raw, "permissionMode", "delegated-read-only", path, 64)?;
     if !ALLOWED_PERMISSION_MODES.contains(&permission_mode.as_str()) {
         return Err(AgentError::new(format!(
             "Agent 定义 permissionMode 不受支持：{permission_mode}（{}）",
-            display_path(&file_path)
+            display_path(path)
         )));
     }
-    let background = bool_value(&raw, "background", false, &file_path)?;
-    let isolation = optional_string(&raw, "isolation", "shared", &file_path, 32)?;
+    let background = bool_value(&raw, "background", false, path)?;
+    let isolation = optional_string(&raw, "isolation", "shared", path, 32)?;
     if !ALLOWED_ISOLATIONS.contains(&isolation.as_str()) {
         return Err(AgentError::new(format!(
             "Agent 定义 isolation 不受支持：{isolation}（{}）",
-            display_path(&file_path)
+            display_path(path)
         )));
     }
-    let git_mode = optional_string(&raw, "gitMode", "readonly", &file_path, 32)?;
+    let git_mode = optional_string(&raw, "gitMode", "readonly", path, 32)?;
     if !ALLOWED_GIT_MODES.contains(&git_mode.as_str()) {
         return Err(AgentError::new(format!(
             "Agent 定义 gitMode 不受支持：{git_mode}（{}）",
-            display_path(&file_path)
+            display_path(path)
         )));
     }
 
@@ -398,10 +482,10 @@ pub fn parse_agent_definition(path: &Path, source: &str) -> Result<AgentDefiniti
         permission_mode,
         background,
         isolation,
-        skills: string_tuple(&raw, "skills", &file_path)?,
-        mcp_servers: string_tuple(&raw, "mcpServers", &file_path)?,
+        skills: string_tuple(&raw, "skills", path)?,
+        mcp_servers: string_tuple(&raw, "mcpServers", path)?,
         git_mode,
-        source_path: Some(resolve_strict(path).unwrap_or_else(|_| resolve_path(path))),
+        source_path,
         source: source.to_string(),
     })
 }
@@ -598,8 +682,8 @@ fn default_home_directory() -> PathBuf {
 /// 内置角色目录：可执行文件祖先里的 `rust/assets/templates/subagents`（仓库检出）
 /// 与 `omnicrawl/templates/subagents`（已发布载荷），与提示词模板同一套定位口径。
 ///
-/// 定位不到时返回 `None`：内置角色是随二进制分发的模板，缺失只该让内置层为空，
-/// 不该把它退化成用户目录（那样会与 user 层同址，内置角色一个都扫不到）。
+/// 定位不到时返回 `None`：内置层改用 [`EMBEDDED_BUILTIN_SUBAGENTS`] 的内嵌副本，
+/// 绝不把它退化成用户目录（那样会与 user 层同址，内置角色一个都扫不到）。
 pub fn locate_builtin_directory() -> Option<PathBuf> {
     locate_builtin_directory_from(&std::env::current_exe().ok()?)
 }
