@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-19T05:51:58Z",
-  "updated_at": "2026-11-28T03:26:02Z",
+  "updated_at": "2026-12-15T05:11:04Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -85,6 +85,66 @@
       "sha256": "fea330720e4b28d8c78c12fb00a47ec73de666789f2b87bca2564966d6117048",
       "size": 24788,
       "normalized_sha256": "0df413d6082edfa1094509f24b0fbe84913ee7782015bf344b5537f9a8fedf54"
+    },
+    "desktop/Cargo.lock": {
+      "role": "observe",
+      "sha256": "27de956bff2ff75ddc1a1401e34f99c108077a595fbc152a53faeb61c45b8275",
+      "size": 164958,
+      "normalized_sha256": "9437f839aaa6bd307d2d42040297190039c4fab57e6662b0eb5525dcf037c274"
+    },
+    "desktop/assets/fonts/HarmonyOS_Sans_SC_Bold.ttf": {
+      "role": "observe",
+      "sha256": "43a424b85e47fb53a17b3b32026a71801f86f8e022ca6798d186b47d39fa5f01",
+      "size": 8158996
+    },
+    "desktop/assets/fonts/HarmonyOS_Sans_SC_Medium.ttf": {
+      "role": "observe",
+      "sha256": "6ed1553edccddc48eb27ff25d134a4a715cf54211238d4840b3038576cba1944",
+      "size": 8227312
+    },
+    "desktop/assets/fonts/HarmonyOS_Sans_SC_Regular.ttf": {
+      "role": "observe",
+      "sha256": "297b088424be212207df2ce8b98e335468b782aa6b96832af0b8b773d711e2b1",
+      "size": 8261128
+    },
+    "desktop/installer/.stage/fonts/HarmonyOS_Sans_SC_Bold.ttf": {
+      "role": "observe",
+      "sha256": "43a424b85e47fb53a17b3b32026a71801f86f8e022ca6798d186b47d39fa5f01",
+      "size": 8158996
+    },
+    "desktop/installer/.stage/fonts/HarmonyOS_Sans_SC_Medium.ttf": {
+      "role": "observe",
+      "sha256": "6ed1553edccddc48eb27ff25d134a4a715cf54211238d4840b3038576cba1944",
+      "size": 8227312
+    },
+    "desktop/installer/.stage/fonts/HarmonyOS_Sans_SC_Regular.ttf": {
+      "role": "observe",
+      "sha256": "297b088424be212207df2ce8b98e335468b782aa6b96832af0b8b773d711e2b1",
+      "size": 8261128
+    },
+    "desktop/tests/cpui_patches.rs": {
+      "role": "observe",
+      "sha256": "0c76e6c187f7f21f35e8915cef2f42935bc91f197bb79c1aff6cd06dfa0617a9",
+      "size": 8909,
+      "normalized_sha256": "3738b300395292447720dd6cb789cb0045e6dd193a47f7d36024361d62df316d"
+    },
+    "desktop/vendor/cpui/Cargo.lock": {
+      "role": "observe",
+      "sha256": "a6f1a37025b5bc10519f0e1034e45ab3270c236e61081d536c7340fa6a21b4e7",
+      "size": 85177,
+      "normalized_sha256": "72a93b0b662e569d1dfa8a2417c12307ad287d650839fb2f9c702b0980b9d937"
+    },
+    "desktop/vendor/cpui/tests/i18n.rs": {
+      "role": "observe",
+      "sha256": "303728adde98ec802255d37bad65fc5b9ff45e534fa8ae6f8d2a83b599dbe9a6",
+      "size": 4638,
+      "normalized_sha256": "c7442a17b15efbc631172f2795121a60eaa8e7edffe54b254f24c9cbd772f313"
+    },
+    "desktop/vendor/cpui/tests/zero_alloc.rs": {
+      "role": "observe",
+      "sha256": "c054b09dc91a066e5fcb2210156d716f6da04f5eb5e28ef09ac5c5ccbe0511cf",
+      "size": 21200,
+      "normalized_sha256": "c1bbb1253ea52a04e57976a11765875a8e8883127a1b797d990eaec03ba8d27b"
     },
     "native/README.md": {
       "role": "index",
@@ -284,9 +344,9 @@
     },
     "rust/Cargo.lock": {
       "role": "observe",
-      "sha256": "f02b30774fa18e704fc77a72cef062490bace25ea2563ae95663ff8790d05758",
-      "size": 214476,
-      "normalized_sha256": "f02b30774fa18e704fc77a72cef062490bace25ea2563ae95663ff8790d05758"
+      "sha256": "054290de0848285257b24b3a49921c1fe06c8aa103b0a3bf295410623a2f3196",
+      "size": 214540,
+      "normalized_sha256": "054290de0848285257b24b3a49921c1fe06c8aa103b0a3bf295410623a2f3196"
     },
     "rust/Cargo.toml": {
       "role": "index",
@@ -798,11 +858,17 @@
       "size": 5443,
       "normalized_sha256": "aa4f94ba3558afcf6dec223562008a91b2c3f6136e0bb019f66c5035922ce8ae"
     },
+    "rust/crates/omnicrawl-api/tests/model_switch.rs": {
+      "role": "observe",
+      "sha256": "158d02e98111e764d3d6d9a48d88b74f5498c4e34ff954ef0887cd59f39178ff",
+      "size": 17679,
+      "normalized_sha256": "158d02e98111e764d3d6d9a48d88b74f5498c4e34ff954ef0887cd59f39178ff"
+    },
     "rust/crates/omnicrawl-api/tests/runs.rs": {
       "role": "observe",
-      "sha256": "2d38722fe68e4c636e054b21fb07c008cffe9cd0fa49112140b9efbd4ed0154c",
-      "size": 20503,
-      "normalized_sha256": "bcdfde97b6d3e008df821ae403c6c18f7f2154c97bf4fdbc193f502b05fc329e"
+      "sha256": "fe78868c4e585e35941a6af4ba4ba814e8e1035782b693959c41e624ce429f19",
+      "size": 23774,
+      "normalized_sha256": "65b08c0bf159a2aa920f12cb890268c3fc935f4968c17ceae50b62ebbad89173"
     },
     "rust/crates/omnicrawl-api/tests/server.rs": {
       "role": "observe",
@@ -1064,9 +1130,9 @@
     },
     "rust/crates/omnicrawl-cli/tests/subagent_e2e.rs": {
       "role": "observe",
-      "sha256": "459974f07e925019f93e97dbdaf60e4e409f8f96cc9e25bcb6a83fd887acabb0",
-      "size": 54018,
-      "normalized_sha256": "459974f07e925019f93e97dbdaf60e4e409f8f96cc9e25bcb6a83fd887acabb0"
+      "sha256": "a43296404af5e8f6a2a70d4a305a70ce170e4cc73df961b86acc3ea28823914c",
+      "size": 54271,
+      "normalized_sha256": "a43296404af5e8f6a2a70d4a305a70ce170e4cc73df961b86acc3ea28823914c"
     },
     "rust/crates/omnicrawl-cli/tests/subagent_e2e/modes.rs": {
       "role": "observe",
@@ -1076,9 +1142,9 @@
     },
     "rust/crates/omnicrawl-cli/tests/tool_batch_e2e.rs": {
       "role": "observe",
-      "sha256": "bfdd5aae8897aabed950908c9679c8f4a1ab4cd1e9c20392fa25830f27ab1df1",
-      "size": 47132,
-      "normalized_sha256": "066daf669cc6b70e83a47750a7f36ae68629e7f4285411d3be410d1bd7ca451c"
+      "sha256": "225ebc87f6e51411fe01384eae107c6ad8286e6033f5d1db18d3f3fa98eb0e6d",
+      "size": 48277,
+      "normalized_sha256": "fd6c5e80ccb6aeb74e1fbcc6cdab17b9d0862a7bb32e501906636e2b585f37cb"
     },
     "rust/crates/omnicrawl-cli/tests/tool_output_compression_e2e.rs": {
       "role": "observe",
@@ -1088,9 +1154,9 @@
     },
     "rust/crates/omnicrawl-cli/tests/tool_prune_e2e.rs": {
       "role": "observe",
-      "sha256": "78b78eee640c356f0e04fa74b077a2b251b776408fe389d27c3d863f32ba533f",
-      "size": 27997,
-      "normalized_sha256": "7a2649f044dbce68b226fb3d631901b6b861fc95e28dafb37dfda41713fb3a3d"
+      "sha256": "aa469d2d059865c9b3b5b80eb763403ec7672f5dceeb6e53b98adef2651a146d",
+      "size": 28013,
+      "normalized_sha256": "07c4c5b0acc0b269ed1668e72112f60b565ed1408b236616ec8a143df7002c88"
     },
     "rust/crates/omnicrawl-cli/tests/turn_snapshot_e2e.rs": {
       "role": "observe",
@@ -1589,6 +1655,12 @@
       "sha256": "fc1532138d04907ac3deaaef10a6b50ca785b3ff68d031a1141c5c851e04c513",
       "size": 6658,
       "normalized_sha256": "a6868918df8143ccb51343911b5728452998f6c57199cdbbf38c44858a3539cd"
+    },
+    "rust/crates/omnicrawl-config/tests/tools_legacy_subagent.rs": {
+      "role": "observe",
+      "sha256": "964eab662421e4157d8ab4ce59191c9b62968c4f3f70c87e4577098d16ee910d",
+      "size": 4821,
+      "normalized_sha256": "964eab662421e4157d8ab4ce59191c9b62968c4f3f70c87e4577098d16ee910d"
     },
     "rust/crates/omnicrawl-config/tests/web_search_config.rs": {
       "role": "observe",
@@ -2384,21 +2456,21 @@
     },
     "rust/crates/omnicrawl-controllers/tests/advisor_parity.rs": {
       "role": "observe",
-      "sha256": "609a722b3a7a4d131abfab06c7d6fc6b8fabc07cbd6e7a09c8ccfdbaee4d307f",
-      "size": 7917,
-      "normalized_sha256": "609a722b3a7a4d131abfab06c7d6fc6b8fabc07cbd6e7a09c8ccfdbaee4d307f"
+      "sha256": "bb5d68c1bc052e6ad41e530ae1cc1e49a28c391afadd022e150273d5fcb15553",
+      "size": 8293,
+      "normalized_sha256": "88008e25d39d0e98515421c67dababa76e58dd2aba2f04e1b701e487ab588e17"
     },
     "rust/crates/omnicrawl-controllers/tests/approval_flow_parity.rs": {
       "role": "observe",
-      "sha256": "2c2369417debe02e9342b99a12dd9c8cfe4b538a460c352771081acee2d1b820",
-      "size": 5791,
-      "normalized_sha256": "a003b97352157b8943c3b8d36ab7292bc888c6386a2737b104f2983d2dde2541"
+      "sha256": "77bef94913d8da44dd0153b14c8eb91b2ad6a4c55837b1628dcc57ab7db23ec0",
+      "size": 5925,
+      "normalized_sha256": "c0157210b882fb7e79adb32c1f6cdefd0259eac14b166e8f2b0d3c72fc879e30"
     },
     "rust/crates/omnicrawl-controllers/tests/approval_parity.rs": {
       "role": "observe",
-      "sha256": "7212870b33f97551dc6d504d27b549e3c305def0914bf85ee7b3a4e0649f8809",
-      "size": 12976,
-      "normalized_sha256": "7212870b33f97551dc6d504d27b549e3c305def0914bf85ee7b3a4e0649f8809"
+      "sha256": "258df73df2d2fd0facb870fc83ef3e0493a44532beddcd1ab3d436404dc86214",
+      "size": 13497,
+      "normalized_sha256": "b71e80948a06b8eebf4db62366cbcfc2ac6deb342f9b1b6842f3b05cd47e556e"
     },
     "rust/crates/omnicrawl-controllers/tests/compaction_deterministic_fallback.rs": {
       "role": "observe",
@@ -2408,15 +2480,15 @@
     },
     "rust/crates/omnicrawl-controllers/tests/compaction_orchestration_parity.rs": {
       "role": "observe",
-      "sha256": "12226ea1e27dfb833cf48f213549624b02990f9cdb38b7a42d8f776ee0675d9e",
-      "size": 38898,
-      "normalized_sha256": "b54fdec80f6c7969fba4f249da6665164e70cc1417c3a9ede25bf797e7d3e177"
+      "sha256": "602a88800d107929ddcf45860bc8361c5f972594e82e2231a365305731790491",
+      "size": 39032,
+      "normalized_sha256": "6e8911174cfdada8dc9c05a15a10846ad06791f35dfc7712f214581fcd20b5af"
     },
     "rust/crates/omnicrawl-controllers/tests/context_compaction_parity.rs": {
       "role": "observe",
-      "sha256": "de8d712030c2af897d45658f2b79c02eca45bbefc925dbe5df445e313e546cca",
-      "size": 18773,
-      "normalized_sha256": "91fc9f6e6b2ed16a17faed6b55bf474d490f8dfd32ea3fb52caf4241209ce104"
+      "sha256": "05af634693a0ebea0b2646c7da45e49e54420b01bae1f2ef6aad2dc0981d22ac",
+      "size": 18907,
+      "normalized_sha256": "aa7a219f18209fec0ff0be98a114d50fccd8379bd59f2b79775eb9960409c3b5"
     },
     "rust/crates/omnicrawl-controllers/tests/context_measurement_layers.rs": {
       "role": "observe",
@@ -2426,105 +2498,153 @@
     },
     "rust/crates/omnicrawl-controllers/tests/context_messages_parity.rs": {
       "role": "observe",
-      "sha256": "36693fbf2a4cd2af7adea184a0b5ad763975dae82b58fef6e42dafc77789dcbd",
-      "size": 1174,
-      "normalized_sha256": "36693fbf2a4cd2af7adea184a0b5ad763975dae82b58fef6e42dafc77789dcbd"
+      "sha256": "a47e33270d91ef04e9e70d71c15a6a7e7e9291e1cbb362edb93dfb896acf05a1",
+      "size": 1338,
+      "normalized_sha256": "6abf817e8dfaf387848d5d627de4069c925a35437ec012333897a431bc1cb9e9"
     },
     "rust/crates/omnicrawl-controllers/tests/controllers_parity.rs": {
       "role": "observe",
-      "sha256": "39b8094a5c05c1b5d8b57d020d49fc658474fe93b822954ca4858401437f3ed4",
-      "size": 46956,
-      "normalized_sha256": "39b8094a5c05c1b5d8b57d020d49fc658474fe93b822954ca4858401437f3ed4"
+      "sha256": "6bc256d7e02cccda1a644d1b0b3db447d55c234190773ddb0e978e860e84aa54",
+      "size": 48442,
+      "normalized_sha256": "a8ba5e42c870e4e5658a7723738190ffaf3b7f05fb7e6e1d9eea1e4ffcc8dfd9"
+    },
+    "rust/crates/omnicrawl-controllers/tests/forum_baseline.rs": {
+      "role": "observe",
+      "sha256": "0d278864ea5d617673302cee4e315e4814f500ff40bb5b4c5be1866910eb8a71",
+      "size": 4895,
+      "normalized_sha256": "0d278864ea5d617673302cee4e315e4814f500ff40bb5b4c5be1866910eb8a71"
+    },
+    "rust/crates/omnicrawl-controllers/tests/forum_dispatch.rs": {
+      "role": "observe",
+      "sha256": "6486bcaa72fade9db55414d25ef402ce72fe0fd0cdc1052bb643d19ad9f6dbd0",
+      "size": 3053,
+      "normalized_sha256": "6486bcaa72fade9db55414d25ef402ce72fe0fd0cdc1052bb643d19ad9f6dbd0"
+    },
+    "rust/crates/omnicrawl-controllers/tests/forum_event.rs": {
+      "role": "observe",
+      "sha256": "ca836d8fa020570b14ffdfa4731d55ceed80487a1f4a6e15933cd652985df072",
+      "size": 6824,
+      "normalized_sha256": "20fc2ca4155c738779ef0a5c4427c41e592aab0b21751ee57bc172155828fe17"
+    },
+    "rust/crates/omnicrawl-controllers/tests/forum_model.rs": {
+      "role": "observe",
+      "sha256": "75003d538bcdc92963d6743b7f30efc6ee624315390ec6f949893384f17607c3",
+      "size": 15689,
+      "normalized_sha256": "75003d538bcdc92963d6743b7f30efc6ee624315390ec6f949893384f17607c3"
+    },
+    "rust/crates/omnicrawl-controllers/tests/forum_read.rs": {
+      "role": "observe",
+      "sha256": "5dfe81e10543262c1baad26d3cea2bd6df57c4cebf079ce0a52871174d7fd652",
+      "size": 7066,
+      "normalized_sha256": "2bfcd98a39f00b6975441bb6b9b770be78376343d0145a12296a9a96a3c35ded"
+    },
+    "rust/crates/omnicrawl-controllers/tests/forum_review.rs": {
+      "role": "observe",
+      "sha256": "6318d2c2a81ce9fb968e24151b968d60d484f4c61c4638b0243cea5d16a6c6b6",
+      "size": 6433,
+      "normalized_sha256": "92c2d4bbae9042219fc1200730d61801f066232a75413c297d5e90090d6624d7"
+    },
+    "rust/crates/omnicrawl-controllers/tests/forum_state.rs": {
+      "role": "observe",
+      "sha256": "8e75d754a6a7cd550586af8e40b0f3b1d4e24200ee3f4c9807ec8dca2b1024bb",
+      "size": 16303,
+      "normalized_sha256": "7f94c3e8743893f2b0dee57c93414ad6da506403c68b55ae46d40277805cdb52"
+    },
+    "rust/crates/omnicrawl-controllers/tests/forum_structural.rs": {
+      "role": "observe",
+      "sha256": "798c39e7b54ef47739fc20d0ecf59e763ba102d5602d4c0197a9851a0a76113e",
+      "size": 13141,
+      "normalized_sha256": "7ce6ea1b812d9db19be70bcf751b9f7e5801fb34076d2f8da6bd047f6a9721e9"
     },
     "rust/crates/omnicrawl-controllers/tests/lifecycle_parity.rs": {
       "role": "observe",
-      "sha256": "c0d4a82b056b9c3e2fb1ce1685b79ea4f504f562a3eda4208364e0d43b554aee",
-      "size": 9353,
-      "normalized_sha256": "c0d4a82b056b9c3e2fb1ce1685b79ea4f504f562a3eda4208364e0d43b554aee"
+      "sha256": "e7244493ea1bd1f23fe519a8d503e7eb0786fd564f4ea1a11ce758033f046c45",
+      "size": 9734,
+      "normalized_sha256": "78ce12f63d431e2c2ab172496b1e726ac516c03e80a03dc58ad3ecacecfe984b"
     },
     "rust/crates/omnicrawl-controllers/tests/read_only_commands_parity.rs": {
       "role": "observe",
-      "sha256": "076df1fc4979cba0ffae42f1bf10156746f784393bfa8d374e6b479c77aefa41",
-      "size": 4994,
-      "normalized_sha256": "076df1fc4979cba0ffae42f1bf10156746f784393bfa8d374e6b479c77aefa41"
+      "sha256": "964ff05e3bb8d3bd1a29d3aacf7b0ed2c528e20f8332007820978ae410479ff6",
+      "size": 5269,
+      "normalized_sha256": "698335e0c26c96324e292c7b7a480f07475de6a2458e7036a940179c7b7ba150"
     },
     "rust/crates/omnicrawl-controllers/tests/session_parity.rs": {
       "role": "observe",
-      "sha256": "2e0a274322343687c38cd3b0cf28595830749d0e209241f0c180ad407b3ffec5",
-      "size": 15129,
-      "normalized_sha256": "2e0a274322343687c38cd3b0cf28595830749d0e209241f0c180ad407b3ffec5"
+      "sha256": "92a420a2742d8f064057943e7764ac572983374eda1fe328a23566153d0d6314",
+      "size": 15676,
+      "normalized_sha256": "34052ca7ed17074cd949106a2477c56aff9ac222af2f3a90ad652b567cca86d0"
     },
     "rust/crates/omnicrawl-controllers/tests/skill_command_parity.rs": {
       "role": "observe",
-      "sha256": "221f46bbde1cc9199a36edc1985db69a41915492f65cb6ee72001a9c890a3560",
-      "size": 3632,
-      "normalized_sha256": "221f46bbde1cc9199a36edc1985db69a41915492f65cb6ee72001a9c890a3560"
+      "sha256": "2a3bf25f2e13875d4cfed76204799b6aab7766e6b9a948ab482ce96f56c3683f",
+      "size": 3858,
+      "normalized_sha256": "4245819202da38d8d4484f58bb85f1bedf183aa249f141da2623343d87888b45"
     },
     "rust/crates/omnicrawl-controllers/tests/store_parity.rs": {
       "role": "observe",
-      "sha256": "9233b268df6766082b28f72cb2127f45ecdcc38749d4c87b09b0f56d252a1eab",
-      "size": 3182,
-      "normalized_sha256": "9233b268df6766082b28f72cb2127f45ecdcc38749d4c87b09b0f56d252a1eab"
+      "sha256": "6f56b5e29c2fdf6ab0538190c8c9e6918aa28a64207b5bdd8683fd0ddc92ae1e",
+      "size": 3388,
+      "normalized_sha256": "a3420ca5b9a7e0a5daeaf51537281ea6683514c570656264eb19fbd528c71069"
     },
     "rust/crates/omnicrawl-controllers/tests/strict_schema_declarations.rs": {
       "role": "observe",
-      "sha256": "b165fa7352b2da383ffd8466bf0bbd1ffa1dbec7a349ae919c7d7ab576dce416",
-      "size": 5494,
-      "normalized_sha256": "42c40c64cda8658377c950b27920268b7659121f7a88fad81eb42d38a9e63200"
+      "sha256": "c59a65cccb2aebe406973989f901ff68573bb766710386f3cb303aee51fc56e5",
+      "size": 5527,
+      "normalized_sha256": "4d8ca124c1b4b83fde496a7ff349099a8f4ca476c480f6e47f6b390171e7cc2f"
     },
     "rust/crates/omnicrawl-controllers/tests/subagent_task_modes.rs": {
       "role": "observe",
-      "sha256": "d3cb0416c45a45f68d5160d6745cd3599ad17aaf95be900b6a2f54e64b11e1d4",
-      "size": 5825,
-      "normalized_sha256": "d3cb0416c45a45f68d5160d6745cd3599ad17aaf95be900b6a2f54e64b11e1d4"
+      "sha256": "92c8d74bc13803f3070a899543544b0e0fe5816803426297f9c4545362ae54c3",
+      "size": 6185,
+      "normalized_sha256": "92c8d74bc13803f3070a899543544b0e0fe5816803426297f9c4545362ae54c3"
     },
     "rust/crates/omnicrawl-controllers/tests/subagents_parity.rs": {
       "role": "observe",
-      "sha256": "2bc4797460a48cb23e5130f41ba066113d12e47a42dec746ef49f690f2a86fe2",
-      "size": 44686,
-      "normalized_sha256": "3b10cc2ab0de08d77ee5e75c5382dfe24fc6675dcbdcf4a0baf5c5e771ecef99"
+      "sha256": "d020edba7a573f1be962553cf847911567d02b69ae1990a93fc3736383b7422d",
+      "size": 49104,
+      "normalized_sha256": "3aa1f17b4e4298692922c3508eafad7428ea142531b53d7300d46041d2825e7d"
     },
     "rust/crates/omnicrawl-controllers/tests/tool_args_parity.rs": {
       "role": "observe",
-      "sha256": "2411a776b72a5edf915b92e7c5d866aa1716e51101257ba2608ce572e31edf3d",
-      "size": 15621,
-      "normalized_sha256": "2411a776b72a5edf915b92e7c5d866aa1716e51101257ba2608ce572e31edf3d"
+      "sha256": "ca3140de02627be587803affc14b60eec4c86c231f562f913c70f0f8875d4fe6",
+      "size": 16183,
+      "normalized_sha256": "66fee4a3ef8f95d58a1a9bcca7eb4eb070889d30b578206379710395cba515cd"
     },
     "rust/crates/omnicrawl-controllers/tests/tool_catalog_parity.rs": {
       "role": "observe",
-      "sha256": "17e7b9667d9c32b528fd33bc8cee1a7619fac99cc84d8b4a60bf76781f6c435f",
-      "size": 7299,
-      "normalized_sha256": "2a77ab82c445cb232c15cd2f3276a94e5a2a25143da9d68faab68232d8e27b71"
+      "sha256": "8cb48310189284fe29fee295f19beec84eced8775fdef155e85b4e554537eb28",
+      "size": 7433,
+      "normalized_sha256": "58efcaa486b503e54b6df3c2616749c3f490193e9cede039018c39389e927286"
     },
     "rust/crates/omnicrawl-controllers/tests/tool_events_parity.rs": {
       "role": "observe",
-      "sha256": "dcb4a2a81d5fa4da7eb4c5fadb377c4c1699fa4ef182479ee1bc82fadd6b83d7",
-      "size": 2196,
-      "normalized_sha256": "dcb4a2a81d5fa4da7eb4c5fadb377c4c1699fa4ef182479ee1bc82fadd6b83d7"
+      "sha256": "a7abbeb481556dc86b52c0d951f1c16bc48a16381c80d801c93aa8a63c2db692",
+      "size": 2387,
+      "normalized_sha256": "a62a288f6408b38f96780594a1b6371e3151bbc57f55f510742d64ebef2a4d1e"
     },
     "rust/crates/omnicrawl-controllers/tests/tool_impl_parity.rs": {
       "role": "observe",
-      "sha256": "5003618e8fff5c2e498cb21ae0df6ab8075c7edf0d867b4eea91284ed6a3967a",
-      "size": 6108,
-      "normalized_sha256": "5003618e8fff5c2e498cb21ae0df6ab8075c7edf0d867b4eea91284ed6a3967a"
+      "sha256": "8aec33c44df35d32b4fdbd17abfb4b18f95c87d74de820ecb583c3ffc570f949",
+      "size": 6408,
+      "normalized_sha256": "fbde121b0246da15cfd52ea430557deabc16fd943f94e35f5eb4cfff6844dfa4"
     },
     "rust/crates/omnicrawl-controllers/tests/turn_loop_parity.rs": {
       "role": "observe",
-      "sha256": "56b79dd79d629f485d1cd7b76fe4f2848074e487a9d53ec070c873c64d73371c",
-      "size": 25377,
-      "normalized_sha256": "3ba3034f1f675563be4b7d9a04ea2abc0b09424b9baa4629fbada523c1fed206"
+      "sha256": "54bbbd582a8ad602c34cf006c6c9d54b1fe26351ed3865b37350ac95f47794c1",
+      "size": 25511,
+      "normalized_sha256": "08c4a7ee81fe0a9d6ff90f3a753e50a4078a3d38aecceb1a731da4d5a9759e62"
     },
     "rust/crates/omnicrawl-controllers/tests/turn_text_parity.rs": {
       "role": "observe",
-      "sha256": "50234071ff7d33c46ccd166efcd19e288db67cf473803d6907a0c9be093b7dce",
-      "size": 2984,
-      "normalized_sha256": "50234071ff7d33c46ccd166efcd19e288db67cf473803d6907a0c9be093b7dce"
+      "sha256": "bc35975dfa9fa72636ca7ead5a4ab91bf57ad42e4b6651ee6c6fdf7c84f7fd52",
+      "size": 3206,
+      "normalized_sha256": "4b5702a205f75901a5a08bea6c860111f2dbcde2b04898c04901f2c90a6e93b4"
     },
     "rust/crates/omnicrawl-controllers/tests/vision_capability_parity.rs": {
       "role": "observe",
-      "sha256": "c9c6eefb03df03c06147b67543800d02821270ed0f242285a7f2f9e3fc6505c5",
-      "size": 1814,
-      "normalized_sha256": "c9c6eefb03df03c06147b67543800d02821270ed0f242285a7f2f9e3fc6505c5"
+      "sha256": "3e826b068a13fc895469eacf41723d988781569ff17e18ad4fdefb406e3bdd18",
+      "size": 1995,
+      "normalized_sha256": "8dbbb06b7f31969a8885a539119f43aa99b85c1d93bd598553a6aba742782ece"
     },
     "rust/crates/omnicrawl-controllers/tests/windows_tools_scope.rs": {
       "role": "observe",
@@ -2534,9 +2654,9 @@
     },
     "rust/crates/omnicrawl-controllers/tests/worktree_git_parity.rs": {
       "role": "observe",
-      "sha256": "78c06a810ebd247f6d9da6e7cdd254a6fcafe36172149b86ba28d26c25f2f874",
-      "size": 2941,
-      "normalized_sha256": "78c06a810ebd247f6d9da6e7cdd254a6fcafe36172149b86ba28d26c25f2f874"
+      "sha256": "51c20134bccfecde180ec61bb6d8b4331e387a70c9d1c71c17e34d87c93dd484",
+      "size": 3154,
+      "normalized_sha256": "4b898096f5116285411049a0bf4d4f3375de5a34c0bf9af04a9d525b4a317dd8"
     },
     "rust/crates/omnicrawl-core/Cargo.toml": {
       "role": "index",
@@ -2804,9 +2924,9 @@
     },
     "rust/crates/omnicrawl-fetch/tests/endpoints.rs": {
       "role": "observe",
-      "sha256": "8a0d0317771e9994f5c2ffc9bb08bc1487d81b01ddfbd387976fd29a51bf5810",
-      "size": 8884,
-      "normalized_sha256": "22fa8baa6a4f9ed30c7538d81920d70fc7fa3018daec8782b9090161aa093080"
+      "sha256": "96645489ce72baf53bd191708ced4d861cd663b7686a57bf28adba2bc3937c0f",
+      "size": 8552,
+      "normalized_sha256": "1c253f5debdc84c1b1098dca35a4481a2768bab73103b3b20068ca8a173f7309"
     },
     "rust/crates/omnicrawl-host/Cargo.toml": {
       "role": "index",
@@ -3362,9 +3482,9 @@
     },
     "rust/crates/omnicrawl-host/tests/fetcher_live.rs": {
       "role": "observe",
-      "sha256": "164d736e6fe1f203a353ba7165dda5a97d0528abb2f0fb9eb9d0db17a9fbb654",
-      "size": 7238,
-      "normalized_sha256": "56be389778f802e8ab671d5c76bea0783e9774e2b7892135b62d17614355d27c"
+      "sha256": "6d237ddec7c0a1fc93841a4a7d97d6487325640b35cdf6f7a99aedd37222577d",
+      "size": 7182,
+      "normalized_sha256": "c8e445f4d35d2cd6a66dfdf09dcf75db30fb1528286c19e97b76fdd101cc8b03"
     },
     "rust/crates/omnicrawl-host/tests/mcp_denial_audit.rs": {
       "role": "observe",
@@ -3614,9 +3734,9 @@
     },
     "rust/crates/omnicrawl-jsdom/tests/fingerprint_surface.rs": {
       "role": "observe",
-      "sha256": "294b6c0b9308a3d42808e2cbcec9a0c10ab789039c521d7588316bbd9085f845",
-      "size": 12991,
-      "normalized_sha256": "294b6c0b9308a3d42808e2cbcec9a0c10ab789039c521d7588316bbd9085f845"
+      "sha256": "c6c28565cc75545b7f73d0b09142867af7e3f5457e76ecea43249e55b8a0c70d",
+      "size": 14926,
+      "normalized_sha256": "93b8587ed413b6fd0546da7015589a313062e1c554d545e695429e4cf785bb32"
     },
     "rust/crates/omnicrawl-jsdom/tests/network.rs": {
       "role": "observe",
@@ -3626,9 +3746,9 @@
     },
     "rust/crates/omnicrawl-jsdom/tests/sandbox.rs": {
       "role": "observe",
-      "sha256": "2687843580a3392df54ff1f9ead8e305d2fad0529e27220c77745b9db71e0063",
-      "size": 13575,
-      "normalized_sha256": "2687843580a3392df54ff1f9ead8e305d2fad0529e27220c77745b9db71e0063"
+      "sha256": "8be5a2e026713b00ab5eee1056bc7108aaaee69aa9810ccb546545fdd8883dac",
+      "size": 14852,
+      "normalized_sha256": "1995c2768ea24990b4c91df790c78c295b7ff147a918b744998cf5d6dcabd2e5"
     },
     "rust/crates/omnicrawl-llm/Cargo.toml": {
       "role": "index",
@@ -4416,6 +4536,12 @@
       "size": 2793,
       "normalized_sha256": "d212a0a3d87480beb922d34b78e145fc7b34b135730777d7a1f640d54f4d5f56"
     },
+    "rust/crates/omnicrawl-session/tests/empty_placeholder_visibility.rs": {
+      "role": "observe",
+      "sha256": "5e2f140d9ce7c189f69e794f891e4218e44b99f06cf82ceccff063cd2afd668d",
+      "size": 2841,
+      "normalized_sha256": "5e2f140d9ce7c189f69e794f891e4218e44b99f06cf82ceccff063cd2afd668d"
+    },
     "rust/crates/omnicrawl-session/tests/history_parity.rs": {
       "role": "observe",
       "sha256": "f381d743c088ddb0c1bd53a83cfe24b8fd27f69204b70925bcf30b7348898459",
@@ -4548,6 +4674,12 @@
       "size": 6865,
       "normalized_sha256": "bf9555671692af33869304d4ea9b9834e457920395a5464e3f78a515af53ebe6"
     },
+    "rust/crates/omnicrawl-session/tests/workspace_switch_index.rs": {
+      "role": "observe",
+      "sha256": "587b63f06427a51dd4b744d30bc28af9f05171cec91bbde3392f52ec23bf9bcb",
+      "size": 3080,
+      "normalized_sha256": "c653f95356e76a045678776bea69c0d66cd2039af0cfca93902629d31f4184e4"
+    },
     "rust/crates/omnicrawl-tls/Cargo.toml": {
       "role": "index",
       "sha256": "b0da753b21ad505d2d2ccb4f2fe0bc0da2c24b25dfdc461f963179c3d5d31a70",
@@ -4664,9 +4796,9 @@
     },
     "rust/crates/omnicrawl-tls/tests/driver_flow.rs": {
       "role": "observe",
-      "sha256": "97bdd2ae18ff9d139ea2b23bf58eedbbdca364b8e77bff55f18d718280864a1c",
-      "size": 44253,
-      "normalized_sha256": "03785d6465ad51b2b52cf7096c580223c4b96dbb11c401b6d09cd0aaa050c863"
+      "sha256": "18153a0c5e3ae2439561ed1d95f7aed5b215b7a2d7e60879fb5698a6da63fe11",
+      "size": 45467,
+      "normalized_sha256": "cb2f330ead5507b325c3034fd733c78950cb01aef1bdd465d266109e5991187b"
     },
     "rust/crates/omnicrawl-tls/tests/handshake_flow.rs": {
       "role": "observe",
@@ -5750,9 +5882,9 @@
     },
     "rust/crates/omnicrawl-tui/tests/host_flow.rs": {
       "role": "observe",
-      "sha256": "d2e5b9e087889df9cf9048818f267176d62cc62dce0ac6c78d1bc15d257ffbc3",
-      "size": 135149,
-      "normalized_sha256": "d2e5b9e087889df9cf9048818f267176d62cc62dce0ac6c78d1bc15d257ffbc3"
+      "sha256": "a799cb715bc2484546ada677a986777d9ed524512d62dbb08595fc38488b2281",
+      "size": 139615,
+      "normalized_sha256": "c5d144bc6071986610e038b7ae0b8e179a490cca0cab9476b9d63bd1c04e15c3"
     },
     "rust/crates/omnicrawl-tui/tests/host_flow/session_cancel.rs": {
       "role": "observe",
@@ -5777,12 +5909,6 @@
       "sha256": "75eea5de9192a1ca30d48d1983a9259869bca6e916aec7232d5b822e8265385d",
       "size": 33215,
       "normalized_sha256": "a00e8d4c2af11d33b76cd448737aadacd2f1d9e230416218868a019db6371917"
-    },
-    "rust/crates/omnicrawl-tui/tests/knowledge_tools_parity.rs": {
-      "role": "observe",
-      "sha256": "1bb2ea53b6320b71dbf32a44fcba39f5f6613568a8c82137927de6136d867c90",
-      "size": 4240,
-      "normalized_sha256": "609473c3fd0b6ddf059a494f4bdef53a3abf5ac455803b14e1231dabe6c25266"
     },
     "rust/crates/omnicrawl-tui/tests/latex_parity.rs": {
       "role": "observe",
@@ -5822,9 +5948,9 @@
     },
     "rust/crates/omnicrawl-tui/tests/settings_screen.rs": {
       "role": "observe",
-      "sha256": "70e800735e425975a6945790e13cd168c11b091b6c9c8711a9755dcfa87b5051",
-      "size": 54572,
-      "normalized_sha256": "70e800735e425975a6945790e13cd168c11b091b6c9c8711a9755dcfa87b5051"
+      "sha256": "da414d48009ffdd597d174598a922a206f6642831809cb50296782573fe66127",
+      "size": 54569,
+      "normalized_sha256": "da414d48009ffdd597d174598a922a206f6642831809cb50296782573fe66127"
     },
     "rust/crates/omnicrawl-tui/tests/suggestion_keywords_loopback.rs": {
       "role": "observe",
@@ -5849,6 +5975,12 @@
       "sha256": "7f6f3c34651a80ba12edcb843005589fc8ac5f1c01b6ebb23fa729fe077bee2e",
       "size": 23927,
       "normalized_sha256": "7f6f3c34651a80ba12edcb843005589fc8ac5f1c01b6ebb23fa729fe077bee2e"
+    },
+    "rust/crates/omnicrawl-tui/tests/worklog_tools_parity.rs": {
+      "role": "observe",
+      "sha256": "92bf289a8b0726be73ae702417cedb1e77a8e546252e607ba512dfd1adcc52cf",
+      "size": 4266,
+      "normalized_sha256": "2a883c9fdf0c42b8d1598fc3bd9edd102742fb58a11b643c7f8938c15a5d43c3"
     },
     "rust/crates/omnicrawl-tui/tests/workspace_tools_parity.rs": {
       "role": "observe",
