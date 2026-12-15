@@ -361,3 +361,24 @@ fn only_the_first_navigation_is_recorded() {
     );
     assert_eq!(outcome.navigation.as_deref(), Some("/first"));
 }
+
+#[test]
+fn document_cookie_reads_the_jar_cookies_the_page_was_loaded_with() {
+    let profile = omnicrawl_jsdom::Profile::for_family("chrome")
+        .with_href("https://example.com/page")
+        .with_cookies("AEC=abc; NID=def");
+    let outcome = omnicrawl_jsdom::run_with_profile(
+        r#"<html><body><script>
+        var seen = document.cookie;
+        var d = document.createElement('div');
+        d.textContent = seen;
+        document.body.appendChild(d);
+        </script></body></html>"#,
+        &profile,
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(outcome.text.contains("AEC=abc"), "{}", outcome.text);
+    assert!(outcome.text.contains("NID=def"), "{}", outcome.text);
+    // 罐里带来的 cookie 不该被当成脚本新写入的变更再落回罐。
+    assert!(outcome.cookie_writes.is_empty(), "{:?}", outcome.cookie_writes);
+}

@@ -18,9 +18,17 @@ pub(crate) fn btoa(_this: &JsValue, args: &[JsValue], context: &mut Context) -> 
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    Ok(JsValue::from(JsString::from(base64_encode(
-        text.as_bytes(),
-    ))))
+    let mut bytes = Vec::with_capacity(text.len());
+    for character in text.chars() {
+        let code = character as u32;
+        if code > 0xff {
+            return Err(JsError::from_opaque(JsValue::from(JsString::from(
+                "InvalidCharacterError: The string to be encoded contains characters outside of the Latin1 range.",
+            ))));
+        }
+        bytes.push(code as u8);
+    }
+    Ok(JsValue::from(JsString::from(base64_encode(&bytes))))
 }
 
 pub(crate) fn atob(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -34,9 +42,14 @@ pub(crate) fn atob(_this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         })
         .unwrap_or_default();
     let bytes = base64_decode(&text);
-    Ok(JsValue::from(JsString::from(
-        String::from_utf8_lossy(&bytes).to_string(),
-    )))
+    // 浏览器 `atob` 返回的是二进制字符串：每个字节映射到 0x00..0xFF 的码点，
+    // 不是 UTF-8 文本。用 `from_utf8_lossy` 会把 ≥0x80 的字节变成 U+FFFD，
+    // 二进制挑战数据会因此被破坏。
+    let mut out = String::with_capacity(bytes.len());
+    for byte in bytes {
+        out.push(byte as char);
+    }
+    Ok(JsValue::from(JsString::from(out)))
 }
 
 pub(crate) const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

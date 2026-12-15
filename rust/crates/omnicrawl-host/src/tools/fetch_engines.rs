@@ -76,12 +76,84 @@ pub struct RemoteRequest<'a> {
     pub timeout: Duration,
 }
 
+/// 这一页是不是「要求开 JS 才继续」的拦截页。
+///
+/// 判定只用站点自己写在页面里的东西，不猜、不伪造：
+/// - 含 `/httpservice/retry/enablejs`（Google 的 JS 门槛页地址，跳转与链接都算）；
+/// - 或含 `Enable JavaScript to use search` / `启用 JavaScript`（该页标题，中英两版）。
+///
+/// 这类页面的正文是「请开启 JavaScript」的安装说明，对抓取毫无价值；识别出来的意义是让
+/// [`fetcher`](super::fetcher) 知道「这一跳的正文该丢掉、脚本跑出的凭证才是产出」。
+pub(super) fn js_gate(html_text: &str) -> bool {
+    let lowered = html_text.to_ascii_lowercase();
+    lowered.contains("/httpservice/retry/enablejs")
+        || lowered.contains("enable javascript to use search")
+        || lowered.contains("启用 javascript")
+}
+
+/// 这一页是不是「人机验证 / 请先证明你不是机器人」的拦截页。
+///
+/// 判定只用对端自己给出的地址与文案：
+/// - 最终地址落在 `/sorry/` 下（Google 的验证页就在这里）；
+/// - 或正文出现 `unusual traffic` / `automated queries` / `not a robot` / 中文的
+///   「我们的系统检测到您的计算机网络中存在异常流量」。
+///
+/// 识别出来不是为了绕过：是为了**不再重试**。把验证页当限流重试，等于拿着同一个被判定
+/// 的会话反复敲门；如实回报则是让调用方看见「这一层过不去」。
+pub(super) fn verification_page(final_url: &str, html_text: &str) -> bool {
+    if final_url.contains("/sorry/") {
+        return true;
+    }
+    let lowered = html_text.to_ascii_lowercase();
+    lowered.contains("unusual traffic")
+        || lowered.contains("automated queries")
+        || lowered.contains("not a robot")
+        || html_text.contains("异常流量")
+        || html_text.contains("自动程序")
+}
+
+/// 给验证页的一句可读结论：说清是验证页，并点明重试无效。
+pub(super) fn verification_message(final_url: &str) -> String {
+    format!(
+        "目标把这次请求判为自动化流量，已重定向到人机验证页（{final_url}）。该页面需要人工完成验证，重试不会得到不同结果。"
+    )
+}
+
+/// 站点根地址（`scheme://authority/`）：给「先回源站拿会话 cookie」用。
+pub(super) fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}/"))
+}
+
 pub(super) fn raw_resource(url: &str) -> bool {
-    let path = super::robots::request_path(url);
+    let path = request_path(url);
     let path = path.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
     [".txt", ".md", ".markdown", ".xml", ".json", ".jsonl", ".csv"]
         .iter()
         .any(|extension| path.ends_with(extension))
+}
+
+/// 从完整 URL 里取出路径部分（含查询串）。
+fn request_path(url: &str) -> String {
+    let without_scheme = match url.find("://") {
+        Some(index) => &url[index + 3..],
+        None => url,
+    };
+    match without_scheme.find(['/', '?', '#']) {
+        Some(index) => {
+            let tail = &without_scheme[index..];
+            if tail.starts_with('/') {
+                tail.to_string()
+            } else {
+                format!("/{tail}")
+            }
+        }
+        None => "/".to_string(),
+    }
 }
 
 /// 按引擎分派一次远程抓取。
@@ -995,5 +1067,54 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), 2, "四轮里两家都应被选中：{picked:?}");
         assert!(next_balanced(&[]).is_none(), "没有候选时返回 None");
+    }
+
+    /// JS 闸门页识别：只看页面自己写的东西（跳转地址、标题），不做行为推断。
+    #[test]
+    fn javascript_gate_pages_are_recognised() {
+        let google_cn = r#"<head><meta content="0;url=/httpservice/retry/enablejs?sei=X" http-equiv="refresh">"#;
+        assert!(js_gate(google_cn), "命中 enablejs 跳转即视为闸门页");
+        let title_only = "<title>Enable JavaScript to use search</title>";
+        assert!(js_gate(title_only));
+        let chinese = "<title>启用 JavaScript 才能使用搜索功能</title>";
+        assert!(js_gate(chinese));
+        let normal = "<html><body><main><p>Rust 是一门系统编程语言。</p></main></body></html>";
+        assert!(!js_gate(normal), "普通文章页不该被当成闸门");
+    }
+
+    /// 人机验证页识别：只看对端给出的地址与文案。
+    #[test]
+    fn verification_pages_are_recognised() {
+        assert!(verification_page(
+            "https://www.google.com/sorry/index?continue=https://www.google.com/search",
+            ""
+        ));
+        assert!(verification_page(
+            "https://example.com/",
+            "Our systems have detected unusual traffic from your computer network."
+        ));
+        assert!(verification_page("https://example.com/", "请完成验证：检测到异常流量"));
+        assert!(!verification_page(
+            "https://example.com/",
+            "<main><p>普通文章正文，没有验证提示。</p></main>"
+        ));
+        // 报错文案要带上验证页地址，并说清重试无效。
+        let message = verification_message("https://www.google.com/sorry/index?continue=x");
+        assert!(message.contains("/sorry/index"), "{message}");
+        assert!(message.contains("重试不会得到不同结果"), "{message}");
+    }
+
+    /// 回源地址只取 scheme + authority，路径与查询一律丢掉。
+    #[test]
+    fn origin_keeps_only_scheme_and_authority() {
+        assert_eq!(
+            origin_of("https://www.google.com/search?q=rust&hl=en").as_deref(),
+            Some("https://www.google.com/")
+        );
+        assert_eq!(
+            origin_of("http://127.0.0.1:8080/a/b").as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
+        assert!(origin_of("no-scheme").is_none());
     }
 }

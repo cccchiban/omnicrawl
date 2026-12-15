@@ -43,8 +43,6 @@ pub mod read;
 pub mod read_image;
 pub mod referrer;
 pub mod registry;
-pub mod robots;
-pub mod robots_cache;
 pub mod sample;
 pub mod search_common;
 pub mod skills;

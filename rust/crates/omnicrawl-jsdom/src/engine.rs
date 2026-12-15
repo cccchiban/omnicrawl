@@ -53,16 +53,32 @@ pub(super) use document_ops::{
     doc_write, el_owner_document, noop_returning_undefined,
 };
 pub(super) use element_ops::{
-    el_add_listener, el_class_list, el_get_elements_by_class_name, el_get_elements_by_tag_name,
-    el_insert_adjacent, el_noop, el_remove_listener, el_resolve_promise, el_zero,
+    el_add_listener, el_after, el_append, el_before, el_class_list, el_get_elements_by_class_name,
+    el_get_elements_by_tag_name, el_insert_adjacent, el_is_connected, el_noop, el_prepend,
+    el_remove_listener, el_replace_with, el_resolve_promise, el_zero,
 };
-use element_proto::build_element_prototype;
+use element_proto::{build_element_prototype, install_reflected_attribute_properties};
 pub(super) use sandbox::run_in_process;
 pub(super) use scripts::collect_scripts;
 
-/// 执行脚本的专用线程栈上限：解释器递归比原生栈帧更深，给足 8 MiB；
-/// 真溢出了也只影响这个线程，由 [`run_inline_scripts`] 兜成「没拿到内容」。
-const SANDBOX_STACK_BYTES: usize = 8 * 1024 * 1024;
+/// 执行脚本的专用线程栈上限。
+///
+/// boa 对**闭包自递归**（`var f = function(){... f(...) ...}`）没有单独的递归计数上限，
+/// 深度直接吃原生栈：Google 的自证脚本（Chrome 风格的闭包混淆器，`S` / `S.call(this,...)`
+/// 反复自我调用）在 8 MiB 下会爆栈，整页自证就算不出来。64 MiB 足够跑完这类混淆器，
+/// 又不会让一次抓取占掉过多虚拟内存；真溢出了也只影响这个线程，
+/// 由 [`run_inline_scripts`] 兜成「没拿到内容」。
+const SANDBOX_STACK_BYTES: usize = 64 * 1024 * 1024;
+/// 解释器内部的操作数栈上限（boa 的 `RuntimeLimits::stack_size`）。
+///
+/// 默认 10 很容易在**混淆产物**上触发：Chrome 风格的闭包混淆器把一整个 polyfill 塞进
+/// 单条超长逗号表达式，求值深度远超手写代码。触发时的表现是整段脚本直接
+/// `RuntimeLimitError: reached the maximum stack size on this execution` 而一行都不执行，
+/// 页面上于是只剩「请开启 JavaScript」的提示。8192 足够跑完这类产物。
+const VM_STACK_SIZE_LIMIT: usize = 262144;
+/// 函数递归次数上限（boa 的 `RuntimeLimits::recursion`）。默认 512 对混淆器偏低：
+/// 它们常用「函数自己调自己」的散布式解释器，500 层内就会撞线。
+const VM_RECURSION_LIMIT: usize = 1024;
 /// 单次执行允许的循环迭代总数：防止页面里的 `while(true)` 把抓取线程占死。
 pub const LOOP_ITERATION_LIMIT: u64 = 1_000_000;
 /// 单个脚本（内联或外链）的字节上限：超出即跳过，避免把畸形的大文件塞进解释器。
@@ -128,7 +144,7 @@ pub struct ScriptRef {
 
 /// 外链脚本的取数通道：由调用方注入，沙箱本身不持有任何网络能力。
 ///
-/// 实现方负责访问控制（robots.txt、体积上限、协议白名单等）；
+/// 实现方负责访问控制（体积上限、协议白名单等）；
 /// 返回 `Err` 时该脚本被跳过并记入 [`RunOutcome::errors`]，不影响其余脚本。
 pub trait ScriptSource: Send + Sync {
     fn load(&self, url: &str) -> Result<String, String>;
@@ -182,7 +198,7 @@ pub fn run_with_profile(html: &str, profile: &Profile) -> RunOutcome {
 
 /// 完整执行：内联脚本 + 外链脚本，按文档顺序。
 ///
-/// `loader` 负责取外链正文，也负责所有访问控制（robots.txt、体积、协议白名单）。
+/// `loader` 负责取外链正文，也负责所有访问控制（体积、协议白名单）。
 /// 传 `None` 时对外链退化为「跳过并记录」，与 [`run_with_profile`] 行为一致。
 ///
 /// 脚本内 `fetch`/XHR 一律失败：需要真取数请用 [`run_with_sources`]。
@@ -363,6 +379,7 @@ pub fn touches_dom(outcome: &RunOutcome) -> bool {
 
 fn install_globals(context: &mut Context, profile: &Profile) -> JsResult<()> {
     let element_proto = build_element_prototype(context);
+    install_reflected_attribute_properties(context, &element_proto);
     context
         .register_global_property(
             js_string!("__ornElementProto"),

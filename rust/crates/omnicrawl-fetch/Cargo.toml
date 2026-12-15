@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8"
 omnicrawl-config = { path = "../omnicrawl-config" }
-# 抓取执行体、robots 缓存、指纹传输与常驻进程控制都复用宿主执行层，不写第二套。
+# 抓取执行体、指纹传输与常驻进程控制都复用宿主执行层，不写第二套。
 omnicrawl-host = { path = "../omnicrawl-host" }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }

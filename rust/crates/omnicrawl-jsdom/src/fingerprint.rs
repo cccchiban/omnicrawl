@@ -49,6 +49,8 @@ pub struct Profile {
     pub locale: &'static str,
     /// 当前页面地址：`location.href` 与 `document.URL` 都读它。
     pub href: String,
+    /// 这次页面加载时浏览器已有的 cookie（`document.cookie` 读回的内容）。
+    pub cookies: String,
 }
 
 impl Profile {
@@ -77,6 +79,7 @@ Gecko/20100101 Firefox/151.0"
                 time_zone: "Asia/Shanghai",
                 locale: "zh-CN",
                 href: "https://example.com/".to_string(),
+                cookies: String::new(),
             },
             "safari" => Self {
                 user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
@@ -101,6 +104,7 @@ AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
                 time_zone: "Asia/Shanghai",
                 locale: "zh-CN",
                 href: "https://example.com/".to_string(),
+                cookies: String::new(),
             },
             // chrome 与 edge 同属 Chromium：共享 TLS 档案，只在产品名上分开。
             other => {
@@ -136,6 +140,7 @@ AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
                     time_zone: "Asia/Shanghai",
                     locale: "zh-CN",
                     href: "https://example.com/".to_string(),
+                    cookies: String::new(),
                 }
             }
         }
@@ -158,6 +163,14 @@ AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
     pub fn with_href(mut self, href: &str) -> Self {
         if !href.is_empty() {
             self.href = href.to_string();
+        }
+        self
+    }
+
+    /// 把当前罐里的 `Cookie` 头带给沙箱：`document.cookie` 读到的就是它在真实浏览器里看到的值。
+    pub fn with_cookies(mut self, cookie_header: &str) -> Self {
+        if !cookie_header.is_empty() {
+            self.cookies = cookie_header.to_string();
         }
         self
     }

@@ -4,6 +4,7 @@
 //! 父模块的 `el_*` / `cl_*` / `style_*` 系列函数里。
 
 use super::*;
+use boa_engine::object::FunctionObjectBuilder;
 
 pub(crate) fn build_element_prototype(context: &mut Context) -> JsObject {
     // 同一函数要挂到多个名字上时复用同一个对象：先统一转成 JsFunction 再进场。
@@ -177,6 +178,41 @@ pub(crate) fn build_element_prototype(context: &mut Context) -> JsObject {
             js_string!("replaceChildren"),
             1,
         )
+        // 元素插入族：`append`/`prepend`/`before`/`after`/`replaceWith`。Google 的外壳页与
+        // 挑战脚本用 `document.head.append(style)` 装自己的样式节点，缺一个就是
+        // `not a callable function`，整段脚本中断。
+        .function(
+            NativeFunction::from_fn_ptr(el_append),
+            js_string!("append"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_prepend),
+            js_string!("prepend"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_before),
+            js_string!("before"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_after),
+            js_string!("after"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_replace_with),
+            js_string!("replaceWith"),
+            1,
+        )
+        // `isConnected`：页面脚本（与 polyfill）用它判断节点是否还在文档里。
+        .accessor(
+            js_string!("isConnected"),
+            Some(NativeFunction::from_fn_ptr(el_is_connected).to_js_function(&realm)),
+            None,
+            Attribute::all(),
+        )
         .function(
             NativeFunction::from_fn_ptr(el_remove),
             js_string!("remove"),
@@ -322,4 +358,88 @@ pub(crate) fn build_element_prototype(context: &mut Context) -> JsObject {
             0,
         )
         .build()
+}
+
+/// HTML 属性反射属性（`id` / `className` / `src` / `href` / `value` …）。
+///
+/// 真实 DOM 里它们是原型上的访问器，读写直接落到 HTML 属性上。本沙箱原先只有
+/// `getAttribute` / `setAttribute`，属性写法读到的是 `undefined`：Google 的外壳页
+/// 会读 `img.src.substring(0, 5)`，一句就中断整段脚本。这里按「JS 属性名 → HTML 属性名」
+/// 的表补上反射访问器；读写都走同一个 DOM 属性，两种写法因此一致。
+pub(crate) fn install_reflected_attribute_properties(context: &mut Context, prototype: &JsObject) {
+    const REFLECTED: [(&str, &str); 18] = [
+        ("id", "id"),
+        ("className", "class"),
+        ("htmlFor", "for"),
+        ("src", "src"),
+        ("href", "href"),
+        ("value", "value"),
+        ("title", "title"),
+        ("alt", "alt"),
+        ("name", "name"),
+        ("type", "type"),
+        ("rel", "rel"),
+        ("placeholder", "placeholder"),
+        ("action", "action"),
+        ("method", "method"),
+        ("target", "target"),
+        ("lang", "lang"),
+        ("dir", "dir"),
+        ("role", "role"),
+    ];
+    for (property, attribute) in REFLECTED {
+        let getter = FunctionObjectBuilder::new(
+            context.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |this, _args, captures, context| {
+                    let (attribute,): &(JsString,) = captures;
+                    let Some(index) = node_id(this, context) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    let name = attribute.to_std_string_escaped();
+                    let value = with_session(|session| {
+                        session.dom.attr(index, &name).map(str::to_string)
+                    })
+                    .flatten();
+                    Ok(match value {
+                        Some(text) => JsValue::from(JsString::from(text)),
+                        None => JsValue::from(js_string!("")),
+                    })
+                },
+                (JsString::from(attribute),),
+            ),
+        )
+        .name(JsString::from(format!("get {property}")))
+        .length(0)
+        .build();
+        let setter = FunctionObjectBuilder::new(
+            context.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |this, args, captures, context| {
+                    let (attribute,): &(JsString,) = captures;
+                    let Some(index) = node_id(this, context) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    let value = args_string(args, 0, context);
+                    let name = attribute.to_std_string_escaped();
+                    with_session(|session| {
+                        session.touched = true;
+                        session.dom.set_attr(index, &name, &value);
+                    });
+                    Ok(JsValue::undefined())
+                },
+                (JsString::from(attribute),),
+            ),
+        )
+        .name(JsString::from(format!("set {property}")))
+        .length(1)
+        .build();
+        let descriptor = boa_engine::property::PropertyDescriptor::builder()
+            .get(getter)
+            .set(setter)
+            .enumerable(true)
+            .configurable(true)
+            .build();
+        let _ = prototype.define_property_or_throw(JsString::from(property), descriptor, context);
+    }
 }

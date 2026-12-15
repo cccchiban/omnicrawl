@@ -31,13 +31,6 @@ fn serve_site(mut stream: TcpStream, body: &str) {
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
         return;
     }
-    // robots.txt：站点明确没有限制文件，按允许处理。
-    if request_line.contains("robots.txt") {
-        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
-        return;
-    }
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header).unwrap_or(0) == 0 {

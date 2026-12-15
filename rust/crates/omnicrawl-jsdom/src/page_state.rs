@@ -43,6 +43,33 @@ pub(crate) fn record_navigation(target: &str) {
     });
 }
 
+/// 把这次页面加载时浏览器罐里已有的 cookie 灌进 `document.cookie` 的初始视图。
+///
+/// 只写值表，不记成脚本写入（`writes` 是给调用方落盘的变更，罐里已有的不能重复写回）。
+pub(crate) fn seed_cookies(header: &str) {
+    if header.trim().is_empty() {
+        return;
+    }
+    ACTIONS.with(|slot| {
+        let mut state = slot.borrow_mut();
+        for pair in header.split(';') {
+            let pair = pair.trim();
+            let Some((name, value)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let value = value.trim().to_string();
+            match state.cookies.iter_mut().find(|(key, _)| key == name) {
+                Some(entry) => entry.1 = value,
+                None => state.cookies.push((name.to_string(), value)),
+            }
+        }
+    });
+}
+
 pub(crate) fn record_cookie(assignment: &str) {
     // 只取第一段 `name=value`，其余是属性。
     let Some((name, value)) = assignment

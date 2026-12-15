@@ -188,20 +188,14 @@ AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
 ///
 /// 顺序刻意保持浏览器的实际顺序（不是字典序）：HTTP/2 的伪头与普通头顺序本身不进
 /// JA3/JA4，但对端做头部顺序校验的实现并不少见。
+///
+/// Chromium 的实际顺序取自本机 Chrome 的 HTTP/2 抓包：`sec-ch-ua*` → `upgrade-insecure-requests`
+/// → `user-agent` → `accept` → `sec-fetch-*`（`fetch_metadata` 计算）→ `accept-encoding`
+/// → `accept-language` → `priority` → `cookie`。这里先按前段顺序给出，`sec-fetch-*`、
+/// `accept-encoding` 之后的头由 `order_chromium_headers` 与 `send_once` 补齐。
 pub fn family_headers(family: &str) -> Vec<(String, String)> {
     let identity = identity_for(family);
-    let mut headers = vec![
-        ("user-agent".to_string(), identity.user_agent.to_string()),
-        ("accept".to_string(), identity.accept.to_string()),
-        (
-            "accept-encoding".to_string(),
-            identity.accept_encoding.to_string(),
-        ),
-        (
-            "accept-language".to_string(),
-            "zh-CN,zh;q=0.9,en;q=0.8".to_string(),
-        ),
-    ];
+    let mut headers = Vec::new();
     if let Some(hints) = identity.client_hints {
         headers.push(("sec-ch-ua".to_string(), hints.to_string()));
         headers.push(("sec-ch-ua-mobile".to_string(), "?0".to_string()));
@@ -209,11 +203,77 @@ pub fn family_headers(family: &str) -> Vec<(String, String)> {
             "sec-ch-ua-platform".to_string(),
             identity.platform.unwrap_or("\"Windows\"").to_string(),
         ));
+        headers.push(("upgrade-insecure-requests".to_string(), "1".to_string()));
+        headers.push(("user-agent".to_string(), identity.user_agent.to_string()));
+        headers.push(("accept".to_string(), identity.accept.to_string()));
+        headers.push((
+            "accept-encoding".to_string(),
+            identity.accept_encoding.to_string(),
+        ));
+        headers.push((
+            "accept-language".to_string(),
+            "zh-CN,zh;q=0.9,en;q=0.8".to_string(),
+        ));
+        return headers;
     }
+    headers.push(("user-agent".to_string(), identity.user_agent.to_string()));
+    headers.push(("accept".to_string(), identity.accept.to_string()));
+    headers.push((
+        "accept-encoding".to_string(),
+        identity.accept_encoding.to_string(),
+    ));
+    headers.push((
+        "accept-language".to_string(),
+        "zh-CN,zh;q=0.9,en;q=0.8".to_string(),
+    ));
     // `sec-fetch-*` 不在这里写死：它们描述的是「这次请求在干什么」，必须按
     // 发起方与用途算（见 `fetch_metadata`）。写死成导航取值时，一次跨站重定向
     // 会被描述成「地址栏直接输入」，那是说错话而不是像不像的问题。
     headers.push(("upgrade-insecure-requests".to_string(), "1".to_string()));
+    headers
+}
+
+/// Chromium 浏览器实际发送请求头时的相对顺序。
+///
+/// 只在 Chromium 族生效（Firefox/Safari 的顺序与字段集都不同，保持调用方给的顺序）。
+/// 排序是稳定的：不在表里的头保留原相对次序，排在已知头之后。
+fn order_chromium_headers(
+    headers: Vec<Header>,
+    family: &str,
+    purpose: super::fetch_metadata::Purpose,
+) -> Vec<Header> {
+    if !matches!(family, "chrome" | "edge") {
+        return headers;
+    }
+    let mut headers = headers;
+    if purpose == super::fetch_metadata::Purpose::Navigation
+        && !headers.iter().any(|header| header.name == "priority")
+    {
+        headers.push(Header::new("priority", "u=0, i"));
+    }
+    let rank = |name: &str| -> u8 {
+        match name {
+            "sec-ch-ua" => 0,
+            "sec-ch-ua-mobile" => 1,
+            "sec-ch-ua-platform" => 2,
+            _ if name.starts_with("sec-ch-ua-") => 3,
+            "upgrade-insecure-requests" => 4,
+            "user-agent" => 5,
+            "accept" => 6,
+            "sec-fetch-site" => 7,
+            "sec-fetch-mode" => 8,
+            "sec-fetch-user" => 9,
+            "sec-fetch-dest" => 10,
+            "referer" => 11,
+            "accept-encoding" => 12,
+            "accept-language" => 13,
+            "priority" => 14,
+            "cookie" => 15,
+            // 其余头（content-type 等脚本自带头）保序排在后面。
+            _ => 16,
+        }
+    };
+    headers.sort_by_key(|header| rank(&header.name));
     headers
 }
 
@@ -393,6 +453,7 @@ fn send_once(
     // 高熵 Client Hints 只在站点通过 `Accept-CH` 声明之后才补：真实浏览器就是这样，
     // 没被要求就先发反而是明显的自动化特征（见 `client_hints`）。
     let headers = apply_negotiated_hints(headers, &request.url, family);
+    let headers = order_chromium_headers(headers, family, request.purpose);
     let response = connection
         .request_with_headers(
             &request.method,
@@ -935,6 +996,75 @@ mod tests {
         assert!(family_headers("safari")
             .iter()
             .any(|(_, value)| value.contains("Version/26")));
+    }
+
+    #[test]
+    fn chromium_header_order_and_priority_match_the_captured_browser() {
+        let mut pairs = family_headers("chrome");
+        let metadata = super::super::fetch_metadata::FetchMetadata::compute(
+            super::super::fetch_metadata::Purpose::Navigation,
+            None,
+            "https://www.google.com/search?q=rust",
+        );
+        super::super::fetch_metadata::apply(&mut pairs, &metadata);
+        pairs.push(("cookie".to_string(), "AEC=abc".to_string()));
+        let ordered = order_chromium_headers(
+            to_hpack_headers(&pairs),
+            "chrome",
+            super::super::fetch_metadata::Purpose::Navigation,
+        );
+        let names: Vec<&str> = ordered.iter().map(|header| header.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "upgrade-insecure-requests",
+                "user-agent",
+                "accept",
+                "sec-fetch-site",
+                "sec-fetch-mode",
+                "sec-fetch-user",
+                "sec-fetch-dest",
+                "accept-encoding",
+                "accept-language",
+                "priority",
+                "cookie",
+            ],
+            "Chromium 的头顺序应与真实 Chrome 抓包一致"
+        );
+        assert_eq!(
+            ordered
+                .iter()
+                .find(|header| header.name == "priority")
+                .map(|header| header.value.as_str()),
+            Some("u=0, i")
+        );
+        // 非导航用途不补导航优先级；非 Chromium 族保持原顺序。
+        let api = order_chromium_headers(
+            to_hpack_headers(&family_headers("chrome")),
+            "chrome",
+            super::super::fetch_metadata::Purpose::Api,
+        );
+        assert!(api.iter().all(|header| header.name != "priority"));
+        let firefox: Vec<Header> = to_hpack_headers(&family_headers("firefox"));
+        let firefox_ordered = order_chromium_headers(
+            firefox.clone(),
+            "firefox",
+            super::super::fetch_metadata::Purpose::Navigation,
+        );
+        assert_eq!(
+            firefox_ordered
+                .iter()
+                .map(|header| header.name.as_str())
+                .collect::<Vec<_>>(),
+            firefox
+                .iter()
+                .map(|header| header.name.as_str())
+                .collect::<Vec<_>>(),
+            "Firefox 不属于 Chromium 顺序，不该被重排"
+        );
     }
 
     #[test]

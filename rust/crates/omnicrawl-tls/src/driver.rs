@@ -725,9 +725,11 @@ impl<S: Transport> Connection<S> {
         body: Option<&[u8]>,
     ) -> Result<Response, DriverError> {
         let mut all = Vec::with_capacity(headers.len() + 4);
+        // Chromium 的伪头顺序是 :method → :authority → :scheme → :path（Akamai 指纹记作
+        // `m,a,s,p`）；先写 :scheme 再写 :authority 会被记为 `m,s,a,p`，是明确的非浏览器特征。
         all.push(Header::new(":method", method));
-        all.push(Header::new(":scheme", "https"));
         all.push(Header::new(":authority", self.authority.clone()));
+        all.push(Header::new(":scheme", "https"));
         all.push(Header::new(":path", path));
         for header in headers {
             // 连接专有头在 HTTP/2 里非法（RFC 9113 §8.2.2），上游若漏了过滤就在这里挡住。

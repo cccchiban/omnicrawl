@@ -1044,3 +1044,32 @@ fn settings_from_the_server_change_the_local_frame_limit() {
     assert_eq!(response.body, b"after settings");
     let _ = server.join();
 }
+
+/// Chromium 的伪头顺序是 `:method` → `:authority` → `:scheme` → `:path`（Akamai
+/// 指纹记作 `m,a,s,p`）。写成 m,s,a,p 会被做过 HTTP/2 指纹校验的站点直接识别出来。
+#[test]
+fn h2_pseudo_header_order_matches_chromium() {
+    let (client_side, mut server_side) = Pipe::pair();
+    let server = thread::spawn(move || {
+        serve(&mut server_side, |stream_id, headers| {
+            let names: Vec<&str> = headers
+                .iter()
+                .map(|header| header.name.as_str())
+                .take(4)
+                .collect();
+            assert_eq!(
+                names,
+                vec![":method", ":authority", ":scheme", ":path"],
+                "伪头顺序必须与真实 Chrome 一致"
+            );
+            let mut encoder = Encoder::new(4096);
+            build_response(&mut encoder, stream_id, "200", b"ok")
+        });
+    });
+    let mut connection =
+        Connection::connect(client_side, Family::Chrome, "example.com", None).expect("握手");
+    let response = connection.get("/search?q=x").expect("请求");
+    assert_eq!(response.status, 200);
+    drop(connection);
+    let _ = server.join();
+}

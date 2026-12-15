@@ -238,20 +238,69 @@ pub(crate) fn install_history(context: &mut Context) {
 }
 
 pub(crate) fn install_performance(context: &mut Context) {
+    // 用真实的当前时间当 `timeOrigin`，并给出一份形状完整的 `performance.timing`：
+    // Chrome 的 `sclm` 类脚本会读 `performance.timing.navigationStart` /
+    // `responseStart` 并把它们写进挑战载荷；这些字段缺失时页面读到的 `undefined`
+    // 会与真实浏览器统计出的时序信号对不上。
+    let start_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(1_700_000_000_000);
+    let timing = ObjectInitializer::new(context)
+        .property(js_string!("navigationStart"), JsValue::from(start_ms), Attribute::all())
+        .property(js_string!("unloadEventStart"), JsValue::from(0), Attribute::all())
+        .property(js_string!("unloadEventEnd"), JsValue::from(0), Attribute::all())
+        .property(js_string!("redirectStart"), JsValue::from(0), Attribute::all())
+        .property(js_string!("redirectEnd"), JsValue::from(0), Attribute::all())
+        .property(js_string!("fetchStart"), JsValue::from(start_ms + 2), Attribute::all())
+        .property(js_string!("domainLookupStart"), JsValue::from(start_ms + 2), Attribute::all())
+        .property(js_string!("domainLookupEnd"), JsValue::from(start_ms + 8), Attribute::all())
+        .property(js_string!("connectStart"), JsValue::from(start_ms + 8), Attribute::all())
+        .property(js_string!("connectEnd"), JsValue::from(start_ms + 32), Attribute::all())
+        .property(js_string!("secureConnectionStart"), JsValue::from(start_ms + 14), Attribute::all())
+        .property(js_string!("requestStart"), JsValue::from(start_ms + 33), Attribute::all())
+        .property(js_string!("responseStart"), JsValue::from(start_ms + 78), Attribute::all())
+        .property(js_string!("responseEnd"), JsValue::from(start_ms + 92), Attribute::all())
+        .property(js_string!("domLoading"), JsValue::from(start_ms + 93), Attribute::all())
+        .property(js_string!("domInteractive"), JsValue::from(start_ms + 110), Attribute::all())
+        .property(js_string!("domContentLoadedEventStart"), JsValue::from(start_ms + 110), Attribute::all())
+        .property(js_string!("domContentLoadedEventEnd"), JsValue::from(start_ms + 112), Attribute::all())
+        .property(js_string!("domComplete"), JsValue::from(start_ms + 120), Attribute::all())
+        .property(js_string!("loadEventStart"), JsValue::from(start_ms + 120), Attribute::all())
+        .property(js_string!("loadEventEnd"), JsValue::from(start_ms + 121), Attribute::all())
+        .build();
     let performance = ObjectInitializer::new(context)
         .function(native(perf_now), js_string!("now"), 0)
         .function(native(noop), js_string!("mark"), 1)
         .function(native(noop), js_string!("measure"), 1)
         .function(native(perf_timing), js_string!("getEntriesByType"), 1)
-        .property(js_string!("timeOrigin"), JsValue::from(0), Attribute::all())
+        .function(native(perf_timing), js_string!("getEntriesByName"), 1)
+        .function(native(perf_timing), js_string!("getEntries"), 0)
+        .property(js_string!("timeOrigin"), JsValue::from(start_ms as f64), Attribute::all())
+        .property(js_string!("timing"), timing, Attribute::all())
         .build();
     let _ =
         context.register_global_property(js_string!("performance"), performance, Attribute::all());
 }
 
+thread_local! {
+    static PERF_EPOCH: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn perf_now(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    // 固定值而非真实时钟：页面拿它做「是否被拖慢」的探测时结论稳定。
-    Ok(JsValue::from(12.5))
+    // 单调递增而不是常量：挑战脚本把 `performance.now()` 的差值当作真实执行时序
+    // 写进载荷，返回值恒定时多次调用的差为 0，是明显的非浏览器特征。
+    let elapsed = PERF_EPOCH.with(|slot| {
+        let now = std::time::Instant::now();
+        match slot.get() {
+            Some(origin) => now.saturating_duration_since(origin).as_secs_f64() * 1000.0,
+            None => {
+                slot.set(Some(now));
+                0.0
+            }
+        }
+    });
+    Ok(JsValue::from(12.5 + elapsed))
 }
 
 pub(crate) fn perf_timing(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

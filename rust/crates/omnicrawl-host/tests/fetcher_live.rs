@@ -72,10 +72,10 @@ fn a_http11_only_site_is_fetched_too() {
 #[test]
 #[ignore = "需要外网"]
 fn the_fetcher_reaches_a_tls12_only_site() {
-    // cnblogs.com 只支持到 TLS 1.2 且 robots.txt 全放行。这一条走的是完整的 `fetcher`
+    // cnblogs.com 只支持到 TLS 1.2。这一条走的是完整的 `fetcher`
     // 工具执行体（含指纹传输、重定向、正文提取），是「1.2 回落」在真实调用链上的证据。
     //
-    // 不用百度：它的 robots.txt 是 `Disallow: /`，按抓取边界就该拒绝（见 `robots` 模块）。
+    // 不用百度：它对自动化抓取有反制，正文拿不回来（抓取本身已不读 robots.txt）。
     let output = fetcher::fetcher(&options(), &arguments("https://www.cnblogs.com/", "chrome"))
         .unwrap_or_else(|error| panic!("cnblogs 应当能抓：{error}"));
     assert!(!output.contains("失败:"), "抓取失败：\n{output}");
@@ -106,7 +106,7 @@ fn cookies_from_a_real_site_are_stored_and_replayed() {
         cookie_jar: Some(jar.clone()),
         ..FetcherOptions::default()
     };
-    // wikipedia.org 会下发多个 Set-Cookie，且 robots.txt 允许首页（已实机核对）。
+    // wikipedia.org 会下发多个 Set-Cookie（已实机核对）。
     let output = fetcher::fetcher(&options, &arguments("https://www.wikipedia.org/", "chrome"))
         .unwrap_or_else(|error| panic!("wikipedia 应当能抓：{error}"));
     assert!(output.contains("状态: 200"), "{output}");

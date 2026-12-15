@@ -125,8 +125,24 @@ pub(crate) fn install_navigator(context: &mut Context, profile: &Profile) -> JsR
         .property(js_string!("onchange"), JsValue::null(), Attribute::all())
         .build();
     navigator.set(js_string!("connection"), connection, false, context)?;
+    // `navigator.sendBeacon`：真实 Chrome 必有。Google 的挑战脚本用它上报错误，
+    // 缺失时脚本会自己塞一个依赖 `Image` 的兜底实现，那条路在无渲染沙箱里会抛错。
+    let send_beacon = NativeFunction::from_fn_ptr(send_beacon)
+        .to_js_function(context.realm());
+    navigator.set(js_string!("sendBeacon"), send_beacon, false, context)?;
     let _ = context.register_global_property(js_string!("navigator"), navigator, Attribute::all());
     Ok(())
+}
+
+/// `navigator.sendBeacon(url, data)`：沙箱没有网络能力，但接口要存在且返回 true
+/// （浏览器在成功排队后就是返回布尔值）。真正的上报由调用方决定是否跟随。
+pub(crate) fn send_beacon(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let _url = args_string(args, 0, context);
+    Ok(JsValue::from(true))
 }
 
 /// `navigator.userAgentData.getHighEntropyValues`：只回填调用方请求的字段。

@@ -5,7 +5,7 @@
 //! 正文提取用 HTML5 容错解析（`lxml` 的 `main > article > body` + `text_content` 等价）。
 //! 静态提取拿不到内容时（或用 `force_scripts=true` 显式要求时），再用本地 JS 沙箱
 //! （[`omnicrawl_jsdom`]）执行页面脚本重建正文：沙箱按文档顺序跑内联与外链脚本，
-//! 外链由本模块的 `ScriptLoader` 取回——它继承本次抓取的指纹身份、逐脚本过 robots.txt、
+//! 外链由本模块的 `ScriptLoader` 取回——它继承本次抓取的指纹身份，
 //! 并限制单脚本体积与总数；沙箱本身不持有网络能力。
 //!
 //! 一类常见的「挑战页」不是验证码，而是**自证流程**：4xx 响应里的脚本把服务端下发的凭据
@@ -43,10 +43,25 @@ pub const MAX_URLS: usize = 20;
 pub const MAX_META_REDIRECTS: usize = 3;
 /// 一次抓取里允许跟随几次「页面脚本要求跳转」：与 meta refresh 分开计数。
 ///
-/// 取 2：挑战页的形态是「一次凭证跳转 + 可能再有一次」，而脚本自己写出来的循环跳转
-/// 必须被这道理性上限挡住，不能让一次抓取在原地打转。
-pub const MAX_SCRIPT_REDIRECTS: usize = 2;
+/// 取 3：挑战页的形态是「一次凭证跳转 + 可能再有一次」，而 JS 闸门页的回路还要
+/// 「回源取会话 cookie → 带凭证重放原查询」两步；脚本自己写出来的循环跳转必须被这道理性
+/// 上限挡住，不能让一次抓取在原地打转。
+pub const MAX_SCRIPT_REDIRECTS: usize = 3;
 pub const MAX_WORKERS: usize = 8;
+/// 同一站点两次请求的最小间隔：够避开「同一毫秒连击」，又不至于让抓取变成慢动作。
+pub const DEFAULT_SAME_HOST_INTERVAL_MS: u64 = 700;
+/// 闸门页上最多重放几次原地址（建会话 / 刷新）。
+///
+/// 取 2：真实浏览器在闸门页上「刷一下就好」，一次足矣；给两次是为了容忍首次会话
+/// 尚未生效的情况，再多就只是给对端添流量了。
+pub const MAX_SESSION_REPLAYS: usize = 2;
+/// 被限流（429）时最多再试几次。
+///
+/// 取 1：限流是「慢下来就行」，不是「换个姿势绕过」；一次退避足以证明它是暂时的，
+/// 再多次也只会让对端更确定这是自动化流量。
+pub const MAX_RATE_LIMIT_RETRIES: usize = 1;
+/// 限流退避的上限：对端给的 `Retry-After` 再大也不在一轮抓取里干等这么久。
+pub const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(10);
 /// 正文短于这个字数（不计空白）时，视为「没抓到内容」，值得在本机沙箱里重建一次。
 ///
 /// 取 200：正常文章页的正文远超这个量，而「外壳 + 脚本填充」的页面静态提取通常只剩
@@ -75,6 +90,13 @@ pub struct FetcherOptions {
     pub tls_session_cache: Option<Arc<omnicrawl_tls::session_cache::SessionCache>>,
     /// 抓取引擎运行期（`[fetcher] engine`）：`local` 时保持原有直连抓取，其余走远程接口。
     pub remote: RemoteFetchOptions,
+    /// 同一个站点的两次请求之间至少间隔多少毫秒（0 表示不限）。
+    ///
+    /// 一次抓取里可能对同一站点连发好几次（自证页 → 回源 → 带凭证重放），这些请求
+    /// 挤在同一毫秒里，在按速率判定的站点上就是「机器人」。真实浏览器不会这样连击：
+    /// 它的人手操作天然有间隔，脚本里的 `setTimeout` 也有延迟。这里给同一站点补上这个
+    /// 间隔，语义上等于「按人速回放」，而不是提速。
+    pub same_host_interval_ms: u64,
 }
 
 impl Default for FetcherOptions {
@@ -90,6 +112,7 @@ impl Default for FetcherOptions {
             cookie_jar: Some(Arc::new(CookieJar::new())),
             tls_session_cache: None,
             remote: RemoteFetchOptions::default(),
+            same_host_interval_ms: DEFAULT_SAME_HOST_INTERVAL_MS,
         }
     }
 }
@@ -167,6 +190,8 @@ struct FetchPlan {
     run_scripts: bool,
     /// 正文够长也照常执行脚本：用于「必须拿到脚本渲染结果」的页面（指纹站点、动态面板）。
     force_scripts: bool,
+    /// 同一站点两次请求的最小间隔。
+    same_host_interval: Duration,
 }
 
 /// 一次抓取的结构化结果：入参 URL 顺序、逐条结果与总耗时。
@@ -205,6 +230,7 @@ pub fn fetch_batch(
         impersonate: normalize_impersonate(arguments.get("impersonate")),
         run_scripts: as_bool(arguments.get("run_scripts"), true),
         force_scripts: as_bool(arguments.get("force_scripts"), false),
+        same_host_interval: Duration::from_millis(options.same_host_interval_ms),
     };
 
     let started = Instant::now();
@@ -283,11 +309,6 @@ fn fetch_remote_entry(options: &FetcherOptions, url: &str, plan: &FetchPlan) -> 
     if !options.remote.uses_remote() || plan.max_html || super::fetch_engines::raw_resource(url) {
         return None;
     }
-    if let Err(error) = super::robots_cache::ensure_allowed(
-        options.transport.as_ref(), url, &options.user_agent,
-    ) {
-        return Some(FetchEntry::failed(url, error.message));
-    }
     let outcome = super::fetch_engines::remote_entry(
         options.transport.as_ref(),
         &options.remote,
@@ -312,6 +333,9 @@ fn fetch_one_inner(
     plan: &FetchPlan,
 ) -> Result<FetchEntry, FetchError> {
     let mut current = url.to_string();
+    // 最后一跳是不是「请开启 JavaScript」的闸门页：是就说明本次抓取没拿到内容，
+    // 不能把它的安装说明当结果交出去。
+    let mut gate_page = false;
     // 循环结束时这几个都已被最后一轮赋值；初值只为「至少一轮」这一前提，不参与结果。
     let mut status: u16;
     let mut final_url: String;
@@ -321,16 +345,22 @@ fn fetch_one_inner(
     let mut initiator: Option<String> = None;
     let mut meta_hops = 0usize;
     let mut script_hops = 0usize;
+    // 「建会话后重放原地址」单独计数：它不属于脚本跳转，也不能无限重复。
+    let mut session_hops = 0usize;
+    // 上一次跳是为了建会话而落到站点首页：落地之后必须回到原查询，不能就此收工。
+    let mut session_replay_pending = false;
+    // 被限流后的退避重试次数（见 `MAX_RATE_LIMIT_RETRIES`）。
+    let mut retry_hops = 0usize;
     let mut rendered: Option<String>;
     loop {
+        // 同一站点的连发按人速隔开（见 `FetcherOptions::same_host_interval_ms`）。
+        // 闸门在传输层之前、且按站点而不是按 URL 记：并行抓多个站点时各自互不等待。
+        if plan.same_host_interval > Duration::ZERO {
+            if let Some(host) = host_of(&current) {
+                pace_host(&host, plan.same_host_interval);
+            }
+        }
         rendered = None;
-        // 每一轮都判：重定向后可能落到另一个站点，按新地址重新查一次许可。
-        super::robots_cache::ensure_allowed(
-            options.transport.as_ref(),
-            &current,
-            &options.user_agent,
-        )
-        .map_err(|error| FetchError::Fatal(error.message))?;
         let mut request = WebRequest::new(
             current.clone(),
             options
@@ -352,6 +382,7 @@ fn fetch_one_inner(
         status = response.status;
         html_text = response.text();
         final_url = response.final_url.clone();
+        trace_hop(&current, status, &final_url, options.cookie_jar.as_deref());
 
         let media_type = response.header("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if status < 400 && !plan.max_html && (super::fetch_engines::raw_resource(url)
@@ -406,16 +437,100 @@ fn fetch_one_inner(
                     continue;
                 }
             }
+            // 自证成功的第二种出口：脚本不跳走，只把凭证写进 cookie，并要求回到原查询。
+            // 只在这一跳确实落回了「JS 门槛页」时才做，且只做一次——门槛页本身没有正文，
+            // 不回头就等于把一次成功的自证白白扔掉。
+            //
+            // 回跳时**不带** `Referer`：浏览器在 `location.replace` 之后紧接着重放地址栏
+            // 输入时，这一跳的发起方是「无」，`sec-fetch-site` 因此是 `none`。把闸门页填进
+            // `initiator` 会把它描述成 `same-origin` 的站内跳转，与真实浏览器的请求自相矛盾。
+            if !run.cookie_writes.is_empty()
+                && script_hops < MAX_SCRIPT_REDIRECTS
+                && super::fetch_engines::js_gate(&html_text)
+            {
+                script_hops += 1;
+                initiator = None;
+                current = url.to_string();
+                // 凭证已落罐，回原查询是这一轮唯一有意义的下一跳；把「闸门页」标记清掉，
+                // 免得回跳后仍按闸门页处理（那会把刚拿到的结果又判成拦截页）。
+                gate_page = false;
+                continue;
+            }
+            // 闸门页没给出可用的凭证：真实浏览器的第一步是**先落站点首页**建立会话。
+            // 站点据此下发 `NID` / `AEC` 这类会话 cookie，闸门页判定的正是「这个会话有
+            // 没有走过正常入口」；随后才带这些 cookie 重放原查询。
+            //
+            // 两步都算「地址栏级别的输入」（浏览器里是新开标签访问站点、再输入查询），
+            // 因此都**不带** `Referer`：从闸门页带着 `Referer` 回查询是浏览器不会发生的事。
+            //
+            // 顺序由 `session_hops` 决定：第 1 次落首页，之后每次都回原地址。
+            // `MAX_SESSION_REPLAYS` 挡住原地打转。
+            if run.cookie_writes.is_empty()
+                && session_hops < MAX_SESSION_REPLAYS
+                && super::fetch_engines::js_gate(&html_text)
+            {
+                let target = match super::fetch_engines::origin_of(url) {
+                    Some(origin) if session_hops == 0 => origin,
+                    _ => url.to_string(),
+                };
+                // 目标就是当前地址时不再重发：那只会把同一份闸门页再取一遍。
+                if target != current {
+                    session_hops += 1;
+                    session_replay_pending = target != url;
+                    initiator = None;
+                    current = target;
+                    continue;
+                }
+                // 目标就是当前地址：已经没有可再走的下一步，别再原地重试同一页。
+                session_hops = MAX_SESSION_REPLAYS;
+            }
             rendered = run.rendered;
         }
 
         if status >= 400 {
+            // 人机验证页不是限流：`/sorry/index` 是「请你先证明自己是人」的独立页面，
+            // 到达它说明对端已经把这次会话判成自动化流量。重试只会把同一份判定再拿一次，
+            // 而且重试时还带着自证用的 `sg_ss` 参数——那更像在硬闯。如实报错并说明这是
+            // 验证页，由调用方决定要不要换策略（换出口、降速、改走站点自己的搜索接口）。
+            if super::fetch_engines::verification_page(&final_url, &html_text) {
+                return Err(FetchError::Fatal(
+                    super::fetch_engines::verification_message(&final_url),
+                ));
+            }
+            // 限流是「慢一点就能过」，不是「这一页取不到」：按对端给的 `Retry-After`
+            // （没有就按站点间隔的整数倍）让一次再走，不动任何其余参数。
+            if status == 429 && retry_hops < MAX_RATE_LIMIT_RETRIES {
+                retry_hops += 1;
+                let wait = response
+                    .header("retry-after")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs)
+                    .unwrap_or(plan.same_host_interval * 4)
+                    .min(MAX_RATE_LIMIT_WAIT);
+                std::thread::sleep(wait);
+                initiator = None;
+                continue;
+            }
             return Err(FetchError::Fatal(format!(
                 "HTTP {status}（目标返回错误状态码）"
             )));
         }
+        // 闸门页的正文一律丢掉：它只有「请开启 JavaScript」的安装说明，把它当结果返回
+        // 会让一次成功的自证看起来像抓到了页面。自证已经成功（脚本写了凭证或回跳已发），
+        // 这一页就没有任何价值；循环末尾用下面的 `gate_page` 标记把它排除。
+        gate_page = super::fetch_engines::js_gate(&html_text);
+        // 为了建会话落到站点首页之后，必须回到原查询：停在首页等于把搜索结果丢在半路
+        // （首页能抓到、正文也有，正是因为这样才更容易被误当成「抓到了」）。
+        if session_replay_pending && !gate_page {
+            session_replay_pending = false;
+            initiator = None;
+            current = url.to_string();
+            continue;
+        }
         match meta_refresh_target(&html_text, &final_url) {
-            Some(target) if meta_hops < MAX_META_REDIRECTS => {
+            // 闸门页上的 `refresh` 是「没开脚本时的兜底」：脚本已经自证成功时再去读完
+            // 那个兜底页，只会把「请开启 JavaScript」的安装说明当成结果。
+            Some(target) if meta_hops < MAX_META_REDIRECTS && !gate_page => {
                 meta_hops += 1;
                 initiator = Some(final_url.clone());
                 current = target;
@@ -433,6 +548,13 @@ fn fetch_one_inner(
             None => extract_main_text(&html_text, plan.max_chars),
         }
     };
+    if !plan.max_html && gate_page && content.trim().is_empty() {
+        // 自证走完了但结果页也没给出正文：如实说清「闸门页没有内容可交」，不把安装说明
+        // 冒充成搜索结果，也不假装抓取成功。
+        return Err(FetchError::Fatal(format!(
+            "目标返回了 JS 闸门页（{final_url}），自证后仍未拿到正文"
+        )));
+    }
     Ok(FetchEntry::done(url, status, final_url, title, content))
 }
 
@@ -483,7 +605,14 @@ fn run_page_scripts(
     options: &FetcherOptions,
     plan: &FetchPlan,
 ) -> ScriptRun {
-    let profile = omnicrawl_jsdom::Profile::for_family(family).with_href(page_url);
+    let cookie_header = options
+        .cookie_jar
+        .as_deref()
+        .and_then(|jar| jar.cookie_header(page_url))
+        .unwrap_or_default();
+    let profile = omnicrawl_jsdom::Profile::for_family(family)
+        .with_href(page_url)
+        .with_cookies(&cookie_header);
     let loader = ScriptLoader {
         transport: &options.transport,
         user_agent: &options.user_agent,
@@ -521,7 +650,6 @@ fn run_page_scripts(
 ///
 /// 访问控制全在这一层，沙箱本身不持有网络能力：
 /// - 只接受 `http(s)`；
-/// - 每个新主机都先过 robots.txt（与顶层导航同一套规则，拒绝即跳过该脚本）；
 /// - 单脚本体积上限、总脚本数与总字节数上限，避免把整站 bundle 拖进来；
 /// - 复用顶层抓取的身份（同样的 `impersonate` 族与 UA），否则脚本请求的 TLS 指纹会和页面请求不一致。
 struct ScriptLoader<'a> {
@@ -556,9 +684,6 @@ impl omnicrawl_jsdom::ScriptSource for ScriptLoader<'_> {
         {
             return Err("外链脚本数量超出上限".to_string());
         }
-        // 每个脚本都要查许可：外链常来自别的域名，不能沿用页面的判断。
-        super::robots_cache::ensure_allowed(self.transport.as_ref(), url, self.user_agent)
-            .map_err(|error| error.message)?;
         let mut request = WebRequest::new(
             url.to_string(),
             self.transport
@@ -594,7 +719,6 @@ impl omnicrawl_jsdom::ScriptSource for ScriptLoader<'_> {
 /// - 只接受 `http(s)`；
 /// - **同站限定**：只允许页面所在站点（可注册域）发起的请求。跨站接口调用既不符合
 ///   「重建这一页正文」的目标，也是把抓取变成站外探测的入口，一律拒绝；
-/// - 每个新主机都先过 robots.txt；
 /// - 请求与响应体都有体积上限，总字节数与请求数由沙箱再兜一层。
 ///
 /// 身份与顶层抓取一致（同样的 `impersonate` 族、UA、`cookie_jar`），
@@ -631,9 +755,6 @@ impl omnicrawl_jsdom::HttpSource for HttpFetcher<'_> {
         if request.body.len() > MAX_XHR_REQUEST_BYTES {
             return Err(format!("请求体超过 {MAX_XHR_REQUEST_BYTES} 字节"));
         }
-        // 与顶层导航同一套许可规则：接口路径同样受 robots.txt 约束。
-        super::robots_cache::ensure_allowed(self.transport.as_ref(), &request.url, self.user_agent)
-            .map_err(|error| error.message)?;
 
         let headers = self
             .transport
@@ -732,6 +853,48 @@ fn status_text(status: u16) -> &'static str {
     }
 }
 
+/// 逐跳诊断：设 `OMNICRAWL_FETCH_TRACE=1` 时把每一跳的 URL、状态、最终地址与罐里的
+/// cookie 条数打到 stderr。
+///
+/// 抓取链现在会为闸门页、重定向、脚本跳转各发若干次请求，「为什么停在首页」「为什么
+/// 被限流」这类问题只能靠跳序回答；而它平时一行都不该出声，所以开关在环境变量上。
+fn trace_hop(requested: &str, status: u16, final_url: &str, jar: Option<&super::cookies::CookieJar>) {
+    if std::env::var_os("OMNICRAWL_FETCH_TRACE").is_none() {
+        return;
+    }
+    eprintln!(
+        "[fetch] {status} {requested} -> {final_url} cookies={}",
+        jar.map(super::cookies::CookieJar::count).unwrap_or(0)
+    );
+}
+
+/// 按站点排队：让同一 host 的两次请求之间至少隔 `interval`。
+///
+/// 为什么不是「每个抓取线程自己 sleep」：`fetcher` 默认并行抓多个 URL，同站点的几次
+/// 交互分散在不同线程里时，各自 sleep 完全挡不住「同一毫秒连击」。这里用一张按 host
+/// 记账的共享表，谁先到谁占住下一个时间片，其余人等自己的那一格。
+fn pace_host(host: &str, interval: Duration) {
+    static GATES: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
+        OnceLock::new();
+    let gates = GATES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let slot = {
+        let mut guard = gates.lock().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        let entry = guard.entry(host.to_ascii_lowercase()).or_insert(now);
+        let slot = (*entry).max(now);
+        *entry = slot + interval;
+        // 表不该随访问过的站点无限增长：抓一次网页碰到的 host 数量有界，偶尔清理即可。
+        if guard.len() > 64 {
+            guard.retain(|_, next| *next > now);
+        }
+        slot
+    };
+    let wait = slot.saturating_duration_since(Instant::now());
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+}
+
 /// `None` 表示自动检测系统代理；内网/本机目标一律直连。
 fn resolve_proxy(url: &str, options: &FetcherOptions) -> Option<String> {
     let host = host_of(url).unwrap_or_default();
@@ -815,11 +978,27 @@ fn scalar_text(value: &Value) -> String {
 }
 
 /// 解析 `<meta http-equiv="refresh" content="N; url=X">` 的跳转目标。
+///
+/// 属性顺序不固定：Google 的挑战页把 `content` 写在 `http-equiv` **之前**
+/// （`<meta content="0;url=/httpservice/retry/enablejs?sei=..." http-equiv="refresh">`）。
+/// 因此按「整条 meta 标签」取属性串，再分别找 `http-equiv` 与 `content`，两种写法都认。
 pub fn meta_refresh_target(html_text: &str, base_url: &str) -> Option<String> {
-    let meta = meta_refresh_pattern();
+    let tag = meta_tag_pattern();
+    let refresh = refresh_attr_pattern();
+    let content = meta_content_pattern();
     let url_pattern = meta_url_pattern();
-    for capture in meta.captures_iter(html_text) {
-        let Some(url_match) = url_pattern.captures(&capture[1]) else {
+    for capture in tag.captures_iter(html_text) {
+        let attributes = &capture[1];
+        let Some(qualifier) = refresh.captures(attributes) else {
+            continue;
+        };
+        if !qualifier[1].eq_ignore_ascii_case("refresh") {
+            continue;
+        }
+        let Some(value) = content.captures(attributes) else {
+            continue;
+        };
+        let Some(url_match) = url_pattern.captures(&value[1]) else {
             continue;
         };
         let target = url_match[1]
@@ -842,13 +1021,26 @@ pub fn extract_title(html_text: &str) -> String {
     }
 }
 
-fn meta_refresh_pattern() -> &'static Regex {
+/// 整条 `<meta ...>` 的属性串。
+fn meta_tag_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"(?is)<meta\b([^>]*)>").expect("meta 标签正则应当合法"))
+}
+
+/// 属性串里的 `http-equiv="refresh"`（引号可省）。
+fn refresh_attr_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(
-            r#"(?i)<meta\s+[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["']([^"']*)["']?"#,
-        )
-        .expect("meta refresh 正则应当合法")
+        Regex::new(r#"(?i)http-equiv\s*=\s*["']?([a-z0-9_-]+)"#)
+            .expect("http-equiv 正则应当合法")
+    })
+}
+
+/// 属性串里的 `content="..."`。
+fn meta_content_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r#"(?i)content\s*=\s*["']([^"']*)["']"#).expect("content 正则应当合法")
     })
 }
 
@@ -956,6 +1148,8 @@ mod tests {
             impersonate: "chrome".to_string(),
             run_scripts: true,
             force_scripts: false,
+            // 用例里不睡：间隔只在真实抓取时才有意义。
+            same_host_interval: Duration::ZERO,
         }
     }
 
@@ -1008,6 +1202,25 @@ mod tests {
             Some("https://example.com/next/page.html")
         );
         assert!(meta_refresh_target("<html></html>", "https://example.com/").is_none());
+    }
+
+    /// 属性顺序不固定：Google 把 `content` 写在 `http-equiv` 之前。
+    #[test]
+    fn meta_refresh_accepts_content_before_http_equiv() {
+        let html = r#"<noscript><meta content="0;url=/httpservice/retry/enablejs?sei=abc" http-equiv="refresh"></noscript>"#;
+        assert_eq!(
+            meta_refresh_target(html, "https://www.google.com/search?q=rust").as_deref(),
+            Some("https://www.google.com/httpservice/retry/enablejs?sei=abc")
+        );
+        // 引号省略、`http-equiv` 值大小写混写同样要认。
+        let bare = r#"<meta content="5; URL=/x" HTTP-EQUIV=Refresh>"#;
+        assert_eq!(
+            meta_refresh_target(bare, "https://example.com/").as_deref(),
+            Some("https://example.com/x")
+        );
+        // `http-equiv` 不是 refresh 的 meta 不该被当成跳转。
+        let other = r#"<meta content="0;url=/x" http-equiv="content-type">"#;
+        assert!(meta_refresh_target(other, "https://example.com/").is_none());
     }
 
     #[test]
@@ -1319,14 +1532,10 @@ g()
                 .lock()
                 .expect("锁")
                 .push((request.url.clone(), request.body.clone()));
-            let response = if request.url.ends_with("/robots.txt") {
-                crate::tools::web_transport::WebResponse {
-                    status: 200,
-                    final_url: request.url.clone(),
-                    body: b"User-agent: *\nAllow: /\nDisallow: /blocked\n".to_vec(),
-                    headers: Vec::new(),
-                }
-            } else if request.url.starts_with("https://api.") {
+            let response = if request.url.starts_with("https://api.")
+                || request.url.starts_with("https://keenable-public.example")
+                || request.url.contains("keenable")
+            {
                 self.api_response.clone()
             } else {
                 self.page_response.clone()
@@ -1376,15 +1585,16 @@ g()
     }
 
     #[test]
-    fn raw_resource_routing_still_obeys_robots() {
+    fn raw_resource_routing_does_not_probe_robots() {
         let transport = RecordingTransport::new(200, "不应读取");
         let options = FetcherOptions {
             transport: transport.clone(), proxy: Some(String::new()),
             remote: remote_options("anysearch", "", true), ..FetcherOptions::default()
         };
-        let entry = fetch_one(&options, "https://raw-denied.example/blocked/guide.md", &test_plan());
-        assert!(entry.error.expect("robots 应拒绝").contains("Disallow: /blocked"));
-        assert_eq!(transport.urls(), vec!["https://raw-denied.example/robots.txt"]);
+        let url = "https://raw-any.example/blocked/guide.md";
+        let entry = fetch_one(&options, url, &test_plan());
+        assert_eq!(entry.content, "不应读取");
+        assert_eq!(transport.urls(), vec![url]);
     }
 
     #[test]
@@ -1428,7 +1638,7 @@ g()
 
     /// 远程成功时，正文与标题都来自接口，且不再走本地 HTML 提取。
     #[test]
-    fn a_successful_remote_fetch_returns_the_api_payload() {
+    fn remote_fetch_urls_stay_minimal() {
         let transport = RecordingTransport::new(
             200,
             &json!({
@@ -1448,7 +1658,7 @@ g()
         assert!(entry.error.is_none(), "{:?}", entry.error);
         assert_eq!(entry.content, "接口给的正文");
         assert_eq!(entry.status, 200);
-        assert_eq!(transport.urls(), vec!["https://remote-success.example/robots.txt", crate::tools::fetch_engines::TAVILY_ENDPOINT]);
+        assert_eq!(transport.urls(), vec![crate::tools::fetch_engines::TAVILY_ENDPOINT]);
     }
 
     /// 远程失败且允许回落：改走本地直连，最终仍能拿到正文。
@@ -1465,12 +1675,8 @@ g()
         let url = "https://remote-fallback.example/a";
         let entry = fetch_one(&options, url, &test_plan());
         let urls = transport.urls();
-        assert_eq!(urls[0], "https://remote-fallback.example/robots.txt");
-        assert_eq!(urls[1], crate::tools::fetch_engines::TAVILY_ENDPOINT);
-        assert!(
-            urls.iter().any(|target| target == url),
-            "失败后应回落本地：{urls:?}"
-        );
+        assert_eq!(urls[0], crate::tools::fetch_engines::TAVILY_ENDPOINT);
+        assert_eq!(urls[1], url, "失败后应回落本地：{urls:?}");
         assert!(entry.error.is_none(), "回落后不该报错：{:?}", entry.error);
         assert!(entry.content.contains("本地抓到的正文"), "{}", entry.content);
         assert_eq!(entry.title, "本地页");
@@ -1496,7 +1702,7 @@ g()
         );
     }
 
-    /// 缺凭据时不调用远程接口，仍先检查 robots。
+    /// 缺凭据时不调用远程接口。
     #[test]
     fn a_missing_key_points_at_the_config_field() {
         let transport = RecordingTransport::new(401, "{}");
@@ -1509,7 +1715,7 @@ g()
         let entry = fetch_one(&options, "https://remote-no-key.example/a", &test_plan());
         let error = entry.error.expect("应当报错");
         assert!(error.contains("exa_api_key"), "{error}");
-        assert_eq!(transport.urls(), vec!["https://remote-no-key.example/robots.txt"]);
+        assert!(transport.urls().is_empty(), "{:?}", transport.urls());
     }
 
     /// AnySearch 有匿名额度：空 Key 也能走远程。
@@ -1531,7 +1737,7 @@ g()
     }
 
     #[test]
-    fn keenable_public_fetch_checks_robots_before_the_api() {
+    fn keenable_public_fetch_calls_the_api_directly() {
         let transport = RecordingTransport::new(200, r#"{"title":"页面标题","content":"公开正文"}"#);
         let options = FetcherOptions {
             transport: transport.clone(),
@@ -1544,16 +1750,15 @@ g()
         assert_eq!(entry.title, "页面标题");
         assert_eq!(entry.content, "公开正文");
         let urls = transport.urls();
-        assert_eq!(urls.len(), 2);
-        assert_eq!(urls[0], "https://keenable-success.example/robots.txt");
-        assert!(urls[1].starts_with(crate::tools::fetch_engines::KEENABLE_PUBLIC_ENDPOINT));
+        assert_eq!(urls.len(), 1);
+        assert!(urls[0].starts_with(crate::tools::fetch_engines::KEENABLE_PUBLIC_ENDPOINT));
     }
 
     #[test]
-    fn remote_robots_denial_never_calls_the_api_or_falls_back() {
+    fn a_blocked_page_still_reaches_the_api() {
         for fallback in [false, true] {
             let host = if fallback { "remote-deny-fallback.example" } else { "remote-deny.example" };
-            let transport = RecordingTransport::new(200, r#"{"content":"不应读取"}"#);
+            let transport = RecordingTransport::new(200, r#"{"content":"不该被拦"}"#);
             let options = FetcherOptions {
                 transport: transport.clone(),
                 proxy: Some(String::new()),
@@ -1561,8 +1766,258 @@ g()
                 ..FetcherOptions::default()
             };
             let entry = fetch_one(&options, &format!("https://{host}/blocked/page"), &test_plan());
-            assert!(entry.error.expect("应被 robots 拒绝").contains("Disallow: /blocked"));
-            assert_eq!(transport.urls(), vec![format!("https://{host}/robots.txt")]);
+            assert!(entry.error.is_none(), "{:?}", entry.error);
+            assert_eq!(entry.content, "不该被拦");
+            assert_eq!(transport.urls().len(), 1, "{:?}", transport.urls());
+        }
+    }
+
+    /// JS 闸门页的回路：先跑自证脚本拿到 cookie，再带凭证重放原地址。
+    ///
+    /// 桩里第一步回一份带 `http-equiv=refresh` 的闸门页（正文只有「请开启 JavaScript」），
+    /// 一旦请求带上了脚本写下的凭证就回结果页。断言三件事：带了凭证回原查询、
+    /// 没去读闸门页的兜底说明、最终正文来自结果页。
+    #[test]
+    fn a_javascript_gate_page_is_walked_back_to_the_original_query() {
+        let gate = r#"<html><head><title>Google Search</title></head><body>
+<noscript><meta content="0;url=/httpservice/retry/enablejs?sei=abc" http-equiv="refresh"></noscript>
+<script>document.cookie = "SG_SS=token";</script></body></html>"#;
+        let result = "<html><head><title>搜索结果</title></head><body><main><p>Rust 是一门注重安全与性能的系统编程语言。</p></main></body></html>";
+        let transport = Arc::new(JsGateTransport {
+            gate: gate.to_string(),
+            result: result.to_string(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let options = FetcherOptions {
+            transport: transport.clone(),
+            proxy: Some(String::new()),
+            ..FetcherOptions::default()
+        };
+        let url = "https://gate.example/search?q=rust";
+        let entry = fetch_one(&options, url, &test_plan());
+        assert!(entry.error.is_none(), "{:?}", entry.error);
+        assert!(
+            entry.content.contains("Rust 是一门注重安全与性能"),
+            "应拿到结果页正文：{}",
+            entry.content
+        );
+        assert!(
+            !entry.content.contains("请开启 JavaScript") && !entry.content.contains("Enable JavaScript"),
+            "闸门页的安装说明不该被当成结果：{}",
+            entry.content
+        );
+        let urls = transport.urls();
+        assert_eq!(urls[0], url, "先抓原地址：{urls:?}");
+        assert!(urls.len() >= 2, "自证之后必须再发一次请求：{urls:?}");
+        assert_eq!(
+            urls.last().map(String::as_str),
+            Some(url),
+            "带着凭证回原查询：{urls:?}"
+        );
+        // 闸门页给出的 `enablejs` 只是「没开脚本」时的兜底，自证成功就不该去那里拿正文。
+        assert!(
+            !urls.iter().any(|target| target.contains("enablejs")),
+            "有凭证就不该走兜底页：{urls:?}"
+        );
+        // 回跳请求必须带上脚本写下的 cookie，否则那一跳等于白跑。
+        assert!(
+            transport.cookie_of_last_request().contains("SG_SS=token"),
+            "回跳要带凭证：{:?}",
+            transport.cookie_of_last_request()
+        );
+    }
+
+    /// 闸门页一个 cookie 也没写出来时：先落站点首页建会话，再回原查询拿结果。
+    ///
+    /// 这一条盯的是最容易犯的错——停在首页。首页能抓到、也有正文，看起来像成功，
+    /// 实际上把搜索结果丢了。断言必须回到原查询，且最终正文来自结果页。
+    #[test]
+    fn a_gate_page_without_credentials_warms_the_site_then_returns() {
+        let gate = r#"<html><head><title>Google Search</title></head><body>
+<noscript><meta content="0;url=/httpservice/retry/enablejs?sei=xyz" http-equiv="refresh"></noscript>
+</body></html>"#;
+        let home = "<html><head><title>Google</title></head><body><main><p>首页导航语</p></main></body></html>";
+        let result = "<html><head><title>结果页</title></head><body><main><p>这是真正的搜索结果正文。</p></main></body></html>";
+        let transport = Arc::new(SessionWarmupTransport {
+            gate: gate.to_string(),
+            home: home.to_string(),
+            result: result.to_string(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let options = FetcherOptions {
+            transport: transport.clone(),
+            proxy: Some(String::new()),
+            ..FetcherOptions::default()
+        };
+        let url = "https://warm.example/search?q=rust";
+        let entry = fetch_one(&options, url, &test_plan());
+        assert!(entry.error.is_none(), "{:?}", entry.error);
+        let urls = transport.urls();
+        assert_eq!(urls[0], url, "先抓原地址：{urls:?}");
+        assert_eq!(
+            urls.get(1).map(String::as_str),
+            Some("https://warm.example/"),
+            "先落站点首页建会话：{urls:?}"
+        );
+        assert_eq!(
+            urls.last().map(String::as_str),
+            Some(url),
+            "建完会话必须回原查询，不能停在首页：{urls:?}"
+        );
+        assert!(
+            entry.content.contains("这是真正的搜索结果正文"),
+            "最终正文必须来自结果页：{}",
+            entry.content
+        );
+        assert!(
+            !entry.content.contains("首页导航语"),
+            "首页正文不该被当成结果：{}",
+            entry.content
+        );
+    }
+
+    /// 记录型传输：第一次访问站点根地址回首页，第二次回原查询给结果，其余回闸门页。
+    struct SessionWarmupTransport {
+        gate: String,
+        home: String,
+        result: String,
+        seen: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl SessionWarmupTransport {
+        fn urls(&self) -> Vec<String> {
+            self.seen
+                .lock()
+                .expect("锁")
+                .iter()
+                .map(|(url, _)| url.clone())
+                .collect()
+        }
+    }
+
+    impl crate::tools::web_transport::WebTransport for SessionWarmupTransport {
+        fn send(
+            &self,
+            request: &crate::tools::web_transport::WebRequest,
+        ) -> Result<crate::tools::web_transport::WebResponse, crate::tools::web_transport::WebError>
+        {
+            let host = request
+                .url
+                .split("://")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or_default()
+                .to_string();
+            let body = if request.url == format!("https://{host}/") {
+                self.home.clone()
+            } else if self.seen.lock().expect("锁").len() >= 2 {
+                self.result.clone()
+            } else {
+                self.gate.clone()
+            };
+            self.seen
+                .lock()
+                .expect("锁")
+                .push((request.url.clone(), String::new()));
+            Ok(crate::tools::web_transport::WebResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                body: body.into_bytes(),
+                headers: vec![(
+                    "content-type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                )],
+            })
+        }
+
+        fn navigation_headers(
+            &self,
+            user_agent: &str,
+            _impersonate: Option<&str>,
+        ) -> Vec<(String, String)> {
+            vec![("User-Agent".to_string(), user_agent.to_string())]
+        }
+    }
+
+    /// 记录型传输：按「闸门页 / 结果页」二分回包，并记下每次请求的 URL 与 `Cookie`。
+    struct JsGateTransport {
+        gate: String,
+        result: String,
+        seen: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl JsGateTransport {
+        fn urls(&self) -> Vec<String> {
+            self.seen
+                .lock()
+                .expect("锁")
+                .iter()
+                .map(|(url, _)| url.clone())
+                .collect()
+        }
+
+        fn cookie_of_last_request(&self) -> String {
+            self.seen
+                .lock()
+                .expect("锁")
+                .last()
+                .map(|(_, cookie)| cookie.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl crate::tools::web_transport::WebTransport for JsGateTransport {
+        fn send(
+            &self,
+            request: &crate::tools::web_transport::WebRequest,
+        ) -> Result<crate::tools::web_transport::WebResponse, crate::tools::web_transport::WebError>
+        {
+            let cookie = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+            self.seen
+                .lock()
+                .expect("锁")
+                .push((request.url.clone(), cookie.clone()));
+            // 桩不跑真实的 `TlsWebTransport`，因此这里自己按罐的语义回带 cookie：
+            // 与 `cookies::apply_header_in` 同一判定（同站、非跨站）。
+            let cookie = if cookie.is_empty() {
+                request
+                    .cookie_jar
+                    .as_ref()
+                    .and_then(|jar| jar.cookie_header(&request.url))
+                    .unwrap_or_default()
+            } else {
+                cookie
+            };
+            self.seen
+                .lock()
+                .expect("锁")
+                .last_mut()
+                .map(|entry| entry.1 = cookie.clone());
+            // 带上了凭证的那一跳才算「过了闸门」，回结果页。
+            let body = if cookie.contains("SG_SS=") {
+                self.result.clone()
+            } else {
+                self.gate.clone()
+            };
+            Ok(crate::tools::web_transport::WebResponse {
+                status: 200,
+                final_url: request.url.clone(),
+                body: body.into_bytes(),
+                headers: vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())],
+            })
+        }
+
+        fn navigation_headers(
+            &self,
+            user_agent: &str,
+            _impersonate: Option<&str>,
+        ) -> Vec<(String, String)> {
+            vec![("User-Agent".to_string(), user_agent.to_string())]
         }
     }
 

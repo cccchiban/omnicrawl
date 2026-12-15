@@ -5,6 +5,176 @@
 
 use super::*;
 
+/// 元素插入族（`append` / `prepend` / `before` / `after` / `replaceWith`）共用的参数落点。
+///
+/// 参数可以是元素（取 `NODE_ID` 挂进树），也可以是字符串（按片段插入）。真实 DOM 的
+/// 这些方法都接受混合参数，Google 的外壳页与挑战脚本用的正是 `document.head.append(style)`。
+fn insert_arguments(index: usize, args: &[JsValue], context: &mut Context, place: InsertPlace) {
+    let mut children: Vec<(Option<usize>, String)> = Vec::new();
+    for value in args {
+        if let Some(node) = value
+            .as_object()
+            .and_then(|object| object.get(js_string!(NODE_ID), context).ok())
+            .and_then(|value| value.to_number(context).ok())
+            .map(|number| number as usize)
+        {
+            children.push((Some(node), String::new()));
+        } else {
+            let text = value
+                .to_string(context)
+                .map(|text| text.to_std_string_escaped())
+                .unwrap_or_default();
+            children.push((None, text));
+        }
+    }
+    with_session(|session| {
+        session.touched = true;
+        match place {
+            InsertPlace::Children { prepend: false } => {
+                for (node, text) in &children {
+                    match node {
+                        Some(node) => session.dom.append(index, *node),
+                        None => session.dom.insert_fragment(index, text),
+                    }
+                }
+            }
+            InsertPlace::Children { prepend: true } => {
+                // 反向逐个插到首个现有子节点之前：保持参数顺序。
+                let first = session
+                    .dom
+                    .children_of(index)
+                    .first()
+                    .copied();
+                for (node, text) in children.iter().rev() {
+                    match node {
+                        Some(node) => session.dom.insert_before(index, *node, first),
+                        None => {
+                            session.dom.insert_fragment(index, text);
+                        }
+                    }
+                }
+            }
+            InsertPlace::Around { after: false } => {
+                let Some(parent) = session.dom.parent_of(index) else {
+                    return;
+                };
+                for (node, text) in &children {
+                    match node {
+                        Some(node) => {
+                            session.dom.insert_before(parent, *node, Some(index));
+                        }
+                        None => {
+                            let _ = text;
+                        }
+                    }
+                }
+            }
+            InsertPlace::Around { after: true } => {
+                let Some(parent) = session.dom.parent_of(index) else {
+                    return;
+                };
+                for (node, text) in &children {
+                    match node {
+                        Some(node) => {
+                            let reference = session
+                                .dom
+                                .children_of(parent)
+                                .iter()
+                                .position(|child| *child == index)
+                                .and_then(|position| {
+                                    session.dom.children_of(parent).get(position + 1).copied()
+                                });
+                            session.dom.insert_before(parent, *node, reference);
+                        }
+                        None => {
+                            let _ = text;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// 插入位置：子节点尾部/头部，或自身之前/之后。
+enum InsertPlace {
+    Children { prepend: bool },
+    Around { after: bool },
+}
+
+/// `element.append(...nodes)`：把元素或文本接到子节点末尾。
+pub(crate) fn el_append(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Some(index) = node_id(this, context) {
+        insert_arguments(index, args, context, InsertPlace::Children { prepend: false });
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `element.prepend(...nodes)`：接到子节点开头。
+pub(crate) fn el_prepend(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Some(index) = node_id(this, context) {
+        insert_arguments(index, args, context, InsertPlace::Children { prepend: true });
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `element.before(...nodes)`：插到自己之前。
+pub(crate) fn el_before(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Some(index) = node_id(this, context) {
+        insert_arguments(index, args, context, InsertPlace::Around { after: false });
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `element.after(...nodes)`：插到自己之后。
+pub(crate) fn el_after(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Some(index) = node_id(this, context) {
+        insert_arguments(index, args, context, InsertPlace::Around { after: true });
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `element.replaceWith(...nodes)`：用给定节点替换自己。
+pub(crate) fn el_replace_with(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(index) = node_id(this, context) else {
+        return Ok(JsValue::undefined());
+    };
+    insert_arguments(index, args, context, InsertPlace::Around { after: false });
+    with_session(|session| {
+        session.touched = true;
+        session.dom.detach(index);
+    });
+    Ok(JsValue::undefined())
+}
+
+/// `element.isConnected`：节点是否仍挂在整棵文档树上。
+pub(crate) fn el_is_connected(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let connected = node_id(this, context)
+        .map(|index| {
+            with_session(|session| {
+                let mut current = Some(index);
+                while let Some(node) = current {
+                    if node == session.dom.root {
+                        return true;
+                    }
+                    current = session.dom.parent_of(node);
+                }
+                false
+            })
+            .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    Ok(JsValue::from(connected))
+}
+
 /// 元素内的 `getElementsByTagName`：返回数组（真实 DOM 是 HTMLCollection，
 /// 但探针只按索引与 `length` 使用，数组足够且索引可靠）。
 pub(crate) fn el_get_elements_by_tag_name(

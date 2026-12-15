@@ -331,3 +331,43 @@ fn screen_geometry_stays_self_consistent() {
         "true|true|true|true"
     );
 }
+
+#[test]
+fn atob_returns_binary_string_and_btoa_accepts_latin1() {
+    // 浏览器 atob 把每个字节映射为 0x00..0xFF 的码点；用 UTF-8 解码会把 ≥0x80 的字节
+    // 变成 U+FFFD（Google 的挑战密文全是二进制，被破坏后算出的令牌长度会异常）。
+    assert_eq!(value("atob('gA==').charCodeAt(0)"), "128");
+    assert_eq!(value("atob('gP8=').charCodeAt(1)"), "255");
+    assert_eq!(value("btoa(String.fromCharCode(128, 255))"), "gP8=");
+    assert_eq!(value("atob(btoa(String.fromCharCode(0, 65, 128, 255))).length"), "4");
+}
+
+#[test]
+fn performance_timing_and_now_look_like_a_real_page() {
+    assert_eq!(
+        probe(
+            r#"var t = performance.timing;
+               document.getElementById('out').textContent =
+                 (t.navigationStart > 0) + '|' +
+                 (t.responseStart >= t.navigationStart) + '|' +
+                 (performance.timeOrigin > 0) + '|' +
+                 (performance.getEntriesByType('resource') instanceof Array);"#
+        ),
+        "true|true|true|true"
+    );
+    assert_eq!(
+        probe(
+            r#"var a = performance.now();
+               for (var i = 0; i < 2000; i++) { Math.sqrt(i); }
+               var b = performance.now();
+               document.getElementById('out').textContent = String(b >= a && a > 0);"#
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn navigator_exposes_send_beacon_like_chrome() {
+    assert_eq!(value("typeof navigator.sendBeacon"), "function");
+    assert_eq!(value("navigator.sendBeacon('/gen_204', 'x')"), "true");
+}

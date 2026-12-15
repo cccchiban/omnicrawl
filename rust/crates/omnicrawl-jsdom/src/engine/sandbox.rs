@@ -29,6 +29,8 @@ pub(crate) fn run_in_process(
     crate::browser_env::clear_canvas_state();
     // 页面动作（cookie 写入、脚本跳转）也只属于这一次执行。
     page_state::reset();
+    // 浏览器里 `document.cookie` 一开始就能读到罐里的已有 cookie。
+    page_state::seed_cookies(&profile.cookies);
     // 通道在这里登记、在本函数末尾清空：中间所有脚本都能用到它。
     fetch_api::install(http, profile.href.as_str());
 
@@ -48,6 +50,13 @@ pub(crate) fn run_in_process(
     context
         .runtime_limits_mut()
         .set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
+    // 另两道上限放宽到「足够跑混淆产物」的量级：默认值会让合规的页面脚本被整段拒绝。
+    context
+        .runtime_limits_mut()
+        .set_stack_size_limit(VM_STACK_SIZE_LIMIT);
+    context
+        .runtime_limits_mut()
+        .set_recursion_limit(VM_RECURSION_LIMIT);
 
     let mut executed = 0usize;
     match install_globals(&mut context, profile) {
