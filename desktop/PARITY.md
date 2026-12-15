@@ -370,7 +370,7 @@ stderr，GUI 启动时等于丢掉，所以 `notice` 里额外补一份到 `logs
    `radio`（标签传空串），标题自己画一份 `.truncate()`」，见 `views::pick`。
 10. **`key_pressed` 只是「查」，挡不住 textarea 读键**：编辑器自己遍历 `input.keys` 挪光标
    （↑↓ 是上一行 / 下一行），`claim_keys` 只影响后来问 `key_pressed` 的人。所以浮层要把键
-   真正收走，得从这一帧的输入里删掉——本地补的 `Ui::take_keys` 就是干这个的（命令候选菜单
+   真正收走，得从这一帧的输入里删掉——用 `Ui::take_key`（0.2.0 起上游收编；命令候选菜单
    用它收 ↑↓，见 `chatview::composer` 与 `tests/cpui_patches.rs`）。
 
 ## 斜杠命令两处修复（2026-12-03）
@@ -379,7 +379,7 @@ stderr，GUI 启动时等于丢掉，所以 `notice` 里额外补一份到 `logs
 | --- | --- | --- |
 | 菜单里没有 `/skill:<名>` | 候选只从 `commands::LIST` 来，Skill 是运行时扫描出来的，桌面端只在设置页读它 | `commands::palette(prefix, skills)`：注册表命令在前，工作区 Skill 以 `/skill:<名>`（描述取自 Skill 自己的 description）接在后面；`Ready` 时补一条 `Command::LoadSkills` |
 | 打不出 `/skill:`（落到「未知命令」） | `submit` 把一切 `/` 开头的都交给 `run_command`，而注册表里没有运行期 Skill | `commands::is_skill_command` 放行：`/skill:<名> [任务]` 照常当一轮对话发出去，由内核的 `TurnRunner` 在提交前装技能正文（与 TUI 同一条路） |
-| 候选 ↑↓ 时输入框光标也跟着动 | 菜单读键调整高亮，但 textarea 同一帧也读 `input.keys` 挪光标 | `Ui::take_keys` 把 ↑↓ 从这一帧的输入里摘掉（只在菜单开着时；关着仍归输入框） |
+| 候选 ↑↓ 时输入框光标也跟着动 | 菜单读键调整高亮，但 textarea 同一帧也读 `input.keys` 挪光标 | `Ui::take_key` 把 ↑↓ 从这一帧的输入里摘掉（只在菜单开着时；关着仍归输入框） |
 
 另外：`/skill:` 这一轮算普通对话，附件图例照挂（`/review src` 那种命令才不吃图例）。
 
@@ -444,8 +444,8 @@ stderr，GUI 启动时等于丢掉，所以 `notice` 里额外补一份到 `logs
 样张：`--snapshot ... chat --height=1500`（工具卡默认展开，一张图就能验收单行摘要与摊开的
 diff / 输出正文），`--light` 出一版浅色，深/浅两份对着看对比度。
 
-正文框「钉在末尾」靠的是本地补丁 `Ui::scroll_end` / `Container::follow_end`（见
-`vendor/cpui` 与 `Cargo.toml` 的补丁说明）：滚动框开在最新内容上、跟着长，滚轮往回翻就
+正文框「钉在末尾」用的是 `Container::stick_to_end`（0.2.0 起上游收编，原先地补丁是
+`Ui::scroll_end` / `Container::follow_end`）：滚动框开在最新内容上、跟着长，滚轮往回翻就
 停在原处，滚回末尾又接着跟。回归用例在 `tests/cpui_patches.rs`。
 
 （第十四轮把正文框整个换掉了：正文铺进消息流、按 TUI 折叠，见下一节。）
@@ -460,9 +460,9 @@ diff / 输出正文），`--light` 出一版浅色，深/浅两份对着看对�
 1. diff 只认 `old_string` / `new_string`，而内核的 `Edit_file` 收的是 `old_text` / `new_text`。
    真机上 `for_tool` 永远取不到新旧文本，整张卡退化成「参数 JSON + 输出」，再被
    `DIFF_BODY_ROWS = 10` 的定高框切掉大半。
-2. `follow_end` 把 `pinned` 写在 `scroll_area` 的**局部** `state` 上，没写回 `ctx.scroll`。
+2. 早先本地补丁的 `follow_end` 把 `pinned` 写在 `scroll_area` 的**局部** `state` 上，没写回 `ctx.scroll`。
    于是每一帧都认为「这是新框」，把 `follow` 重新打开，滚轮翻上去后下一帧又算回末尾——
-   也就是「一滚就跳回最新五行」。
+   也就是「一滚就跳回最新五行」。新版已改用上游的 `stick_to_end`。
 
 改法：正文不再有自己的滚动框，一律铺进消息流，折叠规则照 TUI 的
 `ui/fullscreen/rendering/tool_diff.rs`。
@@ -483,7 +483,7 @@ diff / 输出正文），`--light` 出一版浅色，深/浅两份对着看对�
 | 正文行距：单行盒 14 / 16，行与行再让 4px，折行按 18 | `BODY_ROW_GAP` / `MONO_LINE_H` / `TEXT_LINE_H` |
 | 默认收起（工具卡与思考段都是），点标题或省略提示行切换 | `chat.rs`（`Tool::expanded` / `Block::expanded`）、`toolcard` 的 `Drawn::toggle` |
 | 块高估算是同一套口径（标题 22 + 正文逐行折行数 + 行距 + 图片） | `toolcard.rs::block_height`、`chat.rs::estimate_tool` |
-| 修复 `follow_end`：`pinned` 落进 `ctx.scroll`，往回翻就停在原处 | `vendor/cpui/src/ui/scroll.rs`、`tests/cpui_patches.rs` |
+| 修复 `follow_end`：`pinned` 落进 `ctx.scroll`，往回翻就停在原处（0.2.0 起改用上游 `stick_to_end`） | `vendor/cpui/src/ui/scroll.rs`、`tests/cpui_patches.rs` |
 
 不再有「定高正文框」，`Chat` 那套 `bodies` / `over_body`（滚轮归属判断）一并删掉：
 滚轮落在对话区里就只滚对话区，不存在「框吃一格、对话区也吃一格」的双跳。

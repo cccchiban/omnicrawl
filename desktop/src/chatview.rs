@@ -3,12 +3,13 @@
 //! 对话区自己管滚动：`Chat::window` 按实测块高挑出盖住视窗的那几块，整列再挪一个
 //! `shift`。cpui 的滚动容器没有「贴底」接口，用它会丢掉「新消息永远在最下面」。
 
-use cpui::{Color, CursorIcon, FileDialog, IconName, Key, Place, Style, Ui};
+use cpui::{CursorIcon, FileDialog, IconName, Key, Place, Side, Style, Ui};
 
 use crate::attach::{self, Attachment, Kind};
 use crate::chat::{Chat, FoldAnchor, BODY_PAD, GAP};
 use crate::toolcard;
 use crate::ui;
+use crate::views::{effort_level, EFFORT_LEVELS};
 
 /// 子代理标签底部的一行：这页是只读的，发言回到主会话那格去。
 ///
@@ -65,26 +66,25 @@ fn footer(ui: &mut Ui<'_>, icon: IconName, label: &str, note: &str, accent: bool
 pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
     // 这一帧动没动过滚动位置：滚动条要不要露出来看它（见 [`scrollbar`]）。
     let scroll_before = chat.scroll;
-    // 滚轮：指针落在对话区里才算数（输入框、侧栏上的滚动不归这里管）。
-    let (pane_x, pane_y, pane_w, pane_h) = chat.pane;
-    let (wheel, pointer) = {
-        let input = ui.input();
-        (input.scroll, input.pointer)
-    };
-    // 工具卡与思考段的正文都铺在消息流里，没有自己的滚动框了：滚轮落在对话区里
-    // 就只滚对话区，不会再出现「框吃一格、对话区吃一格」的双跳。
-    if wheel != 0.0
-        && pointer.is_some_and(|(x, y)| {
-            x >= pane_x && x <= pane_x + pane_w && y >= pane_y && y <= pane_y + pane_h
-        })
-    {
-        chat.scroll_by(-wheel);
-    }
-    // 滚动条按下 / 拖动先落地，再排这一帧的正文：拖到哪一帧就跟到哪，不顺延一帧。
+    // 拖动优先。大图打开时滚轮只缩放图片，正文也要停下上一格的余量。
     scrollbar_drag(ui, chat);
-    // 流式输出还在往下长的时候，`scroll` 是「离底部多远」，所以视野会随着新内容往上走一截。
-    // 这里不做自动补偿：块高是第一帧量出来的估值，补偿会跟着估值一起抖，
-    // 反而不如让用户自己再滚一下稳。
+    let (left, top, width, height) = chat.pane;
+    let input = ui.input();
+    let over_pane = input.pointer.is_some_and(|(x, y)| {
+        x >= left && x < left + width && y >= top && y < top + height
+    });
+    let active = over_pane
+        && chat.bar_drag.is_none()
+        && !crate::lightbox::is_open()
+        && !ui.is_dialog_open("models")
+        && !ui.is_dialog_open("confirm")
+        && !ui.is_dialog_open("question")
+        && !ui.is_dialog_open("net");
+    let wheel = if active { input.scroll } else { 0.0 };
+    let smooth = active && !input.touch_scroll && !input.down && ui.theme().motion > 0.0;
+    if chat.wheel_frame(-wheel, ui.elapsed(), smooth) {
+        ui.request_repaint();
+    }
 
     // 对话区拿这一列剩下的全部空间：`fill()` 在同一趟布局里就把高度定下来，
     // 输入区（本轮才量出来的）立刻从里面被扣掉，两者加起来永远正好一屏。
@@ -98,7 +98,7 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
     // 溢出，但那是 `fill` 的既定行为，不叠抖动）。
     let pane_style = Style::column().fill().min_h(MIN_PANE_H).overflow_hidden();
     let (start, end, shift) = chat.window();
-    let mut measured: Vec<(usize, u64, f32, cpui::Rect)> = Vec::new();
+    let mut measured = Vec::with_capacity(end - start);
     // 点了哪一块的标题 / 正文：折叠后靠当前帧的排版把它的屏幕位置钉住。
     let mut toggle: Option<(u64, FoldAnchor)> = None;
     let mut body_box = (0.0f32, 0.0f32);
@@ -171,7 +171,7 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
                 if let Some(hit) = hit {
                     toggle = Some(hit);
                 }
-                measured.push((index, block.id, response.rect().h, response.rect()));
+                measured.push((index, block.id, response.rect()));
             }
         });
         let rect = body_resp.rect();
@@ -229,14 +229,14 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
     }
     let height_before_measure = chat.content_height();
     let used_overscan = chat.overscan_active();
-    for (index, id, height, block_rect) in &measured {
+    for (index, id, block_rect) in measured {
         // 只量完整落在视窗里的块。长块展开后块顶可能在视窗上方很远，
         // `response.rect()` 这时只回一段被裁过的高度；拿它覆盖真实高度，
         // 下一帧就会把锚点判失效，正文整段消失。让这种块保持估高。
         let fully_visible = block_rect.y >= rect.y - 0.5
             && block_rect.y + block_rect.h <= rect.y + rect.h + 0.5;
         if fully_visible {
-            chat.measure_at(*index, *id, *height);
+            chat.measure_at(index, id, block_rect.h);
         }
     }
     // 窗口里可能有「太高、只露一截」的块（最典型是会话最后那条长回复）：它不满足
@@ -480,7 +480,7 @@ fn welcome(ui: &mut Ui<'_>) {
             ("Enter", "发送，过程中继续输入会排队"),
             ("Shift+Enter", "换行（Ctrl+Enter 也行）"),
             ("/", "出命令候选：会话、审批、任务、设置都在里面"),
-            ("Esc", "关弹层 → 取消当前回合 → 回对话页"),
+            ("Esc", "关闭弹层或返回对话页，在主对话中停止生成"),
         ] {
             ui.row().gap(8).items_center().children(|ui| {
                 ui.kbd(key);
@@ -537,6 +537,10 @@ pub struct QueueState {
 /// 输入区这一帧的动作。命令只回填输入框，不替用户执行。
 #[derive(Default)]
 pub struct ComposerAction {
+    pub open_models: bool,
+    #[cfg(test)]
+    selector_centers: [(f32, f32); 2],
+    pub effort: Option<&'static str>,
     /// 点了发送按钮。
     pub send: bool,
     /// 正在生成时点了圆钮（停止）。
@@ -555,6 +559,8 @@ pub struct ComposerAction {
 /// 或按过 Esc」——补全成 `/new` 之后候选还会命中，不压住就会立刻又摊开。
 #[derive(Default)]
 pub struct PaletteState {
+    /// 思考强度菜单占用方向键、回车和 Esc，优先于命令补全与会话快捷键。
+    pub effort_open: bool,
     /// 当前显示的第一条。
     pub top: usize,
     /// 键盘高亮的那一条。
@@ -608,14 +614,102 @@ fn input_changed(previous: &str, current: &str) -> bool {
     previous.trim_end() != current.trim_end()
 }
 
-/// 输入区：候选菜单 / 排队 / 附件芯片 / 输入框排成一列。
-///
-/// 版式照 Codex 客户端（桌面版 composer）抄：候选 popup 贴在输入框上沿，输入框是一张
-/// 24px 圆角的浮起卡片（1px 描边 + 极淡投影），里面分两层——上面是正文编辑区，下面
-/// 一条底行：左侧键位提示，右侧模型名、字数与发送键，发送键是一颗实心圆形上箭头，
-/// 落在框内的右下角。输入框随内容长高（2–10 行）：行数由 `multiline_fit` 按编辑区
-/// 真实折行量出来，不再用固定列数估——估多了框底就会空出一大片。附件做成芯片排在
-/// 框上方，不再一条一行地占掉半屏。
+/// 输入区只读当前设置，选择结果由宿主提交，草稿与附件始终留在编辑区。
+#[derive(Default)]
+pub struct ComposerSettings<'a> {
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub model_picker: bool,
+}
+
+fn composer_selectors(
+    ui: &mut Ui<'_>,
+    settings: &ComposerSettings<'_>,
+    width: f32,
+    state: &mut PaletteState,
+    action: &mut ComposerAction,
+) -> bool {
+    let model = settings.model.trim();
+    let current = (settings.effort != "—").then(|| effort_level(settings.effort));
+    let level = EFFORT_LEVELS
+        .iter()
+        .find(|(key, _)| Some(*key) == current)
+        .map_or("…", |(_, label)| *label);
+    // 给附件、思考、发送和宽屏字数预留位置，按全角字符估算模型名上限。
+    let model_label = if model.is_empty() || width < 380.0 {
+        "模型".to_owned()
+    } else {
+        let reserved = if width >= 600.0 { 345.0 } else { 270.0 };
+        short_name(model, ((width - reserved) / 13.0).min(28.0) as usize)
+    };
+    let model_button = ui
+        .button(&model_label)
+        .small()
+        .ghost()
+        .icon(IconName::Sparkle);
+    let model_button = if width < 275.0 {
+        model_button.icon_only()
+    } else {
+        model_button.icon_end(IconName::ChevronDown)
+    };
+    let model_tip = if model.is_empty() {
+        "切换模型".to_owned()
+    } else {
+        format!("切换模型 · {model}")
+    };
+    let model_button = model_button.tooltip(model_tip).response();
+    action.open_models = model_button.clicked();
+
+    let effort_label = if width < 340.0 {
+        level.to_owned()
+    } else {
+        format!("思考 · {level}")
+    };
+    let effort_button = ui
+        .button(&effort_label)
+        .small()
+        .ghost()
+        .icon(IconName::Lightbulb);
+    let effort_button = if width < 225.0 {
+        effort_button.icon_only()
+    } else {
+        effort_button.icon_end(IconName::ChevronDown)
+    };
+    let effort_button = effort_button
+        .tooltip(format!("思考强度 · {level}"))
+        .response();
+    #[cfg(test)]
+    {
+        action.selector_centers = [model_button.rect(), effort_button.rect()]
+            .map(|rect| (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
+    }
+    let was_open = state.effort_open;
+    let mut selected = None;
+    let open = ui
+        .dropdown_menu(&effort_button)
+        .side(Side::Top)
+        .children(|ui| {
+            ui.menu_label("思考强度");
+            for (key, label) in EFFORT_LEVELS {
+                // checked() 是可连续勾选的复选项，单选用普通菜单项，选完自动收起。
+                let item = ui.menu_item(label).when(current == Some(key), |item| {
+                    item.icon(IconName::Check)
+                });
+                if item.clicked() {
+                    selected = Some(key);
+                }
+            }
+        });
+    state.effort_open = open.is_some() && selected.is_none();
+    action.effort = selected.filter(|key| Some(*key) != current);
+    if action.open_models || state.effort_open || was_open {
+        state.closed = true;
+        ui.take_key(Key::Enter);
+    }
+    selected.is_some() || (was_open && ui.input().keys.contains(&Key::Escape))
+}
+
+/// 编辑区按真实折行在 2–10 行间伸缩，底栏保持单行。
 pub fn composer(
     ui: &mut Ui<'_>,
     text: &mut String,
@@ -625,7 +719,7 @@ pub fn composer(
     palette: &[(String, String)],
     attach: &mut Vec<Attachment>,
     palette_state: &mut PaletteState,
-    model: &str,
+    settings: ComposerSettings<'_>,
 ) -> ComposerAction {
     let theme = ui.theme();
     let mut action = ComposerAction::default();
@@ -652,7 +746,10 @@ pub fn composer(
         palette_state.sel = 0;
         palette_state.closed = false;
     }
-    let was_open = !palette.is_empty() && !palette_state.closed;
+    let was_open = !palette.is_empty()
+        && !palette_state.closed
+        && !palette_state.effort_open
+        && !settings.model_picker;
 
     // 键盘先给菜单。Codex 里 popup 也是先于输入框吃键；Esc 在 `app::shortcuts`
     // 里就处理掉了，这里只接 ↑↓ 和 Enter。
@@ -670,8 +767,11 @@ pub fn composer(
         }
         // 上下键已经归菜单了，得从这一帧的输入里摘掉：多行 textarea 直接读 `input.keys`
         // 挪光标（↑↓ 是上一行 / 下一行），只把候选高亮挪了、光标照样会跳。
-        if keys.contains(&Key::Up) || keys.contains(&Key::Down) {
-            ui.take_keys(&[Key::Up, Key::Down]);
+        if keys.contains(&Key::Up) {
+            ui.take_key(Key::Up);
+        }
+        if keys.contains(&Key::Down) {
+            ui.take_key(Key::Down);
         }
         if keys.contains(&Key::Enter) && !shift {
             let name = palette[palette_state.sel.min(last)].0.as_str();
@@ -691,7 +791,7 @@ pub fn composer(
         }
     }
     // 补全这一帧就把菜单收掉：输入框里已经是完整命令，再摊着会显得没反应。
-    let menu_open = !palette.is_empty() && !palette_state.closed;
+    let menu_open = was_open && !palette_state.closed;
 
     if menu_open {
         let last = palette.len() - 1;
@@ -976,58 +1076,23 @@ pub fn composer(
                 });
             }
 
-            // 输入框外框只有一张：24px 圆角的卡片自己画底色、1px 描边、焦点光晕与极淡投影，
-            // `textarea` 只负责编辑。
-            //
-            // 以前这里让 textarea 自带的那圈框露出来（`theme.radius` 的小圆角 + 框外一圈焦点环），
-            // 再拿色块去补它的下边框和两个圆角：结果上沿两角是小圆角的方肩，焦点光晕也只圈住
-            // 上半截编辑区（框中间还横着一道线），和卡片 24px 圆角的下沿对不上。
-            //
-            // cpui 0.1 没有公开的「去掉输入框外框」接口，这里换个办法：把 textarea 装进一层
-            // 「四周往外撑 1px 的裁剪容器」。它自己那圈 1px 描边和框外的焦点环都落在裁剪框之外，
-            // 直接裁掉看不见了；卡片只在内侧留 1px，子元素铺不满边缘，描边不会被盖掉。
-            // 圆角与光晕就只剩卡片这一层（`.rounded(24)` + `.focus_ring`）。
-            let count = text.chars().count();
-            // 空闲时不写提示：输入框里的占位文字已经把「/ 命令、拖文件」说完了，
-            // 底行再铺一句只是重复。生成中与菜单打开时才需要键位说明。
-            let hint = if menu_open {
-                "↑↓ 选择 · Enter 补全 · Esc 关闭"
-            } else if running {
-                "Enter 入队 · Shift+Enter 换行 · Esc 中断"
-            } else {
-                ""
-            };
-            // 焦点要上一帧才知道：卡片（描边色、光晕）得在画编辑区之前就把样式定下来，
-            // 差一帧看不出来。
+            // 焦点由上一趟编辑区的回执提供，描边包住编辑区和工具栏。
             let focused = palette_state.focused;
-            // 发送框的聚焦色单独一份：全局 accent 是蓝的（链接、主按钮、代码关键字都在用它），
-            // 这里只把这张卡片的描边和光晕换成淡黄，主题不动，其它地方该蓝的还是蓝。
-            let glow = Color::hex(0xf0dc9a);
-            let edge = if running {
-                // 生成中也用这套暖色，只压淡一些：描边仍归“这张卡片”自己的色系，
-                // 不然聚焦时会出现黄光晕套一圈蓝描边。
-                glow.alpha(0.55)
-            } else if focused {
-                glow
+            let edge = if focused {
+                theme.border.mix(theme.accent, 0.7)
             } else {
-                theme.border
+                theme.border.mix(theme.foreground, 0.06)
             };
             ui.container(
-                Style::default()
+                Style::column()
                     .w_fill()
-                    // 6px 是卡片的内边距；编辑区那层裁剪框还要再往里让 3px（见下面），
-                    // 才能躲开 24px 圆弧、不把描边啃出缺口。
-                    .p(6)
+                    .p(8)
+                    .gap(6)
                     .bg(theme.surface)
                     .border(1, edge)
-                    .rounded(24.0)
-                    // 焦点光晕跟着卡片的外形走：整块输入区一圈，而不是只圈住编辑区。
-                    // 宽度照 `focus_ring` 的 3px、跟随 24px 圆角，透明度自己定：主题那档是
-                    // accent 的 40%，同样的比例用在淡黄上叠着近黑底会发灰发闷，看不出是黄的。
-                    .when(focused, |style| style.ring(3.0, glow.alpha(0.72)))
-                    // 卡片的那层浮起：模糊 14、下移 2，颜色直接吃主题里的 shadow
-                    // （浅色下是 7% 黑，深色下更淡），只把描边从背景里托出来。
-                    .shadow(14.0, 2.0, theme.shadow),
+                    .rounded(18.0)
+                    .when(focused, |style| style.ring(2.0, theme.accent.alpha(0.18)))
+                    .shadow(10.0, 2.0, theme.shadow),
             )
             .children(|ui| {
                 ui.stack().w_fill().children(|ui| {
@@ -1036,11 +1101,8 @@ pub fn composer(
                     // 边界之外，一起裁掉。`max_h` 是为了让这层按内容量高：裁剪容器默认不参考
                     // 内容高度，不给上限会塌成 0。
                     //
-                    // 外面再套一层 3px：裁剪框的四个角是直角，贴着卡片 6px 内缩时 (6,6) 这一点
-                    // 还落在 24px 弧线外侧，编辑区的底色就会把描边的左上弧啃出一个缺口，看上去
-                    // 像圆角上鼓起一块。往里推到 9px 后整块都在弧线以内、碰不到描边；里层的 -6
-                    // 再把 textarea 拉回原来的位置，字形与底行都不挪。
-                    ui.container(Style::default().w_fill().p(3).max_h(4000.0))
+                    // 四角再内缩，防止编辑区的直角背景盖住外框。
+                    ui.container(Style::default().w_fill().px(5).py(4).max_h(4000.0))
                         .children(|ui| {
                             ui.container(
                                 Style::column()
@@ -1056,10 +1118,9 @@ pub fn composer(
                                 ui.key(("editor", anchor), |ui| {
                                     editor = Some(
                                         ui.textarea(text)
-                                            .multiline_fit(COMPOSER_MIN_ROWS, COMPOSER_MAX_ROWS)
-                                            .placeholder(
-                                                "问点什么…  / 命令 · 拖入文件或粘贴路径加附件",
-                                            )
+                                            .multiline(COMPOSER_MIN_ROWS)
+                                            .max_rows(COMPOSER_MAX_ROWS)
+                                            .placeholder(if running { "输入下一条消息…" } else { "输入消息…" })
                                             .response(),
                                     );
                                 });
@@ -1067,27 +1128,24 @@ pub fn composer(
                         });
                 });
                 focused_now = editor.as_ref().is_some_and(|editor| editor.focused());
-                // 框内底行：左提示（有才画），右侧依次是模型名、字数与发送键。
-                // 内边距照 Codex 收：左右 12/10、底 10，正好给 30px 的圆钮留出与卡片
-                // 圆角相切的呼吸位，钮不会顶到描边上。
                 let (_, footer) = ui
                     .row()
                     .w_fill()
-                    .gap(8)
+                    .gap(4)
                     .items_center()
-                    .pl(12)
-                    .pr(10)
-                    .pb(10)
-                    .pt(2)
+                    .px(2)
+                    .pb(2)
                     .children_with_response(|ui| {
+                        let width = ui.available_width();
                         // 「＋」：Codex composer 底行最左边那一颗，点开系统文件选择器，
                         // 选中的文件挂成附件。拖入、粘贴路径仍在，三条入口共用 `attach::add`。
                         if ui
                             .button("添加附件")
                             .icon(IconName::Plus)
+                            .small()
                             .ghost()
                             .icon_only()
-                            .tooltip("添加附件（也可拖入文件或粘贴路径）")
+                            .tooltip("添加附件")
                             .clicked()
                         {
                             ui.show_file_dialog(
@@ -1095,21 +1153,13 @@ pub fn composer(
                                 FileDialog::open_files().title("选择要附加的文件"),
                             );
                         }
-                        if !hint.is_empty() {
-                            ui.text(hint).text_size(11.0).muted().truncate();
-                        }
+                        refocus |= ui.key("composer-settings", |ui| {
+                            composer_selectors(ui, &settings, width, palette_state, &mut action)
+                        });
                         ui.spacer();
-                        // 模型名放这里，是 Codex composer 底行右侧那一枚的等价物：
-                        // 灰、小、不抢字，但一眼知道这条会发给谁。名字长了截断，
-                        // 不能把右边的发送键挤出框外。
-                        if !model.is_empty() {
-                            ui.text(short_name(model, 24))
-                                .text_size(11.0)
-                                .muted()
-                                .truncate();
-                        }
-                        if count > 0 {
-                            ui.text(format_args!("{count} 字")).text_size(11.0).muted();
+                        if width >= 600.0 && !text.is_empty() {
+                            ui.text(format_args!("{} 字", text.chars().count())).text_sm().muted();
+                            ui.container(Style::default().w(4.0));
                         }
                         if ui::send_button(ui, running, !text.trim().is_empty()) {
                             if running {
@@ -1119,7 +1169,7 @@ pub fn composer(
                             }
                         }
                     });
-                if footer.clicked() {
+                if footer.clicked() && !palette_state.effort_open && !action.open_models {
                     if let Some(editor) = editor.as_ref() {
                         ui.focus(editor);
                     }
@@ -1157,6 +1207,96 @@ pub fn composer(
 mod tests {
     use super::*;
 
+    #[test]
+    fn composer_selectors_preserve_the_draft_and_consume_menu_keys() {
+        struct Scene {
+            draft: String,
+            attachments: Vec<Attachment>,
+            state: PaletteState,
+            action: ComposerAction,
+            enter: bool,
+        }
+
+        impl cpui::App for Scene {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    ui.spacer();
+                    let action = composer(
+                        ui,
+                        &mut self.draft,
+                        false,
+                        &[],
+                        &mut QueueState::default(),
+                        &[],
+                        &mut self.attachments,
+                        &mut self.state,
+                        ComposerSettings {
+                            model: "demo",
+                            effort: "medium",
+                            model_picker: false,
+                        },
+                    );
+                    // 一帧内可能重排多次，点击和按键只交付给第一趟。
+                    self.action.selector_centers = action.selector_centers;
+                    self.action.open_models |= action.open_models;
+                    self.action.effort = action.effort.or(self.action.effort);
+                    self.action.send |= action.send;
+                    self.action.cancel |= action.cancel;
+                    self.enter |= ui.input().keys.contains(&Key::Enter);
+                });
+            }
+        }
+
+        let mut app = Scene {
+            draft: "保留这段草稿".into(),
+            attachments: vec![Attachment::new(1, "memo.txt".into())],
+            state: PaletteState::default(),
+            action: ComposerAction::default(),
+            enter: false,
+        };
+        let mut target = cpui::Offscreen::new(760.0, 560.0, 1.0).unwrap();
+        let mut context = cpui::Context::new(cpui::Theme::dark());
+        for _ in 0..4 {
+            context.frame(&mut target, &mut app);
+        }
+        let [model, effort] = app.action.selector_centers;
+        assert!(model.0 > 0.0 && effort.0 > model.0, "{model:?} {effort:?}");
+        let mut frame = |app: &mut Scene, at, down: bool, key: Option<Key>| {
+            app.action = ComposerAction::default();
+            context.input.pointer = Some(at);
+            context.input.released = context.input.down && !down;
+            context.input.pressed = down;
+            context.input.down = down;
+            context.input.keys = key.into_iter().collect();
+            context.frame(&mut target, app);
+            assert!(!app.action.send && !app.action.cancel && !app.enter);
+        };
+        for down in [false, true, false] {
+            frame(&mut app, model, down, None);
+        }
+        assert!(app.action.open_models, "{model:?} {effort:?}");
+        for down in [false, true, false] {
+            frame(&mut app, effort, down, None);
+        }
+        assert!(app.state.effort_open, "{model:?} {effort:?}");
+        frame(&mut app, effort, false, Some(Key::Escape));
+        assert!(!app.state.effort_open);
+        frame(&mut app, effort, false, None);
+        assert!(app.state.focused);
+        for down in [true, false, false] {
+            frame(&mut app, effort, down, None);
+        }
+        assert!(app.state.effort_open);
+        frame(&mut app, effort, false, Some(Key::Down));
+        frame(&mut app, effort, false, Some(Key::Enter));
+        assert_eq!(app.action.effort, Some("none"));
+        assert!(!app.state.effort_open);
+        frame(&mut app, effort, false, None);
+        assert!(app.state.focused);
+        assert_eq!(app.draft, "保留这段草稿");
+        assert_eq!(app.attachments[0].name, "memo.txt");
+    }
+
     /// 贴底时（`scroll == 0`）拇指要落在轨道最下面，翻到最早时要顶到轨道最上面。
     #[test]
     fn thumb_sits_at_the_bottom_when_pinned_to_the_end() {
@@ -1184,6 +1324,53 @@ mod tests {
     fn thumb_keeps_a_handle_even_for_very_long_sessions() {
         let (_, len) = thumb(600.0, 600.0 * 400.0, 0.0);
         assert_eq!(len, BAR_MIN, "几百屏的会话里拇指也不该缩没");
+    }
+
+    #[test]
+    fn transcript_wheel_advances_across_frames_and_yields_to_touch_and_drag() {
+        use cpui::{App, Context, Offscreen, Theme};
+        use std::time::{Duration, Instant};
+
+        struct Scene(Chat);
+        impl App for Scene {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                transcript(ui, &mut self.0, false);
+            }
+        }
+
+        let mut app = Scene(Chat::new());
+        app.0.push_assistant(&"足够长的回复\n\n".repeat(80));
+        let mut surface = Offscreen::new(760.0, 560.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let epoch = Instant::now();
+        let mut frame = |ctx: &mut Context, app: &mut Scene, ms, wheel| {
+            ctx.input.time = Some(epoch + Duration::from_millis(ms));
+            ctx.input.scroll = wheel;
+            ctx.frame(&mut surface, app).repaint
+        };
+        for n in 0..10 {
+            frame(&mut ctx, &mut app, n * 16, 0.0);
+        }
+        let (x, y, w, h) = app.0.pane;
+        ctx.input.pointer = Some((x + w * 0.5, y + h * 0.5));
+        assert!(frame(&mut ctx, &mut app, 160, -40.0));
+        let first = app.0.scroll;
+        assert!(first > 0.0 && first < 40.0);
+        frame(&mut ctx, &mut app, 176, 0.0);
+        assert!(app.0.scroll > first && app.0.scroll < 40.0);
+        frame(&mut ctx, &mut app, 300, 0.0);
+        assert!((app.0.scroll - 40.0).abs() < 0.1);
+        ctx.input.touch_scroll = true;
+        frame(&mut ctx, &mut app, 316, -60.0);
+        assert!((app.0.scroll - 100.0).abs() < 0.1);
+        frame(&mut ctx, &mut app, 332, -40.0);
+        let stopped = app.0.scroll;
+        ctx.input.down = true;
+        frame(&mut ctx, &mut app, 348, 0.0);
+        ctx.input.down = false;
+        ctx.input.pointer = Some((x - 1.0, y + 1.0));
+        frame(&mut ctx, &mut app, 380, -40.0);
+        assert_eq!(app.0.scroll, stopped);
     }
 
     /// 切会话的等待遮罩要真盖住正文：旧正文不再孤零零挂着，人一眼能看出「在切」。
@@ -1756,7 +1943,7 @@ mod tests {
                     &[],
                     &mut attach,
                     &mut self.palette,
-                    "",
+                    ComposerSettings::default(),
                 );
             }
         }
@@ -1783,7 +1970,7 @@ mod tests {
         assert_eq!(app.text, "撤回我！", "撤回之后接着打，字要接在末尾");
     }
 
-    /// 输入框按内容长高：真正折行几行就几行（2–10 行），由 `multiline_fit` 量。
+    /// 输入框按内容长高：真正折行几行就几行（2–10 行），由 `multiline` + `max_rows` 量。
     ///
     /// 这里钉的是「别把框撑到十行」：六行正文的 composer 必须比四千字（封顶十行）的矮。
     #[test]
@@ -1812,7 +1999,7 @@ mod tests {
                             &[],
                             &mut self.attach,
                             &mut self.palette_state,
-                            "auto",
+                            ComposerSettings { model: "auto", ..Default::default() },
                         );
                     });
                 self.height = area.rect().h;
@@ -1887,7 +2074,7 @@ mod tests {
                     &palette,
                     &mut attach,
                     &mut self.palette,
-                    "",
+                    ComposerSettings::default(),
                 );
             }
         }
@@ -1946,7 +2133,7 @@ mod tests {
                     &palette,
                     &mut attach,
                     &mut self.palette,
-                    "",
+                    ComposerSettings::default(),
                 );
                 if !had.is_empty() {
                     self.before = had;
@@ -2014,7 +2201,7 @@ mod tests {
                     &palette,
                     &mut attach,
                     &mut self.palette,
-                    "",
+                    ComposerSettings::default(),
                 );
             }
         }
@@ -2077,7 +2264,7 @@ mod tests {
                     &palette,
                     &mut attach,
                     &mut self.palette,
-                    "",
+                    ComposerSettings::default(),
                 );
             }
         }
@@ -2158,7 +2345,7 @@ mod tests {
                                 &palette,
                                 &mut attach,
                                 &mut self.palette,
-                                "",
+                                ComposerSettings::default(),
                             );
                         });
                     bottom = block.rect().y + block.rect().h;

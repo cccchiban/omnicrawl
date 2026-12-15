@@ -22,13 +22,18 @@ pub(crate) struct Access {
     pub(crate) id: Id,
     pub(crate) node: u32,
     pub(crate) role: Role,
-    /// Name, as a range in `strings` (as are the next three).
+    /// Name, as a range in `strings` (as are the next four).
     pub(crate) label: Range<u32>,
     /// Text content, input text or selected option.
     pub(crate) value: Range<u32>,
     pub(crate) placeholder: Range<u32>,
-    /// Form field help and error text.
+    /// What the app says the control does, or a form field's help and error text.
     pub(crate) description: Range<u32>,
+    /// Describes the control where `description` is empty, unless it only repeats the name.
+    pub(crate) tooltip: Range<u32>,
+    /// The widget this node stands for where their ids differ, as a combobox's input does: what
+    /// is said of the widget goes here.
+    pub(crate) owner: Option<Id>,
     pub(crate) invalid: bool,
     pub(crate) required: bool,
     pub(crate) toggled: Option<bool>,
@@ -54,9 +59,18 @@ pub(crate) struct Access {
     pub(crate) size_of_set: Option<usize>,
     /// For a list item: its index among all, from 0.
     pub(crate) position_in_set: Option<usize>,
+    /// Bounds from its own hit areas rather than its node: a link inside a paragraph.
+    pub(crate) own_rect: bool,
+    /// Speaks for its text, as a button does whatever its role: the text in it is not listed.
+    pub(crate) speaks: bool,
 }
 
 impl Access {
+    /// Whether this node is where widget `id` is described.
+    pub(crate) fn is_of(&self, id: Id) -> bool {
+        self.id == id || self.owner == Some(id)
+    }
+
     pub(crate) fn new(id: Id, node: u32, role: Role) -> Access {
         Access {
             id,
@@ -66,6 +80,8 @@ impl Access {
             value: 0..0,
             placeholder: 0..0,
             description: 0..0,
+            tooltip: 0..0,
+            owner: None,
             invalid: false,
             required: false,
             toggled: None,
@@ -83,6 +99,8 @@ impl Access {
             level: None,
             size_of_set: None,
             position_in_set: None,
+            own_rect: false,
+            speaks: false,
         }
     }
 
@@ -109,6 +127,7 @@ fn speaks_for_children(role: Role) -> bool {
             | Role::ComboBox
             | Role::ListBoxOption
             | Role::MenuItem
+            | Role::MenuItemCheckBox
             | Role::Tab
             | Role::Link
             | Role::ColumnHeader
@@ -124,6 +143,12 @@ fn speaks_for_children(role: Role) -> bool {
 }
 
 impl Context {
+    /// Whether `a` is a link inside text that nothing shows, such as one an ellipsis cuts off.
+    /// It is left out: its text stays in the paragraph's, and nobody can act on what is unseen.
+    fn cut(&self, a: &Access) -> bool {
+        a.own_rect && self.rects_of(a.id).is_none()
+    }
+
     /// Returns this frame's accessibility tree as a full AccessKit tree update.
     ///
     /// # Examples
@@ -180,7 +205,7 @@ impl Context {
         let hidden: Vec<bool> = self
             .access
             .iter()
-            .map(|a| self.layers[a.node as usize] < floor || !seen.insert(a.id))
+            .map(|a| self.layers[a.node as usize] < floor || self.cut(a) || !seen.insert(a.id))
             .collect();
         // Records anywhere inside a widget named by its text are hidden. Parents are recorded after
         // children, so walk each ancestor chain.
@@ -197,9 +222,14 @@ impl Context {
                 {
                     return false;
                 }
+                // An alert or a badge speaks for its text, but its close button is listed.
+                let button = self.access[i].role == Role::Button;
                 let mut ancestor = parents[i];
                 while let Some(p) = ancestor {
-                    if hidden[p] || speaks_for_children(self.access[p].role) {
+                    let role = self.access[p].role;
+                    let listed = button && matches!(role, Role::Alert | Role::Label);
+                    if hidden[p] || (speaks_for_children(role) || self.access[p].speaks) && !listed
+                    {
                         return false;
                     }
                     ancestor = parents[p];
@@ -224,6 +254,7 @@ impl Context {
             }
             let mut node = Node::new(a.role);
             let r = nodes[a.node as usize].rect;
+            let r = (self.rects_of(a.id).map(|(_, full)| full)).filter(|_| a.own_rect).unwrap_or(r);
             node.set_bounds(Rect {
                 x0: f64::from(r.x),
                 y0: f64::from(r.y),
@@ -245,6 +276,8 @@ impl Context {
             }
             if !a.description.is_empty() {
                 node.set_description(text(&a.description));
+            } else if !a.tooltip.is_empty() && text(&a.tooltip) != text(&a.label) {
+                node.set_description(text(&a.tooltip));
             }
             if let Some(shortcut) = a.shortcut {
                 node.set_keyboard_shortcut(shortcut.to_string());
@@ -332,7 +365,8 @@ impl Context {
 
     /// Performs an action requested by assistive technology and returns whether it is supported.
     ///
-    /// Supports click, focus, setting input text and stepping a slider, applied next frame.
+    /// Supports click, focus, setting input text and stepping a slider, applied next frame in the
+    /// order they arrived, each to its own target.
     ///
     /// # Examples
     ///
@@ -367,18 +401,16 @@ impl Context {
         // Only supported actions; disabled widgets ignore them.
         let floor = self.modal_floor();
         let Some(target) = (self.access.iter())
-            .filter(|a| self.layers[a.node as usize] >= floor)
+            .filter(|a| self.layers[a.node as usize] >= floor && !self.cut(a))
             .find(|a| node_id(a.id) == request.target_node)
             .filter(|a| a.actions().any(|action| action == request.action))
         else {
             return false;
         };
-        match request.action {
-            Action::Click => self.access_click = Some(target.id),
-            Action::Focus => {
-                self.focus = Some(target.id);
-                self.focus_visible = true;
-            }
+        let id = target.id;
+        let pending = match request.action {
+            Action::Click => AccessRequest::Click,
+            Action::Focus => AccessRequest::Focus,
             Action::SetValue => {
                 let value = match request.data {
                     Some(ActionData::Value(text)) => text.into(),
@@ -394,22 +426,61 @@ impl Context {
                     }
                     _ => return false,
                 };
-                self.access_value = Some((target.id, value));
+                AccessRequest::SetValue(value)
             }
-            Action::Increment | Action::Decrement => {
-                self.focus = Some(target.id);
-                // Sliders and number inputs step with Up and Down; Left and Right move the caret.
-                let key = if request.action == Action::Increment {
-                    Key::Up
-                } else {
-                    Key::Down
-                };
+            // Sliders and number inputs step with Up and Down; Left and Right move the caret.
+            Action::Increment => AccessRequest::Step(Key::Up),
+            Action::Decrement => AccessRequest::Step(Key::Down),
+            _ => return false,
+        };
+        self.access_requests.push_back((id, pending));
+        true
+    }
+
+    /// Applies the oldest request from assistive technology whose target is still shown above any
+    /// modal, unless this pass has typed input or a pointer click, which go first. Returns whether
+    /// one was applied.
+    pub(crate) fn apply_access_request(&mut self) -> bool {
+        if !self.input.keys.is_empty() || !self.input.text.is_empty() || self.clicked.is_some() {
+            return false;
+        }
+        // An earlier request may have opened a modal or removed the target.
+        let floor = self.modal_floor();
+        let (id, request) = loop {
+            let Some((id, request)) = self.access_requests.pop_front() else {
+                return false;
+            };
+            let mut access = self.access.iter();
+            if access.any(|a| a.id == id && self.layers[a.node as usize] >= floor) {
+                break (id, request);
+            }
+        };
+        match request {
+            AccessRequest::Click => {
+                // A single click, whatever the pointer counted last.
+                (self.clicked, self.clicks) = (Some(id), 1);
+            }
+            AccessRequest::Focus => {
+                self.focus = Some(id);
+                self.focus_visible = true;
+            }
+            AccessRequest::SetValue(text) => self.access_value = Some((id, text)),
+            AccessRequest::Step(key) => {
+                self.focus = Some(id);
                 self.input.keys.push(key);
             }
-            _ => return false,
         }
         true
     }
+}
+
+/// An action from assistive technology waiting for its pass.
+pub(crate) enum AccessRequest {
+    Click,
+    Focus,
+    SetValue(String),
+    /// A key the target steps with.
+    Step(Key),
 }
 
 fn actions(role: Role) -> &'static [Action] {
@@ -420,6 +491,7 @@ fn actions(role: Role) -> &'static [Action] {
         | Role::Switch
         | Role::ListBoxOption
         | Role::MenuItem
+        | Role::MenuItemCheckBox
         | Role::Tab
         | Role::Link
         | Role::ColumnHeader
@@ -439,7 +511,7 @@ fn actions(role: Role) -> &'static [Action] {
             Action::Decrement,
         ],
         // Splitters move with arrow keys, but the direction depends on orientation: no increment.
-        Role::TabList | Role::Splitter => &[Action::Focus],
+        Role::TabList | Role::Splitter | Role::TitleBar => &[Action::Focus],
         _ => &[],
     }
 }

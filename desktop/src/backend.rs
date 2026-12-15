@@ -16,6 +16,11 @@ use cpui::Waker;
 use omnicrawl_api::service::{options_from_process, resolve_kernel_program, KernelLaunch};
 use omnicrawl_api::AgentService;
 use omnicrawl_config::core::runtime::ConfigEnvironment;
+use omnicrawl_config::models::llm::{load_llm_config, LlmConfig};
+use omnicrawl_config::models::model_catalog::{
+    detect_model_options, ensure_current_model_option, ModelOption, MODEL_LIST_TIMEOUT_SECONDS,
+};
+use omnicrawl_config::models::model_store::{load_model_store, ModelStore};
 use omnicrawl_host::kernel::KernelClient;
 use omnicrawl_ipc::bridge::TurnImageAttachment;
 use serde_json::{Map, Value};
@@ -32,8 +37,8 @@ pub enum Command {
     /// 提交一条用户消息。
     /// 文本 + 随消息走的图片（视觉通道）。
     Submit(String, Vec<TurnImageAttachment>),
-    /// 取消当前回合。
-    Cancel,
+    /// 停止界面发起取消时对应的回合。
+    Cancel(String),
     /// 审批决议。
     Confirm {
         run_id: String,
@@ -269,14 +274,15 @@ pub enum Update {
         approval: String,
         effort: String,
         model: String,
+        model_label: String,
         snapshot: String,
     },
     /// 子代理与后台任务。
     Tasks(Vec<TaskRow>),
     /// 当前会话换了名字。
     Renamed(String),
-    /// 模型目录（设置页）。
-    Models(Vec<(String, String, String)>),
+    /// 输入栏与设置页共用同一份模型目录。
+    Models(ModelList),
     /// MCP 状态文本。
     Mcp(String),
     /// Skills 列表。
@@ -471,6 +477,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     let mut net_seen: Option<(u64, String, u64)> = None;
     // 在途的权重下载：有就每轮取一次进度，变了才推。
     let mut model_fetch: Option<ModelFetch> = None;
+    let mut discovery: Option<JoinHandle<ModelList>> = None;
     // 子代理事件的游标：和主回合的事件流分开算（那边是 per-run 的序号）。
     let mut subagent_cursor: u64 = 0;
     // 最近一次界面请求的换会话编号：每次真正把一份正文交给界面就更新它，
@@ -496,9 +503,11 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 }
                 Err(error) => push!(dirty, Update::Failed(error.message)),
             },
-            Ok(Command::Cancel) => {
-                if let Some((run_id, _)) = &active {
-                    let _ = service.cancel_run(run_id);
+            Ok(Command::Cancel(run_id)) => {
+                if active.as_ref().is_some_and(|(id, _)| id == &run_id) {
+                    if let Err(error) = service.cancel_run(&run_id) {
+                        push!(dirty, Update::Notice(format!("停止回合失败：{}", error.message)));
+                    }
                 }
             }
             Ok(Command::Confirm {
@@ -740,7 +749,11 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
             Ok(Command::LoadModels) => {
-                push!(dirty, Update::Models(model_rows(&service)));
+                if discovery.is_none() {
+                    let (models, worker) = load_models(service.environment());
+                    discovery = worker;
+                    push!(dirty, Update::Models(models));
+                }
             }
             Ok(Command::LoadMcp) => push!(dirty, Update::Mcp(service.mcp_status())),
             Ok(Command::LoadSkills) => push!(dirty, Update::Skills(skill_rows(&service))),
@@ -837,18 +850,10 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             }
             Ok(Command::SwitchModel(id)) => match service.switch_model(&id) {
                 Ok(model) => {
+                    // 旧渠道的请求即使稍后完成，也不能覆盖新目录。设置页会主动刷新。
+                    discovery = None;
                     push!(dirty, Update::Notice(format!("已切换模型：{model}")));
-                    push!(dirty, Update::Models(model_rows(&service)));
-                    // 设置页那份数据（当前模型 / 运行期快照）也得跟着回读：界面原先只在
-                    // 打开页面时取一次，切完模型那一栏还停在旧值上。
                     push!(dirty, settings_update(&service));
-                    push!(
-                        dirty,
-                        Update::Ready {
-                            model,
-                            workspace: service.workspace_root().display().to_string(),
-                        }
-                    );
                 }
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
@@ -1209,6 +1214,15 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             }
         }
 
+        if discovery.as_ref().is_some_and(JoinHandle::is_finished) {
+            if let Some(worker) = discovery.take() {
+                let models = worker
+                    .join()
+                    .unwrap_or_else(|_| ModelList::failed("读取模型目录失败"));
+                push!(dirty, Update::Models(models));
+            }
+        }
+
         // 权重下载：每轮取一次快照，比例或文案变了才推（托盘进度环就靠这条）。
         let mut finished: Option<Result<String, String>> = None;
         if let Some(fetch) = model_fetch.as_mut() {
@@ -1264,18 +1278,103 @@ fn config_sections(service: &AgentService) -> Vec<ConfigSection> {
     }
 }
 
-/// 模型目录 → 设置页的行（读失败时返回空表，界面显示「没有可选模型」）。
-fn model_rows(service: &AgentService) -> Vec<(String, String, String)> {
-    match service.model_options() {
-        Ok(options) => options
-            .into_iter()
-            .map(|item| (item.id, item.name, item.provider))
-            .collect(),
-        Err(error) => {
-            let _ = error;
-            Vec::new()
+#[derive(Clone, Default)]
+pub struct ModelList {
+    /// 选择串、显示名、渠道。自定义项用配置键，发现项用当前渠道限定的模型 ID。
+    pub rows: Vec<(String, String, String)>,
+    pub current: String,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl ModelList {
+    fn failed(message: &str) -> Self {
+        Self {
+            error: Some(message.to_owned()),
+            ..Self::default()
         }
     }
+
+    fn local(config: &LlmConfig, store: &ModelStore) -> Self {
+        let mut list = Self {
+            current: config.catalog_key.clone(),
+            loading: true,
+            ..Self::default()
+        };
+        for item in store.models.iter().filter(|item| item.enabled) {
+            list.rows.push((
+                item.key.clone(),
+                item.display_name.clone(),
+                item.profile.clone(),
+            ));
+        }
+        if list.current.is_empty() {
+            list.current = gateway_selection(config, &config.model);
+        }
+        list
+    }
+
+    fn finish(
+        &mut self,
+        config: &LlmConfig,
+        store: &ModelStore,
+        result: Result<Vec<ModelOption>, omnicrawl_config::ConfigError>,
+    ) {
+        self.loading = false;
+        let options = result.unwrap_or_else(|error| {
+            self.error = Some(error.to_string());
+            Vec::new()
+        });
+        for option in ensure_current_model_option(&options, &config.model) {
+            let id = gateway_selection(config, &option.id);
+            if id != self.current
+                && store
+                    .models
+                    .iter()
+                    .any(|item| item.profile == config.profile_id && item.model_id == option.id)
+            {
+                continue;
+            }
+            let provider = if config.profile_id.is_empty() {
+                option.provider
+            } else {
+                config.profile_id.clone()
+            };
+            self.rows.push((id, option.name, provider));
+        }
+    }
+}
+
+fn gateway_selection(config: &LlmConfig, id: &str) -> String {
+    if config.profile_id.is_empty() {
+        id.to_owned()
+    } else {
+        format!("{}/{id}", config.profile_id)
+    }
+}
+
+/// 先交付本地配置。网络请求只持有本次渠道的快照，后台循环仍能处理取消与流式事件。
+fn load_models(env: &ConfigEnvironment) -> (ModelList, Option<JoinHandle<ModelList>>) {
+    let config = match load_llm_config(env) {
+        Ok(config) => config,
+        Err(error) => return (ModelList::failed(error.message()), None),
+    };
+    let store = match load_model_store(env, None) {
+        Ok(store) => store,
+        Err(error) => return (ModelList::failed(error.message()), None),
+    };
+    let local = ModelList::local(&config, &store);
+    let mut complete = local.clone();
+    let worker = thread::spawn(move || {
+        let result = detect_model_options(
+            &config,
+            MODEL_LIST_TIMEOUT_SECONDS,
+            &omnicrawl_api::model_discovery::fetch_model_list,
+        );
+        complete.finish(&config, &store, result);
+        complete
+    });
+    (local, Some(worker))
 }
 
 /// 项目列表 → 设置页的行（名字, 路径, 是否当前工作区）。
@@ -1306,10 +1405,22 @@ fn project_rows(service: &AgentService) -> Vec<(String, String, bool)> {
 /// 写盘失败（或回合在途被内核拒绝）时只有回读才能把它拨回去。
 fn settings_update(service: &AgentService) -> Update {
     let snapshot = service.runtime_snapshot();
+    let model = service.current_model();
+    let env = service.environment();
+    let model_label = load_llm_config(env)
+        .ok()
+        .filter(|llm| llm.model == model && !llm.catalog_key.is_empty())
+        .and_then(|llm| {
+            let store = load_model_store(env, None).ok()?;
+            let record = store.by_key(&llm.catalog_key)?;
+            Some(record.display_name.clone())
+        })
+        .unwrap_or_else(|| model.clone());
     Update::Settings {
         approval: service.approval_mode(),
         effort: service.reasoning_effort(),
-        model: service.current_model(),
+        model,
+        model_label,
         snapshot: serde_json::to_string_pretty(&snapshot).unwrap_or_default(),
     }
 }
@@ -1612,6 +1723,56 @@ fn task_row(value: &Value, cancellable: bool) -> TaskRow {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn composer_models_keep_distinct_keys_and_work_offline() {
+        let data = omnicrawl_config::toml::parse_document(
+            r#"
+            [models.first]
+            profile = "a"
+            model_id = "shared"
+            protocol = "openai_chat_completions"
+            [models.second]
+            profile = "b"
+            model_id = "shared"
+            protocol = "openai_chat_completions"
+            [models.hidden]
+            profile = "b"
+            model_id = "hidden"
+            protocol = "openai_chat_completions"
+            enabled = false
+        "#,
+        )
+        .unwrap();
+        let store = omnicrawl_config::models::model_store::parse_model_store(&data, None).unwrap();
+        let mut config = LlmConfig::with_environment(&ConfigEnvironment::new("", "windows"));
+        config.profile_id = "b".into();
+        config.catalog_key = "second".into();
+        config.model = "shared".into();
+        let mut list = ModelList::local(&config, &store);
+        assert_eq!(list.current, "second");
+        assert!(list.loading);
+        let mut offline = list.clone();
+        offline.finish(
+            &config,
+            &store,
+            Err(omnicrawl_config::ConfigError::new("离线")),
+        );
+        assert!(!offline.loading);
+        assert_eq!(offline.error.as_deref(), Some("离线"));
+        assert_eq!(offline.rows, list.rows);
+        let options = ["shared", "hidden", "vendor/other"].map(|id| ModelOption {
+            id: id.into(),
+            name: id.into(),
+            provider: "vendor".into(),
+        });
+        list.finish(&config, &store, Ok(options.to_vec()));
+        let ids: Vec<_> = list.rows.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(ids, ["first", "second", "b/vendor/other"]);
+        assert_eq!(list.rows[1].2, "b");
+        config.profile_id.clear();
+        assert_eq!(gateway_selection(&config, "legacy"), "legacy");
+    }
 
     /// 事件表 → `fold_events` 要的 `(类型, 载荷)` 视图；载荷先落成 `Value` 好一起借用。
     fn fold(raw: &[(&str, Value)]) -> Vec<HistoryItem> {

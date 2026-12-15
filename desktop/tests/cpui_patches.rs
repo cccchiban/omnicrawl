@@ -1,21 +1,15 @@
-//! cpui 本地补丁（`desktop/vendor/cpui`）的回归测试。
+//! cpui 行为回归测试（`desktop/vendor/cpui` 与桌面端用法）。
 //!
-//! 前两处是上游 0.1.2 的缺陷，靠真实窗口重现太贵，这里用离屏快照把行为钉住：
-//! 1. 输入法组字时，光标落在行尾空格之后会让 `paint.rs` 切片越界（进程崩溃）；
-//! 2. 行尾空格既画不出来、光标也停不进去，看起来就是「空格打不出来」。
+//! 0.3.0 起，原先前五处本地补丁里有四处已被上游收编，这里改为钉上游的对应能力：
+//! 1. 输入法组字时，光标落在行尾空格之后不能切片越界（进程崩溃）；
+//! 2. 行尾空格要能画出来、光标能停进去；
+//! 3. `Ui::take_key` 把键从这一帧的输入里摘走，多行输入框不该再拿它们挪光标；
+//! 4. `Container::stick_to_end` 把定高滚动框钉在末尾，往回滚停在原处；
+//! 5. `TextInput::multiline(最少).max_rows(最多)` 按真实折行行数长高。
 //!
-//! 第三处是本地加的公开方法 `Ui::take_keys`：命令候选菜单要能把 ↑↓ 从输入框手里收走。
-//!
-//! 第四处是本地加的 `Ui::scroll_end` / `Container::follow_end`：定高的滚动框可以钉在末尾
-//! （会话流的思考段与工具输出只露最新几行、跟着长），往回滚才看以前的内容。
-//!
-//! 第五处是 `app/view.rs` 的 `whole_frame`：从最小化回来那一帧整幅重画。差分渲染只补变更块，
-//! 而系统在最小化时已经收回了窗口那份内容，点任务栏缩下去再点回来就整片黑。这一处要真的
-//! 缩窗口才碰得到，回归测试在 `vendor/cpui` 自己的单测里
+//! 上游 0.3.0 仍未修的本地补丁见 `vendor/cpui/src` 里的 OmniCrawl 注释；`whole_frame`
+//! （从最小化回来那一帧整幅重画）的回归测试在 `vendor/cpui/src/app/view.rs` 自己的单测里
 //! （`cargo test` 于 `desktop/vendor/cpui`，`coming_back_from_minimized_paints_whole`）。
-//!
-//! 第六处是 `TextInput::multiline_fit`：多行输入框按真实折行进长（2–10 行），不再由调用方
-//! 用固定列数估行。composer 以前把六行中文估成十二行、封顶十行，框底空出一大片。
 
 use cpui::{App, Context, Key, Offscreen, Theme, Ui};
 
@@ -65,10 +59,9 @@ fn trailing_space_is_visible() {
     assert!(diff > 0, "句尾空格没有画出来，也没有推开光标");
 }
 
-/// `Ui::take_keys`：浮层（命令候选菜单）把 ↑↓ 收走之后，多行输入框不该再拿它们挪光标。
+/// `Ui::take_key`：浮层（命令候选菜单）把 ↑↓ 收走之后，多行输入框不该再拿它们挪光标。
 ///
-/// 这是本地补的那半个 API：`key_pressed` 只是「查」按键，textarea 自己读 `input.keys`，
-/// 不把键从这一帧的输入里摘掉，高亮在动、光标也跟着跳。
+/// 这是 0.2.0 收编的原本地补丁：`take_key` 把键从这一帧的输入里摘掉。
 #[test]
 fn taken_arrow_keys_leave_the_caret_alone() {
     struct Probe {
@@ -80,7 +73,8 @@ fn taken_arrow_keys_leave_the_caret_alone() {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             // 模拟候选菜单：开着时 ↑↓ 归它。
             if self.take {
-                ui.take_keys(&[Key::Up, Key::Down]);
+                ui.take_key(Key::Up);
+                ui.take_key(Key::Down);
             }
             ui.textarea(&mut self.text).multiline(3).autofocus();
         }
@@ -109,10 +103,9 @@ fn taken_arrow_keys_leave_the_caret_alone() {
     assert_ne!(shot(false, true), rest, "↑ 没被收走时该把光标挪走");
 }
 
-/// `TextInput::multiline_fit`：多行输入框按真实折行行数长高，2–10 行夹住。
+/// `TextInput::multiline(最少).max_rows(最多)`：多行输入框按真实折行行数长高。
 ///
-/// composer 以前用固定 78 列估折行，实际编辑区能放一百多列：六行中文被估成十二行、
-/// 封顶十行，框底空出四行——用户报的「输入多行，底部有大片空白」。
+/// 原 `multiline_fit(2, 10)` 被上游 `max_rows` 收编（0.2.0）。
 #[test]
 fn multiline_fit_follows_the_wrapped_rows() {
     struct Fit {
@@ -125,7 +118,7 @@ fn multiline_fit_follows_the_wrapped_rows() {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             let area = match self.rows {
                 Some(rows) => ui.textarea(&mut self.text).multiline(rows),
-                None => ui.textarea(&mut self.text).multiline_fit(2, 10),
+                None => ui.textarea(&mut self.text).multiline(2).max_rows(10),
             };
             self.height = area.response().rect().h;
         }
@@ -160,10 +153,12 @@ fn multiline_fit_follows_the_wrapped_rows() {
     assert!(fit > two && fit < ten, "fit={fit} two={two} ten={ten}");
 }
 
-/// `Ui::scroll_end` / `Container::follow_end`：定高的滚动框开在末尾（最新几行），
+/// `Container::stick_to_end`：定高的滚动框开在末尾（最新几行），
 /// 往回滚能翻到以前的内容，而且**停在翻上去的位置**——不能下一帧又被拽回末尾。
+///
+/// 原 `Ui::scroll_end` / `Container::follow_end` 被上游 `stick_to_end` 收编（0.2.0）。
 #[test]
-fn follow_end_opens_at_the_end_and_scrolls_back() {
+fn stick_to_end_opens_at_the_end_and_scrolls_back() {
     struct Stream {
         follow: bool,
     }
@@ -172,7 +167,7 @@ fn follow_end_opens_at_the_end_and_scrolls_back() {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             let mut area = ui.scroll();
             if self.follow {
-                area = area.follow_end();
+                area = area.stick_to_end();
             }
             // 二十行正文塞进七十二像素的框里，只有末尾几行看得见。
             area.w(400.0).h(72).children(|ui| {
@@ -200,7 +195,7 @@ fn follow_end_opens_at_the_end_and_scrolls_back() {
         ctx.input.scroll = wheel;
         ctx.frame(&mut target, &mut app);
         let scrolled = target.snapshot().pixels.clone();
-        // 滚轮归零后再画一帧：跟随的框如果每帧都把 `follow` 重新打开，这里就会弹回末尾。
+        // 滚轮归零后再画一帧：跟随的框如果每帧都把 follow 重新打开，这里就会弹回末尾。
         ctx.input.scroll = 0.0;
         ctx.frame(&mut target, &mut app);
         (before, scrolled, target.snapshot().pixels.clone())

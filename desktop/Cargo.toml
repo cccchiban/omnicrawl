@@ -14,12 +14,8 @@ description = "OmniCrawl 桌面客户端（cpui 即时模式 GUI），与 TUI �
 
 [dependencies]
 # cpui 走本地 vendored 副本（`vendor/cpui`，见文件末尾的 `[patch.crates-io]`）：
-# 上游 0.1.2 在「输入法组字 + 光标落在行尾空格之后」时会在 paint.rs 里切片越界崩溃，
-# 本地改了那一处（把组字光标夹进行内）；另外补了一个 `Ui::take_keys`——候选菜单要能从
-# 输入框手里收走 ↑↓，否则 textarea 自己读 `input.keys` 挪光标；再补了 `Ui::scroll_end` /
-# `Container::follow_end`——滚动框能钉在末尾并跟着长（思考段与工具输出只露最新几行，
-# 往回滚就能看以前的）。版本号、依赖与上游一致。
-cpui = "0.1"
+# 上游 0.3.0 仍有两处缺陷在本地补着——trim 相关见 patch 说明；版本号、依赖与上游一致。
+cpui = "0.3"
 # 工具卡与附件的图片预览：cpui 只接受 `Bitmap`，解码交给自己做。
 # 与 rust/ 工作区里 TUI 的那份配置保持一致（png/jpeg/gif/webp），再加 bmp 方便看快照。
 image = { version = "0.25", default-features = false, features = [
@@ -69,16 +65,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_HiDpi",
 ] }
 
-# 用本地副本替换 crates.io 上的 cpui：`vendor/cpui/src/paint.rs` 里那一处输入法组字的
-# 切片越界是上游 0.1.2 的 bug（组字时按空格 / Shift+字母会把进程打崩），上游还没修。
-# `Ui::take_keys` 是本地补的公开方法（候选菜单收走 ↑↓，textarea 才不会跟着挪光标）。
-# `Ui::scroll_end` / `Container::follow_end` 也是本地补的：滚动框能钉在末尾并跟着长。
-# `TextInput::multiline_fit` 同理：多行输入框按真实折行行数长高（2–10 行），
-# composer 不再用固定列数估行、把六行正文撑成十行（框底一大片空白）。
-# `app/view.rs` 的 `whole_frame`：只从最小化回来那一帧整幅重画——差分渲染只补变更块，
-# 而系统在最小化时已经收走了窗口那份内容，点任务栏缩下去再点回来会整片黑。
-# 普通重新聚焦（Alt+Tab、托盘里叫回来、再点一次 exe）和被遮挡再露出都不再整幅重画：
-# Windows 的窗口内容由 DWM 留着，每次都重画只会让整页看起来「自己刷新了一遍」。
+# 用本地副本替换 crates.io 上的 cpui：
+# 1) 上游的 `docs/` 指南不进 crates.io 包，vendored 副本里把 `#[cfg(doctest)] mod guides` 去掉了；
+# 2) 见 `vendor/cpui/src/...` 的 OmniCrawl 本地改动注释（每一处都有据可查）。
 # 升级上游时把 vendor 整份换成新版、重新打上这几处补丁即可（回归测试见
 # `tests/cpui_patches.rs`，以及 `vendor/cpui/src/app/view.rs` 自带的单测）。
 [patch.crates-io]

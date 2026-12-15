@@ -6,7 +6,7 @@
 use cpui::{Appearance, IconName, Style, Ui};
 
 use crate::agentview;
-use crate::backend::SessionRow;
+use crate::backend::{ModelList, SessionRow};
 use crate::configview::{self, ConfigSection};
 use crate::entityview;
 
@@ -133,7 +133,7 @@ pub struct SettingsData<'a> {
     pub snapshot: &'a str,
     pub mcp: &'a str,
     pub diagnostics: &'a str,
-    pub models: &'a [(String, String, String)],
+    pub models: &'a ModelList,
     pub skills: &'a [(String, String)],
     pub projects: &'a [(String, String, bool)],
     pub tool_switches: &'a [(String, bool)],
@@ -316,50 +316,40 @@ fn pick(ui: &mut Ui<'_>, current: &mut String, key: &str, title: &str, reserved:
     changed
 }
 
-/// `/model` 的清单：所有渠道的模型按渠道分组铺开，点一条就切过去。
-///
-/// 与设置页「模型」栏的区别只在容器：那边是整页翻着看配置，这里是弹层里就地换一个接着干，
-/// 所以一屏要尽量多的行——渠道名只在换组时画一次，行内只留圆点 + 模型名 + id。
-/// 返回被点中的模型 id。
-pub fn model_picker(
-    ui: &mut Ui<'_>,
-    rows: &[(String, String, String)],
-    current: &str,
-) -> Option<String> {
+/// 单独标记加载中与发现失败，网关离线时本地模型仍可切换。
+fn model_status(ui: &mut Ui<'_>, models: &ModelList) {
+    if let Some(error) = &models.error {
+        ui.text(error).w_fill().text_sm().truncate().tooltip(error);
+    } else if models.loading {
+        ui.text("正在读取网关模型…").text_sm().muted();
+    } else if models.rows.is_empty() {
+        ui.text("没有可用模型").text_sm().muted();
+    }
+}
+
+/// 模型弹窗和设置页按同一选择串标记当前项，允许不同渠道使用相同的模型名。
+pub fn model_picker(ui: &mut Ui<'_>, models: &ModelList) -> Option<String> {
     let mut chosen = None;
-    // 宽度必须定死：cpui 的对话框是 512，而滚动区里的 `available_width` 不是可视宽度
-    // （按它排的列会被推到框外看不见），所以这里给容器一个确定的宽度。
+    // 对话框宽 512，滚动区需要明确的内容宽度。
     ui.container(Style::column().w(440.0).gap(6.0))
         .children(|ui| {
-            if rows.is_empty() {
-                ui.text("正在读取模型目录…").text_sm().muted();
+            model_status(ui, models);
+            if models.rows.is_empty() {
                 return;
             }
-            let mut providers: Vec<&str> = rows.iter().map(|row| row.2.as_str()).collect();
-            providers.sort_unstable();
-            providers.dedup();
-            ui.text(format_args!(
-                "{} 个模型 · {} 个渠道 · 点一条直接切换",
-                rows.len(),
-                providers.len()
-            ))
-            .text_sm()
-            .muted();
-            // 渠道优先、模型名其次：同一个渠道下的模型挨在一起，找起来不用来回扫。
-            let mut sorted: Vec<&(String, String, String)> = rows.iter().collect();
-            sorted.sort_by(|left, right| {
-                (left.2.as_str(), left.0.as_str()).cmp(&(right.2.as_str(), right.0.as_str()))
-            });
-            // 一行一条：名字 + 下面一行「渠道 · 模型 id」，当前那个打勾；整行可点。
-            // 渠道多的机器（十几家）一屏装不下，清单自己滚，最高 400。
             ui.scroll()
                 .style(Style::column().w(430.0).max_h(400.0).gap(2.0))
                 .children(|ui| {
-                    for (id, name, provider) in sorted {
+                    for (id, name, provider) in &models.rows {
+                        let detail = if id.contains('/') || id == name {
+                            provider.clone()
+                        } else {
+                            format!("{provider} · {id}")
+                        };
                         if ui
                             .menu_item(name.as_str())
-                            .description(format_args!("{provider} · {id}"))
-                            .checked(id == current)
+                            .description(detail)
+                            .checked(id == &models.current)
                             .clicked()
                         {
                             chosen = Some(id.clone());
@@ -516,7 +506,7 @@ fn group_by_workspace(rows: &[SessionRow]) -> Vec<(&str, Vec<&SessionRow>)> {
 
 /// 推理强度的六档：取值与内核的 `VALID_REASONING_EFFORTS` 对齐（`none` 也算一档），
 /// 文案与 TUI 设置页一致。原先这里只列到 `high`，`xhigh` / `max` 在界面上根本点不到。
-const EFFORT_LEVELS: [(&str, &str); 6] = [
+pub(crate) const EFFORT_LEVELS: [(&str, &str); 6] = [
     ("none", "关闭"),
     ("low", "低"),
     ("medium", "中"),
@@ -529,7 +519,7 @@ const EFFORT_LEVELS: [(&str, &str); 6] = [
 ///
 /// `disabled` / `off` 是 `none` 的别名，空串表示没配过（运行期也按 `none` 回显）；
 /// 三者都落到「关闭」，否则 `toggle_group` 一个都不点亮，看着像控件坏了。
-fn effort_level(raw: &str) -> &'static str {
+pub(crate) fn effort_level(raw: &str) -> &'static str {
     match omnicrawl_config::models::llm::normalize_reasoning_effort(raw) {
         Ok("low") => "low",
         Ok("medium") => "medium",
@@ -701,25 +691,19 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 text_box(ui, data.snapshot, 300.0);
             }
             SettingsTab::Models => {
-                ui.text("点「切换」换模型：同网关下的模型沿用当前端点，配置过渠道的走渠道凭据。")
-                    .text_sm()
-                    .muted();
-                if data.models.is_empty() {
-                    ui.empty("没有读到模型目录").icon(IconName::Sparkle);
-                }
-                let mut sorted: Vec<&(String, String, String)> = data.models.iter().collect();
-                sorted.sort_by(|left, right| left.0.cmp(&right.0));
-                // 「当前模型」同样是单选：radio 顶掉 `●/○` + 「切换」两件套。
-                let mut current = data.model.to_string();
-                for (id, name, provider) in sorted {
+                model_status(ui, data.models);
+                let mut current = data.models.current.clone();
+                for (id, name, provider) in &data.models.rows {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
                         if pick(ui, &mut current, id, name, 320.0) {
                             action = SettingsAction::SwitchModel(id.clone());
                         }
                         ui.spacer();
-                        ui.text(provider.as_str()).text_sm().muted();
-                        // 同样要定宽：模型 id 有的很长，撑出去会把整列顶宽。
-                        ui.text(id.as_str()).w(180.0).mono().text_sm().muted().truncate();
+                        ui.text(provider.as_str()).w(90.0).text_sm().muted().truncate().tooltip(provider);
+                        let model_id = id.strip_prefix(provider.as_str())
+                            .and_then(|rest| rest.strip_prefix('/'))
+                            .unwrap_or(id);
+                        ui.text(model_id).w(180.0).mono().text_sm().muted().truncate().tooltip(id);
                     });
                     ui.separator();
                 }

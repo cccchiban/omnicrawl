@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::agentview;
 use crate::attach::{self, Attachment};
-use crate::backend::{Backend, Command, HistoryItem, SessionRow, TaskRow, Update};
+use crate::backend::{Backend, Command, HistoryItem, ModelList, SessionRow, TaskRow, Update};
 use crate::chat::Chat;
 use crate::chatview;
 use crate::chrome::TitleAction;
@@ -337,12 +337,13 @@ pub struct Desktop {
     tasks: Vec<TaskRow>,
     approval: String,
     effort: String,
+    model_label: String,
     snapshot: String,
     rename_draft: String,
     /// 设置页当前那一栏。
     settings_tab: SettingsTab,
     /// 设置页其它几栏的数据。
-    models: Vec<(String, String, String)>,
+    models: ModelList,
     mcp: String,
     skills: Vec<(String, String)>,
     projects: Vec<(String, String, bool)>,
@@ -609,10 +610,11 @@ impl Desktop {
             tasks: Vec::new(),
             approval: "auto".to_string(),
             effort: "—".to_string(),
+            model_label: String::new(),
             snapshot: String::new(),
             rename_draft: String::new(),
             settings_tab: SettingsTab::Runtime,
-            models: Vec::new(),
+            models: ModelList::default(),
             mcp: String::new(),
             skills: Vec::new(),
             projects: Vec::new(),
@@ -694,6 +696,7 @@ impl Desktop {
         for update in self.backend.drain() {
             match update {
                 Update::Ready { model, workspace } => {
+                    self.model_label = model.clone();
                     self.meta.model = model.clone();
                     self.meta.workspace = workspace.clone();
                     self.status = "就绪".to_string();
@@ -909,12 +912,14 @@ impl Desktop {
                     approval,
                     effort,
                     model,
+                    model_label,
                     snapshot,
                 } => {
                     self.approval = approval;
                     self.effort = effort;
                     if !model.is_empty() {
                         self.meta.model = model;
+                        self.model_label = model_label;
                     }
                     self.snapshot = snapshot;
                 }
@@ -1031,6 +1036,7 @@ impl Desktop {
             }
             // 流中断、重试：这一轮已计入的估算量作废，速率回到上一次的平均值。
             "assistant.rollback" => {
+                self.chat.rollback_stream();
                 self.stream.rollback();
                 self.usage.live = 0;
                 self.usage.rate = self.stream.rate();
@@ -1273,7 +1279,7 @@ impl Desktop {
         match name {
             "subagent.turn.text" => chat.append_delta(text("text")),
             "subagent.turn.reasoning" => chat.append_reasoning(text("text")),
-            "subagent.turn.rollback" => chat.push_notice("上一段正文作废，重试中…"),
+            "subagent.turn.rollback" => chat.rollback_stream(),
             "subagent.retry" => chat.push_notice(&format!("重试：{}", text("message"))),
             "subagent.tool.started" => {
                 let arguments = data.get("arguments").cloned().unwrap_or(Value::Null);
@@ -1337,6 +1343,13 @@ impl Desktop {
         }
     }
 
+    fn cancel_run(&self, source: &str) {
+        if let Some(run_id) = self.run_id.as_ref() {
+            crate::log::line(&format!("请求停止回合 {run_id}，来源 {source}"));
+            self.backend.send(Command::Cancel(run_id.clone()));
+        }
+    }
+
     /// 键盘快捷键：Ctrl+Z 撤回输入、Esc 取消 / 返回、空输入框里上下键翻历史
     /// （Enter 发送见 `enter_submit`，它得排在画完之后）。
     fn shortcuts(&mut self, ui: &mut Ui<'_>) {
@@ -1349,6 +1362,10 @@ impl Desktop {
         if ui.shortcut_pressed(Shortcut::new('q').ctrl()) {
             crate::tray::request_quit();
             self.should_quit = true;
+            return;
+        }
+        // 选择器自己处理方向键与 Esc，生成中关闭菜单也不能中断回合。
+        if self.model_picker || (self.view == View::Chat && self.palette.effort_open) {
             return;
         }
         if ui.shortcut_pressed(Shortcut::new('z').ctrl()) {
@@ -1365,15 +1382,18 @@ impl Desktop {
                 self.palette.closed = true;
                 return;
             }
+            if self.net.is_some() || !ui.input().preedit.is_empty() {
+                return;
+            }
             if self.pending.is_some() {
                 self.pending = None;
             } else if self.on_preview() {
                 // 只看了一眼的那一页：Esc 退回内核手上这一格，别顺手把回合取消了。
                 self.land_on_live_tab();
-            } else if self.running {
-                self.backend.send(Command::Cancel);
             } else if self.view != View::Chat {
                 self.view = View::Chat;
+            } else if self.running && !self.on_subagent_tab() {
+                self.cancel_run("Esc");
             }
         }
         // 只有输入框空着才抢上下键：里面有字时那是光标移动。
@@ -1526,6 +1546,7 @@ impl Desktop {
             && self.net.is_none()
             && self.pending.is_none()
             && !self.model_picker
+            && !self.palette.effort_open
             && self.lightbox.is_none()
     }
 
@@ -2052,11 +2073,7 @@ impl Desktop {
                 self.backend.send(Command::LoadTasks);
                 self.view = View::Tasks;
             }
-            Action::Models => {
-                // 先进对话页再把选择器抬起来：命令是「直接给一份全渠道清单」，不是「翻设置页」。
-                self.backend.send(Command::LoadModels);
-                self.model_picker = true;
-            }
+            Action::Models => self.open_model_picker(),
             Action::Settings => {
                 self.settings_tab = SettingsTab::Runtime;
                 self.load_settings_tab(SettingsTab::Runtime);
@@ -2317,9 +2334,19 @@ impl Desktop {
         }
     }
 
-    /// `/model`：所有渠道的模型清单一屏铺开，点一条直接切换。
-    ///
-    /// 不复用设置页的「模型」栏：那里是「翻页去看配置」，命令要的是「就地换一个接着干」。
+    fn open_model_picker(&mut self) {
+        if !self.models.loading {
+            self.models = ModelList {
+                loading: true,
+                ..ModelList::default()
+            };
+        }
+        self.model_picker = true;
+        self.palette.closed = true;
+        self.load_settings_tab(SettingsTab::Models);
+    }
+
+    /// 输入栏和 `/model` 共用模型选择窗口。
     fn model_dialog(&mut self, ui: &mut Ui<'_>) {
         // 真要卡住回合的弹层（网络审批 / 工具确认 / 追问）优先，选择器先收起来，别叠两层模态。
         if self.net.is_some() || self.pending.is_some() {
@@ -2334,32 +2361,34 @@ impl Desktop {
         if !ui.is_dialog_open("models") {
             ui.open_dialog("models");
         }
-        // 先把要借的东西挪出 `self`：弹层里要发命令，借 `&self.models` 会和 `&mut self.backend` 打架。
-        let rows = self.models.clone();
-        let current = self.meta.model.clone();
         let mut chosen: Option<String> = None;
         let mut close = false;
         let _ = ui.dialog("models").title("切换模型").children(|ui| {
-            if let Some(id) = crate::views::model_picker(ui, &rows, &current) {
-                chosen = Some(id);
-            }
+            chosen = views::model_picker(ui, &self.models);
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                if !self.models.loading
+                    && (self.models.error.is_some() || self.models.rows.is_empty())
+                    && ui.button("重试").clicked()
+                {
+                    self.load_settings_tab(SettingsTab::Models);
+                }
                 if ui.button("关闭").clicked() {
                     close = true;
                 }
             });
         });
         // Esc 或点遮罩由 cpui 直接关，标志得跟着下来，否则下一帧又弹回来。
-        if !ui.is_dialog_open("models") {
-            self.model_picker = false;
-        }
         if let Some(id) = chosen {
-            self.backend.send(Command::SwitchModel(id));
+            if id != self.models.current {
+                self.backend.send(Command::SwitchModel(id));
+            }
+            close = true;
+        }
+        if close || !ui.is_dialog_open("models") {
             self.model_picker = false;
             ui.close_dialog("models");
-        } else if close {
-            self.model_picker = false;
-            ui.close_dialog("models");
+            self.queue_state.refocus = true;
+            ui.request_repaint();
         }
     }
 
@@ -2370,8 +2399,7 @@ impl Desktop {
                 tray::Action::NewSession => self.new_session("托盘菜单"),
                 tray::Action::CancelRun => {
                     if self.running {
-                        self.backend.send(Command::Cancel);
-                        crate::log::line("托盘菜单：停止当前回合");
+                        self.cancel_run("托盘菜单");
                     }
                 }
             }
@@ -2745,6 +2773,7 @@ impl App for Desktop {
         let switching = self.tab_switch.is_some();
         let mut cancel = false;
         let mut send = false;
+        let mut open_models = false;
         let mut tab_action = tabs::Action::None;
         let mut picked: Option<String> = None;
         // 排队列表里点了撤回：整条要回到输入框重新编辑。
@@ -2769,6 +2798,7 @@ impl App for Desktop {
                 tasks,
                 approval,
                 effort,
+                model_label,
                 snapshot,
                 rename_draft,
                 settings_tab,
@@ -2816,6 +2846,7 @@ impl App for Desktop {
                 preview,
                 palette: palette_state,
                 queue_state,
+                model_picker,
                 ..
             } = self;
 
@@ -3041,8 +3072,16 @@ impl App for Desktop {
                                             &palette,
                                             attach,
                                             palette_state,
-                                            meta.model.as_str(),
+                                            chatview::ComposerSettings {
+                                                model: model_label,
+                                                effort,
+                                                model_picker: *model_picker,
+                                            },
                                         );
+                                        open_models = acted.open_models;
+                                        if let Some(level) = acted.effort {
+                                            settings_action = SettingsAction::Effort(level.to_owned());
+                                        }
                                         send = acted.send;
                                         cancel = cancel || acted.cancel;
                                         picked = acted.picked;
@@ -3197,6 +3236,9 @@ impl App for Desktop {
             }
         }
 
+        if open_models {
+            self.open_model_picker();
+        }
         if let Some(index) = withdraw {
             self.withdraw_queued(index);
         }
@@ -3218,7 +3260,7 @@ impl App for Desktop {
             );
         }
         if cancel {
-            self.backend.send(Command::Cancel);
+            self.cancel_run("停止按钮");
         }
         if send {
             self.submit();
@@ -3303,7 +3345,10 @@ impl App for Desktop {
                 self.backend.send(Command::SetEffort(level));
             }
             SettingsAction::CleanMemory => self.backend.send(Command::CleanMemory),
-            SettingsAction::SwitchModel(id) => self.backend.send(Command::SwitchModel(id)),
+            SettingsAction::SwitchModel(id) => {
+                self.backend.send(Command::SwitchModel(id));
+                self.load_settings_tab(SettingsTab::Models);
+            }
             SettingsAction::SwitchWorkspace(path) => {
                 self.backend.send(Command::SwitchWorkspace(path))
             }

@@ -459,6 +459,13 @@ fn sidebar_sections(
 /// 点一下还要它转一整圈。现在图标直接交给框架的画笔（`painter.icon`）：矢量绘制，
 /// 深浅两套主题都对得上；悬停与按下的淡底也画在同一层 `canvas` 里——它自己就是命中区。
 pub fn send_button(ui: &mut Ui<'_>, running: bool, armed: bool) -> bool {
+    // 发送与停止共用位置。按下和松开跨过状态切换时，旧点击不能触发新动作。
+    ui.key(("send-button", running), |ui| {
+        draw_send_button(ui, running, armed)
+    })
+}
+
+fn draw_send_button(ui: &mut Ui<'_>, running: bool, armed: bool) -> bool {
     let theme = ui.theme();
     let side = 30.0;
     // 正圆：半径吃满边长的一半。
@@ -1459,6 +1466,15 @@ mod tests {
             ctx.frame(&mut target, &mut app);
 
             assert_eq!(app.clicks, 1, "running={running} 时点方钮要能被接住");
+
+            ctx.input.pointer = Some(at);
+            ctx.input.pressed = true;
+            ctx.frame(&mut target, &mut app);
+            app.running = !running;
+            ctx.input.pointer = Some(at);
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(app.clicks, 1, "状态切换前的按下不能触发新动作");
         }
     }
 }

@@ -1,6 +1,7 @@
 //! 对话模型：事件流在这里沉淀成可渲染的块，界面只读数据，不做翻译。
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -26,6 +27,7 @@ pub enum FoldAnchor {
 #[derive(Clone, Copy, Debug)]
 struct ViewAnchor {
     id: u64,
+    index: usize,
     /// 块的顶边相对对话区顶边的偏移（负数表示块顶在视窗上沿之上）。
     offset_y: f32,
 }
@@ -85,6 +87,8 @@ pub struct Block {
 pub struct Chat {
     blocks: Vec<Block>,
     next_id: u64,
+    /// 此次请求之前的块不参与流回滚。
+    stream_start: u64,
     /// 正在流式增长的那块助手消息。
     streaming: Option<u64>,
     /// 正在流式增长的那块思考段。
@@ -96,12 +100,9 @@ pub struct Chat {
     /// 第二次见同类块时已经准了。
     text_scale: f32,
     tool_scale: f32,
-    /// 每块上一帧的高度（实测或估算），外加算它时的正文列宽。
-    ///
-    /// 缓存是长会话能滚得动的关键：一列几百块时，每帧都要按块高累一遍滚动范围，
-    /// 若每次都拿全文重新折行估高，滚轮每动一格就要把整段对话的正文过一遍，
-    /// 越大越卡。算过一次就存下来，之后每帧只是读个数。
+    /// 按块 id 缓存实测或估算高度，位置索引按显示顺序累加这些高度。
     sizes: HashMap<u64, Cached>,
+    heights: HeightIndex,
     /// 正文列这一帧的可用宽度（已被夹到气泡上限内）：估高按它折行。
     ///
     /// 它同时是 `sizes` 的有效宽度——宽度一变，上一帧按旧宽度量到的高度就全作废
@@ -115,6 +116,8 @@ pub struct Chat {
     body_w: f32,
     /// 视窗下沿离内容末尾多远（像素）。0 表示贴底。
     pub scroll: f32,
+    /// 滚轮尚未走完的相对位移。实测校正和流式追加会改变绝对滚动位置。
+    wheel: Option<WheelMotion>,
     /// 对话区上一帧的高度。
     pub pane_h: f32,
     /// 视窗是否已经按真实高度排过一帧。
@@ -125,12 +128,6 @@ pub struct Chat {
     pub laid_out: bool,
     /// 对话区上一帧的矩形 `(x, y, w, h)`：滚轮只在指针位于其中时才动手。
     pub pane: (f32, f32, f32, f32),
-    /// 整列块高之和（不含上下内边距）。
-    ///
-    /// `content_height` → `max_scroll` 每帧都要问好几次（取窗口前夹 `scroll`、`settle`、
-    /// 滚轮）。以前每次都把整列重算一遍，块一多就是「滚轮每动一格扫一次全表」。
-    /// 现在只有块高真的变了才加减这一笔。
-    total: f32,
     /// 每块「画成什么样」的缓存（解析好的 Markdown、工具卡正文、思考段折行）。
     visuals: VisualCache,
     /// 上一帧画面的首块下标：量到更高的块时靠它判断「这块在视窗上面还是视窗里」。
@@ -173,6 +170,11 @@ pub const GAP: f32 = 12.0;
 /// 末尾那块会正好被这圈内边距顶出可视区，尾巴看不见。
 pub const BODY_PAD: f32 = 20.0;
 
+struct WheelMotion {
+    remaining: f32,
+    last_frame: Duration,
+}
+
 /// 正文列最宽：助手消息与工具卡都收在这个气泡宽度内（与 `toolcard::BUBBLE_MAX_W` 同一个数）。
 const TEXT_MAX_W: f32 = crate::toolcard::BUBBLE_MAX_W;
 /// 正文列再窄也不按它估：窄到几十像素时估出来的行数是假的，不如留个下限。
@@ -203,6 +205,66 @@ struct Cached {
     height: f32,
     rev: u64,
     measured: bool,
+}
+
+/// 树状数组，节点 i（从 1 起）保存以它结尾的 lowbit(i) 块的总高。
+/// 改一块高度和按坐标定位都只走 O(log n) 个节点。长会话的累加用双精度，
+/// 算完相对视窗的位移再转成排版用的 f32。
+#[derive(Default)]
+struct HeightIndex {
+    sums: Vec<f64>,
+}
+
+impl HeightIndex {
+    fn prefix(&self, mut end: usize) -> f64 {
+        let mut sum = 0.0;
+        while end > 0 {
+            sum += self.sums[end - 1];
+            end &= end - 1;
+        }
+        sum
+    }
+
+    fn push(&mut self, height: f32) {
+        let end = self.sums.len() + 1;
+        let start = end & (end - 1);
+        let mut sum = f64::from(height);
+        let mut cursor = end - 1;
+        while cursor > start {
+            sum += self.sums[cursor - 1];
+            cursor &= cursor - 1;
+        }
+        self.sums.push(sum);
+    }
+
+    fn total(&self) -> f64 {
+        self.prefix(self.sums.len())
+    }
+
+    fn update(&mut self, index: usize, old: f32, new: f32) {
+        let delta = f64::from(new) - f64::from(old);
+        let mut node = index + 1;
+        while node <= self.sums.len() {
+            self.sums[node - 1] += delta;
+            node += node & node.wrapping_neg();
+        }
+    }
+
+    /// 第一个累计高度达到 y 的区间终点（开区间），至少保留一块。
+    fn end_at(&self, y: f64) -> usize {
+        let mut end = 0;
+        let mut top = 0.0;
+        let mut step = self.sums.len().next_power_of_two();
+        while step > 0 {
+            let next = end + step;
+            if next <= self.sums.len() && top + self.sums[next - 1] < y {
+                top += self.sums[next - 1];
+                end = next;
+            }
+            step >>= 1;
+        }
+        (end + 1).min(self.sums.len())
+    }
 }
 
 /// 一列正文按 `width` 折行能排下多少「汉字宽」。
@@ -301,18 +363,20 @@ impl Chat {
         Chat {
             blocks: Vec::new(),
             next_id: 1,
+            stream_start: 1,
             streaming: None,
             reasoning: None,
             sizes: HashMap::new(),
+            heights: HeightIndex::default(),
             layout_w: TEXT_MAX_W,
             body_w: TEXT_MAX_W,
             text_scale: 1.0,
             tool_scale: 1.0,
             scroll: 0.0,
+            wheel: None,
             pane_h: 600.0,
             laid_out: false,
             pane: (0.0, 0.0, 0.0, 0.0),
-            total: 0.0,
             visuals: VisualCache::default(),
             window_start: 0,
             overscan: 0.0,
@@ -348,10 +412,11 @@ impl Chat {
 
     /// 清空（切换会话、新建会话、归档之后）。
     pub fn clear(&mut self) {
+        self.wheel = None;
         self.blocks.clear();
         self.sizes.clear();
         self.visuals.clear();
-        self.total = 0.0;
+        self.heights.sums.clear();
         self.window_start = 0;
         self.overscan = 0.0;
         self.view_anchor = None;
@@ -359,6 +424,7 @@ impl Chat {
         self.bar_hot = false;
         self.bar_drag = None;
         self.next_id = 1;
+        self.stream_start = 1;
         self.streaming = None;
         self.reasoning = None;
         self.scroll = 0.0;
@@ -373,9 +439,10 @@ impl Chat {
         self.pane_h = other.pane_h;
         self.pane = other.pane;
         self.laid_out = other.laid_out;
-        self.layout_w = other.layout_w;
         self.text_scale = other.text_scale;
         self.tool_scale = other.tool_scale;
+        // 预览到货时已经装入历史，要同步修正已有块的宽度和高度。
+        self.set_layout_width(other.body_w + BODY_PAD * 2.0);
     }
 
     /// 补一条完整助手消息（历史回放用，不进流式状态）。
@@ -417,7 +484,7 @@ impl Chat {
     /// 每帧要对可见的每一块记一次，按 id 从头找到尾，块一多就是「一屏十几块 × 几千块」
     /// 的比较量，白白压在滚动的这条路上。
     pub fn measure_at(&mut self, index: usize, id: u64, height: f32) {
-        if height <= 0.0 {
+        if !height.is_finite() || height <= 0.0 {
             return;
         }
         // 块表刚动过（折叠空思考段会删块）、下标对不上：退回按 id 找。
@@ -439,7 +506,7 @@ impl Chat {
                 return;
             }
         }
-        let width = cached.map_or(self.layout_w, |entry| entry.width);
+        let width = self.text_width(index);
         let rev = self.blocks[index].rev;
         // 高度没变就别写：每帧都覆盖一遍会让「内容没变」这件事消失，整列总高跟着抖，
         // 滚动范围也跟着抖（滚轮一停就看到内容在脚下微动）。
@@ -482,7 +549,7 @@ impl Chat {
         }
         let previous = cached.map(|entry| entry.height);
         self.store(
-            id,
+            index,
             Cached {
                 width,
                 height,
@@ -508,7 +575,6 @@ impl Chat {
         }
     }
 
-    /// 写一块的高度缓存并维护整列总高（`content_height` 每帧都要用）。
     /// 这一帧的窗口是否和上一帧完全一样（起止块、滚动量、估高用的两级宽度）。
     /// 按实高校正依赖上一趟的 `body_resp`，只有窗口没动时那组数字才对得上。
     pub fn window_settled(&mut self, start: usize, end: usize) -> bool {
@@ -568,7 +634,7 @@ impl Chat {
         if sum <= 0.0 {
             return false;
         }
-        let before_total = self.total;
+        let before_total = self.heights.total();
         let mut changed = false;
         for (&index, &weight) in targets.iter().zip(weights.iter()) {
             let old = self.height_of(index);
@@ -583,7 +649,7 @@ impl Chat {
                 .get(&id)
                 .map_or_else(|| self.text_width(index), |entry| entry.width);
             self.store(
-                id,
+                index,
                 Cached {
                     width,
                     height: new,
@@ -593,7 +659,7 @@ impl Chat {
             );
             changed = true;
         }
-        let changed_total = self.total - before_total;
+        let changed_total = (self.heights.total() - before_total) as f32;
         // 不在底部时，整列高度一变，`scroll` 这个「离内容底多远」的坐标会把视窗
         // 整段推走：总量少了多少，用户正在看的那一行就往上跳多少。校正完把同一截
         // 抵进 `scroll`，视窗上沿钉在原处。贴底（`scroll == 0`）不加：那里本来就该
@@ -610,17 +676,31 @@ impl Chat {
         changed
     }
 
-    fn store(&mut self, id: u64, entry: Cached) {
-        match self.sizes.insert(id, entry) {
-            Some(old) => self.total += entry.height - old.height,
-            None => self.total += entry.height,
+    fn store(&mut self, index: usize, entry: Cached) {
+        let id = self.blocks[index].id;
+        if let Some(old) = self.sizes.insert(id, entry) {
+            self.heights.update(index, old.height, entry.height);
+            if old.rev != entry.rev {
+                self.reconcile_key = None;
+            }
+        } else {
+            self.reindex_from(index);
+            self.preserve_history(index, entry.height);
         }
     }
 
-    /// 丢掉一块的高度缓存（正文变了：估高作废），总高同步扣掉。
-    fn forget(&mut self, id: u64) {
-        if let Some(old) = self.sizes.remove(&id) {
-            self.total -= old.height;
+    /// 追加通常只写末项。迟到的思考段插到回复前面或被移除时，重建受影响的后缀。
+    fn reindex_from(&mut self, index: usize) {
+        self.heights.sums.truncate(index);
+        for block in &self.blocks[index..] {
+            self.heights.push(self.sizes[&block.id].height);
+        }
+    }
+
+    /// 正文从底部定位。翻看历史时，抵消正在读的块及其下方的增量。
+    fn preserve_history(&mut self, index: usize, delta: f32) {
+        if self.scroll > 0.0 && self.view_anchor.is_none() && index >= self.window_start {
+            self.scroll = (self.scroll + delta).clamp(0.0, self.max_scroll());
         }
     }
 
@@ -640,17 +720,7 @@ impl Chat {
         // 新块当场估一次：整列总高必须完整（少算一块，滚动范围就少一截，滚不到最早），
         // 而按需去算的话，没露过面的块永远补不上这一笔。
         let index = self.blocks.len() - 1;
-        let height = self.compute_height(index);
-        let width = self.text_width(index);
-        self.store(
-            id,
-            Cached {
-                width,
-                height,
-                rev: id,
-                measured: false,
-            },
-        );
+        self.estimate(index);
         id
     }
 
@@ -671,8 +741,34 @@ impl Chat {
 
     /// 新回合开始：上一段流式消息到此结束。
     pub fn begin_run(&mut self) {
+        self.stream_start = self.next_id;
         self.streaming = None;
         self.close_reasoning();
+    }
+
+    /// 重试只撤回当前请求的增量，保留已经执行的工具和之前的回复。
+    pub fn rollback_stream(&mut self) {
+        self.streaming = None;
+        self.reasoning = None;
+        while let Some(block) = self.blocks.last() {
+            let pending = block.tool.as_ref().is_some_and(|tool| tool.pending);
+            if block.id < self.stream_start
+                || (!pending && !matches!(block.kind, Kind::Assistant | Kind::Thinking))
+            {
+                break;
+            }
+            let id = block.id;
+            self.blocks.pop();
+            self.heights.sums.pop();
+            self.visuals.forget(id);
+            let removed = self.sizes.remove(&id).expect("每块都有估高");
+            if self.view_anchor.is_some_and(|anchor| anchor.id == id) {
+                self.clear_view_anchor();
+            }
+            self.window_start = self.window_start.min(self.blocks.len());
+            self.preserve_history(self.blocks.len(), -removed.height);
+        }
+        self.reconcile_key = None;
     }
 
     /// 思考段增量：逐字接到当前的思考块后面。
@@ -690,7 +786,7 @@ impl Chat {
             return;
         }
         if let Some(id) = self.reasoning {
-            if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
+            if let Some(block) = self.blocks.iter_mut().rev().find(|b| b.id == id) {
                 block.text.push_str(delta);
                 block.rev = block.rev.wrapping_add(1);
                 return;
@@ -719,18 +815,7 @@ impl Chat {
                     rev: id,
                 },
             );
-            // 插在中间：这块在总高里也得算一笔。
-            let height = self.compute_height(index);
-            let width = self.text_width(index);
-            self.store(
-                id,
-                Cached {
-                    width,
-                    height,
-                    rev: id,
-                    measured: false,
-                },
-            );
+            self.estimate(index);
             self.reasoning = Some(id);
             return;
         }
@@ -741,10 +826,12 @@ impl Chat {
     /// 收起思考段：正文或工具开始时调用（空思考块直接丢掉，免得留一行「思考」）。
     pub fn close_reasoning(&mut self) {
         if let Some(id) = self.reasoning.take() {
-            if let Some(index) = self.blocks.iter().position(|b| b.id == id) {
+            if let Some(index) = self.blocks.iter().rposition(|b| b.id == id) {
                 if self.blocks[index].text.trim().is_empty() {
                     self.blocks.remove(index);
-                    self.forget(id);
+                    let removed = self.sizes.remove(&id).expect("每块都有估高");
+                    self.reindex_from(index);
+                    self.preserve_history(index, -removed.height);
                     self.visuals.forget(id);
                     if self.window_start > index {
                         self.window_start -= 1;
@@ -757,7 +844,7 @@ impl Chat {
     /// 正在流式增长的那块助手正文在块表里的位置（没了就当没有）。
     fn streaming_index(&self) -> Option<usize> {
         let id = self.streaming?;
-        self.blocks.iter().position(|block| block.id == id)
+        self.blocks.iter().rposition(|block| block.id == id)
     }
 
     /// 助手增量：没有流式块就起一块，有就往后接。
@@ -767,7 +854,7 @@ impl Chat {
         }
         self.close_reasoning();
         if let Some(id) = self.streaming {
-            if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
+            if let Some(block) = self.blocks.iter_mut().rev().find(|b| b.id == id) {
                 block.text.push_str(delta);
                 // 版本一变，旧的估高与解析结果一起作废，下一帧重算。
                 block.rev = block.rev.wrapping_add(1);
@@ -783,8 +870,7 @@ impl Chat {
     /// 已经因为 `tool.call_started` 立过卡片时走「回填」分支：更新参数、摘掉 pending 标记，
     /// 不新建第二张卡。
     pub fn tool_started(&mut self, call_id: &str, name: &str, arguments: Value) {
-        self.close_reasoning();
-        self.streaming = None;
+        self.begin_run();
         if let Some(tool) = self.tool_mut(call_id) {
             // 回填：历史回放里 `tool_result` 那一半不带名字，空名不能把请求那一半写好的名字盖掉。
             if !name.trim().is_empty() {
@@ -797,7 +883,7 @@ impl Chat {
         }
         let name = if name.trim().is_empty() { "tool" } else { name };
         let id = self.push(Kind::Tool, String::new());
-        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
+        if let Some(block) = self.blocks.last_mut().filter(|b| b.id == id) {
             block.tool = Some(Tool {
                 call_id: call_id.to_string(),
                 name: name.to_string(),
@@ -822,7 +908,7 @@ impl Chat {
         self.close_reasoning();
         self.streaming = None;
         let id = self.push(Kind::Tool, String::new());
-        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
+        if let Some(block) = self.blocks.last_mut().filter(|b| b.id == id) {
             block.tool = Some(Tool {
                 call_id: call_id.to_string(),
                 name: name.to_string(),
@@ -967,6 +1053,7 @@ impl Chat {
         let Some(index) = self.blocks.iter().position(|block| block.id == block_id) else {
             return;
         };
+        self.wheel = None;
         // 屏幕坐标换成相对对话区顶边的偏移：窗口移动后锚点仍然有效。
         // 坐标必须是有限数：NaN 会一路传进 `shift`，cpui 会把整列都裁掉，
         // 表现就是「点一下整段会话消失」。拿不到可信坐标时宁可不立锚点。
@@ -986,7 +1073,7 @@ impl Chat {
         let width = self.text_width(index);
         let height = self.compute_height(index);
         self.store(
-            block_id,
+            index,
             Cached {
                 width,
                 height,
@@ -1039,6 +1126,7 @@ impl Chat {
             }
             self.view_anchor = Some(ViewAnchor {
                 id: block_id,
+                index,
                 offset_y,
             });
             crate::log::line(&format!(
@@ -1066,14 +1154,14 @@ impl Chat {
 
     /// 用户主动滚动（滚轮 / 滚动条 / 回到最新）后，锚点就该交还给普通滚动位置。
     pub fn clear_view_anchor(&mut self) {
+        self.wheel = None;
         self.view_anchor = None;
     }
 
     /// 兜底回到最新一块：当锚点或块高算出的整列位置离谱到视窗外时，
     /// 至少不要把整段会话留在空白里。正常路径不该走到这里。
     pub fn jump_to_latest(&mut self) {
-        self.view_anchor = None;
-        self.scroll = 0.0;
+        self.to_latest();
         self.overscan = self.pane_h.max(320.0);
     }
 
@@ -1096,6 +1184,7 @@ impl Chat {
         {
             self.push(Kind::Assistant, result);
         }
+        self.stream_start = self.next_id;
     }
 
     /// [start, end) 这些块画出来有多高。没测过的按估算值算。
@@ -1115,7 +1204,7 @@ impl Chat {
     /// 第 index 块的高度：没量过的按内容估（估得太小会让「最多能滚多远」严重偏低，
     /// 表现就是怎么滚也到不了最早那一块）。
     ///
-    /// 缓存命中就是读个数：长会话每帧都要把整列累一遍，重算折行会把滚轮拖垮。
+    /// 缓存命中就是读个数，窗口以外的块继续沿用上次的高度。
     /// 版本对不上（正文刚长过 / 工具状态刚翻过）就当没算过——不删条目是为了让整列总高
     /// 一直有这一块的分量，遇到再重估。
     fn height_of(&mut self, index: usize) -> f32 {
@@ -1127,12 +1216,13 @@ impl Chat {
         let id = block.id;
         let rev = block.rev;
         let width = self.text_width(index);
-        if let Some(entry) = self.sizes.get(&id) {
-            if entry.rev == rev && (entry.width - width).abs() < 0.5 {
-                return entry.height;
-            }
+        let entry = self.sizes[&id];
+        if entry.rev == rev && (entry.width - width).abs() < 0.5 {
+            return entry.height;
         }
-        self.estimate(index)
+        let height = self.estimate(index);
+        self.preserve_history(index, height - entry.height);
+        height
     }
 
     /// 这块正文按多宽折行：提问气泡自己有宽度上限，其余按正文列宽。
@@ -1181,7 +1271,7 @@ impl Chat {
         let height = self.compute_height(index);
         let rev = self.blocks[index].rev;
         self.store(
-            self.blocks[index].id,
+            index,
             Cached {
                 width,
                 height,
@@ -1222,7 +1312,6 @@ impl Chat {
         self.body_w = body_w;
         // 思考段是按宽度折的行，缓存那一批作废（其余几种与宽度无关）。
         self.visuals.drop_thoughts();
-        let mut delta = 0.0;
         for block in &self.blocks {
             // 工具卡按 `body_w` 折行，宽度标签留旧值：下次露出来时 `height_of`
             // 会发现对不上、按新宽度重估（这里按比例缩会把标题行也缩掉）。
@@ -1234,32 +1323,73 @@ impl Chat {
             let Some(entry) = self.sizes.get_mut(&block.id) else {
                 continue;
             };
-            entry.width = after;
-            // 思考段（只露固定几行、高度封顶）不随宽度变。
-            if block.kind == Kind::Thinking || before <= 0.0 {
+            // 思考段的折行数也受宽度影响，与工具卡一样留待露出时更新。
+            if block.kind == Kind::Thinking || before == after {
                 continue;
             }
+            entry.width = after;
+            // 缩放值只能用于定位。跨屏长回复需要允许正文实高再次校正。
+            entry.measured = false;
             // 已折好的行数大致按 1/宽度 走，于是「去掉内边距的那一截」整体乘同一个比例。
             let ratio = (before / after).clamp(0.2, 5.0);
             let body = (entry.height - pad).max(0.0);
             let next = pad + body * ratio;
-            delta += next - entry.height;
             entry.height = next;
         }
-        self.total += delta;
+        self.reindex_from(0);
     }
 
     /// 整段对话排出来有多高（含上下内边距）。
-    ///
-    /// 直接读 [`Chat::total`]：这是每帧都要问好几次的数（取窗口前夹 `scroll`、`settle`、
-    /// 滚轮），按块现累一遍在长会话里就是一笔固定开销。
-    pub fn content_height(&mut self) -> f32 {
-        BODY_PAD * 2.0 + self.total
+    pub fn content_height(&self) -> f32 {
+        BODY_PAD * 2.0 + self.heights.total() as f32
     }
 
     /// 最多能往前滚多少：内容比视窗高多少就是多少。
-    pub fn max_scroll(&mut self) -> f32 {
+    pub fn max_scroll(&self) -> f32 {
         (self.content_height() - self.pane_h).max(0.0)
+    }
+
+    /// 每个滚轮刻度先走一段，余量随时间衰减。每帧可有多趟布局，同一时间只推进一次。
+    /// 返回是否需要续帧。小幅触控板输入和触屏拖动直接跟手。
+    pub fn wheel_frame(&mut self, dy: f32, now: Duration, smooth: bool) -> bool {
+        if !smooth || !dy.is_finite() || (dy != 0.0 && dy.abs() < 32.0) {
+            self.wheel = None;
+            if dy.is_finite() && dy != 0.0 {
+                self.scroll_by(dy);
+            }
+            return false;
+        }
+        if self.wheel.is_none() && dy == 0.0 {
+            return false;
+        }
+        let (pending, elapsed) = self
+            .wheel
+            .take()
+            .filter(|motion| motion.remaining * dy >= 0.0)
+            .map(|motion| (motion.remaining, now.saturating_sub(motion.last_frame)))
+            .unwrap_or_default();
+        // 快滚时限制拖尾距离，不给大幅跳转或到边界后的回滚留积压。
+        let distance = pending + dy;
+        let room = if distance > 0.0 {
+            self.max_scroll() - self.scroll
+        } else {
+            self.scroll
+        };
+        let decay = (-elapsed.as_secs_f32() / 0.025).exp();
+        let mut remaining = (pending * decay + dy * 0.55).clamp(-40.0, 40.0);
+        if remaining.abs() < 0.5 || distance.abs() >= room {
+            remaining = 0.0;
+        }
+        if distance != remaining {
+            self.scroll_by(distance - remaining);
+        }
+        if remaining != 0.0 {
+            self.wheel = Some(WheelMotion {
+                remaining,
+                last_frame: now,
+            });
+        }
+        self.wheel.is_some()
     }
 
     /// 滚轮：`dy` 为正表示内容往下走，也就是往前看更早的。
@@ -1268,15 +1398,21 @@ impl Chat {
     /// 多远、再按未测量块估高反推」那一圈：那圈正是折叠后位置跳动的来源。
     /// 等锚点被搬出视窗附近，再交还给普通滚动。
     pub fn scroll_by(&mut self, dy: f32) {
+        let max = self.max_scroll();
+        let next = (self.scroll + dy).clamp(0.0, max);
         if let Some(mut anchor) = self.view_anchor {
-            anchor.offset_y += dy;
-            if anchor.offset_y > -self.pane_h && anchor.offset_y < self.pane_h * 2.0 {
+            anchor.offset_y += next - self.scroll;
+            if next > 0.0
+                && next < max
+                && anchor.offset_y > -self.pane_h
+                && anchor.offset_y < self.pane_h * 2.0
+            {
                 self.view_anchor = Some(anchor);
-                return;
+            } else {
+                self.view_anchor = None;
             }
-            self.view_anchor = None;
         }
-        self.scroll = (self.scroll + dy).clamp(0.0, self.max_scroll());
+        self.scroll = next;
     }
 
     /// 回到最新。
@@ -1306,19 +1442,6 @@ impl Chat {
     /// 这一帧是否带着视窗外的预画带（`measure_at` 据此决定要不要挪 `scroll`）。
     pub fn overscan_active(&self) -> bool {
         self.overscan > 0.0
-    }
-
-    /// 每块顶边到内容顶部的距离。只在锚点取窗口时用：从锚点块往下铺，
-    /// 需要知道锚点块自己的内容坐标；`tops` 的长度是块数 + 1（末尾是总高）。
-    fn tops(&mut self) -> Vec<f32> {
-        let mut tops = Vec::with_capacity(self.blocks.len() + 1);
-        let mut top = 0.0;
-        tops.push(top);
-        for index in 0..self.blocks.len() {
-            top += self.height_of(index);
-            tops.push(top);
-        }
-        tops
     }
 
     /// 某一块在对话区里的顶边（窗口坐标）。`start` 是本帧正文窗口的第一块，
@@ -1364,36 +1487,38 @@ impl Chat {
         {
             self.view_anchor = None;
         }
-        // 折叠后的锚点优先：视窗从被点块往下铺，不再看视窗下面有多少块、
-        // 它们的估高加起来差多少。这里每一帧重算 `tops`，块数不多，
-        // 而且只在用户刚折叠、还没继续滚动时走到。
+        // 折叠后从锚点向两边铺，只有在中间增删过块时才按 id 重找下标。
         if let Some(anchor) = self.view_anchor {
-            if let Some(index) = self.blocks.iter().position(|block| block.id == anchor.id) {
-                let tops = self.tops();
-                // 正文列只排 `start..end` 这几块，`shift` 是相对这段局部的位移，
-                // 不是相对整篇内容的绝对坐标。以前锚点用 `tops[index]`（绝对）算
-                // `shift`，只要视窗上面还有块（start > 0），块就会被再往下推
-                // `tops[start]` 那么多像素——点击展开后整段跳到最底部就是这么来的。
+            let index = if self
+                .blocks
+                .get(anchor.index)
+                .is_some_and(|b| b.id == anchor.id)
+            {
+                Some(anchor.index)
+            } else {
+                self.blocks.iter().position(|block| block.id == anchor.id)
+            };
+            if let Some(index) = index {
+                self.view_anchor = Some(ViewAnchor { index, ..anchor });
                 let mut start = index;
-                while start > 0 && tops[index] - tops[start] < anchor.offset_y {
+                let mut body_top = anchor.offset_y;
+                while start > 0 && body_top > 0.0 {
                     start -= 1;
+                    body_top -= self.height_of(start);
                 }
-                let local = tops[index] - tops[start];
-                let shift = anchor.offset_y - BODY_PAD - local;
+                let shift = body_top - BODY_PAD;
                 // 从锚点块往下铺到盖住下沿，并多铺一块，最后一块按估高可能矮了一点。
+                let anchor_height = self.height_of(index);
+                let mut body_bottom = anchor.offset_y + anchor_height;
                 let mut end = index + 1;
-                let pre_draw = self.overscan.max(0.0);
-                while end < len
-                    && shift + BODY_PAD + (tops[end] - tops[start])
-                        < self.pane_h + pre_draw
-                {
+                while end < len && body_bottom < self.pane_h + self.overscan {
+                    body_bottom += self.height_of(end);
                     end += 1;
                 }
                 if end < len {
+                    body_bottom += self.height_of(end);
                     end += 1;
                 }
-                let body_top = shift + BODY_PAD;
-                let body_bottom = body_top + (tops[end] - tops[start]);
                 // 锚点窗口已经排到会话末尾，却还够不到视窗下沿：再钉着锚点只会在
                 // 底部留一大块空白。直接回到最新，让最后一块贴着输入框。
                 if end == len && body_bottom < self.pane_h - BODY_PAD - 0.5 {
@@ -1408,7 +1533,6 @@ impl Chat {
                 let short_content = start == 0 && end == len && body_bottom < self.pane_h - 0.5;
                 // 锚点块自己只要还有一截在视窗里，就不能判失效：会话最末尾的块
                 // 下面本来就没有内容，硬要求“正文盖满视窗”会把它错误地打回普通滚动。
-                let anchor_height = tops[index + 1] - tops[index];
                 let anchor_visible =
                     anchor.offset_y < self.pane_h - 0.5 && anchor.offset_y + anchor_height > 0.5;
                 // 正文自己的上下内边距不算「没盖住」：内容从 20px 处开始、
@@ -1418,11 +1542,11 @@ impl Chat {
                     || (end == len && body_bottom >= self.pane_h - BODY_PAD - 0.5);
                 // 锚点把这一块钉到了视窗外、或者铺下来的内容盖不住视窗：不能硬画，
                 // 否则就是「点一下整段会话都不见了」。退回普通滚动，至少画面还在。
+                // 把锚点换回普通滚动坐标，离开锚点时仍落在同一行。
+                let tail = self.heights.total() - self.heights.prefix(index);
+                self.scroll = (tail as f32 + BODY_PAD + anchor.offset_y - self.pane_h)
+                    .clamp(0.0, self.max_scroll());
                 if anchor_visible || (top_ok && bottom_ok) || short_content {
-                    // 滚动条仍然要跟着走：把锚点换算回「视窗离内容底多远」。
-                    let view_top = tops[index] - anchor.offset_y;
-                    let max = self.max_scroll();
-                    self.scroll = (self.content_height() - self.pane_h - view_top).clamp(0.0, max);
                     self.window_start = start;
                     return (start, end, shift);
                 }
@@ -1430,9 +1554,6 @@ impl Chat {
                 // 再交给下面按实测 / 估高排窗口；否则旧 `scroll` 一帧就能把人甩到别处。
                 // 同时补一屏预画：折叠后下面那些块可能从没量过，估高会让窗口提前收口，
                 // 当场多画一屏把它们量出来，才不会留几秒空白等下一次鼠标事件。
-                let view_top = tops[index] - anchor.offset_y;
-                let max = self.max_scroll();
-                self.scroll = (self.content_height() - self.pane_h - view_top).clamp(0.0, max);
                 self.overscan = self.pane_h.max(320.0);
                 self.view_anchor = None;
                 crate::log::line(&format!(
@@ -1445,54 +1566,24 @@ impl Chat {
             }
         }
         let pane = self.pane_h.max(1.0);
-        let scroll = self.scroll.clamp(0.0, self.max_scroll());
-        let top = scroll + pane;
-        // 从末尾往回量，只走盖住视窗的那几块。以前是先给整列算一遍底边位置再二分，
-        // 长会话里块数以千计，滚轮每动一格就把全表扫一遍——这也是上下滑动发涩的主因之一。
-        //
-        // 不补 `GAP`：块高里已经含了自己那条上间距，多补一次就会把窗口里、
-        // 窗口下每一块都算高一截，偏移跟着整列往上飘。
-        let mut running = 0.0; // 已经在手里的块（`cursor+1..`）的总高 = 第 cursor 块底边离内容底的距离
-        let mut cursor = len;
-        let mut end = len;
-        let mut seen_end = false;
-        // 第 `end - 1` 块底边离内容底的距离（`offsets[end-1]`）。
-        let mut offsets_end = 0.0;
-        // 窗口里这些块自己的总高。
-        let mut used = 0.0;
-        let mut start = len;
-        // 视窗下沿之外还允许画 `overscan` 像素。多画的块不计入「可见」的定位基准：
-        // 它们的块高同时进 `used`、同时从 `offsets_end` 里退出，`shift` 一进一出抵消，
-        // 可见内容在屏幕上的位置不变，只是下面多铺了一层来量高 / 填空白。
-        let overscan = self.overscan.max(0.0);
-        let below = (scroll - overscan).max(0.0);
-        while cursor > 0 {
-            cursor -= 1;
-            let height = self.height_of(cursor);
-            if !seen_end {
-                // 整块都掉到「视窗下沿 + 预画带」以下的，不画（第一块例外：极矮的窗口也得画点东西）。
-                if cursor > 0 && running + height < below {
-                    running += height;
-                    continue;
-                }
-                end = cursor + 1;
-                offsets_end = running;
-                seen_end = true;
-            }
-            used += height;
-            start = cursor;
-            // 再往上一块（如果存在）的底边已经越过视窗上沿：到此为止。
-            if running + height > top {
+        self.settle();
+        // 索引只计块高，视窗下沿先扣除离底距离再加回下内边距。
+        let total = self.heights.total();
+        let bottom = total - f64::from(self.scroll) + f64::from(BODY_PAD + self.overscan);
+        let end = self.heights.end_at(bottom);
+        let mut start = end;
+        let mut below = total - self.heights.prefix(end);
+        while start > 0 {
+            start -= 1;
+            below += f64::from(self.height_of(start));
+            // 估高更新可能同时改变滚动位置，使用这一块更新后的偏移。
+            if below + f64::from(BODY_PAD) >= f64::from(pane) + f64::from(self.scroll) {
                 break;
             }
-            running += height;
         }
-        let end = end.max(start + 1).min(len);
-        // 第 `end - 1` 块的底边该落在哪：内容底在「视窗底 + scroll」，再退掉它后面的内容与下内边距。
-        let last_bottom = pane + scroll - (offsets_end + BODY_PAD);
-        let shift = last_bottom - (BODY_PAD + used);
+        let shift = f64::from(pane - BODY_PAD * 2.0) + f64::from(self.scroll) - below;
         self.window_start = start;
-        (start, end, shift)
+        (start, end, shift as f32)
     }
 }
 
@@ -1500,6 +1591,28 @@ impl Chat {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retry_replaces_partial_output_and_preserves_completed_tools() {
+        let mut chat = Chat::new();
+        chat.push_user("提问");
+        chat.append_delta("准备读取");
+        chat.tool_started("done", "read", json!({}));
+        chat.tool_finished("done", true, "ok");
+        chat.append_reasoning("半截思考");
+        chat.append_delta("半截回答");
+        chat.tool_call_started("pending", "write");
+        chat.rollback_stream();
+        chat.append_delta("完整回答");
+        chat.finish("完整回答");
+        chat.rollback_stream();
+        assert_eq!(chat.blocks.len(), 4);
+        assert_eq!(chat.blocks[1].text, "准备读取");
+        assert_eq!(chat.blocks[2].tool.as_ref().unwrap().ok, Some(true));
+        assert_eq!(chat.blocks[3].text, "完整回答");
+        assert_eq!(chat.sizes.len(), chat.blocks.len());
+        assert_eq!(chat.heights.sums.len(), chat.blocks.len());
+    }
 
     #[test]
     fn deltas_grow_one_block_and_split_after_tool() {
@@ -2231,12 +2344,10 @@ mod tests {
         );
         let thought = chat.blocks().last().expect("思考块").id;
         chat.toggle_block(thought);
-        let mut tops = chat.tops();
-        let before = tops[1] - tops[0];
+        let before = chat.height_of(0);
         assert!(before > chat.pane_h * 3.0, "测试材料该远高于一屏");
         chat.measure_at(0, thought, chat.pane_h * 0.8);
-        tops = chat.tops();
-        let after = tops[1] - tops[0];
+        let after = chat.height_of(0);
         assert!(
             (after - before).abs() < 0.01,
             "被裁过的测量值把长块从 {before:.0} 缩到了 {after:.0}"
@@ -2458,14 +2569,139 @@ mod tests {
             let id = chat.push(Kind::Assistant, format!("第 {index} 块"));
             chat.measure(id, 120.0);
         }
-        chat.height_calls = 0;
-        let (start, end, _) = chat.window();
-        assert!(end - start <= 4, "一屏 240px 只装得下两块：{start}..{end}");
-        assert!(
-            chat.height_calls <= 8,
-            "取窗口问了 {} 次块高，该只走可见那几块",
-            chat.height_calls
-        );
+        for fraction in [0.0, 0.5, 1.0] {
+            chat.scroll = chat.max_scroll() * fraction;
+            chat.height_calls = 0;
+            let (start, end, _) = chat.window();
+            assert_eq!(chat.height_calls, end - start);
+            assert!(end - start <= 4, "一屏 240px 只装得下两块：{start}..{end}");
+            assert!(
+                chat.height_calls <= 8,
+                "窗口 {start}..{end} 问了 {} 次块高，该只走可见那几块",
+                chat.height_calls
+            );
+        }
+    }
+
+    #[test]
+    fn window_keeps_the_last_visible_pixels_above_bottom_padding() {
+        let mut chat = Chat::new();
+        chat.pane_h = 220.0;
+        for _ in 0..10 {
+            let id = chat.push(Kind::Assistant, "一段");
+            chat.measure(id, 100.0);
+        }
+        chat.scroll_by(110.0);
+        let (start, end, shift) = chat.window();
+        assert_eq!(end, 10, "最末一块还有 10px 在视窗内");
+        assert_eq!(chat.block_top_in_view(start, 9, shift), Some(210.0));
+    }
+
+    #[test]
+    fn streaming_keeps_history_in_place_until_the_user_returns_to_latest() {
+        let mut chat = Chat::new();
+        chat.pane_h = 240.0;
+        for _ in 0..100 {
+            chat.push_assistant("历史消息");
+        }
+        chat.scroll_by(1200.0);
+        let before = chat.window();
+        chat.append_delta("开始回复");
+        assert_eq!(chat.window(), before);
+        chat.append_reasoning("稍后到达的思考");
+        chat.append_delta(&"\n继续".repeat(100));
+        assert_eq!(chat.window(), before);
+        chat.tool_started("c", "bash", json!({"command":"ls"}));
+        chat.tool_finished("c", true, "输出");
+        assert_eq!(chat.window(), before);
+        chat.push_user("下一条");
+        chat.append_delta("新回复");
+        assert_eq!(chat.window().1, chat.blocks.len());
+        assert_eq!(chat.scroll, 0.0);
+    }
+
+    #[test]
+    fn adopting_a_wide_layout_preserves_the_tool_column_width() {
+        let mut original = Chat::new();
+        original.set_layout_width(1240.0);
+        let mut preview = Chat::new();
+        preview.adopt_layout(&original);
+        preview.tool_started("c", "bash", json!({"command":"ls"}));
+        assert_eq!(preview.text_width(0), 1240.0 - 2.0 * BODY_PAD);
+    }
+
+    #[test]
+    fn already_loaded_preview_can_correct_tall_messages_after_resizing() {
+        let mut original = Chat::new();
+        original.set_layout_width(380.0);
+        let mut preview = Chat::new();
+        let id = preview.push(Kind::Assistant, "长回复".repeat(200));
+        preview.measure(id, 520.0);
+        preview.adopt_layout(&original);
+        assert!(preview.content_height() > 800.0);
+        assert!(preview.reconcile_window_height(0, 1, 830.0));
+        assert!((preview.content_height() - 830.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn wheel_motion_runs_once_per_frame_and_stops_on_reversal_or_jump() {
+        let mut chat = Chat::new();
+        chat.push_assistant(&"内容\n".repeat(100));
+        let at = Duration::from_millis;
+        assert!(chat.wheel_frame(40.0, at(0), true));
+        let first = chat.scroll;
+        assert!(first > 0.0 && first < 40.0);
+        assert!(chat.wheel_frame(0.0, at(0), true));
+        assert_eq!(chat.scroll, first);
+        assert!(chat.wheel_frame(40.0, at(16), true));
+        assert!(chat.scroll > first && chat.scroll < 80.0);
+        assert!(!chat.wheel_frame(0.0, at(200), true));
+        assert!((chat.scroll - 80.0).abs() < 0.01);
+        assert!(chat.wheel_frame(40.0, at(210), true));
+        let before_reverse = chat.scroll;
+        assert!(chat.wheel_frame(-40.0, at(226), true));
+        assert!(chat.scroll < before_reverse);
+        assert!(!chat.wheel_frame(-2.5, at(230), true));
+        assert!((chat.scroll - 77.5).abs() < 0.01);
+        assert!(chat.wheel_frame(40.0, at(240), true));
+        chat.to_latest();
+        assert!(!chat.wheel_frame(0.0, at(260), true));
+        assert_eq!(chat.scroll, 0.0);
+        assert!(!chat.wheel_frame(40.0, at(270), false));
+        assert_eq!(chat.scroll, 40.0);
+        assert!(!chat.wheel_frame(-40.0, at(280), true));
+        assert_eq!(chat.scroll, 0.0);
+    }
+
+    #[test]
+    fn indexed_window_covers_the_view_after_height_edits_and_middle_insertion() {
+        let mut chat = Chat::new();
+        chat.pane_h = 360.0;
+        for n in 0..513 {
+            let id = chat.push(Kind::Assistant, "历史");
+            chat.measure_at(n, id, 46.0 + (n * 31 % 301) as f32);
+        }
+        chat.append_delta("回复");
+        chat.append_reasoning(" ");
+        chat.close_reasoning();
+        chat.append_reasoning("补发的思考");
+        for n in (0..513).step_by(17) {
+            chat.measure_at(n, chat.blocks[n].id, 95.5);
+        }
+        let mut tops = vec![BODY_PAD];
+        for n in 0..chat.blocks.len() {
+            tops.push(tops[n] + chat.height_of(n));
+        }
+        let total = tops.last().unwrap() + BODY_PAD;
+        assert_eq!(total, chat.content_height());
+        for step in 0..=100 {
+            chat.scroll = (total - chat.pane_h) * step as f32 / 100.0;
+            let (start, end, shift) = chat.window();
+            let y = total - chat.scroll - chat.pane_h;
+            assert!((shift + BODY_PAD - (tops[start] - y)).abs() < 0.02);
+            assert!(start == 0 || tops[start] <= y + 0.02);
+            assert!(end == chat.blocks.len() || tops[end] >= y + chat.pane_h - 0.02);
+        }
     }
 
     /// 整列总高必须始终等于各块高度之和：它是滚动范围的分母，少一块就滚不到最早，

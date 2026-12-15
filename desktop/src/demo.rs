@@ -6,6 +6,7 @@ use cpui::{App, Appearance, Ui};
 use serde_json::json;
 
 use crate::attach::Attachment;
+use crate::backend::ModelList;
 use crate::configview::ConfigSection;
 
 use crate::app::{Meta, Usage};
@@ -77,7 +78,7 @@ pub struct Demo {
     prompt_query: String,
     mcp: String,
     diagnostics: String,
-    models: Vec<(String, String, String)>,
+    models: ModelList,
     skills: Vec<(String, String)>,
     projects: Vec<(String, String, bool)>,
     tool_switches: Vec<(String, bool)>,
@@ -499,23 +500,27 @@ impl Demo {
             tab,
             mcp: "已连接 2 个 Server：worklog（12 个工具）、filesystem（4 个工具）。\n最近一次重载：12-01 09:31，耗时 840ms。".to_string(),
             diagnostics: "{\n  \"session_id\": \"20261201-093012-7f3a\",\n  \"events\": 128,\n  \"tool_calls\": 9,\n  \"tokens\": { \"input\": 18240, \"output\": 1362 },\n  \"compactions\": 0\n}".to_string(),
-            models: vec![
-                (
-                    "deepseek-v4.1-flash".to_string(),
-                    "DeepSeek V4.1 Flash".to_string(),
-                    "deepseek".to_string(),
-                ),
-                (
-                    "claude-sonnet-4.5".to_string(),
-                    "Claude Sonnet 4.5".to_string(),
-                    "anthropic".to_string(),
-                ),
-                (
-                    "gpt-5.1".to_string(),
-                    "GPT-5.1".to_string(),
-                    "openai".to_string(),
-                ),
-            ],
+            models: ModelList {
+                current: "claude-sonnet-4.5".to_string(),
+                rows: vec![
+                    (
+                        "deepseek-v4.1-flash".to_string(),
+                        "DeepSeek V4.1 Flash".to_string(),
+                        "deepseek".to_string(),
+                    ),
+                    (
+                        "claude-sonnet-4.5".to_string(),
+                        "Claude Sonnet 4.5".to_string(),
+                        "anthropic".to_string(),
+                    ),
+                    (
+                        "gpt-5.1".to_string(),
+                        "GPT-5.1".to_string(),
+                        "openai".to_string(),
+                    ),
+                ],
+                ..ModelList::default()
+            },
             skills: vec![
                 (
                     "worklog".to_string(),
@@ -808,7 +813,11 @@ impl App for Demo {
                                     &palette,
                                     &mut self.attach,
                                     &mut self.palette,
-                                    &self.meta.model,
+                                    chatview::ComposerSettings {
+                                        model: &self.meta.model,
+                                        effort: &self.effort,
+                                        model_picker: self.model_picker,
+                                    },
                                 );
                             }
                         }
@@ -913,10 +922,8 @@ impl App for Demo {
             if !ui.is_dialog_open("models") {
                 ui.open_dialog("models");
             }
-            let rows = self.models.clone();
-            let current = self.meta.model.clone();
             let _ = ui.dialog("models").title("切换模型").children(|ui| {
-                let _ = views::model_picker(ui, &rows, &current);
+                let _ = views::model_picker(ui, &self.models);
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
                     ui.button("关闭");
                 });
