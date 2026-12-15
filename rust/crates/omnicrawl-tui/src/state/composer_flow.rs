@@ -27,7 +27,30 @@ impl AppState {
         self.start_turn(turn_id);
     }
 
+    /// 后台任务完成后的自动回合：不推用户消息，只把状态切回运行态。
+    ///
+    /// 模型看到的是内核里的隐藏触发消息；界面只等它调用 `notify_user`。
+    pub fn begin_background_turn(&mut self, turn_id: String) {
+        // 顺序要紧：`start_turn` 会把标记清成「普通回合」，后台标记必须在它之后立起来。
+        self.start_turn(turn_id);
+        self.background_turn = true;
+        self.status = Some("后台任务完成，主代理处理中…".to_string());
+    }
+
+    /// 把 `notify_user` 的消息落成一条助手消息：这是后台回合唯一允许出现在前台的正文。
+    pub fn push_user_notification(&mut self, message: String) {
+        let message = message.trim();
+        if message.is_empty() {
+            return;
+        }
+        self.records.push(Record::Assistant(message.to_string()));
+        self.touch_appended();
+    }
+
     fn start_turn(&mut self, turn_id: String) {
+        // 每个新回合都从「普通回合」起算：后台标记只能由 `begin_background_turn` 立，
+        // 任何异常收尾（取消、内核丢失、失败）都不能把它带进下一次提问。
+        self.background_turn = false;
         self.turn = TurnState::Running { turn_id };
         let now = Instant::now();
         self.turn_started = Some(now);

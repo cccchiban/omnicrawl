@@ -1,7 +1,7 @@
 //! 由 `tools.rs` 按职责拆出，语义未变。
 
+use super::subagent_tools::emit_subagent_event;
 use super::*;
-use super::subagent_tools::{emit_subagent_event};
 
 /// 子代理的子回合：模型请求直连，工具批次就地借连接执行。
 #[allow(clippy::too_many_arguments)]
@@ -115,7 +115,13 @@ impl ToolBatchHost for BackgroundTools {
         calls: &[ToolCall],
         _first_step: usize,
     ) -> Result<Vec<AgentLoopObservation>, LoopError> {
-        if self.conn.borrow().child_cancel.as_ref().is_some_and(CancelToken::is_set) {
+        if self
+            .conn
+            .borrow()
+            .child_cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_set)
+        {
             return Err(LoopError::Cancelled("子任务已取消。".to_string()));
         }
         // 开始事件先发：宿主据此把工具卡挂进子代理会话面板。
@@ -141,6 +147,7 @@ impl ToolBatchHost for BackgroundTools {
                 workspace_root: self.workspace_root.clone(),
                 vision_model: self.conn.borrow().model.clone(),
                 undo: None,
+                executed_tools: Vec::new(),
                 todos: None,
                 active_assistant: None,
                 task_hint: String::new(),
@@ -198,11 +205,10 @@ pub(crate) struct BackgroundModelPort {
 
 impl ReplySource for BackgroundModelPort {
     fn request_reply(&mut self, messages: &mut Vec<Value>) -> Result<AgentModelReply, LoopError> {
-        if self.cancel.is_set() { return Err(LoopError::Cancelled("子任务已取消。".to_string())); }
-        self.model_turns += 1;
-        if self.runtime.is_none() {
-            self.runtime = Some(build_model_runtime(&self.config)?);
+        if self.cancel.is_set() {
+            return Err(LoopError::Cancelled("子任务已取消。".to_string()));
         }
+        self.model_turns += 1;
         let options = parse_options(&self.config)?;
         // 与主回合同一套线上名收敛（子 Agent 也能拿到 MCP 工具）。
         let (tools, name_map) = conform_tool_names(&parse_tools(&self.config));
@@ -220,6 +226,12 @@ impl ReplySource for BackgroundModelPort {
         }
 
         loop {
+            if self.cancel.is_set() {
+                return Err(LoopError::Cancelled("子任务已取消。".to_string()));
+            }
+            if self.runtime.is_none() {
+                self.runtime = Some(build_model_runtime(&self.config)?);
+            }
             // 轮换只发生在重试路径：网关的重复提交判定按 id 认，原样再发等于再犯一次。
             let mut attempt_messages = if rotate_ids {
                 rotate_ids = false;
@@ -301,9 +313,10 @@ impl ReplySource for BackgroundModelPort {
                     return Ok(reply);
                 }
                 Err(error) => {
-                    if error.kind == RuntimeErrorKind::Cancelled {
-                        return Err(LoopError::Cancelled(error.message));
+                    if self.cancel.is_set() {
+                        return Err(LoopError::Cancelled("子任务已取消。".to_string()));
                     }
+                    let error = super::super::model_port::request_failure(error);
                     attempt += 1;
                     // 与主代理同一条策略：任何非取消的请求失败都先退避重试；上下文超限例外，
                     // 它要先降载再重发——原样重发只会被同一个上限再拒一次。
@@ -333,10 +346,6 @@ impl ReplySource for BackgroundModelPort {
                         // 已经推进子代理窗口的半截流要先撤销，否则重试会叠在旧文本上。
                         if error.kind == RuntimeErrorKind::StreamInterrupted && self.stream {
                             self.emit_stream_rollback();
-                        }
-                        // 退避期间也要响应取消：子任务被取消后不该再多睡几秒。
-                        if self.cancel.is_set() {
-                            return Err(LoopError::Cancelled("子任务已取消。".to_string()));
                         }
                         self.notify_retry(format!("请求失败，正在自动重试（第{attempt}次）"));
                         // 这次失败是网关在说「同一个 call_id 又提交了一次」：原样重发只会
@@ -541,4 +550,3 @@ impl TurnSink for BackgroundSink {
         self.cancel.is_set()
     }
 }
-

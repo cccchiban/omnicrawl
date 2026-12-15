@@ -445,11 +445,12 @@ pub fn public_tool_arguments(tool_name: &str, arguments: &Map<String, Value>) ->
     Value::Object(public)
 }
 
-/// 五个 SubAgent 工具名：公开参数投影与角色枚举注入都按它们判定。
-pub const SUBAGENT_TOOL_NAMES: [&str; 5] = [
+/// 六个 SubAgent 工具名：公开参数投影与角色枚举注入都按它们判定。
+pub const SUBAGENT_TOOL_NAMES: [&str; 6] = [
     "subagent_run",
     "subagent_list",
     "subagent_cancel",
+    "subagent_wait",
     "subagent_apply_worktree",
     "subagent_discard_worktree",
 ];

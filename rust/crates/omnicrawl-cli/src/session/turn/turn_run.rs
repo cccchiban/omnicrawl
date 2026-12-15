@@ -118,6 +118,9 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
     // 重试上一回合：失败那轮早已把同一条用户消息落盘并放进了历史，这一轮只是接着跑。
     // 再追加一次会让同一句话在转录、上下文与界面上各出现两遍。
     let retrying = params.retry;
+    // 宿主自动提交的后台回合：模型照常看到触发文本，但转录里给它打上
+    // `visibility=background`，界面回放时不会把它伪装成用户真说过的话。
+    let background = params.background;
     // 随本轮提问粘贴的图片（`Ctrl+V`）：既是用户消息的一部分（落盘转录），
     // 也要进这一轮的请求。原生视觉没开时宿主根本不会送来（那边已拦下并提示）。
     let user_images = params.images.clone();
@@ -164,6 +167,7 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
         ));
         return;
     }
+    conn.borrow_mut().active_turn_id = Some(turn_id.clone());
     let mut messages = conn
         .borrow()
         .session
@@ -231,6 +235,7 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
         workspace_root: None,
         vision_model: model_config.clone(),
         undo: Some(Rc::clone(&undo)),
+        executed_tools: Vec::new(),
         todos: Some(Rc::clone(&active_todos)),
         active_assistant: Some(active_assistant),
         task_hint: model_text.clone(),
@@ -261,7 +266,15 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
     run_guard.todos = active_todos.borrow().clone();
     if !retrying {
         if let Some(session) = conn.borrow_mut().session.as_mut() {
-            let payload = run_guard.user_message_payload(&user_images);
+            let mut payload = run_guard.user_message_payload(&user_images);
+            if background {
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert(
+                        "visibility".to_string(),
+                        Value::String("background".to_string()),
+                    );
+                }
+            }
             if let Err(detail) = session.append("user_message", payload) {
                 eprintln!("[kernel] 会话写入用户消息失败：{detail}");
             }
@@ -407,7 +420,6 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
             // 用户消息此前已落盘，这里补一条终态事件并把投影写回运行期历史，否则紧接着的
             // 下一次提问看不到被中断的任务与已执行的工具。
             let cancelled = matches!(error, LoopError::Cancelled(_));
-            let executed = undo.borrow().executed_tools().to_vec();
             let reason = error.message();
             let response = turn_error(&error);
             let session = connection.session.take();
@@ -420,7 +432,7 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
                             "user_text": user_text.clone(),
                             "pending_user_text": run_guard.pending_user_text.clone(),
                             "reason": reason,
-                            "summary": cancelled_turn_summary(&executed),
+                            "summary": cancelled_turn_summary(&tools.executed_tools),
                         }),
                     )
                 } else {
@@ -446,6 +458,7 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
             conn.borrow_mut().respond_error(request_id, response);
         }
     }
+    conn.borrow_mut().active_turn_id = None;
 }
 
 /// 循环错误 → 协议错误对象；`data.kind` 用 `LoopError::tag()`，宿主可据此分支。
@@ -460,9 +473,19 @@ pub(crate) fn turn_error(error: &LoopError) -> ErrorObject {
 
 /// 回合进行中（内核自己发模型请求）抽干入站帧：让 `turn.cancel` / `shutdown` 立刻生效。
 ///
-/// 返回 `true` 表示应当中止当前请求（已取消、已请求退出或宿主已断开）。其余帧交给
-/// [`Conn::handle_inbound`] 正常应答（重复 `turn.submit` 仍会收到 `-32002`）。
-pub(crate) fn drain_inbound_during_turn(conn: &Rc<RefCell<Conn>>) -> bool {
+/// 流接收器只能报告停止。模型端口再查一次时要返回原来的原因，不能消费下一回合的帧。
+pub(crate) fn drain_inbound_during_turn(conn: &Rc<RefCell<Conn>>) -> Result<(), LoopError> {
+    let connection = conn.borrow();
+    if connection.cancel.load(Ordering::SeqCst) {
+        if connection.exit_requested {
+            return Err(PortFailure::Shutdown.into_reply_error());
+        }
+        return Err(LoopError::Cancelled("回合已取消。".to_string()));
+    }
+    if connection.exit_requested {
+        return Err(PortFailure::Disconnected.into_reply_error());
+    }
+    drop(connection);
     loop {
         let inbound = conn.borrow().inbound.try_recv();
         let frame = match inbound {
@@ -471,28 +494,24 @@ pub(crate) fn drain_inbound_during_turn(conn: &Rc<RefCell<Conn>>) -> bool {
                 conn.borrow_mut().accept_child(*child);
                 continue;
             }
-            Ok(Inbound::Closed) => return true,
             Err(mpsc::TryRecvError::Empty) => break,
-            Err(mpsc::TryRecvError::Disconnected) => return true,
+            Ok(Inbound::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
+                // 已消费唯一的 EOF 通知，外层事件循环不能再次等待输入。
+                let mut connection = conn.borrow_mut();
+                connection.exit_requested = true;
+                connection.notify_log("[kernel] 宿主连接已关闭，回合中断。");
+                return Err(PortFailure::Disconnected.into_reply_error());
+            }
         };
         if conn.borrow_mut().route_child_response(&frame) {
             continue;
         }
-        let failure = conn.borrow_mut().handle_inbound(&frame);
-        if matches!(
-            failure,
-            Some(PortFailure::Cancelled(_)) | Some(PortFailure::Shutdown)
-        ) {
-            return true;
-        }
-        let connection = conn.borrow();
-        if connection.cancel.load(Ordering::SeqCst) || connection.exit_requested {
-            return true;
+        if let Some(failure) = conn.borrow_mut().handle_inbound(&frame) {
+            return Err(failure.into_reply_error());
         }
     }
     conn.borrow_mut().start_child_request();
-    let connection = conn.borrow();
-    connection.cancel.load(Ordering::SeqCst) || connection.exit_requested
+    Ok(())
 }
 
 

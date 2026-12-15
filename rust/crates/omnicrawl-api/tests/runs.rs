@@ -72,12 +72,18 @@ impl Read for Script {
 struct Recorder(Arc<Mutex<Vec<u8>>>);
 
 impl Recorder {
-    fn methods(&self) -> Vec<String> {
+    fn frames(&self) -> Vec<Value> {
         let bytes = self.0.lock().expect("记录缓冲未被毒化").clone();
         String::from_utf8(bytes)
             .expect("帧是 UTF-8")
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.frames()
+            .iter()
             .filter_map(|frame| {
                 frame
                     .get("method")
@@ -566,6 +572,97 @@ fn cancel_marks_run_cancelled_and_asks_kernel_to_stop() {
     assert!(
         events.body.contains("event: run.cancelled"),
         "{}",
+        events.body
+    );
+}
+
+#[test]
+fn background_batch_finish_wakes_main_agent_with_background_turn() {
+    let harness = Harness::new("background-wake");
+    harness.service.start_event_pump();
+    harness.script.push(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "subagent.event",
+            "params": {
+                "name": "subagent.batch.finished",
+                "payload": {
+                    "batch_id": "batch-1",
+                    "background": true,
+                    "status": "finished",
+                    "issues_open": 1,
+                    "issues_pending_review": 1,
+                    "threads": [{"id": "thread-1", "title": "登录修复", "status": "open"}],
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let deadline = Instant::now() + WAIT;
+    let submit = loop {
+        if let Some(frame) = harness
+            .recorder
+            .frames()
+            .into_iter()
+            .find(|frame| frame.get("method").and_then(Value::as_str) == Some("turn.submit"))
+        {
+            break frame;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "后台批次完成后没有自动提交主代理回合：{:?}",
+            harness.recorder.methods()
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    let params = &submit["params"];
+    assert_eq!(params["background"], true);
+    let turn_id = params["turn_id"].as_str().unwrap_or_default();
+    assert!(
+        turn_id.starts_with("background-"),
+        "自动唤醒必须使用后台回合前缀：{turn_id}"
+    );
+    assert!(
+        params["user_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("batch-1"),
+        "唤醒提示要带上批次事实：{}",
+        params["user_text"]
+    );
+}
+
+#[test]
+fn notify_user_becomes_a_user_notification_event_not_a_tool_card() {
+    let harness = Harness::new("notify");
+    harness.submit_only();
+    harness.script.push(concat!(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tool.batch","params":{"turn_id":"turn-1","step":1,"calls":["#,
+        r#"{"name":"notify_user","arguments":{"message":"后台完成：待审 1 条"},"id":"c1","function_name":"notify_user"}]}}"#,
+    ));
+    harness.script.push(concat!(
+        r#"{"jsonrpc":"2.0","method":"turn.finished","params":{"turn_id":"turn-1","#,
+        r#""final_text":"好","reasoning":"","model_turns":1,"tool_calls":1,"paused":false}}"#,
+    ));
+    let address = harness.address();
+    let created = post_run(address, "触发通知");
+    let run_id = run_id_of(&created);
+    wait_for_status(address, &run_id, &["completed"]);
+    let events = events_of(address, &run_id);
+    assert!(
+        events.body.contains("event: user.notification"),
+        "{}",
+        events.body
+    );
+    assert!(
+        events.body.contains("后台完成：待审 1 条"),
+        "{}",
+        events.body
+    );
+    assert!(
+        !events.body.contains("event: tool.completed"),
+        "notify_user 不应落成工具卡：{}",
         events.body
     );
 }

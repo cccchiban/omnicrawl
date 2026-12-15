@@ -480,8 +480,40 @@ impl TurnRunner {
         interactor: &mut dyn Interactor,
         on_event: &mut dyn FnMut(HostEvent),
     ) -> Result<TurnOutcome, TurnError> {
-        let turn_id = format!("turn-{}", self.next_turn);
+        self.submit_inner(text, images, control, interactor, on_event, false)
+    }
+
+    /// 后台任务完成后由宿主自动提交：`turn_id` 带 `background-` 前缀，审批面按 `auto`
+    /// 收紧，工具闸只放协调面。它不解析 `/skill`、不把触发文本记成用户授权事实。
+    pub fn submit_background_with_images(
+        &mut self,
+        text: &str,
+        images: &[TurnImageAttachment],
+        control: &TurnControl,
+        interactor: &mut dyn Interactor,
+        on_event: &mut dyn FnMut(HostEvent),
+    ) -> Result<TurnOutcome, TurnError> {
+        self.submit_inner(text, images, control, interactor, on_event, true)
+    }
+
+    fn submit_inner(
+        &mut self,
+        text: &str,
+        images: &[TurnImageAttachment],
+        control: &TurnControl,
+        interactor: &mut dyn Interactor,
+        on_event: &mut dyn FnMut(HostEvent),
+        background: bool,
+    ) -> Result<TurnOutcome, TurnError> {
+        let turn_id = if background {
+            format!("background-{}", self.next_turn)
+        } else {
+            format!("turn-{}", self.next_turn)
+        };
         self.next_turn += 1;
+        if background {
+            return self.run_turn(&turn_id, text, images, control, interactor, on_event);
+        }
         // `/skill:<名> [余下文本]` 在提交给内核之前处理（与 Python 的
         // `_apply_skill_command` 同位）：命中就把本轮上下文换成技能正文，未命中就换成
         // 带可用列表的说明文本。
@@ -622,6 +654,9 @@ impl TurnRunner {
             user_text: text.to_string(),
             images: images.to_vec(),
             retry: false,
+            // 后台回合由 `turn_id` 前缀识别：审批面与工具闸都按同一前缀收紧，
+            // 避免“自动唤醒”绕过用户对写操作的授权。
+            background: crate::wake::is_background_turn(turn_id),
         })
         .to_frame(id.clone());
         self.kernel
@@ -853,8 +888,11 @@ impl TurnRunner {
         on_event: &mut dyn FnMut(HostEvent),
     ) -> Vec<AgentLoopObservation> {
         let mut pending = PendingBatch::new(Id::Number(0), batch.calls.clone());
+        // 后台唤醒回合无人值守：只允许协调面工具，且批内一律按 `auto` 判定；
+        // 需要实际改动的调用在 `advance` 的硬闸里被拒，不会落到审批面板。
+        let background = crate::wake::is_background_turn(&batch.turn_id);
         // Computer Use 子回合的批次无人值守，批内一律按 `auto` 判定：停等审批就是死锁。
-        let batch_approval = if host::is_computer_use_turn(&batch.turn_id) {
+        let batch_approval = if background || host::is_computer_use_turn(&batch.turn_id) {
             ApprovalMode::Auto
         } else {
             self.options.approval
@@ -869,7 +907,14 @@ impl TurnRunner {
         // 审批判定要读工具说明与参数 schema：先把工具表借出来（用局部 Arc 避开 `&mut self`）。
         let registry = Arc::clone(&self.registry);
         let facts: Option<&dyn host::ToolFacts> = Some(&*registry as &dyn host::ToolFacts);
-        let mut step = advance(&mut pending, batch_approval, &mut todos, &mut paused, facts);
+        let mut step = advance(
+            &mut pending,
+            batch_approval,
+            &mut todos,
+            &mut paused,
+            facts,
+            background,
+        );
         flush_settled(&pending, batch.step, &mut started, &mut finished, on_event);
 
         loop {
@@ -922,7 +967,13 @@ impl TurnRunner {
                             }
                             pending.decide(
                                 approved,
-                                &mut context(batch_approval, &mut todos, &mut paused, facts),
+                                &mut context(
+                                    batch_approval,
+                                    &mut todos,
+                                    &mut paused,
+                                    facts,
+                                    background,
+                                ),
                             )
                         }
                         Waiting::Question(panel) => {
@@ -945,7 +996,13 @@ impl TurnRunner {
                             }
                             pending.answer(
                                 answer,
-                                &mut context(batch_approval, &mut todos, &mut paused, facts),
+                                &mut context(
+                                    batch_approval,
+                                    &mut todos,
+                                    &mut paused,
+                                    facts,
+                                    background,
+                                ),
                             )
                         }
                     };
@@ -988,7 +1045,14 @@ impl TurnRunner {
                         self.run_jobs(jobs, &completions, &sender, &mut pending, control);
                     }
                     flush_settled(&pending, batch.step, &mut started, &mut finished, on_event);
-                    step = advance(&mut pending, batch_approval, &mut todos, &mut paused, facts);
+                    step = advance(
+                        &mut pending,
+                        batch_approval,
+                        &mut todos,
+                        &mut paused,
+                        facts,
+                        background,
+                    );
                     flush_settled(&pending, batch.step, &mut started, &mut finished, on_event);
                 }
             }
@@ -1161,8 +1225,9 @@ fn advance(
     todos: &mut Vec<TodoItem>,
     paused: &mut bool,
     tools: Option<&dyn host::ToolFacts>,
+    background: bool,
 ) -> BatchStep {
-    pending.advance(&mut context(approval, todos, paused, tools))
+    pending.advance(&mut context(approval, todos, paused, tools, background))
 }
 
 fn context<'a>(
@@ -1170,6 +1235,7 @@ fn context<'a>(
     todos: &'a mut Vec<TodoItem>,
     paused: &'a mut bool,
     tools: Option<&'a dyn host::ToolFacts>,
+    background: bool,
 ) -> BatchContext<'a> {
     BatchContext {
         approval,
@@ -1178,6 +1244,7 @@ fn context<'a>(
         tools,
         // 内核侧的无人值守/连接器回合没有「不再过问」的界面：豁免集合只由 TUI 持有。
         skip_approval: None,
+        background,
     }
 }
 

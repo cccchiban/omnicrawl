@@ -32,6 +32,7 @@ pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/subagents/events", get(stream_subagent_events))
         .route("/subagents", get(list_subagents))
+        .route("/subagents/overview", get(subagent_overview))
         .route("/subagents/{task_id}", get(get_subagent))
         .route("/subagents/{task_id}/cancel", post(cancel_subagent))
 }
@@ -65,8 +66,14 @@ async fn stream_subagent_events(
     Ok(response)
 }
 
-/// `GET /subagents`：当前会话可见的后台任务与论坛 Thread（与 `subagent_list` 同形状）。
+/// `GET /subagents`：当前会话可见的后台任务（保持既有数组契约）。
 async fn list_subagents(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    let tasks = state.service()?.list_subagent_tasks()?;
+    Ok(data(Value::Array(tasks)))
+}
+
+/// `GET /subagents/overview`：任务 + 论坛 Thread 的完整投影（与 `subagent_list` 同形状）。
+async fn subagent_overview(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     let overview = state.service()?.list_subagent_overview()?;
     Ok(data(overview))
 }
@@ -145,4 +152,3 @@ fn subagent_not_found() -> ApiError {
         None,
     )
 }
-

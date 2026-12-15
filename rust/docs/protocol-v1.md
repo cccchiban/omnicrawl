@@ -205,7 +205,9 @@ NDJSON 流通信：一行一个 JSON-RPC 2.0 帧。
 - `session.resume`：切到目标会话并用转录重建运行期历史；目标必须已存在（否则 `-32600`），已归档的
   先自动解除归档，切换前会丢掉当前的空占位会话。`include_history` 缺省 `true`，`history` 一并回给
   宿主做消息回放；宿主已有 `session.events` 时可传 `false`，跳过整份历史的克隆与传输（回包里
-  `history` 为空数组）。
+  `history` 为空数组）。回包的 `session.workspace_root` 是会话最后一次所在的根（`session_started`
+  起、后续 `workspace_switched` 覆盖）：宿主据此在切会话前把工作区切过去，内核这边只改会话，
+  不认工作区。
 - `session.new`：清空当前对话并开新会话；切走的上一条若是 0 条空占位则当场丢弃（新会话建失败时不动当前会话）。
 - `session.history`：只读的用户提示历史（独立于会话转录），空 `query` 表示不过滤。
 - `session.events`：只读的**回退投影后**的有效事件流（`read_active_events`，被 `turn_undone` 撤掉的轮次
@@ -242,7 +244,8 @@ NDJSON 流通信：一行一个 JSON-RPC 2.0 帧。
 - 把自持会话的工作区指到新根，并按 Python `_append_session_event("workspace_switched", …)` 的口径
   转录一条 `workspace_switched` 事件（payload `{from, to}`，`from` 是切换前的会话工作区）。
 - **会话不重建**：转录、运行期历史与 `session_started.workspace_root` 都不动（会话已全局化、不绑工作区），
-  因此切换后对话上下文与 `/undo` 账本不变。
+  因此切换后对话上下文与 `/undo` 账本不变；索引条目里的 `workspace_root` 随本事件推进到 `to`，
+  它就是「恢复会话跟随哪个工作区」的依据。
 - `path` 为空白回 `-32602`；目标与当前工作区相同时不写事件，回 `switched=false`；内核没有自持会话时回
   `-32600` 与「当前会话不受内核持有」。
 - 工具表、MCP 连接、临时目录等宿主侧资源由宿主自己重建，协议不回传也不下发；宿主通常先发

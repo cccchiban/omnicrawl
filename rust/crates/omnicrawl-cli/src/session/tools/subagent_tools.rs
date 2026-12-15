@@ -345,19 +345,35 @@ pub(crate) fn run_subagent_tool(
         "subagent_list" | "subagent_cancel" => {
             return run_subagent_query(tool_name, conn, arguments)
         }
+        "subagent_wait" => return run_subagent_wait(conn, arguments),
         "subagent_apply_worktree" | "subagent_discard_worktree" => {
-            let key = arguments.get("task_id").or_else(|| arguments.get("branch"))
-                .and_then(Value::as_str).unwrap_or_default();
+            let key = arguments
+                .get("task_id")
+                .or_else(|| arguments.get("branch"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if let Some(session) = crate::worktree::find_session(key, None) {
-                let active = conn.borrow().tasks.as_ref().and_then(|manager|
-                    manager.get(&session.task_id, SUBAGENT_OWNER_ID, None))
-                    .is_some_and(|task| task["status"].as_str().is_some_and(|status|
-                        !omnicrawl_controllers::subagents::tasks::is_terminal(status)));
+                let active = conn
+                    .borrow()
+                    .tasks
+                    .as_ref()
+                    .and_then(|manager| manager.get(&session.task_id, SUBAGENT_OWNER_ID, None))
+                    .is_some_and(|task| {
+                        task["status"].as_str().is_some_and(|status| {
+                            !omnicrawl_controllers::subagents::tasks::is_terminal(status)
+                        })
+                    });
                 if active {
-                    return (false, json_result_text(&top_level_error("SUBAGENT_PERMISSION_DENIED", "子任务仍在执行，不能应用或丢弃隔离目录。")));
+                    return (
+                        false,
+                        json_result_text(&top_level_error(
+                            "SUBAGENT_PERMISSION_DENIED",
+                            "子任务仍在执行，不能应用或丢弃隔离目录。",
+                        )),
+                    );
                 }
             }
-            return run_worktree_control(tool_name, arguments)
+            return run_worktree_control(tool_name, arguments);
         }
         _ => {}
     }
@@ -392,7 +408,15 @@ pub(crate) fn run_subagent_tool(
         return (false, json_result_text(&top_level_error(&code, &message)));
     }
 
-    match execute_tasks(runtime, model_config, tasks, fork_messages, conn, false, call_id) {
+    match execute_tasks(
+        runtime,
+        model_config,
+        tasks,
+        fork_messages,
+        conn,
+        false,
+        call_id,
+    ) {
         // 后台批次立刻交回任务编号（`task_ids`），前台批次交回整批摘要；两者形状不同，
         // 因此按形状区分而不重复推算运行方式。
         Ok(result) if result.get("task_ids").is_some() => (true, json_result_text(&result)),
@@ -420,6 +444,17 @@ fn run_forum_tool(
     use omnicrawl_controllers::subagents::forum::{
         validate_forum_op, Actor, BaselinePolicy, Forum, ForumOp,
     };
+    // 子连接永远拿不到论坛句柄：`get_or_insert_with` 会新建一个独立论坛，等于让
+    // 子代理绕开主代理自己开单、自己审自己。执行方只能走收尾的 forum_event。
+    if conn.borrow().child_cancel.is_some() {
+        return (
+            false,
+            json_result_text(&top_level_error(
+                "FORUM_PERMISSION_DENIED",
+                "子代理不能直接操作论坛；请在收尾的 forum_event 里提交 finding/fix/request_close/wontfix。",
+            )),
+        );
+    }
     let action = arguments
         .get("action")
         .and_then(Value::as_str)
@@ -431,7 +466,7 @@ fn run_forum_tool(
             false,
             json_result_text(&top_level_error(
                 "FORUM_ARGUMENT_INVALID",
-                &format!("未知 action：{action}，可用 open_thread|dispatch|finding|review|close|assign。"),
+                &format!("未知 action：{action}，可用 open_thread|dispatch|finding|review|reject|close|close_thread|assign|read。"),
             )),
         );
     };
@@ -442,6 +477,13 @@ fn run_forum_tool(
     if let Some((code, message)) = validate_forum_op(&op, &actor, &payload) {
         return (false, json_result_text(&top_level_error(&code, &message)));
     }
+    // 指派对象必须是已存在的任务：查不到 task 的 assignee 会让单永久挂在虚空里，
+    // 既没人修也没法审。没有任务管理器（单测/纯论坛模式）时跳过这一层。
+    if matches!(op, ForumOp::Dispatch | ForumOp::Assign) {
+        if let Some((code, message)) = missing_assignee(conn, &payload) {
+            return (false, json_result_text(&top_level_error(&code, &message)));
+        }
+    }
     let forum = {
         let mut borrowed = conn.borrow_mut();
         borrowed
@@ -449,6 +491,8 @@ fn run_forum_tool(
             .get_or_insert_with(|| Forum::new(retention_seconds))
             .clone()
     };
+    // 论坛不单独起清理线程：每次真正用到它时顺手回收过期 Thread，和任务表同生命周期。
+    forum.purge_expired_now();
     // 背压先于落库：审核积压或 Thread 到顶时，dispatch 本身就该被挡住。
     if matches!(op, ForumOp::Dispatch) {
         if let Some(reason) = dispatch_stop_reason(conn, runtime, &forum, &payload) {
@@ -532,6 +576,23 @@ fn dispatch_stop_reason(
     }
 }
 
+/// 指派前核对任务存在：模型常用「猜的 task id」或旧 id，落库前挡住比事后排查便宜。
+fn missing_assignee(conn: &Rc<RefCell<Conn>>, payload: &Value) -> Option<(String, String)> {
+    let assignee = payload.get("assignee")?.as_str()?.trim();
+    if assignee.is_empty() {
+        return None;
+    }
+    let borrowed = conn.borrow();
+    let manager = borrowed.tasks.as_ref()?;
+    if manager.get(assignee, SUBAGENT_OWNER_ID, None).is_some() {
+        return None;
+    }
+    Some((
+        "FORUM_ASSIGNEE_NOT_FOUND".to_string(),
+        format!("assignee 不存在：{assignee}。先用 subagent_run 建任务，再填它的 task id。"),
+    ))
+}
+
 /// 派发对象的隔离模式决定基线要求：能查到任务且定义是 worktree 才可空，
 /// 其余（含查不到任务）一律按 shared 从严。
 fn dispatch_baseline_policy(
@@ -549,7 +610,11 @@ fn dispatch_baseline_policy(
         .tasks
         .as_ref()
         .and_then(|manager| manager.get(assignee, SUBAGENT_OWNER_ID, None))
-        .and_then(|task| task.get("agent_type").and_then(Value::as_str).map(str::to_string));
+        .and_then(|task| {
+            task.get("agent_type")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
     let isolation = agent_type
         .as_deref()
         .and_then(|name| runtime.registry.get(name))
@@ -636,10 +701,7 @@ pub(crate) fn run_verify_command(
         Err(error) => {
             return (
                 false,
-                json_result_text(&top_level_error(
-                    "VERIFY_ARGUMENT_INVALID",
-                    error.message(),
-                )),
+                json_result_text(&top_level_error("VERIFY_ARGUMENT_INVALID", error.message())),
             )
         }
     };
@@ -876,7 +938,7 @@ fn attach_thread_snapshots(
     conn: &Rc<RefCell<Conn>>,
     tasks: &mut [PreparedTask],
 ) -> Result<(), (String, String)> {
-    use omnicrawl_controllers::subagents::forum::{thread_snapshot, codes};
+    use omnicrawl_controllers::subagents::forum::{codes, thread_snapshot};
     if tasks.iter().all(|task| task.thread_id.is_none()) {
         return Ok(());
     }
@@ -908,6 +970,112 @@ fn attach_thread_snapshots(
     Ok(())
 }
 
+/// `subagent_wait`：显式等待后台批次落定，再按 `subagent_list` 的形状返回结果。
+///
+/// 宿主现在会在后台批次完成后自动唤醒主代理；这个工具仍保留，用于主代理已经在前台
+/// 回合里、需要把「等结果」变成一次可阻塞调用，或唤醒回合想同步收口时。返回的仍是
+/// 同一份任务快照与论坛欠账，不会另造一套结果形状。
+fn run_subagent_wait(conn: &Rc<RefCell<Conn>>, arguments: &Map<String, Value>) -> (bool, String) {
+    let batch_id = arguments
+        .get("batch_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let task_id = arguments
+        .get("task_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if batch_id.is_empty() && task_id.is_empty() {
+        return (
+            false,
+            json_result_text(&top_level_error(
+                "SUBAGENT_ARGUMENT_INVALID",
+                "batch_id 与 task_id 至少给一个。",
+            )),
+        );
+    }
+    let timeout = arguments
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(300)
+        .clamp(1, 1800);
+    let session_id = conn
+        .borrow()
+        .session
+        .as_ref()
+        .map(|session| session.session_id.clone())
+        .unwrap_or_default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let mut cancelled = false;
+    let idle = loop {
+        // 等待期间必须继续给子代理转发模型请求：后台 worker 的请求要靠主循环泵，
+        // 直接 `wait_for_idle` 会把双方一起卡死。
+        crate::session::subagent_dispatch::pump_child_tasks(conn);
+        let (is_idle, exiting) = {
+            let borrowed = conn.borrow();
+            let Some(manager) = borrowed.tasks.as_ref() else {
+                return (
+                    false,
+                    json_result_text(&top_level_error(
+                        "SUBAGENT_NOT_FOUND",
+                        "当前会话没有任务管理器，无法等待后台任务。",
+                    )),
+                );
+            };
+            (
+                manager.is_idle(SUBAGENT_OWNER_ID, Some(&session_id)),
+                borrowed.exit_requested,
+            )
+        };
+        if is_idle || exiting {
+            break is_idle;
+        }
+        // 用户按 Esc 取消当前回合：不要死等到超时，把快照原样交回去由循环层收口。
+        if conn
+            .borrow()
+            .cancel
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            cancelled = true;
+            break false;
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let mut query = Map::new();
+    if !batch_id.is_empty() {
+        query.insert("batch_id".to_string(), Value::String(batch_id));
+    }
+    if !task_id.is_empty() {
+        query.insert("task_id".to_string(), Value::String(task_id));
+    }
+    let (ok, body) = run_subagent_query("subagent_list", conn, &query);
+    if cancelled {
+        // 回合被取消：快照照常交回，但不要冒充「超时」。
+        let mut value: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+        if let Some(object) = value.as_object_mut() {
+            object.insert("cancelled".to_string(), Value::Bool(true));
+        }
+        return (ok, json_result_text(&value));
+    }
+    if !idle {
+        // 超时不是失败：把当前快照照常交回去，另加一个可判定的 timed_out 标记
+        // 让模型决定继续等还是先处理已完成的部分。
+        let mut value: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+        if let Some(object) = value.as_object_mut() {
+            object.insert("timed_out".to_string(), Value::Bool(true));
+            object.insert("timeout_seconds".to_string(), json!(timeout));
+        }
+        return (ok, json_result_text(&value));
+    }
+    (ok, body)
+}
+
 /// `subagent_list` / `subagent_cancel`：查询全部任务与取消活动任务。
 pub(crate) fn run_subagent_query(
     tool_name: &str,
@@ -921,25 +1089,58 @@ pub(crate) fn run_subagent_query(
         }
     };
     let borrowed = conn.borrow();
+    if let Some(forum) = borrowed.forum.as_ref() {
+        forum.purge_expired_now();
+    }
     let manager = borrowed.tasks.as_ref();
-    let session_id = borrowed.session.as_ref()
-        .map(|session| session.session_id.as_str()).unwrap_or_default();
-    let batch_id = arguments.get("batch_id").and_then(Value::as_str).unwrap_or_default().trim();
-    let worktrees: Vec<Value> = crate::worktree::list_sessions(None).iter()
-        .map(crate::worktree::session_value).collect();
+    let session_id = borrowed
+        .session
+        .as_ref()
+        .map(|session| session.session_id.as_str())
+        .unwrap_or_default();
+    let batch_id = arguments
+        .get("batch_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let worktrees: Vec<Value> = crate::worktree::list_sessions(None)
+        .iter()
+        .map(crate::worktree::session_value)
+        .collect();
     let (threads, threads_truncated) = forum_threads_projection(&borrowed);
-    let mut tasks = manager.map(|manager| manager.list(SUBAGENT_OWNER_ID, Some(session_id)))
+    let mut tasks = manager
+        .map(|manager| manager.list(SUBAGENT_OWNER_ID, Some(session_id)))
         .unwrap_or_default();
     tasks.retain(|task| batch_id.is_empty() || task["batch_id"].as_str() == Some(batch_id));
     match request {
         QueryRequest::List => {
-            let notifications = manager.map(|manager| manager.drain_notifications(SUBAGENT_OWNER_ID, Some(session_id)))
+            let notifications = manager
+                .map(|manager| manager.drain_notifications(SUBAGENT_OWNER_ID, Some(session_id)))
                 .unwrap_or_default();
-            (true, json_result_text(&json!({"tasks": tasks, "notifications": notifications, "worktrees": worktrees, "threads": threads, "threads_truncated": threads_truncated})))
+            (
+                true,
+                json_result_text(
+                    &json!({"tasks": tasks, "notifications": notifications, "worktrees": worktrees, "threads": threads, "threads_truncated": threads_truncated}),
+                ),
+            )
         }
-        QueryRequest::Get { task_id } => match tasks.into_iter().find(|task| task["task_id"].as_str() == Some(task_id.as_str())) {
-            Some(task) => (true, json_result_text(&json!({"task": task, "worktrees": worktrees, "threads": threads, "threads_truncated": threads_truncated}))),
-            None => (false, json_result_text(&top_level_error("SUBAGENT_NOT_FOUND", "未找到当前 Agent 的任务。"))),
+        QueryRequest::Get { task_id } => match tasks
+            .into_iter()
+            .find(|task| task["task_id"].as_str() == Some(task_id.as_str()))
+        {
+            Some(task) => (
+                true,
+                json_result_text(
+                    &json!({"task": task, "worktrees": worktrees, "threads": threads, "threads_truncated": threads_truncated}),
+                ),
+            ),
+            None => (
+                false,
+                json_result_text(&top_level_error(
+                    "SUBAGENT_NOT_FOUND",
+                    "未找到当前 Agent 的任务。",
+                )),
+            ),
         },
         QueryRequest::Cancel { task_id, batch_id } => {
             let value = manager.map(|manager| manager.cancel(
@@ -947,7 +1148,10 @@ pub(crate) fn run_subagent_query(
                 (!task_id.is_empty()).then_some(task_id.as_str()),
                 (!batch_id.is_empty()).then_some(batch_id.as_str()),
             )).unwrap_or_else(|| json!({"ok": false, "code": "SUBAGENT_NOT_FOUND", "message": "未找到任务或批次。"}));
-            (value["ok"].as_bool().unwrap_or(false), json_result_text(&value))
+            (
+                value["ok"].as_bool().unwrap_or(false),
+                json_result_text(&value),
+            )
         }
     }
 }
@@ -974,7 +1178,10 @@ pub(crate) fn run_task_in_isolation(
 ) -> Value {
     let view = task.view();
     if cancel.is_set() {
-        return omnicrawl_controllers::subagents::coordinator::cancelled_payload(&view, "子任务已取消。");
+        return omnicrawl_controllers::subagents::coordinator::cancelled_payload(
+            &view,
+            "子任务已取消。",
+        );
     }
     let session = if task.definition.isolation == "worktree" {
         match crate::worktree::create_session(workspace, &task.task_id, "HEAD", None) {
@@ -1032,8 +1239,9 @@ pub(crate) fn run_task_in_isolation(
             }
             result
         }
-        Err((code, message)) if code == "SUBAGENT_CANCELLED" =>
-            omnicrawl_controllers::subagents::coordinator::cancelled_payload(&view, &message),
+        Err((code, message)) if code == "SUBAGENT_CANCELLED" => {
+            omnicrawl_controllers::subagents::coordinator::cancelled_payload(&view, &message)
+        }
         Err((code, message)) => failure_payload(&view, &code, &message, None),
     };
     let result = match artifacts {
@@ -1074,7 +1282,10 @@ pub(crate) fn attach_worktree_note(mut result: Value, note: &str) -> Value {
 }
 
 /// `subagent_apply_worktree` / `subagent_discard_worktree`：把隔离改动写回主工作区或丢弃。
-pub(crate) fn run_worktree_control(tool_name: &str, arguments: &Map<String, Value>) -> (bool, String) {
+pub(crate) fn run_worktree_control(
+    tool_name: &str,
+    arguments: &Map<String, Value>,
+) -> (bool, String) {
     let request = match worktree_control_request(tool_name, &Value::Object(arguments.clone())) {
         Ok(request) => request,
         Err((code, message)) => {
@@ -1206,7 +1417,13 @@ pub(crate) fn emit_batch_finished(conn: &Rc<RefCell<Conn>>, batch_id: &str) {
         let borrowed = conn.borrow();
         let (open, pending) = forum_issue_counts(&borrowed);
         let (threads, truncated) = forum_threads_projection(&borrowed);
-        (open, pending, threads, truncated, forum_posts_projection(&borrowed))
+        (
+            open,
+            pending,
+            threads,
+            truncated,
+            forum_posts_projection(&borrowed),
+        )
     };
     emit_subagent_event(
         conn,
@@ -1214,6 +1431,7 @@ pub(crate) fn emit_batch_finished(conn: &Rc<RefCell<Conn>>, batch_id: &str) {
         json!({
             "batch_id": batch_id,
             "status": "finished",
+            "background": false,
             "issues_open": open,
             "issues_pending_review": pending,
             "threads": threads,
@@ -1227,8 +1445,16 @@ pub(crate) fn emit_batch_finished(conn: &Rc<RefCell<Conn>>, batch_id: &str) {
 ///
 /// 只投影摘要（每张 ≤ 4000 字符）：长会话里全量铺开会把工具结果挤爆。
 fn forum_threads_projection(conn: &Conn) -> (Value, bool) {
+    forum_threads_projection_for(conn.forum.as_ref())
+}
+
+/// 同 [`forum_threads_projection`]，但直接收论坛句柄：后台批次在 worker 线程收尾时
+/// 拿不到 `Conn`，只能把 `Forum` 克隆进去算投影。
+pub(crate) fn forum_threads_projection_for(
+    forum: Option<&omnicrawl_controllers::subagents::forum::Forum>,
+) -> (Value, bool) {
     use omnicrawl_controllers::subagents::forum::{thread_summary, THREAD_SUMMARY_CHARS};
-    let Some(forum) = conn.forum.as_ref() else {
+    let Some(forum) = forum else {
         return (Value::Array(Vec::new()), false);
     };
     let all = forum.threads();
@@ -1245,9 +1471,15 @@ fn forum_threads_projection(conn: &Conn) -> (Value, bool) {
 ///
 /// 和 Thread 摘要分开投影：摘要进模型上下文，Post 只给窗口看，不占工具结果预算。
 fn forum_posts_projection(conn: &Conn) -> Value {
+    forum_posts_projection_for(conn.forum.as_ref())
+}
+
+pub(crate) fn forum_posts_projection_for(
+    forum: Option<&omnicrawl_controllers::subagents::forum::Forum>,
+) -> Value {
     const MAX_POSTS: usize = 60;
     const MAX_BODY_CHARS: usize = 240;
-    let Some(forum) = conn.forum.as_ref() else {
+    let Some(forum) = forum else {
         return Value::Array(Vec::new());
     };
     let threads = forum.threads();
@@ -1286,8 +1518,14 @@ fn clip_chars(text: &str, limit: usize) -> String {
 
 /// 论坛欠账统计：未关单数、等待复核单数。
 fn forum_issue_counts(conn: &Conn) -> (usize, usize) {
+    forum_issue_counts_for(conn.forum.as_ref())
+}
+
+pub(crate) fn forum_issue_counts_for(
+    forum: Option<&omnicrawl_controllers::subagents::forum::Forum>,
+) -> (usize, usize) {
     use omnicrawl_controllers::subagents::forum::IssueStatus;
-    let Some(forum) = conn.forum.as_ref() else {
+    let Some(forum) = forum else {
         return (0, 0);
     };
     let mut open = 0;
@@ -1325,7 +1563,10 @@ pub(crate) fn subagent_query_value(
     subagent_query_on_conn(&conn.borrow(), params)
 }
 
-pub(crate) fn subagent_query_on_conn(conn: &Conn, params: &SubagentQueryParams) -> Result<Value, String> {
+pub(crate) fn subagent_query_on_conn(
+    conn: &Conn,
+    params: &SubagentQueryParams,
+) -> Result<Value, String> {
     let action = params.action.trim().to_lowercase();
     // worktree 清单放在任务表检查之前：托管根里的残留 worktree 与后台任务管理器是否启用无关，
     // 切换工作区前必须能看到它们（对映 Python `list_subagent_worktrees` 的拦阻项）。
@@ -1371,6 +1612,7 @@ pub(crate) fn subagent_query_on_conn(conn: &Conn, params: &SubagentQueryParams) 
         .map(|session| session.session_id.clone())
         .unwrap_or_default();
     let task_id = params.task_id.trim();
+    let (threads, threads_truncated) = forum_threads_projection(borrowed);
 
     Ok(match action.as_str() {
         "list" => json!({
@@ -1379,8 +1621,8 @@ pub(crate) fn subagent_query_on_conn(conn: &Conn, params: &SubagentQueryParams) 
             "tasks": manager.list(SUBAGENT_OWNER_ID, Some(&session_id)),
             "task": Value::Null,
             "result": {},
-            "threads": forum_threads_projection(borrowed).0,
-            "threads_truncated": forum_threads_projection(borrowed).1,
+            "threads": threads,
+            "threads_truncated": threads_truncated,
         }),
         "get" => json!({
             "unavailable": false,
@@ -1390,8 +1632,8 @@ pub(crate) fn subagent_query_on_conn(conn: &Conn, params: &SubagentQueryParams) 
                 .get(task_id, SUBAGENT_OWNER_ID, Some(&session_id))
                 .unwrap_or(Value::Null),
             "result": {},
-            "threads": forum_threads_projection(borrowed).0,
-            "threads_truncated": forum_threads_projection(borrowed).1,
+            "threads": threads,
+            "threads_truncated": threads_truncated,
         }),
         _ => json!({
             "unavailable": false,
@@ -1404,8 +1646,8 @@ pub(crate) fn subagent_query_on_conn(conn: &Conn, params: &SubagentQueryParams) 
                 (!task_id.is_empty()).then_some(task_id),
                 None,
             ),
-            "threads": forum_threads_projection(borrowed).0,
-            "threads_truncated": forum_threads_projection(borrowed).1,
+            "threads": threads,
+            "threads_truncated": threads_truncated,
         }),
     })
 }
@@ -1465,4 +1707,3 @@ mod verify_command_tests {
         assert!(outcome.timed_out);
     }
 }
-

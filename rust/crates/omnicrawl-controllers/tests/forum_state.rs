@@ -5,7 +5,7 @@
 //! 主代理复核后可 `wontfix → open` 重开；`closed` 与 `rejected` 始终只在主代理手里。
 
 use omnicrawl_controllers::subagents::{
-    Actor, Evidence, Forum, IssueStatus, NewIssue, PostKind, ThreadStatus, Transition,
+    Actor, Evidence, Forum, ForumOp, IssueStatus, NewIssue, PostKind, ThreadStatus, Transition,
 };
 use serde_json::json;
 
@@ -495,4 +495,39 @@ fn purge_expired_only_drops_closed_threads() {
         forum.thread(&open_thread).is_some(),
         "进行中的 Thread 不能被清"
     );
+}
+
+#[test]
+fn dispatch_rejects_cross_thread_and_unknown_issue_before_posting() {
+    let forum = Forum::new(3600.0);
+    let (thread_a, issue_a) = setup(&forum);
+    let thread_b = forum
+        .open_thread(&moderator(), "另一个 Thread", "run-1")
+        .unwrap();
+
+    let cross = json!({
+        "thread_id": thread_b,
+        "assignee": TASK_A,
+        "reason": "跨帖指派",
+        "issue_ids": [issue_a],
+    });
+    let error = forum
+        .apply(&moderator(), ForumOp::Dispatch, &cross, "run-1")
+        .expect_err("不属于本 Thread 的单不能派");
+    assert_eq!(error.code(), "FORUM_THREAD_MISMATCH");
+    assert!(
+        forum.thread(&thread_b).unwrap().posts.is_empty(),
+        "预校验失败不能留下 dispatch 帖"
+    );
+
+    let ghost = json!({
+        "thread_id": thread_a,
+        "assignee": TASK_A,
+        "reason": "幽灵单",
+        "issue_ids": ["issue-thread-9-9"],
+    });
+    let error = forum
+        .apply(&moderator(), ForumOp::Dispatch, &ghost, "run-1")
+        .expect_err("不存在的单不能派");
+    assert_eq!(error.code(), "FORUM_ISSUE_NOT_FOUND");
 }

@@ -407,10 +407,8 @@ impl Composer {
         for (placeholder, document) in &self.documents {
             // 相邻两个文档块之间补一个空格：文件名直接贴在一起会读成一条
             // （`报告 (1).pdf名单.docx`），模型也难分辨这是两个文件。
-            expanded = expanded.replace(
-                placeholder.as_str(),
-                &format!("{} ", document.file_name()),
-            );
+            expanded =
+                expanded.replace(placeholder.as_str(), &format!("{} ", document.file_name()));
         }
         expanded
     }
@@ -873,7 +871,10 @@ impl Composer {
                 .min(total - COMPOSER_MAX_LINES);
             // `scroll` 只在 [`Self::scroll_rows`] 里写入；窗口变窄/变宽后总行数会变，
             // 这里再夹一次，避免沿用一个已经越过末尾的起点（那样窗口会整块空白）。
-            let start = self.scroll.unwrap_or(follow).min(total - COMPOSER_MAX_LINES);
+            let start = self
+                .scroll
+                .unwrap_or(follow)
+                .min(total - COMPOSER_MAX_LINES);
             // 滚轮把窗口挪开后，插入点可能落在窗口之外：那里没有行号，渲染也就不画光标。
             let cursor = (row >= start && row - start < COMPOSER_MAX_LINES).then(|| row - start);
             (start, COMPOSER_MAX_LINES, cursor)

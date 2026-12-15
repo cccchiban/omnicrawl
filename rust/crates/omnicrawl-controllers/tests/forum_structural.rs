@@ -223,21 +223,22 @@ fn absolute_path_covers_relative_location() {
 fn close_without_fix_post_is_refused() {
     let forum = Forum::new(3600.0);
     let (thread, issue_id) = setup(&forum);
-    let review = json!({
-        "issue_id": issue_id,
-        "verdict": "pass",
-        "checked": ["1. 已核", "2. 已核"],
-        "evidence": ["rust/src/a.rs:1"]
-    });
-    forum
-        .apply(&moderator(), ForumOp::Review, &review, "run-1")
-        .expect("review 落库");
+    // fix 帖现在是进入待审的前置条件：没有它连 fixed_pending_review 都到不了。
+    let error = forum
+        .transition(
+            &task(TASK_A),
+            &issue_id,
+            Transition::new(IssueStatus::FixedPendingReview),
+        )
+        .expect_err("没有 fix 帖不能请求关闭");
+    assert_eq!(error.code(), "FORUM_FIX_POST_REQUIRED");
+    assert_eq!(forum.issue(&issue_id).unwrap().status, IssueStatus::Fixing);
+
     let close = json!({"issue_id": issue_id, "resolution": "核过"});
     let error = forum
         .apply(&moderator(), ForumOp::Close, &close, "run-1")
         .expect_err("没有 fix 帖不能关单");
     assert_eq!(error.code(), "FORUM_FIX_POST_REQUIRED");
-    assert_eq!(forum.issue(&issue_id).unwrap().status, IssueStatus::Fixing);
     let _ = thread;
 }
 
@@ -260,10 +261,16 @@ fn event_with_matching_facts_moves_issue_to_pending_review() {
     let (thread, issue_id) = setup(&forum);
     let facts = DiffFacts::new(vec!["rust/src/a.rs".to_string()]);
 
-    let notes =
-        forum.apply_event_with_facts(&task(TASK_A), &thread, &fix_event(&issue_id, &["rust/src/a.rs"]), &facts);
+    let notes = forum.apply_event_with_facts(
+        &task(TASK_A),
+        &thread,
+        &fix_event(&issue_id, &["rust/src/a.rs"]),
+        &facts,
+    );
     assert!(
-        notes.iter().any(|note| note.contains("fixed_pending_review")),
+        notes
+            .iter()
+            .any(|note| note.contains("fixed_pending_review")),
         "{notes:?}"
     );
     assert_eq!(
@@ -281,15 +288,21 @@ fn event_with_extra_changed_file_stays_fixing() {
         "rust/src/unrelated.rs".to_string(),
     ]);
 
-    let notes =
-        forum.apply_event_with_facts(&task(TASK_A), &thread, &fix_event(&issue_id, &["rust/src/a.rs"]), &facts);
+    let notes = forum.apply_event_with_facts(
+        &task(TASK_A),
+        &thread,
+        &fix_event(&issue_id, &["rust/src/a.rs"]),
+        &facts,
+    );
     assert!(
         notes.iter().any(|note| note.contains(FIX_SCOPE_MISMATCH)),
         "{notes:?}"
     );
     assert_eq!(forum.issue(&issue_id).unwrap().status, IssueStatus::Fixing);
     // fix 帖仍然落库：证据不能因为不合规被丢掉。
-    assert!(last_fix(&forum, &thread).files.contains(&"rust/src/a.rs".to_string()));
+    assert!(last_fix(&forum, &thread)
+        .files
+        .contains(&"rust/src/a.rs".to_string()));
 }
 
 #[test]
@@ -298,10 +311,16 @@ fn event_that_never_touched_the_location_stays_fixing() {
     let (thread, issue_id) = setup(&forum);
     let facts = DiffFacts::new(vec!["rust/src/b.rs".to_string()]);
 
-    let notes =
-        forum.apply_event_with_facts(&task(TASK_A), &thread, &fix_event(&issue_id, &["rust/src/b.rs"]), &facts);
+    let notes = forum.apply_event_with_facts(
+        &task(TASK_A),
+        &thread,
+        &fix_event(&issue_id, &["rust/src/b.rs"]),
+        &facts,
+    );
     assert!(
-        notes.iter().any(|note| note.contains(FIX_LOCATION_UNTOUCHED)),
+        notes
+            .iter()
+            .any(|note| note.contains(FIX_LOCATION_UNTOUCHED)),
         "{notes:?}"
     );
     assert_eq!(forum.issue(&issue_id).unwrap().status, IssueStatus::Fixing);
@@ -312,9 +331,15 @@ fn event_without_facts_falls_back_to_authorship_only() {
     let forum = Forum::new(3600.0);
     let (thread, issue_id) = setup(&forum);
 
-    let notes = forum.apply_event(&task(TASK_A), &thread, &fix_event(&issue_id, &["rust/src/a.rs"]));
+    let notes = forum.apply_event(
+        &task(TASK_A),
+        &thread,
+        &fix_event(&issue_id, &["rust/src/a.rs"]),
+    );
     assert!(
-        notes.iter().any(|note| note.contains("fixed_pending_review")),
+        notes
+            .iter()
+            .any(|note| note.contains("fixed_pending_review")),
         "{notes:?}"
     );
     assert_eq!(

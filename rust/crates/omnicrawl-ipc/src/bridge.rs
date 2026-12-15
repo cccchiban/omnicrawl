@@ -635,6 +635,21 @@ pub struct TurnImageAttachment {
     pub detail: String,
 }
 
+/// 后台唤醒回合的 `turn_id` 前缀。
+///
+/// 宿主在后台批次完成后自动提交回合时用它给 `turn_id` 加前缀；内核按同一前缀收紧
+/// 工具闸（只放行协调面）并隐藏这一轮在界面上的过程正文。这是**协议级约定**：
+/// TUI、HTTP API 与内核必须按同一份常量化，不能各自写死字符串。
+pub const BACKGROUND_TURN_PREFIX: &str = "background-";
+
+/// 主代理向用户前台推送消息的工具名（只在后台回合有意义）。
+pub const NOTIFY_USER_TOOL: &str = "notify_user";
+
+/// 是否为后台唤醒回合的 `turn_id`。
+pub fn is_background_turn(turn_id: &str) -> bool {
+    turn_id.starts_with(BACKGROUND_TURN_PREFIX)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnSubmitParams {
     pub turn_id: String,
@@ -648,6 +663,13 @@ pub struct TurnSubmitParams {
     /// 早就落过同一条消息，再落一次会让同一句话在转录与上下文里各出现两遍。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry: bool,
+    /// 这一轮是宿主自动提交的后台回合（后台子代理完成后唤醒主代理）。
+    ///
+    /// 内核照常把触发文本放进模型上下文，但会把它落成 `visibility=background` 的
+    /// 用户消息；宿主回放时据此隐藏，不把它伪装成用户真的说过的话。旧内核不认识该字段，
+    /// 缺省 `false` 时帧形状逐字不变。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// `session.list` 负载：`archived` 为真时只看归档，`limit` 由内核收敛到 1..=100。
@@ -712,7 +734,10 @@ pub struct SessionEventsParams {
 pub struct SessionResumeParams {
     pub session_id: String,
     // 默认 `true` 时不写进帧：与「省略即带上历史」的样本逐字一致，显式 `false` 才发。
-    #[serde(default = "default_include_history", skip_serializing_if = "is_default_include_history")]
+    #[serde(
+        default = "default_include_history",
+        skip_serializing_if = "is_default_include_history"
+    )]
     pub include_history: bool,
 }
 

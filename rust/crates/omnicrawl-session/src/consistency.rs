@@ -116,14 +116,20 @@ pub fn build_index_entry_from_events(
         .filter(|event| MESSAGE_EVENT_TYPES.contains(&event.event_type.as_str()))
         .count() as u64;
 
+    // 工作区取最后一次落点：`session_started` 是起点，运行中的 `workspace_switched`
+    // （payload `{from, to}`）把会话搬到新根，索引必须跟着走，否则「恢复会话跟随它所属
+    // 工作区」会退回起点根。
     let mut workspace_root = String::new();
     let mut archived_at: Option<DateTime<Utc>> = None;
     for event in &active_events {
-        if event.event_type == "session_started" {
-            if let Some(workspace) = event.payload.get("workspace_root").and_then(Value::as_str) {
-                if !workspace.trim().is_empty() {
-                    workspace_root = workspace.trim().to_string();
-                }
+        let candidate = match event.event_type.as_str() {
+            "session_started" => event.payload.get("workspace_root").and_then(Value::as_str),
+            "workspace_switched" => event.payload.get("to").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(workspace) = candidate {
+            if !workspace.trim().is_empty() {
+                workspace_root = workspace.trim().to_string();
             }
         }
         if event.event_type == "session_archived" {

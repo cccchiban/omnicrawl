@@ -26,3 +26,4 @@ pub mod rerank_wire;
 pub mod review;
 pub mod tools;
 pub mod turn;
+pub mod wake;

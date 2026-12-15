@@ -55,6 +55,9 @@ pub mod codes {
     pub const REVIEW_REQUIRED: &str = "FORUM_REVIEW_REQUIRED";
     pub const REVIEW_CHECKED_MISSING: &str = "FORUM_REVIEW_CHECKED_MISSING";
     pub const REVIEW_CHECKED_INSUFFICIENT: &str = "FORUM_REVIEW_CHECKED_INSUFFICIENT";
+    pub const REVIEW_STATE_INVALID: &str = "FORUM_REVIEW_STATE_INVALID";
+    pub const THREAD_MISMATCH: &str = "FORUM_THREAD_MISMATCH";
+    pub const ASSIGNEE_NOT_FOUND: &str = "FORUM_ASSIGNEE_NOT_FOUND";
     pub const RESOLUTION_REQUIRED: &str = "FORUM_RESOLUTION_REQUIRED";
     pub const BASELINE_REQUIRED: &str = "FORUM_BASELINE_REQUIRED";
     pub const LIMIT_REACHED: &str = "FORUM_LIMIT_REACHED";
@@ -741,6 +744,17 @@ fn required_actor(from: IssueStatus, to: IssueStatus) -> Option<RequiredActor> {
         (Open, Rejected) => Some(RequiredActor::ReporterOrModerator),
         (Assigned, Fixing) => Some(RequiredActor::Assignee),
         (Assigned, Wontfix) => Some(RequiredActor::Assignee),
+        // 执行方已经交过修复、但结构核对没过时会停在 Fixing；这时它也可以直接提
+        // wontfix（例如确认不可复现），不必再发一版 fix。
+        (Fixing, Wontfix) => Some(RequiredActor::Assignee),
+        // 主代理改派：review reject 或结构核对失败后，旧任务已经结束，必须允许把单
+        // 交给新任务；没有这条边，Issue 会永远卡在 Fixing。
+        (Fixing, Assigned) => Some(RequiredActor::Moderator),
+        // 主代理拒单：任何未关状态都能拒，避免凑数/不可复现的单只能永远挂着。
+        (Assigned, Rejected) => Some(RequiredActor::Moderator),
+        (Fixing, Rejected) => Some(RequiredActor::Moderator),
+        (FixedPendingReview, Rejected) => Some(RequiredActor::Moderator),
+        (Wontfix, Rejected) => Some(RequiredActor::Moderator),
         (Wontfix, Open) => Some(RequiredActor::Moderator),
         (Fixing, FixedPendingReview) => Some(RequiredActor::Assignee),
         (FixedPendingReview, Closed) => Some(RequiredActor::Moderator),
@@ -1271,6 +1285,45 @@ impl Forum {
         self.issue(issue_id).map(|issue| issue.as_value())
     }
 
+    /// Thread 的完整只读投影：Issue 正文、证据、最近 `limit` 条帖子。
+    ///
+    /// 主代理审单需要读 fix 帖与 Issue 正文；`thread_summary` 只给摘要，不承担这个职责。
+    pub fn thread_detail(&self, thread_id: &str, limit: usize) -> Option<Value> {
+        let thread = self.thread(thread_id)?;
+        let limit = limit.clamp(1, 100);
+        let posts_truncated = thread.posts.len() > limit;
+        let start = thread.posts.len().saturating_sub(limit);
+        let posts: Vec<Value> = thread.posts[start..]
+            .iter()
+            .map(|post| {
+                json!({
+                    "id": post.id,
+                    "kind": post.kind.as_str(),
+                    "author": post.author.as_str(),
+                    "body": post.body,
+                    "refs": post.refs,
+                    "files": post.files,
+                    "created_at": post.created_at,
+                })
+            })
+            .collect();
+        let issues: Vec<Value> = thread.issues.iter().map(Issue::as_value).collect();
+        let open_count = thread.open_issues().len();
+        Some(json!({
+            "id": thread.id,
+            "title": thread.title,
+            "status": thread.status.as_str(),
+            "owner_agent": thread.owner_agent,
+            "open_count": open_count,
+            "closed_count": thread.issues.len().saturating_sub(open_count),
+            "created_at": thread.created_at,
+            "updated_at": thread.updated_at,
+            "issues": issues,
+            "posts": posts,
+            "posts_truncated": posts_truncated,
+        }))
+    }
+
     /// 跟随任务保留期清理：只回收已结束的 Thread，进行中的一律留着。
     pub fn purge_expired(&self, now: f64) -> usize {
         let cutoff = now - self.retention_seconds;
@@ -1285,6 +1338,11 @@ impl Forum {
             state.threads.remove(id);
         }
         expired.len()
+    }
+
+    /// 生产入口用的清理：用内核当前时间，调用方不必自己算 `now`。
+    pub fn purge_expired_now(&self) -> usize {
+        self.purge_expired(now_seconds())
     }
 }
 
@@ -1411,16 +1469,38 @@ pub fn thread_read_view(thread: &Thread, task_id: &str, limit: usize) -> Value {
 }
 
 /// 给注入与 `subagent_list` 用的最小单条投影。
+///
+/// `mine=true`（子代理自查自己名下的单）时额外带正文、证据与关单依据：执行方要按
+/// 正文里的编号要求干活，只给标题等于让它猜。主代理的摘要投影不带这些大字段。
 pub fn issue_digest(issue: &Issue, for_assignee: Option<&str>) -> Value {
-    json!({
+    let mine = for_assignee.is_some_and(|task| issue.assignee.as_deref() == Some(task));
+    let mut value = json!({
         "id": issue.id,
         "title": issue.title,
         "severity": issue.severity,
         "status": issue.status.as_str(),
         "assignee": issue.assignee,
         "code_location": clamp_chars(&issue.evidence.location(), 200),
-        "mine": for_assignee.is_some_and(|task| issue.assignee.as_deref() == Some(task)),
-    })
+        "mine": mine,
+    });
+    if mine {
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "body".to_string(),
+                Value::String(clamp_chars(&issue.body, 1200)),
+            );
+            object.insert("evidence".to_string(), issue.evidence.as_value());
+            object.insert(
+                "resolution".to_string(),
+                issue
+                    .resolution
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+        }
+    }
+    value
 }
 
 /// Thread 摘要：只含未关单，按 severity 升序装进预算，装不下的只报数量。
@@ -1490,11 +1570,22 @@ pub fn thread_snapshot(thread: &Thread, task_id: &str) -> String {
         }
     }
 
-    if let Some(dispatch) = thread
+    let dispatch = thread
         .posts
         .iter()
-        .find(|post| post.kind == PostKind::Dispatch)
-    {
+        .filter(|post| post.kind == PostKind::Dispatch)
+        .find(|post| {
+            post.dispatch
+                .as_ref()
+                .is_some_and(|dispatch| dispatch.assignee == task_id)
+        })
+        .or_else(|| {
+            thread
+                .posts
+                .iter()
+                .find(|post| post.kind == PostKind::Dispatch)
+        });
+    if let Some(dispatch) = dispatch {
         lines.push(format!("职责边界：{}", clamp_chars(&dispatch.body, 600)));
     }
     lines.push("</thread>".to_string());
@@ -1552,9 +1643,11 @@ impl DiffFacts {
         if target.is_empty() {
             return false;
         }
-        self.files
-            .iter()
-            .any(|file| *file == target || file.ends_with(&format!("/{target}")) || target.ends_with(&format!("/{file}")))
+        self.files.iter().any(|file| {
+            *file == target
+                || file.ends_with(&format!("/{target}"))
+                || target.ends_with(&format!("/{file}"))
+        })
     }
 }
 
@@ -1569,7 +1662,11 @@ pub struct Violation {
 ///
 /// 三项检查对应三种「关单但没干活」：帖不是执行方发的、改动范围与声明不符、
 /// 问题定位的文件根本没被碰。
-pub fn structural_check(issue: &Issue, fix_post: Option<&Post>, facts: &DiffFacts) -> Vec<Violation> {
+pub fn structural_check(
+    issue: &Issue,
+    fix_post: Option<&Post>,
+    facts: &DiffFacts,
+) -> Vec<Violation> {
     let mut violations = Vec::new();
     let Some(post) = fix_post else {
         violations.push(Violation {
@@ -1585,7 +1682,11 @@ pub fn structural_check(issue: &Issue, fix_post: Option<&Post>, facts: &DiffFact
             detail: format!(
                 "fix 帖作者是 {}，Issue 的 assignee 是 {}。",
                 post.author.as_str(),
-                if assignee.is_empty() { "（未指派）" } else { assignee }
+                if assignee.is_empty() {
+                    "（未指派）"
+                } else {
+                    assignee
+                }
             ),
         });
     }
@@ -1618,12 +1719,20 @@ pub fn structural_check(issue: &Issue, fix_post: Option<&Post>, facts: &DiffFact
                 if missing.is_empty() {
                     "无".to_string()
                 } else {
-                    missing.iter().map(|file| file.as_str()).collect::<Vec<_>>().join("、")
+                    missing
+                        .iter()
+                        .map(|file| file.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
                 },
                 if extra.is_empty() {
                     "无".to_string()
                 } else {
-                    extra.iter().map(|file| file.as_str()).collect::<Vec<_>>().join("、")
+                    extra
+                        .iter()
+                        .map(|file| file.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
                 },
             ),
         });
@@ -1663,8 +1772,11 @@ pub enum ForumOp {
     Finding,
     Fix,
     Review,
+    Reject,
     Close,
     Assign,
+    CloseThread,
+    Read,
     RequestClose,
 }
 
@@ -1676,8 +1788,11 @@ impl ForumOp {
             Self::Finding => "finding",
             Self::Fix => "fix",
             Self::Review => "review",
+            Self::Reject => "reject",
             Self::Close => "close",
             Self::Assign => "assign",
+            Self::CloseThread => "close_thread",
+            Self::Read => "read",
             Self::RequestClose => "request_close",
         }
     }
@@ -1690,8 +1805,11 @@ impl ForumOp {
             "finding" => Some(Self::Finding),
             "fix" => Some(Self::Fix),
             "review" => Some(Self::Review),
+            "reject" => Some(Self::Reject),
             "close" => Some(Self::Close),
             "assign" => Some(Self::Assign),
+            "close_thread" => Some(Self::CloseThread),
+            "read" => Some(Self::Read),
             "request_close" => Some(Self::RequestClose),
             _ => None,
         }
@@ -1705,8 +1823,11 @@ impl ForumOp {
             Self::Finding => &["thread_id", "title", "body", "severity", "evidence"],
             Self::Fix => &["thread_id", "issue_id", "files", "verify"],
             Self::Review => &["issue_id", "verdict", "checked", "evidence"],
+            Self::Reject => &["issue_id", "resolution"],
             Self::Close => &["issue_id", "resolution"],
             Self::Assign => &["issue_id", "assignee"],
+            Self::CloseThread => &["thread_id", "status"],
+            Self::Read => &["thread_id", "issue_id", "limit"],
             Self::RequestClose => &["issue_id", "verify"],
         }
     }
@@ -1714,7 +1835,13 @@ impl ForumOp {
     fn moderator_only(&self) -> bool {
         matches!(
             self,
-            Self::OpenThread | Self::Dispatch | Self::Review | Self::Close | Self::Assign
+            Self::OpenThread
+                | Self::Dispatch
+                | Self::Review
+                | Self::Reject
+                | Self::Close
+                | Self::Assign
+                | Self::CloseThread
         )
     }
 
@@ -1812,6 +1939,10 @@ fn check_forum_op(op: &ForumOp, actor: &Actor, payload: &Value) -> Result<(), Fo
             }
             .validate(1)?;
         }
+        ForumOp::Reject => {
+            text_field(object, "issue_id", "issue_id")?;
+            text_field(object, "resolution", "resolution（拒单依据）")?;
+        }
         ForumOp::Close => {
             text_field(object, "issue_id", "issue_id")?;
             text_field(object, "resolution", "resolution（关单依据）")?;
@@ -1823,6 +1954,40 @@ fn check_forum_op(op: &ForumOp, actor: &Actor, payload: &Value) -> Result<(), Fo
                 return Err(ForumError::argument(format!(
                     "assignee 必须是任务号（task- + 12 位小写十六进制），收到：{assignee}。"
                 )));
+            }
+        }
+        ForumOp::CloseThread => {
+            text_field(object, "thread_id", "thread_id")?;
+            let status = text_field(object, "status", "status")?;
+            let status = ThreadStatus::parse(&status)
+                .ok_or_else(|| ForumError::argument("status 只能是 resolved 或 abandoned。"))?;
+            if !status.is_closed() {
+                return Err(ForumError::argument(
+                    "status 只能是 resolved 或 abandoned。",
+                ));
+            }
+        }
+        ForumOp::Read => {
+            let has_thread = object
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty());
+            let has_issue = object
+                .get("issue_id")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty());
+            if has_thread == has_issue {
+                return Err(ForumError::argument(
+                    "read 必须且只能给 thread_id 或 issue_id 之一。",
+                ));
+            }
+            if let Some(limit) = object.get("limit") {
+                let Some(limit) = limit.as_u64() else {
+                    return Err(ForumError::argument("limit 必须是整数。"));
+                };
+                if !(1..=100).contains(&limit) {
+                    return Err(ForumError::argument("limit 必须在 1..100。"));
+                }
             }
         }
         ForumOp::RequestClose => {
@@ -2046,8 +2211,36 @@ impl Forum {
                     ));
                 }
                 let issue_ids = dispatch.issue_ids.clone();
+                // 先验完再落 dispatch 帖：跨 Thread、幽灵单、终态单都不该留下一条
+                // 「看起来派出去了」的时间线。已指派/已修复的单仍按重复派发跳过。
+                let thread = self
+                    .thread(&thread_id)
+                    .ok_or_else(|| ForumError::thread_not_found(&thread_id))?;
+                for issue_id in &issue_ids {
+                    let issue = self
+                        .issue(issue_id)
+                        .ok_or_else(|| ForumError::issue_not_found(issue_id))?;
+                    if issue.thread_id != thread.id {
+                        return Err(ForumError::new(
+                            codes::THREAD_MISMATCH,
+                            format!(
+                                "{} 属于 {}，不能在 {} 的 dispatch 里指派；跨 Thread 请先转帖。",
+                                issue_id, issue.thread_id, thread.id
+                            ),
+                        ));
+                    }
+                    if issue.status.is_terminal() {
+                        return Err(ForumError::new(
+                            codes::ISSUE_TERMINAL,
+                            format!(
+                                "{} 已经是 {}，不能再派发。",
+                                issue_id,
+                                issue.status.as_str()
+                            ),
+                        ));
+                    }
+                }
                 let post_id = self.post_dispatch(actor, &thread_id, &dispatch)?;
-                // 只推动还开着的单：已指派/已修复的单重复派发不算错，直接跳过。
                 let mut assigned = Vec::new();
                 for issue_id in &issue_ids {
                     let open = self
@@ -2112,6 +2305,18 @@ impl Forum {
                 let issue = self
                     .issue(&issue_id)
                     .ok_or_else(|| ForumError::issue_not_found(&issue_id))?;
+                // review 只审「已交修复、等核」的单；别的状态先推进到待审再审，避免
+                // 一条 pass 帖被用来给还没修的单背书。
+                if issue.status != IssueStatus::FixedPendingReview {
+                    return Err(ForumError::new(
+                        codes::REVIEW_STATE_INVALID,
+                        format!(
+                            "{} 当前是 {}，只有 fixed_pending_review 才能发 review。",
+                            issue_id,
+                            issue.status.as_str()
+                        ),
+                    ));
+                }
                 let body_value = json!({
                     "verdict": verdict,
                     "issue_id": issue_id,
@@ -2119,7 +2324,7 @@ impl Forum {
                     "evidence": evidence,
                 });
                 // 坏 review 帖不应先落库再在关单时才炸：入口就按 Issue 的要求校验。
-                validate_review_post(&body_value, issue.required_checks)?;
+                let review = validate_review_post(&body_value, issue.required_checks)?;
                 let body = body_value.to_string();
                 let post_id = self.post(
                     actor,
@@ -2128,7 +2333,29 @@ impl Forum {
                     &body,
                     std::slice::from_ref(&issue_id),
                 )?;
-                Ok(json!({"ok": true, "post_id": post_id, "issue_id": issue_id}))
+                // reject 必须把单退回 fixing，否则它永远停在待审，主代理只能「放水」
+                // 给 pass 或把它挂死；这是审核闭环的出口。
+                let status = if review.verdict == Verdict::Reject {
+                    self.transition(actor, &issue_id, Transition::new(IssueStatus::Fixing))?
+                } else {
+                    issue.status
+                };
+                Ok(json!({
+                    "ok": true,
+                    "post_id": post_id,
+                    "issue_id": issue_id,
+                    "status": status.as_str()
+                }))
+            }
+            ForumOp::Reject => {
+                let issue_id = required_str(payload, "issue_id")?;
+                let resolution = required_str(payload, "resolution")?;
+                let status = self.transition(
+                    actor,
+                    &issue_id,
+                    Transition::new(IssueStatus::Rejected).note(&resolution),
+                )?;
+                Ok(json!({"ok": true, "issue_id": issue_id, "status": status.as_str()}))
             }
             ForumOp::Close => {
                 let issue_id = required_str(payload, "issue_id")?;
@@ -2155,6 +2382,42 @@ impl Forum {
                     Transition::new(IssueStatus::Assigned).assignee(&assignee),
                 )?;
                 Ok(json!({"ok": true, "issue_id": issue_id, "status": status.as_str()}))
+            }
+            ForumOp::CloseThread => {
+                let thread_id = required_str(payload, "thread_id")?;
+                let status_text = required_str(payload, "status")?;
+                let status = ThreadStatus::parse(&status_text)
+                    .ok_or_else(|| ForumError::argument("status 只能是 resolved 或 abandoned。"))?;
+                self.close_thread(actor, &thread_id, status)?;
+                Ok(json!({
+                    "ok": true,
+                    "thread_id": thread_id,
+                    "status": status.as_str()
+                }))
+            }
+            ForumOp::Read => {
+                let limit = payload
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 100) as usize;
+                if let Some(thread_id) = payload
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    let detail = self
+                        .thread_detail(thread_id, limit)
+                        .ok_or_else(|| ForumError::thread_not_found(thread_id))?;
+                    Ok(json!({"ok": true, "thread": detail}))
+                } else {
+                    let issue_id = required_str(payload, "issue_id")?;
+                    let detail = self
+                        .issue_detail(&issue_id)
+                        .ok_or_else(|| ForumError::issue_not_found(&issue_id))?;
+                    Ok(json!({"ok": true, "issue": detail}))
+                }
             }
             ForumOp::Fix | ForumOp::RequestClose => Err(ForumError::new(
                 codes::PERMISSION_DENIED,
@@ -2189,10 +2452,19 @@ pub struct ForumFix {
     pub verify: String,
 }
 
+/// 执行方对某张单提出「不修」：必须有原因，主代理可复核后重新开单。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForumWontfix {
+    pub issue_id: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForumEvent {
     pub findings: Vec<ForumFinding>,
     pub fix: Option<ForumFix>,
+    /// 执行方说明「不可复现/越界」，对应状态图的 assigned → wontfix。
+    pub wontfix: Option<ForumWontfix>,
     pub request_close: Vec<String>,
 }
 
@@ -2281,6 +2553,20 @@ fn event_from_value(value: &Value) -> Option<ForumEvent> {
             verify,
         });
     }
+    if let Some(wontfix) = object.get("wontfix") {
+        let wontfix = wontfix.as_object()?;
+        let issue_id = wontfix.get("issue_id")?.as_str()?.trim().to_string();
+        let reason = wontfix
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if issue_id.is_empty() || reason.is_empty() {
+            return None;
+        }
+        event.wontfix = Some(ForumWontfix { issue_id, reason });
+    }
     if let Some(items) = object.get("request_close").and_then(Value::as_array) {
         if items.len() > MAX_EVENT_CLOSE_REQUESTS {
             return None;
@@ -2293,7 +2579,11 @@ fn event_from_value(value: &Value) -> Option<ForumEvent> {
             event.request_close.push(issue_id);
         }
     }
-    if event.findings.is_empty() && event.fix.is_none() && event.request_close.is_empty() {
+    if event.findings.is_empty()
+        && event.fix.is_none()
+        && event.wontfix.is_none()
+        && event.request_close.is_empty()
+    {
         return None;
     }
     Some(event)
@@ -2363,7 +2653,7 @@ impl Forum {
                         self.transition(actor, &fix.issue_id, Transition::new(IssueStatus::Fixing));
                     if let Some((code, detail)) = self.structural_violation(&fix.issue_id, facts) {
                         notes.push(format!(
-                            "{} 结构核对未过（{}）：{}；停在 fixing，未进入待审。",
+                            "{} 结构核对未过（{}）：{}；停在 fixing，可用 assign 改派新任务。",
                             fix.issue_id, code, detail
                         ));
                     } else {
@@ -2386,6 +2676,21 @@ impl Forum {
                 }
                 Err(error) => notes.push(format!(
                     "修复帖失败（{}）：{}",
+                    error.code(),
+                    error.message()
+                )),
+            }
+        }
+        if let Some(wontfix) = &event.wontfix {
+            match self.transition(
+                actor,
+                &wontfix.issue_id,
+                Transition::new(IssueStatus::Wontfix).note(&wontfix.reason),
+            ) {
+                Ok(status) => notes.push(format!("{} → {}", wontfix.issue_id, status.as_str())),
+                Err(error) => notes.push(format!(
+                    "{} 提 wontfix 失败（{}）：{}",
+                    wontfix.issue_id,
                     error.code(),
                     error.message()
                 )),

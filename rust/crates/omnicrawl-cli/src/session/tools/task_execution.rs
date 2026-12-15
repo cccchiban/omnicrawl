@@ -82,13 +82,21 @@ pub(crate) fn execute_tasks(
         .unwrap_or_default();
     // 一条命令只走一种运行方式：所有任务都要求后台时才整批后台，混批按前台等待。
     let background = tasks.iter().all(|task| task.background);
-    let workspace = conn.borrow().session.as_ref()
-        .and_then(|session| session.workspace.as_deref()).map(std::path::PathBuf::from)
+    let workspace = conn
+        .borrow()
+        .session
+        .as_ref()
+        .and_then(|session| session.workspace.as_deref())
+        .map(std::path::PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
     let sender = conn.borrow().sender.clone();
-    let session_id = conn.borrow().session.as_ref()
-        .map(|session| session.session_id.clone()).unwrap_or_default();
+    let session_id = conn
+        .borrow()
+        .session
+        .as_ref()
+        .map(|session| session.session_id.clone())
+        .unwrap_or_default();
     let (results_sender, results) = mpsc::channel();
     let retention = runtime.config.task_retention_minutes as f64 * 60.0;
     let workers = runtime.config.model_request_concurrency as usize;
@@ -105,6 +113,15 @@ pub(crate) fn execute_tasks(
     let worker_fork = fork_messages.clone();
     let worker_workspace = workspace.clone();
     let worker_sender = sender.clone();
+    // 论坛句柄要先克隆出来：runner 跑在 worker 线程，不能把 `Rc<RefCell<Conn>>` 带进去。
+    // 这里主动建一次，保证 parent / worker / observer 看到的是同一份论坛（否则后台批次
+    // 跑完时 `conn.forum` 仍可能是 None，收尾投影会永远是空数组）。
+    let worker_forum = conn
+        .borrow_mut()
+        .forum
+        .get_or_insert_with(|| omnicrawl_controllers::subagents::forum::Forum::new(retention))
+        .clone();
+    let observer_forum = Some(worker_forum.clone());
     let runner: TaskRunner = Arc::new(move |spec, cancel| {
         let Some(task) = planned
             .iter()
@@ -128,9 +145,20 @@ pub(crate) fn execute_tasks(
         };
         let child = child_connection(worker_sender.clone(), worker_model.clone(), cancel.clone());
         child.borrow_mut().child_cancel = Some(cancel.clone());
+        // 子连接不暴露 `forum` 工具（run_forum_tool 会按 child_cancel 拒绝），但收尾的
+        // `forum_event` 必须落到主代理的同一份论坛上；否则后台任务交上来的 fix/finding
+        // 会因为子连接 forum=None 被整批丢弃。
+        child.borrow_mut().forum = Some(worker_forum.clone());
         let result = run_task_in_isolation(
-            &worker_runtime, &worker_model, &task, &worker_fork, &child,
-            cancel, &worker_workspace, keep_full_text, true,
+            &worker_runtime,
+            &worker_model,
+            &task,
+            &worker_fork,
+            &child,
+            cancel,
+            &worker_workspace,
+            keep_full_text,
+            true,
         );
         let _ = results_sender.send(result.clone());
         result.as_object().cloned().unwrap_or_default()
@@ -140,14 +168,25 @@ pub(crate) fn execute_tasks(
     let observer_view = Arc::clone(&prepared);
     let finished_batch = batch_id.clone();
     let observer: TaskObserver = Arc::new(move |name, payload| {
-        let status = payload.get("status").and_then(Value::as_str).unwrap_or("failed").to_string();
-        let task_id = payload.get("task_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let status = payload
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("failed")
+            .to_string();
+        let task_id = payload
+            .get("task_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let view = observer_view
             .iter()
             .find(|task| task.task_id == task_id)
             .map(PreparedTask::view);
         let (event_name, event_payload) = match (status == "running", view) {
-            (true, Some(view)) => ("subagent.task.started".to_string(), task_event_payload(&view, "started")),
+            (true, Some(view)) => (
+                "subagent.task.started".to_string(),
+                task_event_payload(&view, "started"),
+            ),
             _ => (name.to_string(), payload),
         };
         send_event(&sender, &event_name, event_payload);
@@ -156,9 +195,25 @@ pub(crate) fn execute_tasks(
             // 任务还在跑时关掉。
             let left = remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             if left <= 1 {
-                send_event(&sender, "subagent.batch.finished", json!({
-                    "batch_id": finished_batch, "status": "finished",
-                }));
+                let (open, pending) =
+                    super::subagent_tools::forum_issue_counts_for(observer_forum.as_ref());
+                let (threads, threads_truncated) =
+                    super::subagent_tools::forum_threads_projection_for(observer_forum.as_ref());
+                let posts =
+                    super::subagent_tools::forum_posts_projection_for(observer_forum.as_ref());
+                send_event(
+                    &sender,
+                    "subagent.batch.finished",
+                    json!({
+                        "batch_id": finished_batch, "status": "finished",
+                        "background": background,
+                        "issues_open": open,
+                        "issues_pending_review": pending,
+                        "threads": threads,
+                        "threads_truncated": threads_truncated,
+                        "posts": posts,
+                    }),
+                );
             }
         }
     });
@@ -167,23 +222,43 @@ pub(crate) fn execute_tasks(
         .iter()
         .map(|task| {
             let mut spec = SubAgentTaskSpec::new(
-                &task.task_id, &task.description, &task.agent_type, &task.batch_id,
+                &task.task_id,
+                &task.description,
+                &task.agent_type,
+                &task.batch_id,
             );
-            spec.metadata.insert("background".to_string(), Value::Bool(background));
+            spec.metadata
+                .insert("background".to_string(), Value::Bool(background));
             spec
         })
         .collect();
-    emit_subagent_event(conn, "subagent.batch.created", json!({
-        "batch_id": batch_id, "status": "queued", "task_count": specs.len(),
-        "origin_call_id": origin_call_id,
-    }));
+    emit_subagent_event(
+        conn,
+        "subagent.batch.created",
+        json!({
+            "batch_id": batch_id, "status": "queued", "task_count": specs.len(),
+            "origin_call_id": origin_call_id,
+        }),
+    );
     let queued = {
         let mut connection = conn.borrow_mut();
-        let manager = connection.tasks.get_or_insert_with(|| SubAgentTaskManager::new(
-            retention, workers,
-        ));
-        manager.spawn(SUBAGENT_OWNER_ID, &session_id, &specs, runner, Some(observer))
-    }.map_err(|error| ("SUBAGENT_MODEL_ERROR".to_string(), error.message().to_string()))?;
+        let manager = connection
+            .tasks
+            .get_or_insert_with(|| SubAgentTaskManager::new(retention, workers));
+        manager.spawn(
+            SUBAGENT_OWNER_ID,
+            &session_id,
+            &specs,
+            runner,
+            Some(observer),
+        )
+    }
+    .map_err(|error| {
+        (
+            "SUBAGENT_MODEL_ERROR".to_string(),
+            error.message().to_string(),
+        )
+    })?;
     if background {
         return Ok(queued);
     }
@@ -194,9 +269,13 @@ pub(crate) fn execute_tasks(
 fn send_event(sender: &Sender<Inbound>, name: &str, payload: Value) {
     let (replies, _) = mpsc::channel();
     let frame = HostEvent::SubagentEvent(SubagentEventPayload {
-        name: name.to_string(), payload,
-    }).to_frame();
+        name: name.to_string(),
+        payload,
+    })
+    .to_frame();
     let _ = sender.send(Inbound::Child(Box::new(ChildFrame {
-        frame, replies, cancel: CancelToken::new(),
+        frame,
+        replies,
+        cancel: CancelToken::new(),
     })));
 }

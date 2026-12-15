@@ -1222,6 +1222,13 @@ fn update_entry_after_event(entry: &mut SessionIndexEntry, event: &SessionEvent)
             }
         }
     }
+    if event.event_type == "workspace_switched" {
+        if let Some(to) = event.payload.get("to").and_then(Value::as_str) {
+            if !to.trim().is_empty() {
+                entry.workspace_root = resolve_path_text(to);
+            }
+        }
+    }
     if event.event_type == "session_renamed" {
         if let Some(title) = event.payload.get("title").and_then(Value::as_str) {
             if !title.trim().is_empty() {

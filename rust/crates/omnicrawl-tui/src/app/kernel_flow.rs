@@ -51,25 +51,39 @@ impl App {
 
     pub(super) fn handle_frame(&mut self, frame: Frame) {
         if frame.is_notification() {
-            if self.pending_turn_submit.is_some() && !self.state.turn.is_running()
-                && frame.method() != Some(omnicrawl_ipc::method::SUBAGENT_EVENT) {
+            if self.pending_turn_submit.is_some()
+                && !self.state.turn.is_running()
+                && frame.method() != Some(omnicrawl_ipc::method::SUBAGENT_EVENT)
+            {
                 return;
             }
             match HostEvent::from_frame(&frame) {
                 Ok(event) => {
                     // 回合落地后按 FIFO 排空排队消息（对映 Python `_finish` 里的排空调用）。
                     let finished = matches!(event, HostEvent::TurnFinished(_));
+                    // `state.apply` 会在 `TurnFinished` 里复位后台标记，先把“这是不是后台回合”留住。
+                    let was_background = self.state.background_turn;
                     self.state.apply(&event, Instant::now());
+                    if let HostEvent::SubagentEvent(payload) = &event {
+                        self.observe_background_batch(&payload.name, &payload.payload);
+                    }
                     if finished {
                         self.pending_turn_submit = None;
                         // `/skill:` 的上下文消息只覆盖本轮：落地后换回常规装配。
                         self.restore_skill_context();
                         if let HostEvent::TurnFinished(payload) = &event {
-                            self.speak_reply(&payload.final_text);
+                            if !was_background {
+                                self.speak_reply(&payload.final_text);
+                            }
                         }
                         // 回合落地即开始计闲置：到点把内核里的历史缓冲换出（默认 30 分钟）。
                         self.schedule_session_release();
-                        self.drain_pending_inputs();
+                        if was_background {
+                            self.settle_background_turn();
+                        } else {
+                            self.drain_pending_inputs();
+                            self.maybe_start_background_wake();
+                        }
                     }
                 }
                 Err(error) => diagnostics::warn(format!("[tui] 未识别的内核通知：{error}")),
@@ -110,11 +124,25 @@ impl App {
                 } else if self.pending_turn_submit.as_ref() == Some(&id) {
                     // `turn.submit` 的确认帧：成功不带错误，失败带回合终止原因。
                     self.pending_turn_submit = None;
+                    let was_background = self.state.background_turn;
                     if let Some(error) = frame.error.as_ref() {
-                        self.fail_submitted_turn(&error.message);
+                        if was_background {
+                            // 后台回合失败不进消息流（用户没发起它）：复位运行态后继续排队，
+                            // 否则「重试」会把隐藏的触发文本当成用户提问重发。
+                            self.state.abandon_background_turn();
+                            self.state
+                                .notice(format!("后台任务处理失败：{}", error.message));
+                            self.settle_background_turn();
+                        } else {
+                            self.fail_submitted_turn(&error.message);
+                            self.drain_pending_inputs();
+                            self.maybe_start_background_wake();
+                        }
+                        self.restore_skill_context();
+                    } else {
+                        // 成功确认只表示内核接下了回合；真正的收尾等 `turn.finished`。
+                        self.restore_skill_context();
                     }
-                    self.restore_skill_context();
-                    self.drain_pending_inputs();
                 } else if self.prompt_request.as_ref() == Some(&id) {
                     self.prompt_request = None;
                     if let Some(error) = frame.error.as_ref() {
@@ -264,7 +292,9 @@ impl App {
         };
         let quiet = host::is_subagent_turn(&batch.turn_id);
         if !quiet && self.registry.cancel_token().is_cancelled() {
-            let _ = self.kernel.respond_error(&id, error_code::TURN_CANCELLED, "回合已取消。");
+            let _ = self
+                .kernel
+                .respond_error(&id, error_code::TURN_CANCELLED, "回合已取消。");
             return;
         }
         // 子任务的工具批次带着隔离根：本批改用「根在该目录」的临时工具表，
@@ -278,8 +308,11 @@ impl App {
                 ) {
                     Ok(registry) => Some(Arc::new(registry)),
                     Err(error) => {
-                        let _ = self.kernel.respond_error(&id, error_code::INTERNAL_ERROR,
-                            &format!("隔离工具表构建失败：{}", error.message));
+                        let _ = self.kernel.respond_error(
+                            &id,
+                            error_code::INTERNAL_ERROR,
+                            &format!("隔离工具表构建失败：{}", error.message),
+                        );
                         return;
                     }
                 }
@@ -405,7 +438,9 @@ impl App {
         let context = self.review_context.clone();
         let registry = Arc::clone(self.batch());
         let sender = self.completion_sender.clone();
-        let Some(batch_id) = self.state.batch_request_id() else { return; };
+        let Some(batch_id) = self.state.batch_request_id() else {
+            return;
+        };
         let workspace_root = self.workspace.to_string_lossy().to_string();
         thread::spawn(move || {
             let verdict = match review.as_ref() {
@@ -482,7 +517,9 @@ impl App {
     pub(super) fn spawn_tool_job(&self, index: usize, call: ToolCall) {
         let registry = Arc::clone(self.batch());
         let sender = self.completion_sender.clone();
-        let Some(batch_id) = self.state.batch_request_id() else { return; };
+        let Some(batch_id) = self.state.batch_request_id() else {
+            return;
+        };
         thread::spawn(move || {
             let tool_name = call.name.clone();
             let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -538,11 +575,14 @@ impl App {
         }
     }
 
-    pub(super) fn respond_batch(&mut self, id: &Id, observations: Vec<omnicrawl_core::AgentLoopObservation>) {
+    pub(super) fn respond_batch(
+        &mut self,
+        id: &Id,
+        observations: Vec<omnicrawl_core::AgentLoopObservation>,
+    ) {
         let result = omnicrawl_ipc::ToolBatchResult { observations }.to_result();
         if let Err(error) = self.kernel.respond(id, result) {
             self.state.notice(format!("回工具批次失败：{error}"));
         }
     }
-
 }

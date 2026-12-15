@@ -42,6 +42,73 @@ mod compaction_tests {
     }
 }
 
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use omnicrawl_llm::RuntimeError;
+    use omnicrawl_protocol::{aggregate_stream_events, TextDelta};
+    use std::cell::Cell;
+
+    struct InterruptedOnce(Cell<bool>);
+
+    impl ModelRuntime for InterruptedOnce {
+        fn run_turn(
+            &self,
+            _: &ChatRequestInput<'_>,
+            _: &mut dyn TurnSink,
+        ) -> Result<ModelReply, RuntimeError> {
+            if !self.0.replace(true) {
+                return Err(RuntimeError::cancelled());
+            }
+            Ok(aggregate_stream_events([ModelStreamEvent::TextDelta(
+                TextDelta::new("恢复成功"),
+            )]))
+        }
+    }
+
+    #[test]
+    fn stream_cancel_without_host_stop_retries_with_rollback() {
+        let config: KernelModelConfig = serde_json::from_value(json!({
+            "model": "test", "request_retry_count": 2
+        }))
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let conn = Rc::new(RefCell::new(Conn::new(sender, receiver, Box::new(writer))));
+        let mut port = KernelModelPort {
+            usage: Rc::clone(&conn.borrow().usage),
+            conn: Rc::clone(&conn),
+            turn_id: "turn-1".into(),
+            runtime: RefCell::new(Some(Rc::new(KernelModelRuntime {
+                key: RuntimeBuildKey::of(&config, "", ""),
+                runtime: Box::new(InterruptedOnce(Cell::new(false))),
+            }))),
+            config,
+            active_assistant: Rc::new(RefCell::new(None)),
+            request: RefCell::new(None),
+        };
+        let mut messages = vec![json!({"role": "user", "content": "提问"})];
+        assert_eq!(
+            port.request_reply(&mut messages).unwrap().content,
+            "恢复成功"
+        );
+        drop(port);
+        drop(conn);
+        let events: Vec<_> = BufReader::new(reader)
+            .lines()
+            .map(|line| HostEvent::from_frame(&Frame::parse(&line.unwrap()).unwrap()).unwrap())
+            .collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                HostEvent::StreamRollback,
+                HostEvent::RetryStatus(_),
+                HostEvent::ModelResponseAfter(_)
+            ]
+        ));
+    }
+}
+
 impl TurnUsage {
     pub(super) fn snapshot(&self) -> TokenUsageSample {
         TokenUsageSample::new(
@@ -233,6 +300,15 @@ impl TurnRequestParts {
     }
 }
 
+/// 调用方先检查宿主停止指令或子任务取消标记，剩下的取消只代表本次流意外终止。
+pub(super) fn request_failure(error: omnicrawl_llm::RuntimeError) -> omnicrawl_llm::RuntimeError {
+    if error.kind == RuntimeErrorKind::Cancelled {
+        omnicrawl_llm::RuntimeError::stream_interrupted("模型流意外终止。")
+    } else {
+        error
+    }
+}
+
 impl ReplySource for KernelModelPort {
     fn request_reply(&mut self, messages: &mut Vec<Value>) -> Result<AgentModelReply, LoopError> {
         self.compact_before_request(messages)?;
@@ -279,6 +355,7 @@ impl ReplySource for KernelModelPort {
         let mut rotate_ids = false;
 
         loop {
+            drain_inbound_during_turn(&self.conn)?;
             // 轮换只发生在重试路径：网关的重复提交判定按 id 认，原样再发等于再犯一次。
             // 只轮换尾部一批（最近一条 assistant `tool_calls` 及其结果），历史前缀逐字保留。
             let attempt_messages = if rotate_ids {
@@ -341,9 +418,8 @@ impl ReplySource for KernelModelPort {
                     return Ok(reply);
                 }
                 Err(error) => {
-                    if error.kind == RuntimeErrorKind::Cancelled {
-                        return Err(LoopError::Cancelled(error.message));
-                    }
+                    drain_inbound_during_turn(&self.conn)?;
+                    let error = request_failure(error);
                     if error.message.contains(CONTEXT_LENGTH_EXCEEDED_MESSAGE) {
                         self.usage.borrow_mut().context_overflow = true;
                     }
@@ -370,12 +446,10 @@ impl ReplySource for KernelModelPort {
                         if error.kind == RuntimeErrorKind::StreamInterrupted {
                             self.conn.borrow_mut().notify(HostEvent::StreamRollback);
                         }
-                        // 退避前先把入站帧抽干：这段时间里用户按 ESC 也能立刻止痛。
-                        if drain_inbound_during_turn(&self.conn) {
-                            return Err(LoopError::Cancelled("回合已取消。".to_string()));
-                        }
                         self.notify_retry(if relay_rejected {
                             format!("模型中继暂无可用账号，正在换连接重试（第{attempt}次）")
+                        } else if error.kind == RuntimeErrorKind::StreamInterrupted {
+                            format!("模型流中断，正在自动重试（第{attempt}次）")
                         } else {
                             format!("请求失败，正在自动重试（第{attempt}次）")
                         });
@@ -388,7 +462,15 @@ impl ReplySource for KernelModelPort {
                         } else {
                             (400u64 << (attempt - 1).min(3)).min(2_000)
                         };
-                        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                        // 长退避期间也处理宿主的停止请求，避免取消后又发一次请求。
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(backoff_ms);
+                        while let Some(remaining) =
+                            deadline.checked_duration_since(std::time::Instant::now())
+                        {
+                            drain_inbound_during_turn(&self.conn)?;
+                            std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+                        }
                         continue;
                     }
                     if retryable {
@@ -505,6 +587,9 @@ impl KernelModelPort {
     }
 
     fn notify_retry(&self, message: String) {
+        self.conn
+            .borrow()
+            .notify_log(&format!("[kernel] {:?} {message}", self.turn_id));
         self.conn
             .borrow_mut()
             .notify(HostEvent::RetryStatus(MessagePayload { message }));

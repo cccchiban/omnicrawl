@@ -94,6 +94,7 @@ Authorization: Bearer <token>
 | GET | `/api/v1/monitors/{monitor_id}` | 查询一个后台任务状态 |
 | GET | `/api/v1/monitors/{monitor_id}/events` | 后台任务日志 SSE；支持 `cursor`、`Last-Event-ID`、`follow` 和 `max_events` |
 | GET | `/api/v1/subagents` | 列出当前 Agent 当前会话可见的后台 SubAgent 任务 |
+| GET | `/api/v1/subagents/overview` | 任务 + 论坛 Thread 的完整投影（与 `subagent_list` 同形状） |
 | GET | `/api/v1/subagents/events` | 当前会话的后台任务与审批 SSE；支持 `Last-Event-ID`、`follow` |
 | GET | `/api/v1/subagents/confirmations` | 列出当前会话等待远程决定的跨父 Run 后台审批 |
 | POST | `/api/v1/subagents/confirmations/{confirmation_id}` | 提交 `{ "approved": true }` 决议 |
@@ -114,7 +115,7 @@ SubAgent 控制面不提供 `POST /api/v1/subagents`：远程客户端不能经 
 | GET | `/api/v1/sessions/diagnostics` | 提示历史损坏诊断总览（不改写磁盘） |
 | GET | `/api/v1/sessions/{id}/diagnostics` | 指定会话转录与提示历史诊断 |
 | GET | `/api/v1/sessions/{id}/events` | 读取持久化事件 |
-| POST | `/api/v1/sessions/{id}/resume` | 恢复会话 |
+| POST | `/api/v1/sessions/{id}/resume` | 恢复会话（同时切到该会话最后一次所在的工作区） |
 | PATCH | `/api/v1/sessions/current` | 重命名当前会话 |
 | POST | `/api/v1/sessions/current/compact` | 压缩当前会话 |
 | POST | `/api/v1/sessions/current/archive` | 归档当前会话 |
@@ -180,6 +181,7 @@ data: {"delta":"你好"}
 - `assistant.delta`
 - `assistant.rollback`
 - `status.changed`
+- `user.notification`
 - `tool.started`
 - `tool.completed`
 - `confirmation.required`
@@ -201,6 +203,10 @@ data: {"delta":"你好"}
 - `run.completed`
 - `run.cancelled`
 - `run.failed`
+
+`run.started` 的 `background` 为真表示这不是用户提交的运行，而是后台子代理批次完成后宿主自动唤醒主代理。此类运行的 `assistant.delta`、`tool.started`、`tool.completed` 与普通最终回复都不对外发送；主代理要通知用户时必须调用 `notify_user`，服务会把它投影成一条 `user.notification`：`{"run_id": "...", "session_id": "...", "message": "..."}`。前台回合调用 `notify_user` 同样只发这条事件，不生成工具卡。
+
+会话转录一侧同口径：后台回合不写 `tool_call_requested` / `tool_result`，也不写最终回复；`notify_user` 的 `message` 落成一条可见的 `assistant_message`。因此 `GET /sessions/{id}/events` 的消费者（会话回放、桌面端重建）看到的只有推送正文，不会出现内部协调过程。自动唤醒回合的触发消息仍以 `user_message` 落盘（模型上下文需要它），但 `payload.visibility` 为 `"background"`；渲染会话时应跳过这类用户消息。
 
 以上是 HTTP 侧的固定事件清单。嵌入方（同一进程内直接构造 `AgentService`，例如桌面客户端）可以打开 `ServiceOptions::stream_partials`，此时同一条 SSE 流里会**额外**出现四个界面增量事件；HTTP 服务端保持关闭，网络契约不变：
 

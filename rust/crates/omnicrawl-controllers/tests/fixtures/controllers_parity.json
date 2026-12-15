@@ -7597,7 +7597,7 @@
           },
           {
             "name": "fetcher",
-            "description": "是什么：使用浏览器指纹抓取用户指定的一个或多个 URL，提取正文或返回 HTML；静态提取拿不到内容时会在本地沙箱执行页面内联脚本重建正文。怎么做：已有明确 URL 且需要页面内容时使用；需要发现 URL 时用 web_search；抓取前先查该站点的 robots.txt，明确禁止的路径一概不抓并说明命中的规则；不绕过验证码与挑战页。怎样做：每个 URL 返回 url、状态、最终地址、可选标题和内容；失败条目返回 url 与 error；结果按输入顺序，内容受 max_chars 限制。建议：多个网址可用逗号、换行分隔或 JSON 数组一次传入；默认正文最省上下文；仅在需要源码时用 max_html；insecure 只用于可信内网自签名证书，避免削弱 TLS 校验。",
+            "description": "是什么：使用浏览器指纹抓取用户指定的一个或多个 URL，提取正文或返回 HTML；静态提取拿不到内容时会在本地沙箱执行页面内联脚本重建正文。怎么做：已有明确 URL 且需要页面内容时使用；需要发现 URL 时用 web_search；抓取按 URL 直接发起，不读取 robots.txt；同样的沙箱用于 JS 闸门页（如搜索引擎的 enablejs 拦截页）：跑完整页自证脚本、把脚本写下的 cookie 落进会话罐、再带凭证重放原地址；这类页面的「请开启 JavaScript」正文会被丢弃，不当作结果。遇到人机验证页（/sorry/index 一类）如实报错、不重试。怎样做：每个 URL 返回 url、状态、最终地址、可选标题和内容；失败条目返回 url 与 error；结果按输入顺序，内容受 max_chars 限制。建议：多个网址可用逗号、换行分隔或 JSON 数组一次传入；默认正文最省上下文；仅在需要源码时用 max_html；insecure 只用于可信内网自签名证书，避免削弱 TLS 校验。",
             "argument_schema": "{\"urls\": \"https://a.example,https://b.example\", \"insecure\": false, \"parallel\": true, \"timeout\": 15, \"max_chars\": 8000, \"max_html\": false, \"impersonate\": \"chrome\"}",
             "requires_confirmation": true,
             "model_output_is_bounded": false,
@@ -8506,7 +8506,7 @@
           },
           {
             "name": "fetcher",
-            "description": "是什么：使用浏览器指纹抓取用户指定的一个或多个 URL，提取正文或返回 HTML；静态提取拿不到内容时会在本地沙箱执行页面内联脚本重建正文。怎么做：已有明确 URL 且需要页面内容时使用；需要发现 URL 时用 web_search；抓取前先查该站点的 robots.txt，明确禁止的路径一概不抓并说明命中的规则；不绕过验证码与挑战页。怎样做：每个 URL 返回 url、状态、最终地址、可选标题和内容；失败条目返回 url 与 error；结果按输入顺序，内容受 max_chars 限制。建议：多个网址可用逗号、换行分隔或 JSON 数组一次传入；默认正文最省上下文；仅在需要源码时用 max_html；insecure 只用于可信内网自签名证书，避免削弱 TLS 校验。",
+            "description": "是什么：使用浏览器指纹抓取用户指定的一个或多个 URL，提取正文或返回 HTML；静态提取拿不到内容时会在本地沙箱执行页面内联脚本重建正文。怎么做：已有明确 URL 且需要页面内容时使用；需要发现 URL 时用 web_search；抓取按 URL 直接发起，不读取 robots.txt；同样的沙箱用于 JS 闸门页（如搜索引擎的 enablejs 拦截页）：跑完整页自证脚本、把脚本写下的 cookie 落进会话罐、再带凭证重放原地址；这类页面的「请开启 JavaScript」正文会被丢弃，不当作结果。遇到人机验证页（/sorry/index 一类）如实报错、不重试。怎样做：每个 URL 返回 url、状态、最终地址、可选标题和内容；失败条目返回 url 与 error；结果按输入顺序，内容受 max_chars 限制。建议：多个网址可用逗号、换行分隔或 JSON 数组一次传入；默认正文最省上下文；仅在需要源码时用 max_html；insecure 只用于可信内网自签名证书，避免削弱 TLS 校验。",
             "argument_schema": "{\"urls\": \"https://a.example,https://b.example\", \"insecure\": false, \"parallel\": true, \"timeout\": 15, \"max_chars\": 8000, \"max_html\": false, \"impersonate\": \"chrome\"}",
             "requires_confirmation": true,
             "model_output_is_bounded": false,

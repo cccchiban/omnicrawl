@@ -138,6 +138,59 @@ fn complete_review_passes_and_posts() {
 }
 
 #[test]
+fn reject_review_moves_issue_back_to_fixing_and_can_be_reassigned() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue) = setup(&forum);
+    let payload = json!({
+        "issue_id": issue,
+        "verdict": "reject",
+        "checked": [],
+        "evidence": ["复跑仍未返回 Err"],
+    });
+
+    let result = forum
+        .apply(&moderator(), ForumOp::Review, &payload, "run-1")
+        .expect("reject review 应落库并退回 fixing");
+    assert_eq!(result["status"], "fixing");
+    assert_eq!(review_posts(&forum, &thread), 1);
+    assert_eq!(forum.issue(&issue).unwrap().status, IssueStatus::Fixing);
+
+    // 退回后必须还有出口：改派新任务，而不是把单锁死在 fixing。
+    forum
+        .apply(
+            &moderator(),
+            ForumOp::Assign,
+            &json!({"issue_id": issue, "assignee": TASK_A}),
+            "run-1",
+        )
+        .expect("fixing 可以改派");
+    assert_eq!(forum.issue(&issue).unwrap().status, IssueStatus::Assigned);
+}
+
+#[test]
+fn moderator_reject_action_closes_issue_with_resolution() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue) = setup(&forum);
+
+    let result = forum
+        .apply(
+            &moderator(),
+            ForumOp::Reject,
+            &json!({"issue_id": issue, "resolution": "按设计不该修"}),
+            "run-1",
+        )
+        .expect("主代理可以直接 reject");
+    assert_eq!(result["status"], "rejected");
+    let stored = forum.issue(&issue).unwrap();
+    assert_eq!(stored.status, IssueStatus::Rejected);
+    assert_eq!(stored.resolution.as_deref(), Some("按设计不该修"));
+    assert_eq!(
+        forum.thread(&thread).unwrap().status,
+        omnicrawl_controllers::subagents::ThreadStatus::Open
+    );
+}
+
+#[test]
 fn non_json_review_is_argument_error() {
     let error = validate_review_post(&json!("已核对"), 2).unwrap_err();
     assert_eq!(error.code(), "FORUM_ARGUMENT_INVALID");

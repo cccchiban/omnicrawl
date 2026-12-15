@@ -67,7 +67,7 @@
       },
       {
         "name": "fetcher",
-        "description": "是什么：使用浏览器指纹抓取用户指定的一个或多个 URL，提取正文或返回 HTML；静态提取拿不到内容时会在本地沙箱执行页面内联脚本重建正文。怎么做：已有明确 URL 且需要页面内容时使用；需要发现 URL 时用 web_search；抓取前先查该站点的 robots.txt，明确禁止的路径一概不抓并说明命中的规则；不绕过验证码与挑战页。怎样做：每个 URL 返回 url、状态、最终地址、可选标题和内容；失败条目返回 url 与 error；结果按输入顺序，内容受 max_chars 限制。建议：多个网址可用逗号、换行分隔或 JSON 数组一次传入；默认正文最省上下文；仅在需要源码时用 max_html；insecure 只用于可信内网自签名证书，避免削弱 TLS 校验。",
+        "description": "是什么：使用浏览器指纹抓取用户指定的一个或多个 URL，提取正文或返回 HTML；静态提取拿不到内容时会在本地沙箱执行页面内联脚本重建正文。怎么做：已有明确 URL 且需要页面内容时使用；需要发现 URL 时用 web_search；抓取按 URL 直接发起，不读取 robots.txt；同样的沙箱用于 JS 闸门页（如搜索引擎的 enablejs 拦截页）：跑完整页自证脚本、把脚本写下的 cookie 落进会话罐、再带凭证重放原地址；这类页面的「请开启 JavaScript」正文会被丢弃，不当作结果。遇到人机验证页（/sorry/index 一类）如实报错、不重试。怎样做：每个 URL 返回 url、状态、最终地址、可选标题和内容；失败条目返回 url 与 error；结果按输入顺序，内容受 max_chars 限制。建议：多个网址可用逗号、换行分隔或 JSON 数组一次传入；默认正文最省上下文；仅在需要源码时用 max_html；insecure 只用于可信内网自签名证书，避免削弱 TLS 校验。",
         "argument_schema": "{\"urls\": \"https://a.example,https://b.example\", \"insecure\": false, \"parallel\": true, \"timeout\": 15, \"max_chars\": 8000, \"max_html\": false, \"impersonate\": \"chrome\"}",
         "requires_confirmation": true,
         "model_output_is_bounded": false,
@@ -241,6 +241,15 @@
         "runner": "pause_work"
       },
       {
+        "name": "notify_user",
+        "description": "是什么：把一条简短消息推送到用户前台。怎么做：只在本轮是后台任务完成后的自动回合、且结论确实需要用户知道时调用；普通前台回合直接写最终回复，不要调用。怎样做：message 必填，写成 1–3 句结论、风险或需要用户拍板的点，不要复述工具日志；成功返回已推送确认。建议：同一后台回合最多调用一次；不需要用户知道就不要调用，系统不会展示后台回合的最终回复。",
+        "argument_schema": "{\"type\": \"object\", \"properties\": {\"message\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 4000}}, \"required\": [\"message\"], \"additionalProperties\": false}",
+        "requires_confirmation": false,
+        "model_output_is_bounded": false,
+        "run_in_subprocess": true,
+        "runner": "notify_user"
+      },
+      {
         "name": "recall_session_evidence",
         "description": "是什么：按当前有效摘要授权的事件 ID 恢复本会话的精确证据。怎么做：摘要缺少细节且已知 source event ID 时使用；没有有效摘要、只想浏览历史或不知道 ID 时不用；不接受 Session ID 或任意 artifact 路径。怎样做：成功或部分成功返回 JSON：schema_version、ok、summary_event_id、requested_count、items、diagnostics、truncated、budget、estimated_tokens；未授权/缺失返回诊断项。建议：先从摘要读取已引用 ID，单次少量恢复；结果可能按 token 预算截断，按 diagnostics 和 truncated 决定是否分批重试。",
         "argument_schema": "{\"type\": \"object\", \"properties\": {\"event_ids\": {\"type\": \"array\", \"minItems\": 1, \"maxItems\": 8, \"items\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 128}}}, \"required\": [\"event_ids\"], \"additionalProperties\": false}",
@@ -382,6 +391,15 @@
         "runner": "subagent_run"
       },
       {
+        "name": "subagent_wait",
+        "description": "是什么：等待后台子代理批次或任务落定，再返回任务快照与论坛欠账。怎么做：后台派发后还要接着处理结果时用；前台已等待返回的调用不需要它。怎样做：batch_id 或 task_id 至少给一个；timeout_seconds 默认 300，范围 1-1800；返回与 subagent_list 同形状，超时会多一个 timed_out=true 标记。建议：先做手头其他事，再 wait；超时后看返回里已完成的任务，别空转重试。",
+        "argument_schema": "{\"type\": \"object\", \"properties\": {\"batch_id\": {\"type\": \"string\", \"minLength\": 1}, \"task_id\": {\"type\": \"string\", \"minLength\": 1}, \"timeout_seconds\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 1800}}, \"additionalProperties\": false}",
+        "requires_confirmation": false,
+        "model_output_is_bounded": false,
+        "run_in_subprocess": true,
+        "runner": "subagent_wait"
+      },
+      {
         "name": "subagent_list",
         "description": "是什么：列出当前会话所有子代理任务、通知与残留隔离目录，包含前台、后台及已完成、失败、取消的任务。怎么做：查看任务与结果，确认待审查的隔离改动。怎样做：无参数返回全部保留期内任务；task_id 查询详情，batch_id 筛选批次；通知读取后清空。建议：已结束任务也可查询，worktrees 同时包含 Git 工作树与本地副本。",
         "argument_schema": "{\"type\": \"object\", \"properties\": {\"task_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"只返回该任务的详情。\"}, \"batch_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"只返回该批次的任务。\"}}, \"additionalProperties\": false}",
@@ -421,8 +439,8 @@
     "forum": [
       {
         "name": "forum",
-        "description": "是什么：子代理协作论坛，把一个问题拆成可追踪的 Issue 并挂在 Thread 上。怎么做：需要开协作帖、指派、审单或关单时用；只是查看进度用 subagent_list 的 threads。怎样做：action 取 open_thread|dispatch|finding|review|close|assign。open_thread 给 title；dispatch 给 thread_id、assignee（task- 开头）、reason、issue_ids（这些单会一并指派）；shared 工作区必须带 baseline（{head, dirty}，内核在缺省时自动记录），worktree 可空；finding 给 thread_id、title、body、evidence（对象，含 code_location 或 command）；review 给 issue_id、verdict（pass|reject）、checked（逐条对应 Issue 要求）、evidence（字符串数组）；close 给 issue_id 与 resolution（关单依据）；assign 给 issue_id 与 assignee。只有主代理能开 Thread、发 review、指派与关单；执行方只能请求关闭，走子代理收尾。建议：先 subagent_list 看未关 Issue，再决定复用空闲子代理还是新开一个；closed 前必须有一条 verdict=pass 且 checked 覆盖全部要求的 review。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"action\": {\"type\": \"string\", \"enum\": [\"open_thread\", \"dispatch\", \"finding\", \"review\", \"close\", \"assign\"]}, \"thread_id\": {\"type\": \"string\", \"minLength\": 1}, \"title\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 80}, \"body\": {\"type\": \"string\", \"minLength\": 1}, \"severity\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 3}, \"evidence\": {}, \"assignee\": {\"type\": \"string\", \"minLength\": 1}, \"reason\": {\"type\": \"string\", \"minLength\": 1}, \"issue_ids\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"minLength\": 1}}, \"issue_id\": {\"type\": \"string\", \"minLength\": 1}, \"verdict\": {\"type\": \"string\", \"enum\": [\"pass\", \"reject\"]}, \"checked\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"minLength\": 1}}, \"resolution\": {\"type\": \"string\", \"minLength\": 1}, \"baseline\": {\"type\": \"object\", \"properties\": {\"head\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 128}, \"dirty\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"head\"], \"additionalProperties\": false}}, \"required\": [\"action\"], \"additionalProperties\": false}",
+        "description": "是什么：子代理协作论坛，把一个问题拆成可追踪的 Issue 并挂在 Thread 上。怎么做：需要开协作帖、指派、审单、退回、关单或回读时用；只是查看进度用 subagent_list 的 threads。怎样做：action 取 open_thread|dispatch|finding|review|reject|close|close_thread|assign|read。open_thread 给 title；dispatch 给 thread_id、assignee（task- 开头）、reason、issue_ids（这些单会一并指派，必须属于该 Thread）；shared 工作区必须带 baseline（{head, dirty}，内核在缺省时自动记录），worktree 可空；finding 给 thread_id、title、body、evidence（对象，含 code_location 或 command）；review 给 issue_id、verdict（pass|reject）、checked（逐条对应 Issue 要求）、evidence（字符串数组），只能审 fixed_pending_review，reject 会退回 fixing；reject 给 issue_id 与 resolution（不修/无法复现的依据，直接关单）；close 给 issue_id 与 resolution（关单依据）；close_thread 给 thread_id 与 status（resolved|abandoned）；assign 给 issue_id 与 assignee，可把 fixing 的单改派；read 给 thread_id 或 issue_id（二选一，可选 limit 1-100）读取完整正文与帖子。只有主代理能开 Thread、发 review、reject、指派、关单与结束 Thread；执行方只能请求关闭或提 wontfix。建议：先 subagent_list 看未关 Issue，再决定复用空闲子代理还是新开一个；closed 前必须有一条 verdict=pass 且 checked 覆盖全部要求的 review。",
+        "argument_schema": "{\"type\": \"object\", \"properties\": {\"action\": {\"type\": \"string\", \"enum\": [\"open_thread\", \"dispatch\", \"finding\", \"review\", \"reject\", \"close\", \"close_thread\", \"assign\", \"read\"]}, \"thread_id\": {\"type\": \"string\", \"minLength\": 1}, \"title\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 80}, \"body\": {\"type\": \"string\", \"minLength\": 1}, \"severity\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 3}, \"evidence\": {}, \"assignee\": {\"type\": \"string\", \"minLength\": 1}, \"reason\": {\"type\": \"string\", \"minLength\": 1}, \"issue_ids\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"minLength\": 1}}, \"issue_id\": {\"type\": \"string\", \"minLength\": 1}, \"verdict\": {\"type\": \"string\", \"enum\": [\"pass\", \"reject\"]}, \"checked\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"minLength\": 1}}, \"resolution\": {\"type\": \"string\", \"minLength\": 1}, \"status\": {\"type\": \"string\", \"enum\": [\"resolved\", \"abandoned\"]}, \"limit\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100}, \"baseline\": {\"type\": \"object\", \"properties\": {\"head\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 128}, \"dirty\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"head\"], \"additionalProperties\": false}}, \"required\": [\"action\"], \"additionalProperties\": false}",
         "requires_confirmation": false,
         "model_output_is_bounded": false,
         "run_in_subprocess": true,
@@ -432,7 +450,7 @@
     "subagent_child": [
       {
         "name": "thread_read",
-        "description": "是什么：读取协作 Thread 的未关 Issue 清单，用来自查「这问题是不是已经有人开了」。怎么做：派给你的任务里带了 thread_id 就先用它看一眼，再决定是否重复开单；只读，不写。怎样做：传 thread_id（thread-<序号>）。返回 items（未关单摘要，含 severity/status/code_location）、mine（指派给你的单号）、truncated（是否截断）。建议：开新单前先查；发现范围外的问题只报不修，修复范围严格按你名下的单执行。",
+        "description": "是什么：读取协作 Thread 的未关 Issue 清单，用来自查「这问题是不是已经有人开了」以及确认自己名下单子的正文要求。怎么做：派给你的任务里带了 thread_id 就先用它看一眼，再决定是否重复开单；只读，不写。怎样做：传 thread_id（thread-<序号>）。返回 items（未关单摘要，含 severity/status/code_location）、mine（指派给你的单号）、truncated（是否截断）；items 中 mine=true 的单会额外带 body、evidence 与 resolution。建议：开新单前先查；发现范围外的问题只报不修，修复范围严格按你名下的单执行。",
         "argument_schema": "{\"type\": \"object\", \"properties\": {\"thread_id\": {\"type\": \"string\", \"minLength\": 1, \"pattern\": \"^thread-[0-9]+$\"}}, \"required\": [\"thread_id\"], \"additionalProperties\": false}",
         "requires_confirmation": false,
         "model_output_is_bounded": false,

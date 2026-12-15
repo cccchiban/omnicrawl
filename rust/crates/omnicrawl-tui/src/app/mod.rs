@@ -207,6 +207,7 @@ mod settings_pages;
 mod settings_view;
 mod support;
 mod turn_flow;
+mod wake;
 mod workspace;
 
 mod kernel;
@@ -441,6 +442,12 @@ const KERNEL_LOST_MESSAGE: &str = "内核进程已退出。";
 const KERNEL_LOST_STATUS: &str =
     "内核已退出：按 Enter / Esc 退出（会话已保存，可用 --resume 恢复）";
 
+/// 一个等待提交的后台唤醒：按批次去重，提示文案在事件到达时就固化。
+struct PendingBackgroundWake {
+    batch_id: String,
+    prompt: String,
+}
+
 pub struct App {
     pub state: AppState,
     pub options: Options,
@@ -473,6 +480,10 @@ pub struct App {
     /// 不登记就会像以前一样被当成「无关响应」丢掉——重试耗尽后界面停在
     /// 「正在自动重试」正是这么来的。
     pending_turn_submit: Option<Id>,
+    /// 后台批次完成但尚未唤醒的队列：用户回合或上一次唤醒还在跑时先排队。
+    pending_background_wakes: VecDeque<PendingBackgroundWake>,
+    /// 连续自动唤醒次数：防止一个“完成后又派发”的闭环无限自转。
+    background_wake_streak: usize,
     /// 同步内核往返期间收到的其他帧：按原顺序交给下一次 `drain_frames`，不丢通知。
     deferred_frames: VecDeque<Frame>,
     next_turn: u64,
@@ -1003,6 +1014,8 @@ impl App {
             tool_deadline: None,
             pending_commands: HashMap::new(),
             pending_turn_submit: None,
+            pending_background_wakes: VecDeque::new(),
+            background_wake_streak: 0,
             deferred_frames: VecDeque::new(),
             next_turn: 1,
             advisor_context,

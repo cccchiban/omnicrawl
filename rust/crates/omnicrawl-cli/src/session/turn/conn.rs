@@ -32,6 +32,7 @@ pub(crate) struct Conn {
     pub(crate) child_cancel: Option<CancelToken>,
     pub(crate) out: Box<dyn Write>,
     pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) active_turn_id: Option<String>,
     pub(crate) handshaken: bool,
     pub(crate) exit_requested: bool,
     pub(crate) next_id: i64,
@@ -87,6 +88,7 @@ impl Conn {
             request_active: false,
             child_cancel: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            active_turn_id: None,
             handshaken: false,
             exit_requested: false,
             next_id: 0,
@@ -268,7 +270,10 @@ impl Conn {
                     self.accept_child(*child);
                     continue;
                 }
-                Ok(Inbound::Closed) | Err(_) => return Err(PortFailure::Disconnected),
+                Ok(Inbound::Closed) | Err(_) => {
+                    self.exit_requested = true;
+                    return Err(PortFailure::Disconnected);
+                }
             };
             let is_response = frame.method().is_none() && frame.id().is_some();
             if is_response {
@@ -293,6 +298,21 @@ impl Conn {
         let method_name = frame.method().unwrap_or_default().to_string();
         match (id, method_name.as_str()) {
             (Some(id), method::TURN_CANCEL) => {
+                let Ok(Command::TurnCancel(params)) =
+                    Command::from_frame(frame).map(|pending| pending.command)
+                else {
+                    self.respond_error(
+                        id,
+                        ErrorObject::new(error_code::INVALID_PARAMS, "turn.cancel 缺少有效的 turn_id。"),
+                    );
+                    return None;
+                };
+                if self.active_turn_id.as_ref() != Some(&params.turn_id) {
+                    self.notify_log("[kernel] 忽略与当前回合不匹配的 turn.cancel。");
+                    self.respond(id, json!({}));
+                    return None;
+                }
+                self.notify_log(&format!("[kernel] 收到 turn.cancel，停止回合 {:?}", params.turn_id));
                 self.cancel.store(true, Ordering::SeqCst);
                 self.cancel_children();
                 self.respond(id, json!({}));
@@ -315,6 +335,7 @@ impl Conn {
                 None
             }
             (Some(id), method::SHUTDOWN) => {
+                self.notify_log("[kernel] 收到 shutdown，停止当前回合。");
                 self.cancel.store(true, Ordering::SeqCst);
                 self.exit_requested = true;
                 self.cancel_children();
@@ -426,7 +447,7 @@ impl TurnSink for ProtocolSink {
     fn on_event(&mut self, event: ModelStreamEvent) -> SinkFlow {
         // 内核自己发请求时主循环正阻塞在这一层：宿主的 `turn.cancel` / `shutdown` 只能靠
         // 每个流事件里顺手把入站帧抽干才会被看见（否则 ESC 要等整段流跑完）。
-        if drain_inbound_during_turn(&self.conn) {
+        if drain_inbound_during_turn(&self.conn).is_err() {
             return SinkFlow::Cancel;
         }
         let mut connection = self.conn.borrow_mut();
@@ -475,7 +496,7 @@ impl TurnSink for ProtocolSink {
     }
 
     fn cancelled(&self) -> bool {
-        drain_inbound_during_turn(&self.conn)
+        drain_inbound_during_turn(&self.conn).is_err()
     }
 }
 

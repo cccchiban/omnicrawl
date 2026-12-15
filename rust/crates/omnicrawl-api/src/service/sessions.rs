@@ -320,6 +320,8 @@ impl AgentService {
             if let Ok(mut guard) = self.session_id.lock() {
                 *guard = resolved.clone();
             }
+            // 旧会话的后台批次完成事件不能把新会话的主代理唤醒。
+            self.reset_background_wakes();
             if workspace_root.is_some() {
                 if let Ok(mut guard) = self.workspace.lock() {
                     *guard = workspace;

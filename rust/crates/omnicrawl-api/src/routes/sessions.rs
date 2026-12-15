@@ -10,6 +10,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 use crate::app::ApiState;
 use crate::error::{data, ApiError};
@@ -52,6 +53,9 @@ async fn new_session(State(state): State<ApiState>) -> Result<Json<Value>, ApiEr
 }
 
 /// `POST /sessions/{id}/resume`：恢复指定会话并把它的运行守护残留回给客户端。
+///
+/// 会话带着它自己的落点：目标会话记录的工作区与当前不同时，重起内核的同时换根，
+/// 让恢复后的回合在会话所属工作区里跑（工具表、MCP、提示词都跟着走）。
 async fn resume_session(
     State(state): State<ApiState>,
     Path(session_id): Path<String>,
@@ -60,7 +64,15 @@ async fn resume_session(
     service.ensure_mutation_allowed()?;
     // 先读状态视图：未知会话在这里就返回 404，不会去动内核。
     let payload = service.session_state_payload(&session_id)?;
-    service.switch_session(&session_id, None)?;
+    let workspace = payload
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|root| root.is_dir())
+        .filter(|root| root != &service.workspace_root());
+    service.switch_session(&session_id, workspace.as_deref())?;
     Ok(data(payload))
 }
 

@@ -213,6 +213,20 @@ fn paths() -> Map<String, Value> {
             "get",
             op(
                 "subagents",
+                "列出当前会话可见的后台任务",
+                "200",
+                None,
+                &[],
+                &[],
+            ),
+        )]),
+    );
+    paths.insert(
+        "/api/v1/subagents/overview".to_string(),
+        methods(&[(
+            "get",
+            op(
+                "subagents",
                 "列出当前会话可见的后台任务、论坛 Thread 与截断标记",
                 "200",
                 None,

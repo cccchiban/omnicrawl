@@ -9,8 +9,6 @@ use super::*;
 mod session_cancel_tests;
 
 impl App {
-
-
     /// 握手：`initialize` 带上模型配置（内核自己发请求）、工具声明与可选的会话块。
     ///
     /// 取值规则两条：
@@ -185,10 +183,7 @@ impl App {
                 // 工具表建在握手之前，那时还取不到会话 id：拿到之后重建一次，
                 // 会话级记忆才有目录可解析（声明内容不变，只是执行面换了）。
                 if let Err(error) = self.rebuild_registry() {
-                    report_startup_log(
-                        LogLevel::Warning,
-                        &format!("会话级记忆未接上：{error}"),
-                    );
+                    report_startup_log(LogLevel::Warning, &format!("会话级记忆未接上：{error}"));
                 }
                 let declared = self.registry.declarations().len();
                 report_startup_log(LogLevel::Info, &format!("已向内核声明 {declared} 个工具。"));
@@ -199,12 +194,15 @@ impl App {
         Err("等待内核握手响应超时。".to_string())
     }
 
-
     /// 收干内核帧与工具执行结果；内核退出时收尾退出。
     pub fn drain_frames(&mut self) {
         // 先消化同步往返期间让路的帧，再读内核通道：两边都按到达顺序处理。
         for _ in 0..64 {
-            let Some(frame) = self.deferred_frames.pop_front().or_else(|| self.kernel.try_recv()) else {
+            let Some(frame) = self
+                .deferred_frames
+                .pop_front()
+                .or_else(|| self.kernel.try_recv())
+            else {
                 break;
             };
             self.handle_frame(frame);
@@ -234,7 +232,6 @@ impl App {
         }
     }
 
-
     /// 内核退出后写在会话流里的自救指引：现场还在、怎么退出、怎么恢复，一次说清。
     ///
     /// 会话 id 为空（还没握手出会话）时退回占位写法：不能因为拿不到 id 就把指引省了。
@@ -250,7 +247,6 @@ impl App {
              本会话已保存在本地，重启后用 `{resume}` 恢复。"
         )
     }
-
 
     /// 把内核 stderr 里的运行期报错转成会话区提示。
     ///
@@ -284,7 +280,6 @@ impl App {
         }
     }
 
-
     pub(super) fn send(&mut self, command: Command) -> Id {
         let id = self.kernel.next_id();
         let frame = command.to_frame(id.clone());
@@ -294,13 +289,16 @@ impl App {
         id
     }
 
-
     /// 发一条命令并等它的响应帧（只用于毫秒级的只读查询）。
     ///
     /// 命令层的 `CommandAgent` 是同步接口，而内核链路是异步的帧，因此这里在等待期间
     /// 把「先到的其他帧」原样收进 [`App::deferred_frames`]，交给下一次 [`App::drain_frames`]
     /// 按原顺序处理：通知不丢，也不会在命令处理器里重入渲染或重入工具批次。
-    pub(super) fn request_kernel(&mut self, command: Command, timeout: Duration) -> Result<Frame, String> {
+    pub(super) fn request_kernel(
+        &mut self,
+        command: Command,
+        timeout: Duration,
+    ) -> Result<Frame, String> {
         if self.kernel.is_closed() {
             return Err("内核进程已退出。".to_string());
         }
@@ -327,7 +325,6 @@ impl App {
         Err(format!("等待内核响应超时（{} 秒）。", timeout.as_secs()))
     }
 
-
     /// 收集已完成的工具执行；整批就绪时回内核。
     pub(super) fn drain_completions(&mut self) {
         let mut finished: Vec<ToolCompletion> = Vec::new();
@@ -347,7 +344,6 @@ impl App {
         self.flush_ready_batch();
     }
 
-
     /// 整批就绪就回观察；批次 id 必须在取观察前记下（取完即卸下批次）。
     pub(super) fn flush_ready_batch(&mut self) {
         let Some(request_id) = self.state.batch_request_id() else {
@@ -358,7 +354,6 @@ impl App {
             self.respond_batch(&request_id, observations);
         }
     }
-
 
     pub(super) fn cancel_turn(&mut self) {
         let Some(turn_id) = self.state.turn.turn_id().map(|value| value.to_string()) else {
@@ -373,8 +368,16 @@ impl App {
             .stop_monitors_in_scope(&turn_id, crate::tools::monitor::CANCEL_REASON);
         self.tool_deadline = None;
         self.state.cancel_batch();
+        // 后台回合被取消：先清掉后台标记再收拾视图。否则 `fail_turn` 把回合置空，
+        // 残留的 `background_turn` 会让**下一个用户回合**的输出被整段吞掉。
+        let was_background = std::mem::take(&mut self.state.background_turn);
         self.state.fail_turn("已取消当前回合。".to_string());
-        // 取消也是回合结束：排队消息接着按 FIFO 提交。
-        self.drain_pending_inputs();
+        // 取消也是回合结束：排队消息接着按 FIFO 提交。后台取消先走后台收尾
+        // （它会在回合真正停下后继续排队的后台唤醒），避免与这里的 drain 抢同一步。
+        if was_background {
+            self.settle_background_turn();
+        } else {
+            self.drain_pending_inputs();
+        }
     }
 }

@@ -119,7 +119,10 @@ impl Conn {
                         }
                     }
                 }
-                Ok(Inbound::Closed) | Err(_) => return Err(PortFailure::Disconnected),
+                Ok(Inbound::Closed) | Err(_) => {
+                    self.exit_requested = true;
+                    return Err(PortFailure::Disconnected);
+                }
             }
         }
         Ok(())

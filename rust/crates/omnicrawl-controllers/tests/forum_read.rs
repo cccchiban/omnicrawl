@@ -5,8 +5,9 @@
 
 use omnicrawl_controllers::subagents::{
     parse_agent_definition, select_profile_tools, thread_read_view, Actor, Evidence, Forum,
-    IssueStatus, NewIssue, Transition,
+    ForumOp, IssueStatus, NewIssue, ThreadStatus, Transition,
 };
+use serde_json::json;
 use std::path::Path;
 
 const TASK_A: &str = "task-0123456789ab";
@@ -91,6 +92,66 @@ fn view_ignores_closed_issues() {
     let view = thread_read_view(&forum.thread(&thread).unwrap(), TASK_A, 20);
     assert_eq!(view["items"].as_array().unwrap().len(), 1);
     assert!(view["mine"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn mine_issue_digest_carries_body_and_resolution() {
+    let (forum, thread) = forum_with_issues();
+    let thread = forum.thread(&thread).unwrap();
+    let view = thread_read_view(&thread, TASK_B, 20);
+    let mine = view["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["mine"].as_bool() == Some(true))
+        .expect("B 名下的单");
+    assert_eq!(mine["body"], "1. 复现");
+    assert!(mine.get("evidence").is_some());
+}
+
+#[test]
+fn read_action_returns_issue_details_and_recent_posts() {
+    let (forum, thread) = forum_with_issues();
+    let first = forum.thread(&thread).unwrap().issues[0].id.clone();
+    forum
+        .apply(
+            &Actor::Moderator,
+            ForumOp::Read,
+            &json!({"issue_id": first}),
+            "run-1",
+        )
+        .expect("按 issue 读取");
+
+    let value = forum
+        .apply(
+            &Actor::Moderator,
+            ForumOp::Read,
+            &json!({"thread_id": thread, "limit": 10}),
+            "run-1",
+        )
+        .expect("按 thread 读取");
+    let detail = &value["thread"];
+    assert_eq!(detail["issues"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["posts"].as_array().unwrap().len(), 0);
+    assert_eq!(detail["open_count"], 2);
+}
+
+#[test]
+fn close_thread_action_accepts_abandoned() {
+    let (forum, thread) = forum_with_issues();
+    let value = forum
+        .apply(
+            &Actor::Moderator,
+            ForumOp::CloseThread,
+            &json!({"thread_id": thread, "status": "abandoned"}),
+            "run-1",
+        )
+        .expect("放弃 Thread");
+    assert_eq!(value["status"], "abandoned");
+    assert_eq!(
+        forum.thread(&thread).unwrap().status,
+        ThreadStatus::Abandoned
+    );
 }
 
 fn fix_template_path() -> std::path::PathBuf {

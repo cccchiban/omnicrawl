@@ -11,6 +11,7 @@ impl AppState {
     /// 非字符串的消息跳过，不把 JSON 塞进消息流。
     pub fn replay_history(&mut self, history: &[serde_json::Value]) {
         self.records.clear();
+        self.background_turn = false;
         // 回放重建的是「已发生的事实」的投影，工具卡本身不会回来，图片预览也跟着作废。
         self.image_previews.get_mut().clear();
         // 计划清单同属这一屏的会话现场：整视图重建时不先清掉，上一条会话（或上一段任务）
@@ -36,7 +37,13 @@ impl AppState {
                 continue;
             }
             match role {
-                "user" => self.push_user_message(content.to_string(), Vec::new(), Vec::new()),
+                "user" => {
+                    // 后台唤醒的触发文本不是用户说的话：模型上下文里有，界面回放里没有。
+                    if content.starts_with(omnicrawl_host::wake::BACKGROUND_EVENT_PREFIX) {
+                        continue;
+                    }
+                    self.push_user_message(content.to_string(), Vec::new(), Vec::new())
+                }
                 "assistant" => self.records.push(Record::Assistant(content.to_string())),
                 _ => {}
             }
@@ -52,6 +59,7 @@ impl AppState {
     /// 清空视图，而不是保留旧消息。
     pub fn replay_events(&mut self, events: &[serde_json::Value]) {
         self.records.clear();
+        self.background_turn = false;
         // 同上：事件流重放出来的卡片没有附件原文，旧预览若留着会挂到不存在（或别的）卡片上。
         self.image_previews.get_mut().clear();
         // 计划清单同理：整视图重建从空清单开始，事件流里的 `update_todos` 再把它写回来
@@ -81,8 +89,29 @@ impl AppState {
                 Some(serde_json::Value::Object(_)) => event["payload"].clone(),
                 _ => serde_json::json!({}),
             };
+            // 旧会话里后台回合仍可能留着事件（新内核已不再落盘）：带
+            // `visibility=background` 的正文与工具事件一律不进用户视图。
+            // 用户消息在下面单独处理（还要占一个回合序号）。
+            if event_type != "user_message"
+                && payload
+                    .get("visibility")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("background")
+            {
+                continue;
+            }
             match event_type {
                 "user_message" => {
+                    // 后台回合的触发消息只服务模型，不在用户的会话视图里出现；
+                    // 回合序号照旧递增，后续计量行仍落在同一轮。
+                    if payload
+                        .get("visibility")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("background")
+                    {
+                        turn_index += 1;
+                        continue;
+                    }
                     if let Some(content) = replay_text(&payload, "content") {
                         // 随用户消息发出的图片也在事件里：重放照样出缩略图
                         // （旧事件没有该字段，退化成纯文本）。
@@ -121,6 +150,11 @@ impl AppState {
                     if tool == host::ASK_USER_TOOL {
                         continue;
                     }
+                    if tool == omnicrawl_host::wake::NOTIFY_USER_TOOL {
+                        // 推送不是工具卡：正文由内核单独落成 `assistant_message`（见下一条
+                        // 分支），这里只跳过请求事件，避免同一句话出现两遍。
+                        continue;
+                    }
                     let call_id = replay_text(&payload, "tool_call_id").unwrap_or_default();
                     let empty = serde_json::Map::new();
                     let arguments = payload
@@ -157,7 +191,10 @@ impl AppState {
                 }
                 "tool_result" => {
                     let tool = replay_text(&payload, "tool").unwrap_or_default();
-                    if tool == host::TODO_TOOL || tool == host::ASK_USER_TOOL {
+                    if tool == host::TODO_TOOL
+                        || tool == host::ASK_USER_TOOL
+                        || tool == omnicrawl_host::wake::NOTIFY_USER_TOOL
+                    {
                         continue;
                     }
                     let call_id = replay_text(&payload, "tool_call_id").unwrap_or_default();

@@ -34,7 +34,11 @@ pub(crate) struct TurnRunGuard {
 }
 
 impl TurnRunGuard {
-    pub(crate) fn begin(user_text: &str, continue_requested: bool, pending_user_text: &str) -> Self {
+    pub(crate) fn begin(
+        user_text: &str,
+        continue_requested: bool,
+        pending_user_text: &str,
+    ) -> Self {
         let pending = if continue_requested && !pending_user_text.trim().is_empty() {
             pending_user_text.trim().to_string()
         } else {
@@ -94,7 +98,10 @@ impl TurnRunGuard {
     ///
     /// `images` 是随本轮提问粘贴的图片：它们是**用户消息的一部分**，落进转录才能在
     /// `/resume`、重启与压缩投影之后仍然重建出同一条带图的消息。
-    pub(crate) fn user_message_payload(&self, images: &[omnicrawl_ipc::bridge::TurnImageAttachment]) -> Value {
+    pub(crate) fn user_message_payload(
+        &self,
+        images: &[omnicrawl_ipc::bridge::TurnImageAttachment],
+    ) -> Value {
         let mut payload = json!({
             "content": self.user_text,
             "pending_user_text": self.pending_user_text,
@@ -239,7 +246,10 @@ pub(crate) fn recover_context_overflow(
     match projection.as_ref() {
         Some(history) => {
             session.history = history.clone();
-            conn.borrow().usage.borrow_mut().invalidate_compaction_baseline();
+            conn.borrow()
+                .usage
+                .borrow_mut()
+                .invalidate_compaction_baseline();
         }
         None => {
             if let Err(detail) = session.reload_history() {
@@ -300,7 +310,10 @@ pub(crate) fn run_session_tail(
         {
             eprintln!("[kernel] 会话写入暂停事件失败：{detail}");
         }
-    } else if !final_text.trim().is_empty() {
+    } else if !omnicrawl_ipc::bridge::is_background_turn(turn_id) && !final_text.trim().is_empty() {
+        // 后台唤醒回合的最终回复不落转录：它是无人值守的协调过程，用户看到的是
+        // `notify_user` 推的那条消息（已在工具批次里单独落成助手消息）。若照常落盘，
+        // `/resume`、`/undo` 与 HTTP 事件流会把内部推理重新贴回用户面前。
         if let Err(detail) =
             session.append("assistant_message", run_guard.assistant_payload(final_text))
         {
@@ -411,7 +424,10 @@ pub(crate) fn run_session_tail(
     ) {
         Ok(report) => {
             if report.compacted {
-                conn.borrow().usage.borrow_mut().invalidate_compaction_baseline();
+                conn.borrow()
+                    .usage
+                    .borrow_mut()
+                    .invalidate_compaction_baseline();
             }
             if !report.compacted && !report.diagnostic.is_empty() {
                 eprintln!(
@@ -480,4 +496,3 @@ pub(crate) fn run_session_tail(
         }
     }
 }
-

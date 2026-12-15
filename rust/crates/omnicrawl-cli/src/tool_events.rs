@@ -15,6 +15,9 @@
 //!
 //! 后台子任务批次**不落**这些事件：Python 在子代理循环里传
 //! `persist_session_events=False`，Rust 侧对应 `RemoteTools::active_assistant` 为 `None`。
+//!
+//! 后台唤醒回合（`background-` 前缀）同样不落工具事件：它不是用户发起的轮次，
+//! 转录里只保留 [`record_notifications`] 写下的那几条推送正文。
 
 use omnicrawl_controllers::tool_args::public_tool_arguments;
 use omnicrawl_controllers::turn::tool_events::{requested_event_payload, result_event_payload};
@@ -74,6 +77,48 @@ pub fn record_results(
         );
         if store
             .append_event(session_id, "tool_result", payload, None, utc_now())
+            .is_ok()
+        {
+            written += 1;
+        }
+    }
+    written
+}
+
+/// 把本批成功执行的前台推送（`notify_user`）写成一条**可见**的 `assistant_message`。
+///
+/// 后台唤醒回合不落工具事件，用户能看到的就只有这条推送：直接落成助手消息，
+/// 与实时界面（TUI 把推送渲染成助手气泡）保持一致，`/resume` 重放时也不再是
+/// 一张无上下文的工具卡。前台回合同样调用，视觉上与最终回复并排出现。
+///
+/// 返回落盘条数。消息体取工具参数里的 `message`（工具声明已限制 1–4000 字），
+/// 观察失败或文本为空时跳过。
+pub fn record_notifications(
+    observations: &[AgentLoopObservation],
+    store: &SessionStore,
+    session_id: &str,
+) -> usize {
+    let mut written = 0;
+    for observation in observations {
+        if !observation.result.ok
+            || observation.tool_call.name != omnicrawl_ipc::bridge::NOTIFY_USER_TOOL
+        {
+            continue;
+        }
+        let message = observation
+            .tool_call
+            .arguments
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if message.is_empty() {
+            continue;
+        }
+        let mut payload = Map::new();
+        payload.insert("content".to_string(), Value::String(message.to_string()));
+        if store
+            .append_event(session_id, "assistant_message", payload, None, utc_now())
             .is_ok()
         {
             written += 1;
@@ -273,6 +318,62 @@ mod tests {
         assert_eq!(
             result["model_output"].as_str().map(str::len),
             Some(long_output.len())
+        );
+    }
+
+    #[test]
+    fn notify_user_becomes_a_visible_assistant_message() {
+        let (_root, store, session_id) = store("notify");
+        let mut push = call(omnicrawl_ipc::bridge::NOTIFY_USER_TOOL, "call-notify");
+        push.arguments.insert(
+            "message".to_string(),
+            json!("后台批次已处理完，结果在工作区。"),
+        );
+
+        assert_eq!(
+            record_notifications(
+                &[observation(
+                    push,
+                    true,
+                    "已推送到用户前台。",
+                    "已推送到用户前台。"
+                )],
+                &store,
+                &session_id
+            ),
+            1
+        );
+
+        let events = store.read_events(&session_id).expect("读事件");
+        let message = events
+            .iter()
+            .find(|event| event.event_type == "assistant_message")
+            .expect("推送应落成一条助手消息");
+        assert_eq!(
+            message.payload["content"], "后台批次已处理完，结果在工作区。",
+            "消息体取工具参数里的 message"
+        );
+        assert!(
+            events.iter().all(|event| event.event_type != "tool_result"),
+            "推送不落工具结果事件"
+        );
+
+        // 空消息与失败的调用都不落：转录里不出现空白气泡。
+        assert_eq!(
+            record_notifications(
+                &[
+                    observation(
+                        call(omnicrawl_ipc::bridge::NOTIFY_USER_TOOL, "empty"),
+                        true,
+                        "",
+                        ""
+                    ),
+                    observation(call("read_file", "other"), true, "ok", "ok"),
+                ],
+                &store,
+                &session_id
+            ),
+            0
         );
     }
 }

@@ -340,6 +340,7 @@ impl App {
         self.state.reset_telemetry();
         // 新会话没有历史：视图清空是「已归档并新开」的如实投影，不只是提示文案。
         self.state.replay_history(&[]);
+        self.reset_background_wakes();
         self.retarget_session_memory();
         session_summary(&result)
     }
@@ -381,6 +382,7 @@ impl App {
         // 上一个会话的用量/速率不属于新会话：底部遥测跟着清零。
         self.state.reset_telemetry();
         self.state.replay_history(&[]);
+        self.reset_background_wakes();
         self.retarget_session_memory();
         Ok(self.session_id.clone())
     }
@@ -392,19 +394,14 @@ impl App {
     ///
     /// `session.resume` 本身传 `include_history=false`：正常路径只用事件流重放，
     /// 避免内核为每条消息再克隆一份完整历史；历史只在事件流读不到时按需补取。
+    ///
+    /// 会话带着它自己的落点：目标会话记录的工作区与当前不同时，先按
+    /// [`Self::command_switch_workspace`] 换根，再切会话。
     pub(crate) fn command_session_resume(
         &mut self,
         session_id: &str,
     ) -> Result<SessionSummary, String> {
-        let params = SessionResumeParams {
-            session_id: session_id.to_string(),
-            include_history: false,
-        };
-        let result = self.session_request(Command::SessionResume(params))?;
-        let summary = session_summary(&result)?;
-        if let Some(target) = result.get("session_id").and_then(Value::as_str) {
-            self.session_id = target.to_string();
-        }
+        let summary = self.resume_session_in_workspace(session_id)?;
         // 标题属于「当前会话」的一部分：切过去之后标签页要显示被恢复会话的名字。
         self.session_title = summary.title.clone();
         self.session_has_messages = summary.message_count > 0;
@@ -416,6 +413,43 @@ impl App {
         // 用量属于会话：被恢复的会话在本进程里还没跑过回合，内核回包也不带它的历史用量，
         // 因此清零而不是留着上一份会话的数（下一回合的 `turn.token_usage` 会带回真实值）。
         self.state.reset_telemetry();
+        self.reset_background_wakes();
+        self.retarget_session_memory();
+        Ok(summary)
+    }
+
+    /// 恢复会话的编排：目标工作区跟随 → `session.resume` → 历史/事件重放。
+    fn resume_session_in_workspace(
+        &mut self,
+        session_id: &str,
+    ) -> Result<SessionSummary, String> {
+        let workspace_root = self.session_workspace_of(session_id)?;
+        if let Some(root) = workspace_root.as_deref() {
+            // `WorkspaceSwitch::requested` 原样落 config.toml：用目标会话记录的那条根。
+            let requested = root.to_string();
+            if let Some(target) = self.workspace_switch_target(&requested)? {
+                let (registry_options, options, environment, timeout) =
+                    self.workspace_prepare_inputs(&target);
+                let prepared = prepare_workspace(
+                    &environment,
+                    &options,
+                    &target,
+                    registry_options,
+                    timeout,
+                )?;
+                // 提交后内核已把会话的工作区指到新根，这里再切会话就不会互相覆盖。
+                self.commit_workspace_switch(&target, &requested, prepared)?;
+            }
+        }
+        let params = SessionResumeParams {
+            session_id: session_id.to_string(),
+            include_history: false,
+        };
+        let result = self.session_request(Command::SessionResume(params))?;
+        let summary = session_summary(&result)?;
+        if let Some(target) = result.get("session_id").and_then(Value::as_str) {
+            self.session_id = target.to_string();
+        }
         // 兼容旧内核/测试桩：它们可能忽略 `include_history=false` 仍然带回历史；
         // 这份历史已经拿到，直接用它，不再额外等一次 `session.events`。
         let inline_history = result
@@ -438,8 +472,23 @@ impl App {
                 },
             }
         }
-        self.retarget_session_memory();
-        session_summary(&result)
+        Ok(summary)
+    }
+
+    /// 目标会话记录的工作区；读不到条目或目录已不存在时返回 `None`（不跟随）。
+    ///
+    /// 索引里的工作区由内核在 `workspace_switched` 时同步更新，因此这里是会话
+    /// 最后一次所在的根，不是它创建时的根。目录已经不在（盘符下线、目录被删）时
+    /// 只跳过跟随：为一条失效的落点把整次恢复挡下来，用户连历史都看不到。
+    fn session_workspace_of(&mut self, session_id: &str) -> Result<Option<String>, String> {
+        let entries = self.command_session_list(false, 100)?;
+        if let Some(entry) = entries.iter().find(|entry| entry.session_id == session_id) {
+            let root = entry.workspace_root.trim();
+            if !root.is_empty() && Path::new(root).is_dir() {
+                return Ok(Some(root.to_string()));
+            }
+        }
+        Ok(None)
     }
 
     /// 事件流读不到时的回退：再要一次带消息投影的 `session.resume`。

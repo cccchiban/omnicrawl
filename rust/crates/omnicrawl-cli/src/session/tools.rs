@@ -2,9 +2,12 @@
 
 use super::*;
 
-use super::model_port::{ActiveAssistantSlot, build_model_runtime, is_empty_reply, is_tool_state_rejection, parse_options, parse_tools, provider_warning_event, prune_candidate_of, to_agent_reply};
+use super::model_port::{
+    build_model_runtime, is_empty_reply, is_tool_state_rejection, parse_options, parse_tools,
+    provider_warning_event, prune_candidate_of, to_agent_reply, ActiveAssistantSlot,
+};
 
-use super::protocol::{PortFailure};
+use super::protocol::PortFailure;
 
 use super::turn::Conn;
 use omnicrawl_controllers::tool_args::is_kernel_subagent_tool;
@@ -19,6 +22,8 @@ pub(super) struct RemoteTools {
     pub(super) vision_model: Option<KernelModelConfig>,
     /// 本轮 undo 账本：记录工具副作用，回合收尾时落 `turn_snapshot`。后台批次不记账。
     pub(super) undo: Option<Rc<RefCell<crate::undo::TurnUndo>>>,
+    /// 取消摘要按工具观察计数，独立于执行前登记的 Git 快照。
+    pub(super) executed_tools: Vec<String>,
     /// 本轮执行清单：`update_todos` 调用按内核投影写进来，供 run_guard 续跑判定读。
     pub(super) todos: Option<Rc<RefCell<Vec<TodoItem>>>>,
     /// 工具事件落盘开关与来源：`Some` 时本批写 `tool_call_requested` / `tool_result`，
@@ -111,12 +116,16 @@ impl ToolBatchHost for RemoteTools {
         // 工具事件落盘（Python `_normalize_tool_calls` 的落盘点）：模型每次请求工具都先
         // 落 `tool_call_requested`，参数走公开投影、带上本批 assistant 协议字段。
         // 后台子任务批次不落（`active_assistant` 为 None ≡ `persist_session_events=False`）；
+        // **后台唤醒回合也不落**（`background-` 前缀）：这一轮是宿主自动提交的协调回合，
+        // 用户没发起过，过程正文与工具卡不该进转录（见 `tool_events::record_notifications`）。
         // 协议原文只在本批有效，读走即清空，免得残留到下一个模型回合。
-        let persist_events = self.active_assistant.is_some();
+        let live_turn = self.active_assistant.is_some();
+        let background_turn = omnicrawl_ipc::bridge::is_background_turn(&self.turn_id);
+        let persist_events = live_turn && !background_turn;
         if let Some(slot) = self.active_assistant.as_ref() {
             let assistant_message = slot.borrow_mut().take();
             let connection = self.conn.borrow();
-            if let Some(session) = connection.session.as_ref() {
+            if let (true, Some(session)) = (persist_events, connection.session.as_ref()) {
                 let _ = crate::tool_events::record_requested_calls(
                     calls,
                     assistant_message.as_ref(),
@@ -178,6 +187,16 @@ impl ToolBatchHost for RemoteTools {
             }
         }
 
+        if live_turn {
+            self.executed_tools.extend(
+                ordered
+                    .iter()
+                    .filter(|item| {
+                        item.result.error_code.as_deref() != Some(omnicrawl_ipc::DENIED_ERROR_CODE)
+                    })
+                    .map(|item| item.tool_call.name.clone()),
+            );
+        }
         // 宿主拒绝的调用先落进会话转录：投影与历史据此还原「用户拒绝执行」。
         // 与请求事件同一个开关：子代理的工具调用不落父会话（Python 同规则）。
         if persist_events {
@@ -241,10 +260,19 @@ impl ToolBatchHost for RemoteTools {
         // `tool_result` 落盘（Python `_execute_tool_batch` 的落盘点在同一个位置）：写的是
         // **处理过**的观察，事件里的 output / model_output 与回填模型的文本同源；超长输出的
         // artifact 化由会话存储负责。被拒绝的调用也有结果事件（观察本身就是拒绝结果）。
-        if persist_events {
+        if persist_events || live_turn {
             let conn = self.conn.borrow();
             if let Some(session) = conn.session.as_ref() {
-                let _ = crate::tool_events::record_results(
+                if persist_events {
+                    let _ = crate::tool_events::record_results(
+                        &ordered,
+                        session.store.as_ref(),
+                        &session.session_id,
+                    );
+                }
+                // 前台推送是后台回合唯一面向用户的正文：无论是否落工具事件都单独落一条
+                // 可见的助手消息，`/resume` 与事件流里看到的正是用户当时看到的那句话。
+                let _ = crate::tool_events::record_notifications(
                     &ordered,
                     session.store.as_ref(),
                     &session.session_id,
@@ -464,8 +492,7 @@ impl RemoteTools {
             return Some(self.local_observation(call, ok, &output));
         }
         if call.name == omnicrawl_controllers::subagents::forum::THREAD_READ_TOOL_NAME {
-            let (ok, output) =
-                run_thread_read(&self.conn, &call.arguments, &self.turn_id);
+            let (ok, output) = run_thread_read(&self.conn, &call.arguments, &self.turn_id);
             return Some(self.local_observation(call, ok, &output));
         }
         if call.name == omnicrawl_controllers::subagents::verify::VERIFY_COMMAND_TOOL_NAME {
@@ -473,8 +500,7 @@ impl RemoteTools {
             return Some(self.local_observation(call, ok, &output));
         }
         if is_kernel_subagent_tool(&call.name) {
-            let (ok, output) =
-                run_subagent_tool(&call.name, &self.conn, &call.arguments, &call.id);
+            let (ok, output) = run_subagent_tool(&call.name, &self.conn, &call.arguments, &call.id);
             return Some(self.local_observation(call, ok, &output));
         }
         if call.name != RECALL_SESSION_EVIDENCE_TOOL_NAME {
@@ -524,10 +550,9 @@ mod child_budget;
 pub(super) mod subagent_tools;
 mod task_execution;
 
+pub(crate) use background::run_background_task;
 pub(crate) use background::BackgroundModelPort;
 pub(crate) use background::BackgroundTools;
-pub(crate) use background::run_background_task;
-pub(crate) use subagent_tools::emit_batch_finished;
 pub(crate) use subagent_tools::next_subagent_batch_id;
 pub(crate) use subagent_tools::run_computer_use;
 pub(crate) use subagent_tools::run_subagent_tool;
@@ -535,6 +560,5 @@ pub(crate) use subagent_tools::run_task_in_isolation;
 pub(crate) use subagent_tools::run_thread_read;
 pub(crate) use subagent_tools::run_verify_command;
 pub(crate) use subagent_tools::subagent_failure_code;
-pub(crate) use subagent_tools::{subagent_query_value, subagent_query_on_conn};
+pub(crate) use subagent_tools::{subagent_query_on_conn, subagent_query_value};
 pub(crate) use task_execution::execute_tasks;
-

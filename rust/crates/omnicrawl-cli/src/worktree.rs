@@ -97,7 +97,9 @@ pub fn capture_baseline(
     }
     let (code, status) = run_git(&["status", "--porcelain"], root, false)?;
     if code != 0 {
-        return Err(WorktreeError::new("git status --porcelain 失败，无法记录 dispatch 基线。"));
+        return Err(WorktreeError::new(
+            "git status --porcelain 失败，无法记录 dispatch 基线。",
+        ));
     }
     let dirty: Vec<String> = status.lines().filter_map(porcelain_path).collect();
     Baseline::parse(&json!({"head": head.trim(), "dirty": dirty}))
@@ -155,7 +157,11 @@ fn porcelain_path(line: &str) -> Option<String> {
 }
 
 fn run_git(args: &[&str], cwd: &Path, check: bool) -> Result<(i32, String), WorktreeError> {
+    // 默认 core.quotepath=true 会把非 ASCII 路径转成 "\344\270\255..." 八进制转义，
+    // 结构化核对拿它去比 diff/Issue 里的真实路径永远对不上。这里统一关掉转义。
     let output = Command::new("git")
+        .arg("-c")
+        .arg("core.quotepath=false")
         .args(args)
         .current_dir(cwd)
         .output()
@@ -304,7 +310,9 @@ fn now_seconds() -> f64 {
 
 /// 收集 worktree 相对基线的变更摘要（含未跟踪文件；有变更则先提交到隔离分支）。
 pub fn collect_artifacts(session: &WorktreeSession) -> Result<WorktreeArtifacts, WorktreeError> {
-    if session.local { return local::artifacts(session); }
+    if session.local {
+        return local::artifacts(session);
+    }
     if !session.worktree_path.exists() {
         return Err(WorktreeError::new(format!(
             "worktree 目录不存在：{}",
@@ -363,7 +371,10 @@ pub fn summarize_changes(
     }
     if session.local {
         let artifacts = local::artifacts(session)?;
-        return Ok(Some(WorktreeChanges { uncommitted: artifacts.changed_files.len(), new_commits: 0 }));
+        return Ok(Some(WorktreeChanges {
+            uncommitted: artifacts.changed_files.len(),
+            new_commits: 0,
+        }));
     }
     let cwd = session.worktree_path.clone();
     let (_, status) = run_git(&["status", "--porcelain"], &cwd, true)?;
@@ -380,7 +391,9 @@ pub fn summarize_changes(
 
 /// 把隔离分支的变更应用到主工作区；主工作区必须干净。
 pub fn apply_to_main(session: &WorktreeSession, strategy: &str) -> Result<String, WorktreeError> {
-    if session.local { return local::apply(session, strategy); }
+    if session.local {
+        return local::apply(session, strategy);
+    }
     if !matches!(strategy, "checkout" | "merge") {
         return Err(WorktreeError::new(format!(
             "不支持的 apply strategy：{strategy}"
@@ -424,7 +437,9 @@ pub fn cleanup_session(
     session: &WorktreeSession,
     remove_branch: bool,
 ) -> Result<(), WorktreeError> {
-    if session.local { return local::cleanup(session); }
+    if session.local {
+        return local::cleanup(session);
+    }
     // 先尝试 git worktree remove；失败时回退到目录删除。
     if session.repo_root.exists() {
         let path_text = session.worktree_path.to_string_lossy().to_string();
@@ -667,7 +682,10 @@ mod tests {
         std::fs::write(root.join("a.txt"), "one").unwrap();
         let session = create_session(&root, "task-000000000004", "HEAD", Some(&parent)).unwrap();
         assert!(session.local);
-        assert_eq!(std::fs::read_to_string(session.worktree_path.join("a.txt")).unwrap(), "one");
+        assert_eq!(
+            std::fs::read_to_string(session.worktree_path.join("a.txt")).unwrap(),
+            "one"
+        );
         assert!(!session.worktree_path.join(".git").exists());
         assert_eq!(list_sessions(Some(&parent)), vec![session.clone()]);
         cleanup_session(&session, true).unwrap();
@@ -682,7 +700,11 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "two\n").expect("改文件");
         let baseline = capture_baseline(&repo).expect("记录基线");
         assert_eq!(baseline.head.len(), 40, "HEAD 应是完整提交号");
-        assert!(baseline.dirty.contains(&"a.txt".to_string()), "{:?}", baseline.dirty);
+        assert!(
+            baseline.dirty.contains(&"a.txt".to_string()),
+            "{:?}",
+            baseline.dirty
+        );
 
         std::fs::write(repo.join(".gitignore"), "ignored/\n").expect("写 ignore");
         std::fs::create_dir_all(repo.join("ignored")).expect("建忽略目录");
@@ -714,13 +736,33 @@ mod tests {
     }
 
     #[test]
+    fn diff_since_baseline_keeps_non_ascii_paths() {
+        let repo = setup_repo("diff-unicode");
+        std::fs::write(repo.join("中文.txt"), "内容\n").expect("写中文文件名");
+        git(&repo, &["add", "中文.txt"]);
+        git(&repo, &["commit", "-q", "-m", "add unicode"]);
+        let baseline = capture_baseline(&repo).expect("记录基线");
+        std::fs::write(repo.join("中文.txt"), "改过\n").expect("修改中文文件名");
+
+        let files = diff_since_baseline(&repo, &baseline).expect("做差集");
+        assert!(
+            files.contains(&"中文.txt".to_string()),
+            "非 ASCII 路径不能被 git 的八进制转义吞掉：{files:?}"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
     fn porcelain_path_prefers_rename_target() {
         assert_eq!(porcelain_path(" M a.txt"), Some("a.txt".to_string()));
         assert_eq!(
             porcelain_path("R  old/a.txt -> new/a.txt"),
             Some("new/a.txt".to_string())
         );
-        assert_eq!(porcelain_path("?? \"space name.txt\""), Some("space name.txt".to_string()));
+        assert_eq!(
+            porcelain_path("?? \"space name.txt\""),
+            Some("space name.txt".to_string())
+        );
         assert_eq!(porcelain_path(""), None);
     }
 
@@ -733,9 +775,13 @@ mod tests {
         std::fs::create_dir_all(root.join("workspace")).expect("建目录");
         let parent = external_host("tamper");
         std::fs::write(root.join("workspace/a.txt"), "one").unwrap();
-        let session =
-            create_session(&root.join("workspace"), "task-000000000005", "HEAD", Some(&parent))
-                .unwrap();
+        let session = create_session(
+            &root.join("workspace"),
+            "task-000000000005",
+            "HEAD",
+            Some(&parent),
+        )
+        .unwrap();
         assert_eq!(list_sessions(Some(&parent)).len(), 1);
 
         let entry = parent.join(format!("sw-{}.json", session.instance_id));
@@ -744,10 +790,16 @@ mod tests {
         // 指向隔离根之外的目录：清理时会 `remove_dir_all`，必须被挡住。
         payload["worktree_path"] = Value::String(root.join("workspace").to_string_lossy().into());
         std::fs::write(&entry, serde_json::to_string(&payload).unwrap()).unwrap();
-        assert!(list_sessions(Some(&parent)).is_empty(), "改过的条目不该被认");
+        assert!(
+            list_sessions(Some(&parent)).is_empty(),
+            "改过的条目不该被认"
+        );
 
         cleanup_session(&session, true).unwrap();
-        assert!(root.join("workspace/a.txt").exists(), "主工作区文件不能被删除");
+        assert!(
+            root.join("workspace/a.txt").exists(),
+            "主工作区文件不能被删除"
+        );
         let _ = std::fs::remove_dir_all(parent);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -298,6 +298,13 @@ pub fn build_agent_tools(options: &ToolCatalogOptions<'_>) -> Result<Vec<ToolSpe
 
     if has("subagent_run") {
         for entry in group("subagent") {
+            // `subagent_wait` 是 Rust 侧新增的长轮询入口；Python 参考实现没有它，
+            // 只有宿主显式声明了该 runner 时才进表，避免 tool-catalog parity 漂移。
+            if entry.get("name").and_then(Value::as_str) == Some("subagent_wait")
+                && !has("subagent_wait")
+            {
+                continue;
+            }
             let mut spec = ToolSpec::from_entry(entry);
             if spec.name == "subagent_run" {
                 spec.argument_schema =

@@ -13,6 +13,23 @@ impl AppState {
 
         /// 带重试能力的回合失败收尾。
         pub fn fail_turn_with(&mut self, message: String, retryable: bool) {
+            self.finish_turn_state();
+            self.records.push(Record::Failure { message, retryable });
+            self.touch_appended();
+            self.touch_composer();
+        }
+
+        /// 后台回合的失败收尾：只复位运行态，**不往消息流里写失败卡**。
+        ///
+        /// 用户没有发起这一轮，失败也不该冒出一张能点「重试」的提示——那会把隐藏的
+        /// 触发文本当成用户提问重发成前台回合。
+        pub fn abandon_background_turn(&mut self) {
+            self.finish_turn_state();
+            self.touch_composer();
+        }
+
+        /// 回合失败/取消共用的状态复位（不动消息流）。
+        fn finish_turn_state(&mut self) {
             self.turn = TurnState::Idle;
             self.turn_outcome = Some(TurnOutcome::Failed);
             self.turn_started = None;
@@ -24,9 +41,6 @@ impl AppState {
             self.close_running_cards("工具调用在回合结束前未收到结果。");
             // 中途停下的思考不再逐帧铺开：当场补全到已到达的长度，免得停在半句。
             self.settle_reasoning_reveal();
-            self.records.push(Record::Failure { message, retryable });
-            self.touch_appended();
-            self.touch_composer();
         }
 
         /// 最近一条失败记录的下标（重试按钮以它为锚点重发）。

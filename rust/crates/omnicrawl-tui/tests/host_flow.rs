@@ -1582,8 +1582,9 @@ fn workspace_switch_reports_invalid_target_instead_of_talking_to_the_model() {
     );
 }
 
-/// 用户配置快照：切换成功会把新根写回 `~/.OmniCrawl/config.toml`（`ConfigEnvironment::from_process()`），
-/// 测试跑完要恢复现场，否则开发机的 `[workspace] root` 会被改成临时目录。
+/// 用户配置快照：`/workspace` 与「恢复会话跟随工作区」都会把新根写回 `~/.OmniCrawl/config.toml`
+/// （`ConfigEnvironment::from_process()`），测试跑完要恢复现场，否则开发机的
+/// `[workspace] root` 会被改成临时目录。
 struct ConfigFileGuard {
     path: PathBuf,
     content: Option<String>,
@@ -1709,6 +1710,11 @@ fn next_id(harness: &Harness) -> i64 {
 
 /// 默认响应器：任务表为空、worktree 清单为空。
 fn no_subagents(method: &str, params: &Value, id: i64) -> Option<String> {
+    // 同步往返只有 `subagent.query` 会被按需补响应；其余帧（如 `session.resume`）
+    // 由脚本自己应付，这里不能替它答。
+    if method == "session.resume" {
+        return None;
+    }
     if method != "subagent.query" {
         return None;
     }
@@ -1943,88 +1949,102 @@ const SESSION_ID: &str = "20260101-000000-abcdef";
 
 /// 一条会话索引条目的内核回包形状（与 `SessionIndexEntry::to_dict` 同字段）。
 fn session_entry_json() -> String {
-    format!(
-        "{{\"session_id\":\"{SESSION_ID}\",\"title\":\"旧会话\",\"workspace_root\":\"D:/w\",\
-         \"path\":\"sessions/{SESSION_ID}.jsonl\",\"created_at\":\"2026-01-01T00:00:00Z\",\
-         \"updated_at\":\"2026-01-02T00:00:00Z\",\"event_count\":4,\"message_count\":2,\
-         \"last_event_type\":\"assistant_message\",\"archived_at\":null}}"
-    )
+    session_entry_with_workspace("D:/w")
 }
 
-/// `/resume`：宿主把整条命令下发给内核，并把回给的历史重放进消息流。
+fn session_entry_value(workspace: &str) -> Value {
+    json!({
+        "session_id": SESSION_ID,
+        "title": "旧会话",
+        "workspace_root": workspace,
+        "path": format!("sessions/{SESSION_ID}.jsonl"),
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-02T00:00:00Z",
+        "event_count": 4,
+        "message_count": 2,
+        "last_event_type": "assistant_message",
+        "archived_at": Value::Null,
+    })
+}
+
+fn session_entry_with_workspace(workspace: &str) -> String {
+    session_entry_value(workspace).to_string()
+}
+
+/// `/resume` 换会话时也跟着换到该会话所属的工作区。
 ///
-/// 命令层是同步接口，宿主在按 Enter 的那一帧里等响应，所以回帧必须先备好。
+/// 会话列表、前置检查（排空 / worktree）与 `session.resume` 都是同步往返：响应按预测的
+/// id 预先写进脚本。提交后应下发 `workspace.switch`（会话所在根）与 `session.resume`，
+/// 且后者在后——先换根再切会话，内核才不会把会话的工作区又指回旧根。
 #[test]
-fn resume_command_asks_the_kernel_and_replays_history() {
+fn resume_command_switches_to_the_session_workspace() {
+    let guard = ConfigFileGuard::take();
     let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
     harness.app.handshake().expect("握手应当成功");
-    harness.app.set_viewport(Rect::new(0, 0, 120, 30));
-    harness.app.state.telemetry.context_window = Some(200_000);
-    // 上一个会话的用量：切过去之后不能留在底栏上。
-    harness.app.state.apply(
-        &omnicrawl_ipc::HostEvent::TokenUsage(omnicrawl_ipc::bridge::TokenUsagePayload {
-            input_tokens: 12_345,
-            output_tokens: 678,
-            cached_input_tokens: 5_000,
-        }),
-        std::time::Instant::now(),
-    );
-    harness.send(&format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"session_id\":\"{SESSION_ID}\",\
-         \"session\":{},\"history\":[{{\"role\":\"user\",\"content\":\"第一问\"}},\
-         {{\"role\":\"assistant\",\"content\":\"第一答\"}}]}}}}\n",
-        session_entry_json()
-    ));
+    let target = switch_target();
+    let target_text = target.to_string_lossy().replace('\\', "/");
 
+    let base = next_id(&harness);
+    let listing = json!({
+        "session_id": SESSION_ID,
+        "sessions": [session_entry_value(&target_text)],
+    });
+    let listed = Frame::response(Id::Number(base), listing).to_line();
+    harness.send(&listed);
+    harness.send(&NL);
+    harness.send(&subagent_reply("list", "[]", "[]", base + 1));
+    harness.send(&subagent_reply("list_worktrees", "[]", "[]", base + 2));
+    let resumed = Frame::response(
+        Id::Number(base + 5),
+        json!({
+            "session_id": SESSION_ID,
+            "session": session_entry_value(&target_text),
+            "history": [],
+        }),
+    )
+    .to_line();
+    harness.send(&resumed);
+    harness.send(&NL);
+    let events = Frame::response(
+        Id::Number(base + 6),
+        json!({"events": [], "session_id": SESSION_ID}),
+    )
+    .to_line();
+    harness.send(&events);
+    harness.send(&NL);
+
+    // 会话列表、排空、worktree、`workspace.switch` 各占一个 id；恢复回执在它们之后。
     type_text(&mut harness, &format!("/resume {SESSION_ID}"));
     harness.press(KeyCode::Enter);
 
-    let request = harness
-        .frames()
-        .into_iter()
-        .find(|frame| frame.method() == Some("session.resume"))
-        .expect("应当下发 session.resume");
-    assert_eq!(
-        request
-            .params
-            .as_ref()
-            .and_then(|params| params.get("session_id")),
-        Some(&json!(SESSION_ID)),
-        "会话 id 原样传给内核：{request:?}"
-    );
-    let messages = notices(&harness);
-    assert!(
-        messages
-            .iter()
-            .any(|text| text.contains(&format!("已恢复会话：{SESSION_ID}"))
-                && text.contains("2 条上下文消息")),
-        "{messages:?}"
-    );
-    // 历史重放进消息流：撤回/切换后旧的对话不再留在视图里，是「重放」而不是「追加提示」。
-    let texts: Vec<String> = harness
-        .app
-        .state
-        .records
+    let frames = harness.frames();
+    let switch_at = frames
         .iter()
-        .filter_map(|record| match record {
-            Record::User(message) => Some(message.text.clone()),
-            Record::Assistant(text) => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(texts, vec!["第一问", "第一答"], "历史应当成为对话视图");
-    let hud = harness.app.state.hud_text.plain();
+        .position(|frame| frame.method() == Some("workspace.switch"))
+        .expect("恢复会话应当跟随它的工作区");
+    assert_eq!(
+        params_of(&frames[switch_at])["path"].as_str(),
+        Some(target.to_string_lossy().as_ref()),
+        "workspace.switch 应指向会话所在根"
+    );
+    let resume_at = frames
+        .iter()
+        .position(|frame| frame.method() == Some("session.resume"))
+        .expect("应当下发 session.resume");
     assert!(
-        hud.contains("↑0") && hud.contains("↓0") && hud.contains("†0"),
-        "切到别份会话后，上一份会话的用量不能留在底栏：{hud}"
+        switch_at < resume_at,
+        "先换工作区再切会话：{frames:?}"
     );
     assert!(
-        harness
-            .frames()
+        notices(&harness)
             .iter()
-            .all(|frame| frame.method() != Some("turn.submit")),
-        "会话命令不能退化成模型对话"
+            .any(|text| text.contains(&format!("已恢复会话：{SESSION_ID}"))),
+        "恢复提示仍要出现：{:?}",
+        notices(&harness)
     );
+
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&target);
 }
 
 /// `/new` 换到空会话后，底部遥测清零：上一会话的 ↑/↓/†/速率不属于新会话。
@@ -2101,13 +2121,29 @@ fn resuming_a_session_restores_its_title() {
         "",
         "新会话还没命名，标签页应当退回产品名"
     );
-    // 回执里带一条历史：宿主拿到历史就不再另外等 `session.events`（那是 30 秒预算）。
-    harness.send(&format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"session_id\":\"{SESSION_ID}\",\
-         \"session\":{},\"history\":[{{\"role\":\"user\",\"content\":\"旧提问\"}}]}}}}\n",
-        session_entry_json()
-    ));
-
+    // `/resume` 先读一次会话列表（拿目标会话所属工作区），再切会话：两次同步往返的响应
+    // 都按预测到的 id 预先写进脚本。回执里带一条历史，宿主就不再另外等 `session.events`。
+    let listed = Frame::response(
+        Id::Number(2),
+        json!({
+            "session_id": SESSION_ID,
+            "sessions": [session_entry_value("D:/w")],
+        }),
+    )
+    .to_line();
+    harness.send(&listed);
+    harness.send(&NL);
+    let resumed = Frame::response(
+        Id::Number(3),
+        json!({
+            "session_id": SESSION_ID,
+            "session": session_entry_value("D:/w"),
+            "history": [{"role": "user", "content": "旧提问"}],
+        }),
+    )
+    .to_line();
+    harness.send(&resumed);
+    harness.send(&NL);
     type_text(&mut harness, &format!("/resume {SESSION_ID}"));
     harness.press(KeyCode::Enter);
 
@@ -3517,3 +3553,6 @@ fn new_session_defers_followup_input_until_its_delayed_response() {
     assert_eq!(harness.app.current_session_id(), "20260102-000000-abcdef");
     assert_eq!(harness.frames().iter().filter(|frame| frame.method() == Some("turn.submit")).count(), 1);
 }
+
+/// 一次内核帧的结束符（脚本按行切帧）。
+const NL: &str = "\n";

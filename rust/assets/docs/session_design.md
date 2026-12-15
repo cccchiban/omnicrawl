@@ -299,7 +299,8 @@ YYYYMMDD-HHMMSS-随机短 ID
 4. 将 user_message / assistant_message / tool_call / tool_result 还原为模型消息
 5. 如果存在 compact_summary，以摘要替代对应历史段
 6. 重建 LocalToolAgent._history
-7. 恢复 current_model、workspace_root 等元数据
+7. 恢复 current_model、workspace_root 等元数据（工作区取索引里最后一次落点，即 `session_started` 与
+   后续 `workspace_switched` 的 `to`；宿主据此把运行中的工作区一并切过去）
 8. 检查最后事件是否为 session_interrupted
 9. UI 提示恢复成功和是否继续中断任务
 ```
@@ -473,7 +474,8 @@ compact_summary
 | 会话文件进入 Git | 会话目录位于 `~/.omnicrawl/`，不在任何项目仓库内，天然不进 Git。 |
 | 恢复旧会话覆盖当前指令 | 恢复后仍以用户最新输入为最高优先级。 |
 | 路径越界 | SessionStore 只允许访问自身根目录 `~/.omnicrawl/.agent_sessions/`。 |
-| 跨工作区切换 | 会话已解除工作区绑定：切换工作区保留当前会话与上下文，转录记录 `workspace_switched` 事件。 |
+| 跨工作区切换 | 会话已解除工作区绑定：切换工作区保留当前会话与上下文，转录记录 `workspace_switched` 事件；索引里的 `workspace_root` 随该事件推进到最新落点。 |
+| 恢复会话跟随工作区 | `/resume` 与 `POST /sessions/{id}/resume` 切到会话最后一次所在的工作区；回合进行中或有未处理 worktree 时按工作区切换的门禁拒绝，记录的目录已不存在时只跳过跟随。 |
 
 ## 13. 推荐落地顺序
 

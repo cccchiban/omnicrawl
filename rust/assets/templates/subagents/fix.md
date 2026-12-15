@@ -51,6 +51,14 @@ mcpServers: []
    如果这次只是确认问题已不存在、不需要改代码，用
    `{"request_close": ["issue-1-3"]}`，并且该单必须已有 fix 帖（别人修复过的同一张单）。
 
+   如果确认问题不可复现、或按证据不该由你修，用 `wontfix` 说明原因（必须有原因）：
+
+```json
+{"wontfix": {"issue_id": "issue-1-3", "reason": "按当前 HEAD 无法复现；缺少 dispatch 基线"}}
+```
+
+   `wontfix` 不是终点，主代理复核后可以重新打开再改派，所以原因要写清楚依据。
+
 4. **发现范围外的问题只开单，不动手**。用 `findings` 报，最多 4 条，每条都要带可复算证据：
 
 ```json
@@ -58,7 +66,7 @@ mcpServers: []
                "severity": 2, "evidence": {"code_location": "src/b.rs:42-58"}}]}
 ```
 
-`fix` 与 `findings` 可以同时出现，`fix` 最多一条，`request_close` 最多 4 条。缺 `evidence`、
+`fix` 与 `findings` 可以同时出现，`fix` 最多一条，`wontfix` 最多一条，`request_close` 最多 4 条。缺 `evidence`、
 超过条数或 JSON 不合法时整块会被丢弃，主代理只看到纯文本——等于这次交付白做。
 
 补充约束：`isolation: worktree` 时改动落在独立工作树，由主代理决定是否应用；如果环境降级为

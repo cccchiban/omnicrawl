@@ -164,12 +164,20 @@ impl App {
         images: Vec<PendingImage>,
         documents: Vec<PendingDocument>,
     ) {
-        self.submit_turn(text, images, documents, false)
+        self.submit_turn(text, images, documents, false, false)
     }
 
     /// 重试上一回合：原样重发那条用户消息，但**不再**新增一条用户记录与转录事件。
     pub(super) fn retry_to_kernel(&mut self, text: String) {
-        self.submit_turn(text, Vec::new(), Vec::new(), true)
+        self.submit_turn(text, Vec::new(), Vec::new(), true, false)
+    }
+
+    /// 后台任务完成后唤醒主代理：提交一个隐藏触发消息，UI 只等 `notify_user`。
+    pub(super) fn wake_main_agent(&mut self, prompt: String) {
+        if self.kernel_lost {
+            return;
+        }
+        self.submit_turn(prompt, Vec::new(), Vec::new(), false, true)
     }
 
     fn submit_turn(
@@ -178,13 +186,18 @@ impl App {
         images: Vec<PendingImage>,
         documents: Vec<PendingDocument>,
         retry: bool,
+        background: bool,
     ) {
         if self.kernel_lost {
             // 内核对不上就不发；顺手丢掉本轮的活动 Skill 上下文，免得落到下一轮。
             self.pending_skill_context = None;
             return;
         }
-        let turn_id = format!("turn-{}", self.next_turn);
+        let turn_id = if background {
+            format!("background-{}", self.next_turn)
+        } else {
+            format!("turn-{}", self.next_turn)
+        };
         self.next_turn += 1;
         // 归档先于发送：本轮真发得出去，才不至于为一次失败的提交留废文件。
         // 复制失败不阻断发送（见 `image_archive`），正文里只列真正落盘成功的那几张。
@@ -207,7 +220,13 @@ impl App {
         if retry {
             // 失败那轮的用户记录还在消息流里，重试只把状态切回运行态。
             self.state.begin_retry_turn(turn_id.clone());
+            self.background_wake_streak = 0;
+        } else if background {
+            // 后台唤醒：不新增用户消息，也不改会话标题；界面只在状态行提示处理中。
+            self.state.begin_background_turn(turn_id.clone());
+            self.background_wake_streak = self.background_wake_streak.saturating_add(1);
         } else {
+            self.background_wake_streak = 0;
             self.state.begin_turn(
                 turn_id.clone(),
                 text.clone(),
@@ -217,12 +236,15 @@ impl App {
         }
         // 终端标签页的会话标题按内核同一规则本地跟进（首条用户消息即命名）：
         // 若等内核回执再查索引，标签页会在整轮请求期间一直停在产品名。
-        if !self.session_has_messages && !retry {
+        if !background && !self.session_has_messages && !retry {
             self.session_title = omnicrawl_session::clean_title(&text);
             self.session_has_messages = true;
         }
         // 用户提交的文本是审查模型判断授权边界的最新事实（与 host 侧 `record_user_text` 同位）。
-        self.review_context.record_user_text(&text);
+        // 后台唤醒不是用户授权，不能把自动生成的协调文本混进审查上下文。
+        if !background {
+            self.review_context.record_user_text(&text);
+        }
         // 新回合开始：清掉上一回合 Esc 留下的取消标记。工具表的取消令牌跨回合沿用
         // （重建工具表 / 切工作区都不换），不复位会让本回合每个 `bash` 一启动就被判为已取消。
         self.registry.cancel_token().reset();
@@ -243,6 +265,7 @@ impl App {
             user_text: text,
             images,
             retry,
+            background,
         }));
         self.pending_turn_submit = Some(id);
     }

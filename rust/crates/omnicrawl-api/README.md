@@ -87,6 +87,7 @@ crate 的 `AgentService`，于是远程任务用的是与本地 TUI 同一套工
 | `routes/monitors.py` | 列表 / 单个 / 日志 SSE | 3/3 |
 | `routes/configuration.py` | `/models`、`/models/catalog`、`/models/refresh`、`/models/current`、`/reasoning`、`/approval` | 6/6 |
 | `routes/subagents.py` | `/subagents`、`/subagents/events`、`/subagents/{id}`、`/subagents/{id}/cancel` | 4/4 |
+| —（Python 侧无此端点） | `GET /subagents/overview` | 新增 |
 | `app.py`（FastAPI 自动文档） | `GET /docs`、`GET /openapi.json` | 2/2 |
 
 跨 crate 的配套改动：
@@ -113,11 +114,15 @@ crate 的 `AgentService`，于是远程任务用的是与本地 TUI 同一套工
 
 1. **换会话**（新建 / 恢复 / 归档 / 工作区切换）：`KernelSession::open` 支持按 session_id 续跑，
    因此宿主重起内核并把目标会话写进 `initialize`（新建 = 空 id，工作区切换 = 同一会话换根，
-   会话目录不绑工作区）。
+   会话目录不绑工作区）。**恢复会话也跟着它所属的工作区走**：`POST /sessions/{id}/resume` 读该会话
+   索引里的 `workspace_root`（内核在 `workspace_switched` 时同步更新，所以是最后一次落点），
+   与当前工作区不同就一次重起内核同时换根；记录的目录已不存在时只跳过跟随，不挡恢复。
 2. **会话级后台事件流**（`/subagents/events`）：宿主侧投影。回合内由回合线程的 sink 直接喂；
    回合外由 `start_event_pump()` 起的线程周期性排空内核通知（`drain_notifications`）。
    单进程写进进程内 `SubagentFeed`，`workers > 1` 写进共享存储的 `subagent_events`，
-   SSE 侧只在游标之后有新事件时推送。
+   SSE 侧只在游标之后有新事件时推送。后台批次完成（`background=true`）还会入自动唤醒队列：
+   没有活动运行时就提交一个 `background-` 前缀的主代理回合，回合内只放行协调工具；
+   主代理调用 `notify_user` 才以 `user.notification` 事件推给前端，普通最终回复不展示。
 
 ## 跨进程语义
 

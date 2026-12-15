@@ -146,6 +146,24 @@ fn applies_fix_and_moves_issue_to_pending_review() {
 }
 
 #[test]
+fn applies_wontfix_and_moves_issue_out_of_fixing() {
+    let forum = Forum::new(3600.0);
+    let (thread, issue) = setup(&forum);
+    let text = format!(
+        "<forum_event>{}</forum_event>",
+        json!({"wontfix": {"issue_id": issue, "reason": "当前 HEAD 无法复现"}})
+    );
+    let (_, event) = parse_forum_event(&text);
+    let event = event.expect("wontfix 事件应被解析");
+    let notes = forum.apply_event(&task(TASK_A), &thread, &event);
+    assert!(
+        notes.iter().any(|note| note.contains("wontfix")),
+        "{notes:?}"
+    );
+    assert_eq!(forum.issue(&issue).unwrap().status, IssueStatus::Wontfix);
+}
+
+#[test]
 fn request_close_without_fix_post_is_reported_not_fatal() {
     let forum = Forum::new(3600.0);
     let (thread, issue) = setup(&forum);

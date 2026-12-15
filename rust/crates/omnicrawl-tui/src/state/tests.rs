@@ -199,14 +199,19 @@ mod tests {
         for frame in 0..50 {
             let at = now + Duration::from_millis(frame * 20);
             state.apply(
-                &HostEvent::ReasoningDelta(TextPayload { text: "想".repeat(1000) }),
+                &HostEvent::ReasoningDelta(TextPayload {
+                    text: "想".repeat(1000),
+                }),
                 at,
             );
             total += 1000;
             state.tick_reasoning_reveal(at);
         }
         let visible = state.reasoning_visible_chars(1, total);
-        assert!(total - visible <= 12_000, "高速流积压过大：{visible}/{total}");
+        assert!(
+            total - visible <= 12_000,
+            "高速流积压过大：{visible}/{total}"
+        );
         assert!(visible < total, "仍须保留突发内容的平滑显现");
         for frame in 50..100 {
             state.tick_reasoning_reveal(now + Duration::from_millis(frame * 20));
@@ -220,8 +225,16 @@ mod tests {
         let mut state = state();
         let now = Instant::now();
         state.begin_turn("t1".into(), "问".into(), Vec::new(), Vec::new());
-        state.apply(&HostEvent::ReasoningDelta(TextPayload { text: "首".into() }), now);
-        state.apply(&HostEvent::ReasoningDelta(TextPayload { text: "续".repeat(1000) }), now);
+        state.apply(
+            &HostEvent::ReasoningDelta(TextPayload { text: "首".into() }),
+            now,
+        );
+        state.apply(
+            &HostEvent::ReasoningDelta(TextPayload {
+                text: "续".repeat(1000),
+            }),
+            now,
+        );
         let at = now + Duration::from_millis(20);
         state.tick_reasoning_reveal(at);
         let visible = state.reasoning_visible_chars(1, 1001);
@@ -1061,7 +1074,10 @@ mod tests {
         assert_eq!(step, host::BatchStep::Awaiting, "manual 模式应停在审批");
         assert!(matches!(state.waiting(), Some(Waiting::Approval(_))));
 
-        let jobs = match state.decide_approval(true, false).expect("批准后应有下一步") {
+        let jobs = match state
+            .decide_approval(true, false)
+            .expect("批准后应有下一步")
+        {
             host::BatchStep::Execute(jobs) => jobs,
             other => panic!("批准后应派发执行，实际：{other:?}"),
         };
@@ -1804,12 +1820,7 @@ mod tests {
     fn begin_turn_counts_the_first_token_wait() {
         let mut state = state();
         let now = Instant::now();
-        state.begin_turn(
-            "t1".to_string(),
-            "问".to_string(),
-            Vec::new(),
-            Vec::new(),
-        );
+        state.begin_turn("t1".to_string(), "问".to_string(), Vec::new(), Vec::new());
         state.apply(
             &HostEvent::Delta(TextPayload {
                 text: "一二三四".into(),
@@ -1877,6 +1888,120 @@ mod tests {
         };
         assert!(!message.has_images());
         assert!(message.image_key.is_empty());
+    }
+
+    #[test]
+    fn background_turn_hides_deltas_and_tool_cards_but_shows_notify() {
+        let mut state = state();
+        let now = Instant::now();
+        state.begin_background_turn("background-1".to_string());
+        state.apply(
+            &HostEvent::Delta(TextPayload {
+                text: "内部推理不应出现".into(),
+            }),
+            now,
+        );
+        state.apply(
+            &HostEvent::ToolCallStarted(omnicrawl_ipc::bridge::ToolCallStartedPayload {
+                call_id: "call-1".to_string(),
+                tool: "forum".to_string(),
+            }),
+            now,
+        );
+        assert!(state.records.is_empty(), "后台回合不铺正文与工具卡");
+
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("message".to_string(), json!("后台完成：待审 1 条"));
+        let call = ToolCall {
+            name: omnicrawl_host::wake::NOTIFY_USER_TOOL.to_string(),
+            arguments,
+            id: "call-notify".to_string(),
+            function_name: omnicrawl_host::wake::NOTIFY_USER_TOOL.to_string(),
+        };
+        state.apply(
+            &HostEvent::ToolStarted(ToolStartedPayload {
+                step: 1,
+                call: call.clone(),
+            }),
+            now,
+        );
+        assert!(state.records.is_empty(), "推送工具不立卡片");
+        state.apply(
+            &HostEvent::ToolFinished(ToolEventPayload {
+                call,
+                result: ToolResult {
+                    ok: true,
+                    output: "已推送。".to_string(),
+                    full_output: String::new(),
+                    error_code: None,
+                    retryable: false,
+                },
+            }),
+            now,
+        );
+        assert_eq!(
+            state.records,
+            vec![Record::Assistant("后台完成：待审 1 条".to_string())],
+            "只有 notify_user 的消息进前台"
+        );
+
+        state.apply(
+            &HostEvent::TurnFinished(TurnFinishedPayload {
+                turn_id: "background-1".to_string(),
+                final_text: "不应展示的最终回复".to_string(),
+                reasoning: String::new(),
+                model_turns: 1,
+                tool_calls: 1,
+                paused: false,
+                post_compaction_context_tokens: None,
+            }),
+            now,
+        );
+        assert!(!state.background_turn);
+        assert_eq!(
+            state.records,
+            vec![Record::Assistant("后台完成：待审 1 条".to_string())],
+            "收尾不能把后台最终回复补进前台"
+        );
+
+        // 任何新的用户回合都从「普通回合」起算：后台标记不能漏到下一次提问上。
+        state.begin_turn(
+            "t2".to_string(),
+            "再问一句".to_string(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!state.background_turn);
+    }
+
+    #[test]
+    fn replay_skips_background_trigger_messages() {
+        let mut state = state();
+        state.replay_events(&[
+            json!({
+                "type": "user_message",
+                "payload": {
+                    "content": "[后台任务完成]批次 batch-1 已完成。",
+                    "visibility": "background"
+                }
+            }),
+            json!({
+                "type": "assistant_message",
+                "payload": {"content": "已处理。"}
+            }),
+        ]);
+        assert!(
+            state
+                .records
+                .iter()
+                .all(|record| !matches!(record, Record::User(_))),
+            "后台触发消息不能伪装成用户发言：{:?}",
+            state.records
+        );
+        assert_eq!(
+            state.records,
+            vec![Record::Assistant("已处理。".to_string())]
+        );
     }
 }
 
@@ -2026,6 +2151,71 @@ mod replay_tests {
         // 空事件流是权威结果（`/undo` 撤掉唯一一轮）：视图必须清空，不能保留旧记录。
         state.replay_events(&[]);
         assert!(state.records.is_empty());
+    }
+
+    /// 后台回合在转录里的残留不能回到用户视图，推送则必须落成助手消息（与实时一致）。
+    #[test]
+    fn replay_hides_background_events_and_renders_notify_as_a_message() {
+        let mut state = state();
+        state.replay_events(&[
+            event(
+                "tool_call_requested",
+                json!({"tool": "forum", "tool_call_id": "c1", "arguments": {}}),
+            ),
+            event(
+                "tool_result",
+                json!({"tool": "forum", "tool_call_id": "c1", "ok": true, "output": "{}"}),
+            ),
+            // 旧会话里后台回合的正文与工具事件带 `visibility=background`：一律不进视图。
+            event(
+                "assistant_message",
+                json!({"content": "内部协调回复", "visibility": "background"}),
+            ),
+            event(
+                "tool_call_requested",
+                json!({"tool": "subagent_list", "tool_call_id": "c2", "visibility": "background", "arguments": {}}),
+            ),
+            event(
+                "tool_result",
+                json!({"tool": "subagent_list", "tool_call_id": "c2", "visibility": "background", "ok": true, "output": "[]"}),
+            ),
+            // 前台推送不是工具卡：它是用户在后台回合里唯一能看到的正文。
+            event(
+                "tool_call_requested",
+                json!({"tool": omnicrawl_host::wake::NOTIFY_USER_TOOL, "tool_call_id": "c3", "arguments": {"message": "后台完成：待审 1 条"}}),
+            ),
+            event(
+                "tool_result",
+                json!({"tool": omnicrawl_host::wake::NOTIFY_USER_TOOL, "tool_call_id": "c3", "ok": true, "output": "已推送到用户前台。"}),
+            ),
+            // 内核把推送正文单独落成一条可见的助手消息（与实时界面一致）。
+            event("assistant_message", json!({"content": "后台完成：待审 1 条"})),
+        ]);
+
+        let cards = tool_cards(&state);
+        assert_eq!(cards.len(), 1, "只应有 forum 一张卡：{:?}", cards);
+        assert_eq!(cards[0].name, "forum");
+        assert!(
+            !state.records.iter().any(|record| matches!(
+                record,
+                Record::Assistant(text) if text == "内部协调回复"
+            )),
+            "后台正文不能出现在回放里：{:?}",
+            state.records
+        );
+        assert_eq!(
+            state
+                .records
+                .iter()
+                .filter(|record| matches!(
+                    record,
+                    Record::Assistant(text) if text == "后台完成：待审 1 条"
+                ))
+                .count(),
+            1,
+            "推送只出现一次：{:?}",
+            state.records
+        );
     }
 
     /// 用户报的场景：`/new` 之后输入框上方仍挂着上一条会话的计划清单。
@@ -2699,7 +2889,10 @@ mod streaming_tests {
         state.begin_tool_run(&call, now);
         let entry = state.streaming_tool("call-1").expect("应当有侧信道状态");
         assert!(
-            entry.arguments.as_object().is_some_and(|map| map.is_empty()),
+            entry
+                .arguments
+                .as_object()
+                .is_some_and(|map| map.is_empty()),
             "前提：这条协议没有喂过参数增量"
         );
         assert!(!entry.streaming, "执行开始后不再是流式态");

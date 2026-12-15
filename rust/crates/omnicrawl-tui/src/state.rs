@@ -73,26 +73,6 @@ const REASONING_REVEAL_CATCHUP: Duration = Duration::from_millis(100);
 /// 直接复用对映层常量，不另立一份：预览行数与 HUD 的 `QUEUE` 段读的是同一组值。
 pub use crate::ui::fullscreen::status::indicators::QUEUE_PREVIEW_MAX_ROWS;
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 /// 粘贴折叠的阈值：超过这么多行就折成一个占位符（对映 Python `_PASTE_COMPACT_LINE_THRESHOLD`）。
 pub const PASTE_COMPACT_LINE_THRESHOLD: usize = 5;
 
@@ -101,19 +81,6 @@ pub const PASTE_COMPACT_LINE_THRESHOLD: usize = 5;
 /// 上下键回看只用到最近若干条，历史本身没有保留更早内容的理由；无上限时任何一处
 /// 反复提交（死循环、重试抖动）都会把它推到内存上限。
 pub const COMPOSER_HISTORY_LIMIT: usize = 500;
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 pub struct AppState {
     pub project: String,
@@ -134,6 +101,9 @@ pub struct AppState {
     pub todos: Vec<TodoItem>,
     pub paused: bool,
     pub turn: TurnState,
+    /// 当前回合是否由后台任务完成自动唤醒：为真时只收 `notify_user` 与收尾事件，
+    /// 普通增量、工具卡和最终回复都不进消息流。
+    pub background_turn: bool,
     /// 上一个回合的结局（终端标签页标题的 ✓ / ⩍ / ✕）；`None` 表示还没跑过回合。
     pub turn_outcome: Option<TurnOutcome>,
     pub telemetry: Telemetry,
@@ -258,6 +228,7 @@ impl AppState {
             todos: Vec::new(),
             paused: false,
             turn: TurnState::Idle,
+            background_turn: false,
             turn_outcome: None,
             telemetry: Telemetry::default(),
             mcp_servers: 0,
@@ -319,6 +290,22 @@ impl AppState {
 
     /// 内核事件 → 消息流。
     pub fn apply(&mut self, event: &HostEvent, now: Instant) {
+        // 后台回合只允许两个事件进入前台：`notify_user` 的完成（推送正文）与回合收尾。
+        // 其余增量、工具卡、提示与遥测都不展示；模型仍在内核里正常跑。
+        let background_visible = match event {
+            HostEvent::ToolFinished(payload) => {
+                payload.call.name == omnicrawl_host::wake::NOTIFY_USER_TOOL
+            }
+            // 后台回合派出的子代理仍要在独立窗口里显示进度；它们不是主会话正文。
+            HostEvent::SubagentEvent(_) => true,
+            // 计划清单属于协调面状态，后台回合允许 `update_todos`，界面应照常更新。
+            HostEvent::TodoUpdate(_) => true,
+            HostEvent::TurnFinished(_) => true,
+            _ => false,
+        };
+        if self.background_turn && !background_visible {
+            return;
+        }
         match event {
             HostEvent::Delta(payload) => {
                 self.telemetry.rate.record(&payload.text, now);
@@ -363,6 +350,10 @@ impl AppState {
                 }
             }
             HostEvent::ToolCallStarted(payload) => {
+                // 推送工具不立卡片：它的“结果”是消息区里的一条正文，不是工具日志。
+                if payload.tool == omnicrawl_host::wake::NOTIFY_USER_TOOL {
+                    return;
+                }
                 // 模型开始写工具参数：上一次「正在重试 / 等待协议」到此结束。
                 self.settle_transient_status();
                 // 模型刚开始写这个调用的参数：卡片先立起来，参数随后逐段补
@@ -458,6 +449,10 @@ impl AppState {
                 }
             }
             HostEvent::ToolStarted(payload) => {
+                // 推送工具没有卡片；它只会在 `ToolFinished` 时落一条助手消息。
+                if payload.call.name == omnicrawl_host::wake::NOTIFY_USER_TOOL {
+                    return;
+                }
                 if let Some(entry) = self.streaming_tools.get_mut(&payload.call.id) {
                     entry.streaming = false;
                 }
@@ -485,6 +480,18 @@ impl AppState {
                 self.touch_appended();
             }
             HostEvent::ToolFinished(payload) => {
+                if payload.call.name == omnicrawl_host::wake::NOTIFY_USER_TOOL {
+                    // 推送内容来自模型参数，而不是执行层的确认回执；后者只用于让内核收口。
+                    // 失败的调用不展示：那是协议错误，不该让用户以为自己收到了一条结论。
+                    if payload.result.ok {
+                        if let Some(message) =
+                            omnicrawl_host::wake::notification_message(&payload.call.arguments)
+                        {
+                            self.push_user_notification(message);
+                        }
+                    }
+                    return;
+                }
                 self.update_tool(&payload.call, &payload.result, now);
                 // 批次执行结束：清掉「仍在写参数」的标记，但**保留**侧信道条目，
                 // 压缩阶段的通知随后还要往它上面写提示（并替换卡片正文）。
@@ -519,6 +526,7 @@ impl AppState {
                 }
             }
             HostEvent::TurnFinished(payload) => {
+                let was_background = std::mem::take(&mut self.background_turn);
                 // 工具调用压缩发生在回合收尾、`turn.finished` 之前：压缩后大小随本通知带来，
                 // 这里刷新遥测（上下文压缩那条路走 `turn.context_compaction`）。
                 if let Some(tokens) = payload.post_compaction_context_tokens {
@@ -546,7 +554,7 @@ impl AppState {
                 self.runtime_esc_hover = false;
                 // 状态行（方框上边框）也在输入块里。
                 self.touch_composer();
-                if payload.paused {
+                if payload.paused && !was_background {
                     self.records.push(Record::Notice(
                         "已被模型暂停：本回合不再自动继续。".to_string(),
                     ));
@@ -559,22 +567,6 @@ impl AppState {
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 #[cfg(test)]
 mod tests;

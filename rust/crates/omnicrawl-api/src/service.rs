@@ -4,9 +4,9 @@
 //! Agent 就在本进程，这里由 `omnicrawl-host` 起内核子进程、用协议 v1 驱动一个回合，
 //! 并把内核通知翻成 `omnicrawl://docs/API.md` 列出的 SSE 事件。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -121,6 +121,8 @@ const TERMINAL_SUBAGENT_EVENTS: [&str; 3] = [
 const PROTOCOL_WAIT_STATUS: &str = "正在继续";
 /// `on_stream_rollback` 的状态文案（Python 同名回调）。
 const STREAM_ROLLBACK_STATUS: &str = "模型流中断，先前输出已作废，正在自动重试";
+/// 后台回合主动推给用户的前台消息事件名。
+pub const USER_NOTIFICATION_EVENT: &str = "user.notification";
 /// 生成失败的对外文案；第三方异常正文不外泄（Python 侧同样只记日志）。
 const RUN_FAILED_MESSAGE: &str = "生成任务失败。";
 /// 取消的对外文案。
@@ -243,7 +245,7 @@ pub struct AgentService {
     /// 换模型只能改这一个判定值：运行器的锁可能正被整段回合占着，为写一个布尔去等锁
     /// 会把换模型卡成一整段生成时间，因此先记在这里，回合收尾补发时落到运行器上。
     vision_attach: Mutex<bool>,
-    control: Mutex<Option<TurnControl>>,
+    control: Mutex<Option<(String, TurnControl)>>,
     session_id: Mutex<String>,
     /// 连接器注入的 system prompt 追加段（如 QQ 机器人的预设提示词）。
     ///
@@ -258,6 +260,13 @@ pub struct AgentService {
     spawner: Mutex<Option<KernelSpawn>>,
     /// 当前会话的后台任务事件流：回合内由 sink 喂、回合外由事件泵喂。
     subagent_feed: SubagentFeed,
+    /// 回合外收到、但当时有运行在途的后台完成事件：等回合收尾后自动唤醒主代理。
+    pending_background_wakes: Mutex<VecDeque<Value>>,
+    /// 已排过唤醒的批次号：防止同一 `subagent.batch.finished` 从回合 sink 与事件泵
+    /// 各进一次，重复开后台回合。
+    seen_background_wakes: Mutex<HashSet<String>>,
+    /// 连续后台唤醒次数：防止“完成后又派发”的闭环无限自转；用户提交会清零。
+    background_wake_streak: AtomicUsize,
     /// 审查相关配置的变更探测器：事件泵按文件修改时间发现外部改动后即时热应用。
     review_watch: Mutex<omnicrawl_host::review::ReviewConfigWatch>,
     /// 服务是否已关闭（事件泵据此退出）。
@@ -511,6 +520,9 @@ impl AgentService {
             workspace: Mutex::new(workspace),
             spawner: Mutex::new(None),
             subagent_feed: SubagentFeed::new(),
+            pending_background_wakes: Mutex::new(VecDeque::new()),
+            seen_background_wakes: Mutex::new(HashSet::new()),
+            background_wake_streak: AtomicUsize::new(0),
             review_watch: Mutex::new(omnicrawl_host::review::ReviewConfigWatch::new()),
             closed: AtomicBool::new(false),
             mcp: Mutex::new(mcp),

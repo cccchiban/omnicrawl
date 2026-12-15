@@ -51,6 +51,9 @@ pub struct BatchContext<'a> {
     /// 只免除人工确认这一档；`Review` 归属（审查模型）不受影响——审查模型的门从未经过
     /// 用户，用户也就无权替它放行。
     pub skip_approval: Option<&'a SkipApprovalSet>,
+    /// 这是宿主自动提交的后台回合：只允许协调面工具，直接改文件/跑命令/操作桌面
+    /// 一律在定调阶段拒绝，不依赖提示词自觉。
+    pub background: bool,
 }
 
 /// 会话内「不再过问」的工具名集合，键是注册表里的工具名原样。
@@ -261,6 +264,17 @@ impl PendingBatch {
                     *ctx.todos = parse_todos(&call.arguments);
                     let summary = format!("已更新任务清单（{} 项）。", ctx.todos.len());
                     self.results[self.cursor] = Some(text_success(summary));
+                    self.cursor += 1;
+                }
+                // 后台唤醒回合只做协调：真正的代码改动必须派给隔离子代理。
+                // 这里是硬闸，不是提示词建议；模型即使执意调用也只会拿到拒绝结果。
+                // 放在 `pause_work` / `ask_user` 之前：后台回合不能停住等用户。
+                _ if ctx.background && !crate::wake::background_tool_allowed(&call.name) => {
+                    self.results[self.cursor] = Some(denied_with_reason(
+                        "后台回合只允许协调工具（forum / subagent_run / subagent_list / \
+                         subagent_wait / subagent_cancel / notify_user / update_todos）；\
+                         需要实际改动时请用 subagent_run 派给子代理，应用结果留给前台回合。",
+                    ));
                     self.cursor += 1;
                 }
                 PAUSE_WORK_TOOL => {
@@ -680,7 +694,52 @@ mod tests {
             paused,
             tools: None,
             skip_approval: None,
+            background: false,
         }
+    }
+
+    #[test]
+    fn background_batch_denies_write_and_question_before_approval() {
+        let mut todos = Vec::new();
+        let mut paused = false;
+        let mut ctx = BatchContext {
+            approval: ApprovalMode::Manual,
+            todos: &mut todos,
+            paused: &mut paused,
+            tools: None,
+            skip_approval: None,
+            background: true,
+        };
+        let mut batch = PendingBatch::new(
+            Id::Number(41),
+            vec![
+                call("write_file", json!({"path": "a.txt", "content": "x"})),
+                call("ask_user", json!({"kind": "question", "question": "?", "options": ["a"]})),
+                call("forum", json!({"action": "read", "thread_id": "t1"})),
+            ],
+        );
+        let step = batch.advance(&mut ctx);
+        let jobs = match step {
+            BatchStep::Execute(jobs) => jobs,
+            other => panic!("forum 应进入执行批：{other:?}"),
+        };
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].1.name, "forum");
+        let results = batch.results();
+        assert_eq!(results[0].as_ref().map(|r| r.ok), Some(false));
+        assert_eq!(
+            results[0].as_ref().and_then(|r| r.error_code.as_deref()),
+            Some(DENIED)
+        );
+        assert_eq!(results[1].as_ref().map(|r| r.ok), Some(false));
+        assert!(
+            !paused,
+            "后台回合的 ask_user 不能把批次挂在等待面板上"
+        );
+        assert!(
+            results[2].is_none(),
+            "forum 是协调面，应进入执行而不是被本地拒绝"
+        );
     }
 
     #[test]
@@ -696,6 +755,7 @@ mod tests {
             paused: &mut paused,
             tools: None,
             skip_approval: Some(&skipped),
+            background: false,
         };
         let shell = call("bash", json!({"command": "pytest -q"}));
         assert!(!needs_confirmation(&ctx, &shell));
@@ -714,6 +774,7 @@ mod tests {
             paused: &mut paused,
             tools: None,
             skip_approval: Some(&skipped),
+            background: false,
         };
         assert_eq!(
             approval_decision(&review_ctx, &risky),

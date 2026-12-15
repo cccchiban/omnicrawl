@@ -259,6 +259,10 @@ impl AppState {
         }
 
         pub fn begin_tool_run(&mut self, call: &omnicrawl_core::ToolCall, now: Instant) {
+            // 后台回合的一切工具过程都不进主会话；`notify_user` 即使在前台也没有卡片。
+            if self.background_turn || call.name == omnicrawl_host::wake::NOTIFY_USER_TOOL {
+                return;
+            }
             // 流式阶段（`turn.tool_call_started`）可能已经为这次调用立过卡片：
             // 同一 `call_id` 只保留**一张**卡片并就地置为执行中。否则会留下两张卡，
             // 而流式那张永远停在「调用中」——看起来就像工具调用一直不结束，
@@ -317,6 +321,7 @@ impl AppState {
                 // TUI 侧没有宿主工具事实表可给：删除意图识别按无事实处理。
                 tools: None,
                 skip_approval: Some(&self.skip_approval),
+                background: self.background_turn,
             }
         }
 

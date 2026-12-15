@@ -40,7 +40,7 @@ use super::{edit, finding, git, grep, listing, read, read_image, skills, write};
 use crate::sandbox::gate::IsolationGate;
 
 /// 本宿主已实现执行体的工具。
-pub const IMPLEMENTED_TOOLS: [&str; 36] = [
+pub const IMPLEMENTED_TOOLS: [&str; 37] = [
     "read",
     "read_image",
     "write_file",
@@ -77,9 +77,13 @@ pub const IMPLEMENTED_TOOLS: [&str; 36] = [
     "advisor",
     "config_edit",
     "computer_use",
+    "notify_user",
 ];
 /// 内核自持的工具：声明进表，执行体在本宿主（`update_todos` / `ask_user` / `pause_work`）。
 pub const META_RUNNERS: [&str; 3] = ["update_todos", "ask_user", "pause_work"];
+/// 后台完成唤醒后的前台推送入口：执行体只回确认，真正的展示由宿主消费
+/// `notify_user` 的调用参数完成（TUI 落消息、API 发 `user.notification`）。
+pub const NOTIFY_RUNNER: &str = "notify_user";
 /// 工具表里按 runner 绑定进表的工具：本宿主已绑定这三个。
 pub const BOUND_RUNNERS: [&str; 3] = ["find", "git", "monitor"];
 /// 工作日志工具：runner 名即工具名，整组注册或整组不注册。
@@ -129,10 +133,11 @@ pub const ADVISOR_RUNNER: &str = "advisor";
 pub const COMPUTER_USE_RUNNER: &str = "computer_use";
 
 /// SubAgent 工具族：由内核自持执行，宿主只负责声明。
-pub const SUBAGENT_RUNNERS: [&str; 5] = [
+pub const SUBAGENT_RUNNERS: [&str; 6] = [
     "subagent_run",
     "subagent_list",
     "subagent_cancel",
+    "subagent_wait",
     "subagent_apply_worktree",
     "subagent_discard_worktree",
 ];
@@ -361,6 +366,7 @@ impl ToolRegistry {
             .with_lock_root(user_config_dir(&config_env).join("edit-locks"));
         let mut available: Vec<String> = META_RUNNERS
             .iter()
+            .chain([NOTIFY_RUNNER].iter())
             .chain(BOUND_RUNNERS.iter())
             .chain(MEMORY_RUNNERS.iter())
             .chain(NET_RUNNERS.iter())
@@ -841,6 +847,9 @@ impl ToolRegistry {
             "windows_clipboard" => outcome_result(windows::windows_clipboard(&arguments)),
             "advisor" => outcome_result(advisor::advisor(&self.advisor, &arguments)),
             "config_edit" => outcome_result(config_tool::config_edit(&self.config_env, &arguments)),
+            // 推送消息本身由宿主在消费 `ToolFinished` 时取 `arguments.message`；
+            // 执行层只负责让内核看到一次成功结果，避免调用悬空。
+            "notify_user" => text_success("已推送到用户前台。".to_string()),
             _ => return None,
         };
         Some(ToolExecution {

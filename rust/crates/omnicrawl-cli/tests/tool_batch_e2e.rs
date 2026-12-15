@@ -86,8 +86,8 @@ enum Reply {
     Raw(String),
     /// 用指定 HTTP 状态码回一个错误体：用来验证「失败也留上下文」与自动重试。
     Status(u16, String),
-    /// 把响应体分两半、中间停 `delay_ms` 再发完：用来在流中途插入 `turn.cancel`。
-    SlowRaw(String, u64),
+    /// 发出正文后等测试放行，确保取消时流仍然打开。
+    PausedRaw(String, Receiver<()>),
 }
 
 /// 本机回环服务端：按脚本依次应答，并记录收到的请求体。
@@ -112,7 +112,7 @@ impl StubServer {
                 }
                 let body = match script.get(index) {
                     Some(Reply::Text(text)) => make_stream(text),
-                    Some(Reply::Raw(raw)) | Some(Reply::SlowRaw(raw, _)) => raw.clone(),
+                    Some(Reply::Raw(raw)) | Some(Reply::PausedRaw(raw, _)) => raw.clone(),
                     Some(Reply::Status(_, _)) => String::new(),
                     None => make_stream("（脚本用尽）"),
                 };
@@ -131,27 +131,12 @@ impl StubServer {
                      Connection: close\r\n\r\n{body}",
                     body.len()
                 );
-                if let Some(Reply::SlowRaw(_, delay_ms)) = script.get(index) {
-                    // 头 + 第一个 SSE 事件先发出去，睡一会儿再补完：留出发 `turn.cancel` 的窗口。
-                    // 切点必须落在事件边界上：按字节对半切会切在 JSON 中间，宿主直到补完才看得到
-                    // 第一个 `turn.delta`，取消就必然晚于流结束（这条用例会稳定失败）。
-                    let split = body
-                        .find(
-                            "
-
-",
-                        )
-                        .map(|index| index + 2)
-                        .unwrap_or(body.len() / 2);
-                    let head = format!(
-                        "HTTP/1.1 {status} STATUS\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&body.as_bytes()[..split]);
+                if let Some(Reply::PausedRaw(_, resume)) = script.get(index) {
+                    let split = reply.rfind("data: [DONE]").expect("SSE 结束标记");
+                    let _ = stream.write_all(&reply.as_bytes()[..split]);
                     let _ = stream.flush();
-                    thread::sleep(Duration::from_millis(*delay_ms));
-                    let _ = stream.write_all(&body.as_bytes()[split..]);
+                    let _ = resume.recv_timeout(WAIT);
+                    let _ = stream.write_all(&reply.as_bytes()[split..]);
                     let _ = stream.flush();
                     continue;
                 }
@@ -979,21 +964,77 @@ fn transient_gateway_error_is_retried_inside_the_turn() {
 }
 
 #[test]
-// 已知不稳定（本机约 1/3 概率“取消迟到”而看到成功响应）：产品行为本身是对的——
-// 用独立探针（.omnicrawl/.agent_tmp/scripts/cancel_probe.py，流中途发 turn.cancel）
-// 反复验证过内核会回 -32003 取消错误，且测试夹具内部的这段竞态还没定位。
-// 先忽略，避免污染 `cargo test --workspace` 的发布门禁；定位后再打开。
-#[ignore = "测试夹具竞态：取消偶尔晚于流结束（产品行为已用探针验证）"]
+fn stale_cancel_is_ignored_and_matching_cancel_stops_backoff_with_tool_history() {
+    let server = StubServer::spawn(vec![
+        Reply::Raw(tool_call_stream("read_file", r#"{"path":"a.txt"}"#)),
+        Reply::Status(503, "temporary failure".to_string()),
+        Reply::Text(FINAL_TEXT.to_string()),
+    ]);
+    let root = temp_root("cancel-during-retry");
+    let mut kernel = Kernel::spawn();
+    let mut config = model_config(&server);
+    config["request_retry_count"] = json!(3);
+    kernel.initialize(config, json!({"root": root_param(&root)}));
+    kernel.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "turn.submit",
+        "params": {"turn_id": "current", "user_text": "查看文件"},
+    }));
+    let mut stale_ack = false;
+    let mut retried = false;
+    loop {
+        let frame = kernel.next_frame();
+        match frame["method"].as_str() {
+            Some("tool.batch") => {
+                kernel.send(json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "turn.cancel",
+                    "params": {"turn_id": "previous"},
+                }));
+                kernel.send(json!({
+                    "jsonrpc": "2.0", "id": frame["id"],
+                    "result": {"observations": [observation_for(&frame["params"], TOOL_OUTPUT)]},
+                }));
+            }
+            Some("turn.retry_status") => {
+                assert!(stale_ack);
+                retried = true;
+                kernel.send(json!({
+                    "jsonrpc": "2.0", "id": 4, "method": "turn.cancel",
+                    "params": {"turn_id": "current"},
+                }));
+            }
+            Some("turn.finished") => panic!("取消后不应继续发送请求"),
+            None if frame["id"] == 3 => stale_ack = frame["result"] == json!({}),
+            None if frame["id"] == 2 => {
+                assert!(retried);
+                assert_eq!(frame["error"]["code"], -32003);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(server.bodies().len(), 2);
+    assert_eq!(
+        transcript_event(&root, "turn_cancelled")["payload"]["summary"],
+        "（上一回合被取消，未生成最终回复）已执行工具：read_file"
+    );
+    run_followup_turn(&mut kernel, "next", "下一轮");
+    assert_eq!(server.bodies().len(), 3);
+}
+
+#[test]
 fn cancelled_turn_is_recorded_and_the_next_turn_keeps_the_context() {
     // 长流 + 中途停顿：宿主在第二批到达前发 `turn.cancel`（等同用户按 ESC）。
     let stream = slow_text_stream(24);
+    let (resume, paused) = mpsc::channel();
     let server = StubServer::spawn(vec![
-        Reply::SlowRaw(stream, 600),
+        Reply::PausedRaw(stream, paused),
         Reply::Text(FINAL_TEXT.to_string()),
     ]);
     let root = temp_root("cancel-context");
     let mut kernel = Kernel::spawn();
-    kernel.initialize(model_config(&server), json!({"root": root_param(&root)}));
+    let mut config = model_config(&server);
+    config["request_retry_count"] = json!(3);
+    kernel.initialize(config, json!({"root": root_param(&root)}));
 
     kernel.send(json!({
         "jsonrpc": "2.0",
@@ -1017,14 +1058,13 @@ fn cancelled_turn_is_recorded_and_the_next_turn_keeps_the_context() {
     // 取消后 `turn.submit` 会带回错误响应（失败轮不发 `turn.finished`）。
     loop {
         let frame = kernel.next_frame();
+        assert_ne!(frame["method"], "turn.retry_status");
         if frame["id"] == json!(2) {
-            assert!(
-                frame.get("error").is_some(),
-                "取消的回合同样以错误收尾：{frame}"
-            );
+            assert_eq!(frame["error"]["code"], -32003);
             break;
         }
     }
+    resume.send(()).unwrap();
 
     // 取消轮也要留上下文：用户消息 + `turn_cancelled`（带「未执行任何工具」摘要）。
     assert_eq!(
