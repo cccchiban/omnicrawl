@@ -58,7 +58,8 @@ impl SettingsState {
     /// - 左栏：单击即切页（Python 的列表点击是选中并立即进入，且切页不写配置）；
     /// - 右栏：先把该页的选中行 / 字段移到落点，**再点当前行**才等同 `Enter`
     ///   （工具开关、枚举循环这类行被误触一次就是配置变更，所以不做单击即改）；
-    /// - 候选浮层：单击即选中该候选并确认（浮层本来就是为这一次选择而展开的）。
+    /// - 候选浮层：单击即选中该候选并确认（浮层本来就是为这一次选择而展开的）；
+    ///   常驻候选是多选，单击等同空格：勾上/取消，浮层留着。
     pub fn click(&mut self, action: HitAction) -> Option<SettingsEvent> {
         match action {
             HitAction::Row(index) => {
@@ -91,6 +92,12 @@ impl SettingsState {
                     dropdown.selected = index.min(count - 1);
                 } else {
                     return None;
+                }
+                // 常驻候选是多选：单击等同空格（勾选/取消，浮层留着继续勾）。
+                if self.dropdown.map(|dropdown| dropdown.field)
+                    == Some(DropdownField::ResidentSkill)
+                {
+                    return self.handle_key(KeyCode::Char(' '));
                 }
                 self.handle_key(KeyCode::Enter)
             }

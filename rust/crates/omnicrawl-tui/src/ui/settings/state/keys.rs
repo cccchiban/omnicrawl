@@ -204,6 +204,8 @@ impl SettingsState {
     }
 
     /// 候选展开态：`↑`/`↓` 移动、`Enter` 确认并保存、`Esc` 收起。
+    ///
+    /// 常驻候选（多选）里空格是勾选/取消，勾完浮层不收起；`Enter` 只收起。
     pub(super) fn handle_dropdown_key(&mut self, key: KeyCode) -> Option<SettingsEvent> {
         match key {
             KeyCode::Up => {
@@ -213,6 +215,11 @@ impl SettingsState {
             KeyCode::Down => {
                 self.move_candidate(1);
                 None
+            }
+            KeyCode::Char(' ')
+                if self.dropdown.map(|dropdown| dropdown.field) == Some(DropdownField::ResidentSkill) =>
+            {
+                self.toggle_resident_candidate()
             }
             KeyCode::Enter => self.confirm_dropdown(),
             KeyCode::Esc => {

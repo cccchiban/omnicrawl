@@ -5,7 +5,7 @@
 .gitignore[FZ7T]: F:排除依赖树、构建产物、本机配置与锁文件，使检出只含源码 | R:- | A:- | S:认知资产 aoci.txt、aoci.meta.txt、aoci.code.txt 与 AGENTS.md 一旦被忽略会被 aoci scan 静默跳过，索引建不起来
 AGENTS.md[SZ8S]: F:向模型说明本仓库的 AOCI 认知层：Entry 的 F/R/A/S 语义、建立与恢复认知的顺序、上下文压缩后的强制重载、维护与修复流程 | R:code:aoci.txt,code:aoci.meta.txt,code:aoci.code.txt | A:- | S:这份文件规定会话流程而非业务实现，结构判据以工具 Schema、Guide、Spec 与 Validator 为准，静态文本不得覆盖机器事实；用户明确禁止写 aoci.txt 与 .aoci 时必须停写并如实报告剩余不一致
 LICENSE[SZ3T]: F:声明项目以 MIT 协议开源 | R:- | A:- | S:-
-README.md[SZ9S]: F:交代 OmniCrawl 的定位、上下文压缩与三级记忆等特性、安装与源码构建、TUI 与本地 API 的启动方式 | R:code:packages/cli/README.md,code:rust/README.md | A:omnicrawl、omnicrawl api、omnicrawl decision、omnicrawl kernel | S:平台分包按 os/cpu 自动分发，纯 Rust 单文件交付且零运行时依赖；本地 API 除健康检查与文档接口外一律需要 Bearer 令牌，令牌为空或 CORS 来源为 * 时拒绝启动
+README.md[SZ9S]: F:交代 OmniCrawl 的定位、上下文压缩与三级记忆等特性、安装与源码构建、TUI 与本地 API 的启动方式，以及 Windows 桌面端的形态与构建打包 | R:code:packages/cli/README.md,code:rust/README.md,code:desktop/README.md,code:desktop/Cargo.toml | A:omnicrawl、omnicrawl api、omnicrawl decision、omnicrawl kernel、omnicrawl-desktop.exe | S:平台分包按 os/cpu 自动分发，纯 Rust 单文件交付且零运行时依赖；本地 API 除健康检查与文档接口外一律需要 Bearer 令牌，令牌为空或 CORS 来源为 * 时拒绝启动；Windows 桌面端是 desktop/ 下的独立工作区，内核编进同一份 omnicrawl-desktop.exe，与 TUI 是两套独立界面但共用宿主接口、工具表与审批策略
 package.json[FV4T]: F:声明私有 npm workspace 根，工作区成员为 packages 下全部子包 | R:code:packages/cli/package.json | A:- | S:根清单没有 version 字段，读它取版本会得到 undefined，版本只认 packages/cli/package.json
 
 ===/<repository>/.github/workflows/===
@@ -35,7 +35,7 @@ walk.go[KR7M]: F:并发展开目录并按忽略规则与 glob 剪枝，命中的
 
 ===/<repository>/packages/cli/===
 README.md[SZ7S]: F:交代启动器的分发形态、命令面、启动自动更新行为与本地开发发布流程 | R:code:packages/cli/bin/omnicrawl.mjs,code:packages/cli/scripts/prepare.mjs | A:omnicrawl、omnicrawl api、omnicrawl kernel | S:平台分包、os/cpu 与平台依赖只出现在发布产物里，仓库内的 packages/cli*/package.json 带上它们会让 npm install 直接 notsup
-package.json[FV5T]: F:声明启动器包的身份、bin 入口、发布文件集与版本基线 | R:code:packages/cli/bin/omnicrawl.mjs | A:- | S:发布 tag 校验与平台包版本都以这里的 version 为准，升版必须与 npm-v<版本> tag 同步；发版要同时改 rust/Cargo.toml 的 [workspace.package] 与 Cargo.lock 里 28 个 omnicrawl-* crate，只改这一处会让 tag 校验与产物版本对不上
+package.json[FV5T]: F:声明启动器包 omnicrawl-cli 的身份、bin 入口、发布文件集（bin、README.md）、engines 与版本基线（0.6.0） | R:code:packages/cli/bin/omnicrawl.mjs | A:- | S:发布 tag 校验与平台包版本都以这里的 version 为准，升版必须与 npm-v<版本> tag 同步；发版要同时改 rust/Cargo.toml 的 [workspace.package] 与 Cargo.lock 里 30 个 omnicrawl-* crate，只改这一处会让 tag 校验与产物版本对不上
 
 ===/<repository>/packages/cli/bin/===
 omnicrawl.mjs[EV8S]: F:按 platform-arch 解析平台分包并启动宿主，kernel 子命令把 stdio 交给内核二进制，支持以环境变量直接指定宿主或内核 | R:code:packages/cli/bin/update.mjs,code:packages/cli/scripts/prepare.mjs | A:omnicrawl、omnicrawl api、omnicrawl kernel、--version、--resume | S:OMNICRAWL_BINARY 让启动器退化为纯透传、不再介入 stdio 协议帧；没有宿主载荷的平台退回内核直连并说明该平台只支持协议模式
@@ -53,68 +53,70 @@ update.test.mjs[TQ7M]: F:用注入的取版本、安装与重启实现覆盖版�
 
 ===/<repository>/rust/===
 .gitignore[FZ4T]: F:排除 Rust 构建产物与本机 cargo 配置 | R:- | A:- | S:.cargo/config.toml 记录本机 target-dir，入库会让别处的构建把产物写进同一个绝对路径
-Cargo.toml[FV9S]: F:定义 30 个 crate 的工作区成员、共享依赖与版本、MSRV 及 release 档优化参数 | R:code:rust/README.md | A:- | S:MSRV 由依赖树里最高的声明决定，工作区级声明无法只对单个 crate 抬高；serde_json 必须保序，字典序会让会话转录与请求体字节与既有实现不一致；release 关掉溢出检查并 strip 符号，panic=abort 后无回溯可用；[workspace.package] 的 version 是发版三处同步之一；新增 crate 必须同时改这里的 members 与 Cargo.lock，只改一处会让 --locked 构建失败
-README.md[SZ9L]: F:交代 Rust 内核分层、逐 crate 目录与职责、构建验证命令、命名对应关系、对照工作流与已知差异 | R:code:rust/Cargo.toml | A:- | S:各 crate 的 tests/*_parity.rs 与 fixtures 是冻结的对照契约且是唯一事实来源，没有生成脚本；实现失配时先判断是实现回归还是契约要更新，契约变更须在同一提交里同时改实现与 fixture 并说明
-code-health-audit.md[SZ8L]: F:记录对全仓源码的静态健康度调查（行数分桶、职责聚类、引用计数、重复实现与无用代码）与拆分方案，并逐轮登记执行进度 | R:code:rust/Cargo.toml,code:rust/scripts/size_guard_allowlist.txt | A:- | S:调查只用静态分析，未跑构建与测试，结论不能当作编译或运行事实；文件刻意放在 rust/ 根而非 rust/docs/，因为后者被 .gitignore 的 docs/ 规则忽略；每轮新结论写进知识库并按日期的「第N轮」小节登记，正文顶部的执行进度指针要同步改，否则读者会拿着过期数字开工
+Cargo.toml[FV9S]: F:定义 30 个 crate 的工作区成员、共享依赖与版本（0.6.0）、MSRV（1.91）及 dev/release 档优化参数 | R:code:rust/README.md | A:- | S:MSRV 由依赖树里最高的声明决定，抬到 1.91 的直接原因是 omnicrawl-jsdom 用 boa_engine 0.22；serde_json 必须保序，字典序会让会话转录与请求体字节与既有实现不一致；release 关掉溢出检查并 strip 符号，panic=abort 后无回溯可用；[workspace.package] 的 version 是发版三处同步之一；新增 crate 必须同时改这里的 members 与 Cargo.lock，只改一处会让 --locked 构建失败；desktop/ 是独立工作区不在此 members 表
+README.md[SZ9L]: F:交代 Rust 内核分层、逐 crate 目录与职责、构建验证命令、命名对应关系、对照工作流与已知差异 | R:code:rust/Cargo.toml | A:- | S:各 crate 的 tests/*_parity.rs 与 fixtures 是冻结的对照契约且是唯一事实来源，没有生成脚本；实现失配时先判断是实现回归还是契约要更新，契约变更须在同一提交里同时改实现与 fixture 并说明；文档中的 Python 侧对照与缺口清单是撰写时实况，以代码为准；desktop 桌面端是独立工作区不在本文件目录树里
+code-health-audit.md[SZ8L]: F:记录对全仓源码的静态健康度调查（行数分桶、职责聚类、引用计数、重复实现与无用代码）与拆分方案，并逐轮登记执行进度 | R:code:rust/Cargo.toml,code:rust/scripts/size_guard_allowlist.txt,code:rust/scripts/size_guard.py | A:- | S:调查只用静态分析，未跑构建与测试，结论不能当作编译或运行事实；文件刻意放在 rust/ 根而非 rust/docs/，因为后者被 .gitignore 的 docs/ 规则忽略；每轮新结论写进工作库并按日期的「第N轮」小节登记，正文顶部的执行进度指针要同步改，否则读者会拿着过期数字开工；2026-11-19 第三轮实录基线（生产行 >1000 的文件 40 个）不在本文件而在工作日志 code-health-audit-round3.md
 code-health-split-list.md[SZ7S]: F:按「单个文件是否塞了互不相关的职责」而非行数给全仓超长 Rust 生产文件分档排名，给出每档的拆法与建议顺序 | R:code:rust/scripts/size_guard_allowlist.txt,code:rust/code-health-audit.md,code:rust/scripts/size_guard.py | A:- | S:四十个超千行文件里只有六个是真正的多功能综合文件，其余多为单一职责或纯数据表，按行数一刀切会做出无效劳动；行数口径必须是剥离 #[cfg(test)] 后的生产行，否则测试堆砌型文件会被误判为超标
 
 ===/<repository>/rust/assets/config-templates/===
-config.example.toml[FC9L]: F:提供渠道、工具、安全、接口与会话的首次配置模板，说明压缩、抓取引擎、后台活跃、记忆做梦及常驻Skill选项 | R:code:rust/assets/config-templates/models.example.toml | A:- | S:常驻Skill默认无，只配置一个名称；抓取凭据复用搜索，DeepSeek 的抓取地址跟随 deepseek_search_url（只写域名则补成 /v1/tools/fetch）；Keenable单独可匿名，轮转须配Key；native_gpt默认真，仅GPT Responses且未脱敏时使用原生压缩；[memory] dream 缺省为真，开启后整理仍要求工作台关闭且托盘在运行；[background] 两项缺省关闭且整段注释掉
-decision_models.example.toml[FC8S]: F:给出结构化决策模型的渠道模板：jev、chat_completions、cloudflare_workers_ai、onejev 四种请求方式与密钥字段，以及 `[features]` 段七个功能开关的取值与语义 | R:code:rust/assets/config-templates/config.example.toml | A:- | S:决策模型在独立命名空间中，不出现在 models.toml 的对话模型目录里；cloudflare_workers_ai 没有可填 base_url，地址由账户号折算，且请求体的 model 只认最后一段；用 OpenAI 兼容路径调决策模型会被判缺少 model/state/questions；web_search_rerank 只控制决策模型那一路，关掉后联网搜索仍按原始排序加发布时间的加权，仍然没有任何本地词面参与；时间加权的权重与半衰期固定写在 web_rank.rs，本文件没有对应配置键，改口径要同时改代码注释与这段说明
+config.example.toml[FC9L]: F:提供渠道、工具、安全、接口与会话的首次配置模板（version = 2），说明压缩、抓取引擎、后台活跃、记忆做梦及常驻Skill选项 | R:code:rust/assets/config-templates/models.example.toml | A:- | S:常驻Skill默认无，只配置一个名称；抓取凭据复用搜索，DeepSeek 的抓取地址跟随 deepseek_search_url（只写域名则补成 /v1/tools/fetch）；Keenable单独可匿名，轮转须配Key；native_gpt默认真，仅GPT Responses且未脱敏时使用原生压缩；[memory] dream 缺省为真，开启后整理仍要求工作台关闭且托盘在运行；[background] 两项缺省关闭且整段注释掉；凭据只写明文 api_key，留空时首启向导补问
+decision_models.example.toml[FC8S]: F:给出结构化决策模型的渠道模板：jev、chat_completions、cloudflare_workers_ai、onejev 四种请求方式与密钥字段，以及 `[features]` 段七个功能开关的取值与语义 | R:code:rust/assets/config-templates/config.example.toml | A:- | S:决策模型在独立命名空间中，不出现在 models.toml 的对话模型目录里；cloudflare_workers_ai 没有可填 base_url，地址由账户号折算，且请求体的 model 只认最后一段；用 OpenAI 兼容路径调决策模型会被判缺少 model/state/questions；onejev 的 api_key 可留空（留空则完全不发 Authorization 头），权重与虚拟环境默认在 ~/.omnicrawl/onejev；web_search_rerank 只控制决策模型那一路，关掉后联网搜索仍按原始排序加发布时间的加权，仍然没有任何本地词面参与；时间加权的权重与半衰期固定写在 web_rank.rs，本文件没有对应配置键，改口径要同时改代码注释与这段说明
 embedding_models.example.toml[FC8S]: F:给出两阶段检索的渠道模板：嵌入模型负责粗筛召回，重排模型负责精排，均走 OpenAI 兼容接口 | R:code:rust/assets/config-templates/config.example.toml | A:- | S:未配置、未启用或缺凭据时检索退回纯关键词排序，这是刻意的兜底而非错误；改嵌入维度或换模型后旧向量自然失效（缓存键带渠道指纹）
 models.example.toml[FC8T]: F:给出对话模型目录模板：每条模型的渠道、协议、上下文与输出上限、能力位与别名 | R:code:rust/assets/config-templates/config.example.toml | A:- | S:目录里不得写 api_key 等凭据，凭据只留在 config.toml 的渠道段；capabilities 是显式能力声明，native_vision 省略时按模型能力推断
 subagents.example.toml[FC7T]: F:提供子代理阶段边界与按角色覆盖模型和上下文窗口的首次启动模板 | R:code:rust/crates/omnicrawl-config/src/features/subagents.rs | A:- | S:只读取subagents.toml，不回退config.toml的[subagents]段。allow_background只管后台运行方式，定义自身background与隔离、共享写、verify开关分别独立校验，任一不满足即整条定义不可用。context_window_tokens声明该子模型窗口，缺省沿用父会话：子代理换小窗口模型时必须写，否则压缩阈值按父会话的大窗口折算
 
 ===/<repository>/rust/assets/docs/===
-API.md[SZ8M]: F:说明本地 HTTP/SSE API 的配置段、Bearer 鉴权、路线清单、事件流与客户端接入方式 | R:code:rust/crates/omnicrawl-api/src/config.rs,code:rust/crates/omnicrawl-api/src/app.rs | A:omnicrawl api | S:这份文档的示例仍写着 Python 启动方式（pip install、python -m omnicrawl.api），与本仓库纯 Rust 交付不一致；令牌可用 OMNICRAWL_API_TOKEN 覆盖配置文件；仅绑定回环地址，令牌为空或 CORS 来源为 * 时拒绝启动
-FSAPP.md[SZ8L]: F:说明飞书机器人连接器的原理、飞书开放平台应用创建、[feishu] 配置、宿主承载与内核承载的差别、验证与排障 | R:code:rust/crates/omnicrawl-connectors/src/feishu/mod.rs | A:- | S:当前不支持扫码授权，只能用自建应用的 App ID 与 App Secret；App Secret 只写本机配置，不得提交或粘进聊天；用户白名单必填，缺失时任何飞书用户都能操作 Agent；无宿主载荷的平台（如 armv7）退回内核承载，只能对话不能执行工具
+API.md[SZ8M]: F:说明本地 HTTP/SSE API 的配置段、Bearer 鉴权、路线清单、事件流与客户端接入方式 | R:code:rust/crates/omnicrawl-api/src/config.rs,code:rust/crates/omnicrawl-api/src/app.rs | A:omnicrawl api | S:这份文档的示例仍写着 Python 启动方式（pip install、python -m omnicrawl.api），与本仓库纯 Rust 交付不一致；令牌可用 OMNICRAWL_API_TOKEN 覆盖配置文件；仅绑定回环地址，令牌为空或 CORS 来源为 * 时拒绝启动；它同时被 omnicrawl-mcp 打包为内置文档，改这里等于改用户读到的内容
+FSAPP.md[SZ8L]: F:说明飞书机器人连接器的原理、飞书开放平台应用创建、[feishu] 配置、宿主承载与内核承载的差别、验证与排障 | R:code:rust/crates/omnicrawl-connectors/src/feishu/mod.rs | A:- | S:当前不支持扫码授权，只能用自建应用的 App ID 与 App Secret；App Secret 只写本机配置，不得提交或粘进聊天；用户白名单必填，缺失时任何飞书用户都能操作 Agent；无宿主载荷的平台（如 armv7）退回内核承载，只能对话不能执行工具；它同时被 omnicrawl-mcp 打包为内置文档
 MCP_USAGE.md[SZ8M]: F:给出 MCP 的渐进式使用规范：先读最低成本摘要，再按任务类型定位源码与设计文档，并覆盖配置、设置面板三级管理、调用、审批、审计与排障 | R:code:rust/crates/omnicrawl-mcp/client.rs | A:- | S:新 server 的配置写进 ~/.OmniCrawl/config.toml 的 [mcp.servers.*] 段，不在工作区；改完配置需要重连或重启会话才生效；不要在普通任务中一次性读取全部 MCP 源码
-MQTT.md[SZ8M]: F:说明 MQTT 自动化回路的定位（遥测进、动作出）、三段漏斗、配置、报文契约、安全边界与两种规划器 | R:code:rust/crates/omnicrawl-connectors/src/mqtt/mod.rs | A:- | S:模型只能从配置里声明的动作表中选动作，不能自造；规则命中且持续 sustain_seconds 后才唤醒一次模型，避免每条报文进上下文；下发指令带 request_id 与 TTL
-QQBOT.md[SZ8L]: F:说明 QQ 机器人的接入方式：单聊、群聊@、频道@ 远程操作 Agent，含配置步骤、支持命令、消息排队、附件接收、安全边界与排障 | R:code:rust/crates/omnicrawl-connectors/src/qqbot/mod.rs | A:- | S:机器人凭据与用户白名单只写本机配置；附件落在会话文件边界内，不得写到工作区之外
+MQTT.md[SZ8M]: F:说明 MQTT 自动化回路的定位（遥测进、动作出）、三段漏斗、配置、报文契约、安全边界与两种规划器（agent / decision） | R:code:rust/crates/omnicrawl-connectors/src/mqtt/mod.rs | A:- | S:模型只能从配置里声明的动作表中选动作，不能自造；规则命中且持续 sustain_seconds 后才唤醒一次模型，避免每条报文进上下文；下发指令带 request_id 与 TTL；模型在两次触发之间不存在（无状态函数）；它同时被 omnicrawl-mcp 打包为内置文档
+QQBOT.md[SZ8L]: F:说明 QQ 机器人的接入方式：单聊、群聊@、频道@ 远程操作 Agent，含配置步骤、支持命令、消息排队、附件接收、安全边界与排障 | R:code:rust/crates/omnicrawl-connectors/src/qqbot/mod.rs | A:- | S:机器人凭据与用户白名单只写本机配置；附件落在会话文件边界内，不得写到工作区之外；宿主承载的 omnicrawl-host connector qqbot 才有真实工具表，内核自带 --connector 只能对话；同平台单实例（connector-QQ.lock）；它同时被 omnicrawl-mcp 打包为内置文档
 SKILL_INSTALLATION.md[SZ8M]: F:说明Skill安装、元数据与渐进披露、手动调用、常驻单选配置及验证流程 | R:code:rust/crates/omnicrawl-extensions/src/skill.rs,code:rust/crates/omnicrawl-host/src/prompt.rs | A:/skills、/skill:<name> | S:默认不注入整个索引或全部正文；常驻是显式选择的单个Skill，每轮占上下文，手动收尾和压缩不移除它；Skill不能覆盖安全、审批与用户最新指令
-TELEGRAM.md[SZ8M]: F:说明 Telegram Bot 远程接入的工作原理、BotFather 与应用层配置、支持命令、安全边界、健壮性行为与文件边界 | R:code:rust/crates/omnicrawl-connectors/src/telegram/mod.rs | A:- | S:用户 ID 白名单必填，缺失时任何 Telegram 用户都能操作 Agent；敏感工具确认与提问都有超时，超时按拒绝处理；TUI 启动时按配置自动拉起连接器子进程，同一平台与用户下只允许单个活动实例
+TELEGRAM.md[SZ8M]: F:说明 Telegram Bot 远程接入的工作原理（getUpdates 长轮询）、BotFather 与应用层配置、支持命令、安全边界、健壮性行为与文件边界 | R:code:rust/crates/omnicrawl-connectors/src/telegram/mod.rs | A:- | S:用户 ID 白名单必填，缺失时任何 Telegram 用户都能操作 Agent；敏感工具确认与提问都有超时，超时按拒绝处理；TUI 启动时按配置自动拉起连接器子进程，同一平台与用户下只允许单个活动实例；Telegram 远程仅支持 manual/review，禁止 auto；它同时被 omnicrawl-mcp 打包为内置文档
 TERMINAL_UI.md[SZ8S]: F:说明终端工作台的视觉与交互约定：两行 HUD、透明背景、思考块与工具记录的呈现层次、窄屏换行规则，以及工具审批面板的三行选项与会话级免审 | R:code:rust/crates/omnicrawl-tui/src/ui/fullscreen/mod.rs | A:- | S:这份文档仍以 Textual/Python 为实现前提，当前实现是 ratatui/crossterm；背景透明与 ANSI 状态色属于约定，改实现时要保持同一视觉语义；它同时被 omnicrawl-mcp 用 include_str! 打包成内置文档，改这里等于改用户读到的内容
-TOOL_CALLING.md[SZ8S]: F:说明工具调用协议：Provider 顶层注册全部工具、模型原生调用、Host 二次校验并回填，以及回合内去重与声明压缩 | R:code:rust/crates/omnicrawl-controllers/src/tool_declarations.rs | A:- | S:不再有 search_tools 元工具，工具从第一轮就对模型完全可见，因此描述与 Schema 必须在注册时压缩；同一回合按归一化工具名与参数去重，Provider 生成不同 call_id 不代表可以重复执行；超时视为执行状态未知，写入与命令调用不得立即重放
+TOOL_CALLING.md[SZ8S]: F:说明工具调用协议：Provider 顶层注册全部工具、模型原生调用、Host 二次校验并回填，以及回合内去重、声明压缩、函数名去哈希化与结构化 git/配置工具 | R:code:rust/crates/omnicrawl-controllers/src/tool_declarations.rs | A:- | S:不再有 search_tools 元工具，工具从第一轮就对模型完全可见，因此描述与 Schema 必须在注册时压缩；同一回合按归一化工具名与参数去重，Provider 生成不同 call_id 不代表可以重复执行；超时视为执行状态未知，写入与命令调用不得立即重放；它同时被 omnicrawl-mcp 打包为内置文档
 TTS.md[SZ8S]: F:说明语音合成的三条云通道（OpenAI、Gemini、DeepSeek）配置、通用行为、自动朗读与 tts_synthesize 工具 | R:code:rust/crates/omnicrawl-tts/src/synthesis.rs | A:tts_synthesize | S:语音合成已全部改为云服务，早期 Kokoro ONNX 本地模型路径不再存在；三条通道按 provider 三选一，其余通道字段被忽略
 advisor_design.md[SZ8S]: F:说明顾问策略的定位与数据流、行为红线、转发内容、结果信封、配置与命令、实现落点与已知边界 | R:code:rust/crates/omnicrawl-controllers/src/advisor.rs,code:rust/crates/omnicrawl-config/src/features/advisor.rs | A:advisor、/advisor | S:顾问输出只面向执行者而非最终用户，且只允许 plan、correction、stop 三类首行标记；顾问只读共享上下文，不改工作区，执行动作仍由上级 Agent 负责；本文与代码或测试不一致时以后者为准
 agent_gateway_desensitization_design.md[SZ8L]: F:说明出网消息脱敏的定位与范围、匹配引擎、可逆占位符协议、序号注册表生命周期、流式还原、失败策略与配置 | R:code:rust/crates/omnicrawl-llm/src/desensitization/engine.rs,code:rust/crates/omnicrawl-config/src/features/desensitization.rs | A:｛Desensitized:<标签>｝ 占位符 | S:占位符的全角花括号与标签必须原样复述，改写、合并或重编号都会让还原失败并把占位符原文落进代码与脚本；序号注册表按会话存续，还原依赖同一注册表；失败时按 fail_closed 配置决定放行还是中断
 decision_api.md[SZ8M]: F:说明决策接口的适用场景、启动与配置、回环无鉴权访问、decide、choice、rank、review 端点、常驻复用与安全边界 | R:code:rust/crates/omnicrawl-decision/src/routes.rs,code:rust/crates/omnicrawl-config/src/features/decision_model.rs | A:omnicrawl decision、/v1/decide、/v1/choice、/v1/rank、/v1/review | S:接口只绑回环且不校验令牌，任何本机进程都能调用，因此不得暴露到公网或容器外；它与对话模型互不相干，走 decision_models.toml 的渠道配置
-fetch_api.md[SZ8M]: F:说明抓取接口的适用场景、[fetch_api] 配置、无鉴权回环访问、/v1/fetch 端点与批量脚本调用方式 | R:code:rust/crates/omnicrawl-fetch/src/routes.rs,code:rust/crates/omnicrawl-host/src/tools/fetcher.rs | A:omnicrawl fetch、/v1/fetch | S:抓取接口与 fetcher 工具同源，语义与安全边界一致（含 robots.txt 判定与不绕验证码）；接口无鉴权且只绑回环，暴露出去等于给出任意抓取能力
-memory_system_design.md[SZ9L]: F:说明记忆系统的目标、三级作用域、单条记忆结构、存储与分类目录、接口、加深回忆、清理机制、会话压缩自动记忆，以及后台自动整理（做梦）的三个触发条件、状态记账、静默工具白名单与拉起方 | R:code:rust/crates/omnicrawl-session/src/memory.rs,code:rust/crates/omnicrawl-config/src/features/memory.rs,code:rust/crates/omnicrawl-session/src/memory_dream.rs | A:memory_search、memory_read、memory_write、memory_delete、omnicrawl-dream run | S:三级作用域必须隔离，session 级不得读取跨会话事实；任何作用域都禁止保存凭据；清理按访问频次淘汰，高频记忆才沉淀下来；遗忘基准是封闭六档（一天/十天/一月/一年/两年/三年）而非任意天数，改档位要同时改代码、界面与本文，否则三处口径会漂移；调用规则以系统提示词的记忆使用协议为准，本文只讲实现边界；做梦的「完成」必须记当前修订号而不是开始时的，否则整理自身的写入会触发下一次整理形成自激
+fetch_api.md[SZ8M]: F:说明抓取接口的适用场景、[fetch_api] 配置、无鉴权回环访问、/v1/fetch 与 /v1/status 端点与批量脚本调用方式 | R:code:rust/crates/omnicrawl-fetch/src/routes.rs,code:rust/crates/omnicrawl-host/src/tools/fetcher.rs | A:omnicrawl fetch、/v1/fetch、/v1/status | S:抓取接口与 fetcher 工具同源，语义与安全边界一致（含 robots.txt 判定与不绕验证码）；接口无鉴权且只绑回环，暴露出去等于给出任意抓取能力；默认在本机沙箱重建脚本渲染的正文；它同时被 omnicrawl-mcp 打包为内置文档
+memory_system_design.md[SZ9L]: F:说明记忆系统的目标、三级作用域、单条记忆结构、存储与分类目录、接口、加深回忆、清理机制、会话压缩自动记忆，以及后台自动整理（做梦）的三个触发条件、状态记账、静默工具白名单与拉起方 | R:code:rust/crates/omnicrawl-session/src/memory.rs,code:rust/crates/omnicrawl-config/src/features/memory.rs,code:rust/crates/omnicrawl-session/src/memory_dream.rs | A:memory_search、memory_read、memory_write、memory_delete、omnicrawl-dream run | S:三级作用域必须隔离，session 级不得读取跨会话事实；任何作用域都禁止保存凭据；清理按访问频次淘汰，高频记忆才沉淀下来；遗忘基准是封闭六档（一天/十天/一月/一年/两年/三年）而非任意天数，改档位要同时改代码、界面与本文，否则三处口径会漂移；调用规则以系统提示词的记忆使用协议为准，本文只讲实现边界；做梦的「完成」必须记当前修订号而不是开始时的，否则整理自身的写入会触发下一次整理形成自激；做梦会话根独立（dream_sessions）、工具白名单只含记忆工具与 update_todos、步数上限 24、单次清单封顶 80、回合超时 900 秒
 sandbox_linux_design.md[SZ8L]: F:给出 Linux 进程级轻量沙箱方案：Landlock 文件白名单、端口层网络控制与域名层代理判定、资源约束、配置形状与失败降级 | R:code:rust/crates/omnicrawl-host/src/sandbox/linux/policy.rs | A:- | S:文档头标着设计稿未实现，但 rust/crates/omnicrawl-host/src/sandbox/linux/ 已有落地代码，两者不一致时以代码与配置模板为准；Linux 侧靠内核 Landlock 而无镜像无 root，端口控制要内核 6.7+，UDP 端口要 6.12+；同 UID 的沙盒进程仍可向宿主发信号、可读 /proc
 sandbox_windows_design.md[SZ8L]: F:给出 Windows 沙盒方案：AppContainer 身份加 Job Object 限额、文件系统隔离、网络审批代理、工具语义变化与失败降级 | R:code:rust/crates/omnicrawl-host/src/sandbox/windows.rs | A:- | S:文档头标着设计稿未实现，而 Windows 真隔离已落地（见配置模板的沙盒段），两者不一致时以代码与配置模板为准；容器没有 internetClient，出网只能经宿主回环代理，且直接读 WinINET 代理设置的 .NET 客户端能绕开判定；AppContainer 打不开 /dev/null，因此 bash 与 git.exe 在沙盒内改用进程内实现
-session_design.md[SZ8L]: F:说明会话系统：目标架构、JSONL 转录、生命周期、事件模型、恢复与归档导出、长会话压缩、artifact 与数据安全边界 | R:code:rust/crates/omnicrawl-session/src/store.rs | A:/sessions、/compact、/undo | S:文档第 3 节保留实施前基线只用于追溯，不代表当前缺口；转录行要按 Python 的 dict 插入序写，字典序会让两侧字节不一致；压缩后被压缩的工具调用原文独立落盘，摘要里只给路径
+session_design.md[SZ8L]: F:说明会话系统：目标架构、JSONL 转录、生命周期、事件模型、恢复与归档导出、长会话压缩、artifact 与数据安全边界，以及 LocalToolAgent 内部结构与工具调用 id 线上一致性 | R:code:rust/crates/omnicrawl-session/src/store.rs | A:/sessions、/compact、/undo | S:文档第 3 节保留实施前基线只用于追溯，不代表当前缺口；转录行要按 Python 的 dict 插入序写，字典序会让两侧字节不一致；压缩后被压缩的工具调用原文独立落盘，摘要里只给路径；§20 网关对同一请求里的 call_id 做状态校验（重复直接 400），normalize_call_ids 只在发出去的那份副本上修复（首次保留原 id、空 id 补唯一名）
 tool_output_compression_design.md[SZ8S]: F:说明工具输出压缩的定位与数据流、行为红线、参与工具范围、净省计量与回放重建 | R:code:rust/crates/omnicrawl-controllers/src/compression.rs | A:- | S:默认关闭，enabled 为假或 model_key 为空时不构造压缩器也不发请求；只有 bash、powershell、git、grep 四个工具参与压缩，其余工具保留原文；压缩文本同时是模型可见文本与工具卡正文，原始输出不再附在后面
-trigger_api.md[SZ8L]: F:说明触发接口的适用场景、与 runs 接口的分工、[trigger_api] 配置、/v1/triggers 端点、注入格式、结果投递、错误码与安全边界 | R:code:rust/crates/omnicrawl-trigger/src/routes.rs,code:rust/crates/omnicrawl-config/src/features/trigger_api.rs | A:omnicrawl trigger、/v1/triggers | S:条件判定留给外部组件，接口只负责拉起独立 loop，不要在这里做阈值与迟滞；无人值守路径不能等人工审批，因此必须给工具白名单；重复提交同一事件需要幂等键
+trigger_api.md[SZ8L]: F:说明触发接口的适用场景、与 runs 接口的分工、[trigger_api] 配置、/v1/triggers 端点、注入格式、结果投递、错误码与安全边界 | R:code:rust/crates/omnicrawl-trigger/src/routes.rs,code:rust/crates/omnicrawl-config/src/features/trigger_api.rs | A:omnicrawl trigger、/v1/triggers | S:条件判定留给外部组件，接口只负责拉起独立 loop，不要在这里做阈值与迟滞；无人值守路径不能等人工审批，因此必须给工具白名单；重复提交同一事件需要幂等键；同一份事件重复提交必须得到完全相同的注入文本，否则去重与可复现都失效
 background_activity.md[SZ8L]: F:说明后台活跃的两个开关、托盘进程的四个入口与边界、用户级自启动登记、与工作台的关系、托盘拉起的记忆整理、托盘图标的取用方式，以及平台支持与实现落点 | R:code:rust/crates/omnicrawl-tray/src/resident.rs,code:rust/crates/omnicrawl-tray/src/icon.rs,code:rust/crates/omnicrawl-config/src/features/background.rs | A:omnicrawl-tray run、omnicrawl-tray --background、omnicrawl-tray stop、omnicrawl-tray status | S:两项都默认关闭，升级不该悄悄在本机留下进程与自启动项；开机自启动写的是 Run 项里的绝对路径且带引号，否则含空格路径会被截断；开关状态以登记表为准而非配置键，用户手删 Run 项后界面必须显示已关闭；托盘不接管决策/抓取/触发接口的生命周期；工作台退出时不停托盘，只有配置已是 false 才顺手收拾残留；托盘不链接记忆整理链路，只按点拉起 omnicrawl-dream；托盘图标用 include_bytes! 内嵌而不随载荷目录分发，因为构建只复制可执行文件；Win11 会把新出现的通知图标默认收进溢出面板，这是 shell 策略而非图标没挂上
+windows_background_desktop_design.md[SZ7L]: F:Windows 桌面后台操作设计：windows_window/control/input/screenshot/batch 五工具的后台取帧、消息式动作与策略路由链 | R:code:rust/assets/templates/subagents/computer-use.md,code:rust/crates/omnicrawl-controllers/data/agent_tools.json | A:windows_window、windows_control、windows_input、windows_screenshot、windows_batch | S:开头已声明 P0/P2/P3 与策略路由链已实现、P1（原生 UIA）暂缓，正文是原始设计意图，与 §0 实施回填冲突时以 §0 与代码为准；取帧只有 PrintWindow→屏幕 BitBlt 两级，没有 WGC；WM_ACTIVATE 不能发（实测会把系统前台切过去）；最小化窗口直接报错不给陈旧帧
 
 ===/<repository>/rust/assets/extensions/===
 onejev_worker.py[XG7M]: F:作为 OneJev 决策服务的 Python 工作进程，按请求加载模型并返回答案 | R:code:rust/crates/omnicrawl-decision/src/upstream.rs | A:- | S:进程与 Rust 侧经回环或命名管道通信，模型加载是重操作，不能按请求重建；凭据从环境读取，不写进脚本
 
 ===/<repository>/rust/assets/templates/===
 advisor_system.md[FZ5T]: F:作为顾问模型的系统提示词，规定只输出 plan、correction、stop 三类首行标记与面向执行者的纯文本指导 | R:code:rust/assets/templates/system_prompt.md | A:plan、correction、stop | S:禁止调用工具、输出 JSON 或代码围栏，也禁止产生面向最终用户的展示文本；这些约束一旦放宽，上级 Agent 就无法解析顾问答复
-deepsearch.md[FZ8S]: F:作为深度搜索模式的提示词，规定六阶段检索流程、信源层级、完备性判定与交叉比对交付格式 | R:code:rust/assets/templates/system_prompt.md | A:- | S:六个阶段不得跳步或合并；每条关键事实都要能说出所属信源层级，否则视为未查清
+deepsearch.md[FZ8S]: F:作为深度搜索模式的提示词，规定六阶段检索流程（意图拆分→粗检→定向→发散→完备性判定→交叉比对）、L1-L5 信源层级、完备性判定与交叉比对交付格式 | R:code:rust/assets/templates/system_prompt.md | A:- | S:六个阶段不得跳步或合并；进入结论摘要的每条关键事实至少 L2，且能说出所属信源层级，否则视为未查清
 plan.md[FZ7S]: F:作为计划模式的提示词，规定只读探索边界、四阶段流程与固定结构的 Markdown 计划输出 | R:code:rust/assets/templates/system_prompt.md | A:- | S:用户命令式表达或要求立即执行都不会自动结束计划模式，此时应把请求转化为计划请求；禁止写文件、改状态、跑格式化与安装依赖，需要实验只能用规定临时目录并清理
 programming.md[FZ6T]: F:作为编程行为的通用守则模板，约束先想再写、最简实现、外科式修改与目标驱动执行 | R:code:rust/assets/templates/system_prompt.md | A:- | S:文件开头自称 CLAUDE.md，是从外部借鉴的守则文本，与项目自身的代码规范并存时以项目规范与用户指令为准
 solve.md[FZ6T]: F:作为解题模式提示词，规定输入假设处理、固定两段式输出（题目解析与标准作答）与绘图要求 | R:code:rust/assets/templates/system_prompt.md | A:- | S:信息缺失但会改变答案时取最常见默认值并在解析开头写明假设，只有答案完全不确定时才提问；两个章节标题必须逐字照抄
 speaking-style.md[FZ4T]: F:作为简洁回复模式提示词，把面向用户的回复压到十行以内并规定取舍次序 | R:code:rust/assets/templates/system_prompt.md | A:- | S:简洁只压缩表达，不得省略风险、失败与未验证项，也不得为简短而编造结论
 suggestion_keywords_system.md[FZ4T]: F:作为提问建议的关键词提取提示词，只输出含 skills 数组的单个 JSON 对象 | R:code:rust/crates/omnicrawl-config/src/features/suggestion.rs | A:- | S:最多 6 个词且优先取提问里出现过的词，找不到就留空数组，编造关键词会让 Skill 检索命中错误内容
 summary_prompt.md[FZ7T]: F:作为会话压缩的摘要器提示词，把上一份摘要与新增事件合并成可验证的工作摘要并只输出一个 JSON 对象 | R:code:rust/crates/omnicrawl-compaction/src/adapter.rs | A:- | S:摘要器不得继续原任务，上下文里的模式提示词、Skill 指令、AGENTS.md 规则都只是待压缩材料；tool_choice=none 下不得输出工具调用语法，响应必须从第一个 { 到最后一个 }
-system_prompt.md[FZ9T]: F:作为基础系统提示词，规定记忆与知识库使用协议、Todo 规划、工具调用协议、桌面操作协议、代码规范、内置文档索引与模式提示词承接规则 | R:code:rust/crates/omnicrawl-host/src/prompt.rs | A:- | S:模式提示词区块在该文件之后追加，因此在可控制范围内优先级最高，冲突时以模式区块为准；工具结果是唯一执行事实，不得凭推测声称命令已成功；文档清单必须与实际内置文档一致（含篇数），漏列会让模型找不到参考；桌面那一段是主代理唯一能看到的用法说明，底层 windows_* 工具不在主代理工具表里，删掉它模型只会逐动作往返把上下文吃光
+system_prompt.md[FZ9T]: F:作为基础系统提示词，规定工作守则、记忆范围与使用协议、工作日志规则、Skill 协议、Todo 规划、工具调用协议、桌面操作协议、代码规范、内置文档索引与模式提示词承接规则 | R:code:rust/crates/omnicrawl-host/src/prompt.rs | A:- | S:模式提示词区块在该文件之后追加，因此在可控制范围内优先级最高，冲突时以模式区块为准；工具结果是唯一执行事实，不得凭推测声称命令已成功；文档清单必须与实际内置文档一致（含篇数），漏列会让模型找不到参考；桌面那一段是主代理唯一能看到的用法说明，底层 windows_* 工具不在主代理工具表里，删掉它模型只会逐动作往返把上下文吃光
 tool_call_summary_system.md[FZ5T]: F:作为本轮工具调用概括提示词，把整轮调用与结果合并成一段供主 Agent 后续决策的内容 | R:code:rust/crates/omnicrawl-compaction/src/driver.rs | A:- | S:主 Agent 之后看不到逐条调用与原始输出，只用这段概括，因此不得丢失决策信息；不得给建议、计划或评价调用是否合理
 tool_output_compression_system.md[FZ5T]: F:作为工具输出压缩提示词，把原始输出压成主 Agent 后续据以决策的精简观察 | R:code:rust/crates/omnicrawl-controllers/src/compression.rs | A:- | S:主 Agent 只看到压缩结果，代码、命令、路径、标识符、版本号与报错原文必须逐字保留；不得推测原始输出里不存在的结论
 
 ===/<repository>/rust/assets/templates/subagents/===
-computer-use.md[FZ6T]: F:定义 computer-use 子代理的角色说明与工具面：先读控件树，成批动作写 windows_batch 脚本，只在无语义内容时才截图 | R:code:rust/assets/templates/subagents/general-purpose.md,code:rust/crates/omnicrawl-cli/src/computer_use.rs | A:- | S:model 与 permissionMode 写在 frontmatter 里，改工具面必须同步改声明与内核 CHILD_TOOLS 白名单，否则子代理会拿到未声明的工具或缺失必需工具；全文靠「不要逐动作截图、不要每步一个回合」压住上下文开销，删掉它这套流程立刻退回最贵的用法；回报必须是固定形状的 JSON，自由文本会让父 Agent 无法解析
+computer-use.md[FZ6T]: F:定义 computer-use 子代理的角色与工具面（windows_* 与 read_image/list/read）：默认后台操作（先读控件树、能发消息就不点屏幕、能读窗口帧就不读整屏），成批动作写 windows_batch 脚本，只在无语义内容时才截图 | R:code:rust/assets/templates/subagents/general-purpose.md,code:rust/crates/omnicrawl-cli/src/computer_use.rs | A:- | S:model 与 permissionMode 写在 frontmatter 里，改工具面必须同步改声明与内核 CHILD_TOOLS 白名单，否则子代理会拿到未声明的工具或缺失必需工具；全文靠「不要逐动作截图、不要每步一个回合」压住上下文开销，删掉它这套流程立刻退回最贵的用法；回报必须是固定形状的 JSON，自由文本会让父 Agent 无法解析；默认后台是因抢前台会打断用户
 explore.md[FZ5T]: F:定义 explore 子代理：只读快速探索代码与外部能力，返回文件路径、行号与可复核证据 | R:code:rust/assets/templates/subagents/plan.md | A:- | S:disallowedTools 显式禁掉写入类与子代理递归调用类工具，只读角色靠这份清单兜底，删项等于放开写权限
 general-purpose.md[FZ6T]: F:定义通用实现型子代理：可写文件与改代码，isolation=worktree 时改动先落独立分支 | R:code:rust/assets/templates/subagents/review.md | A:- | S:默认逐工具审批；worktree 隔离下改动须由父 Agent 审查后应用，子代理不得自行合并
 plan.md[FZ5T]: F:定义 plan 子代理：结合项目与外部证据产出只读的架构、步骤、风险与验证计划 | R:code:rust/assets/templates/subagents/explore.md | A:- | S:permissionMode 为 delegated-read-only，任何写入类工具都会被子代理拒绝
 review.md[FZ7S]: F:定义 review 子代理：用 git 工具收集 diff，按结构化 JSON 输出审查结论 | R:code:rust/assets/templates/subagents/verify.md | A:- | S:输出必须是结构化 JSON，宿主按字段解析审查结论，自由文本会让审查结果无法回填
-verify.md[FZ5T]: F:定义 verify 子代理：运行受控的本地测试、编译与差异检查并返回可复现结论 | R:code:rust/assets/templates/subagents/review.md | A:verify_command | S:只能用 verify_command 执行受控命令，没有 bash 与 powershell，避免绕过命令审查
+verify.md[FZ5T]: F:定义 verify 子代理：运行受控的本地测试、编译与差异检查并返回可复现结论；可读记忆但不能写 | R:code:rust/assets/templates/subagents/review.md | A:verify_command | S:只能用 verify_command 执行受控命令，没有 bash 与 powershell（也在 disallowedTools 里禁掉），避免绕过命令审查；isolation=shared、后台方式默认 true
+fix.md[FZ5T]: F:定义 fix 子代理：按 Issue 修代码（只改 evidence 点到的范围），收尾用 <forum_event> 交付 fix/findings/wontfix/request_close | R:code:rust/assets/templates/subagents/verify.md,code:rust/assets/templates/subagents/review.md | A:thread_read、forum_event | S:isolation=worktree 下改动落独立工作树由主代理决定是否应用，降级为 shared（非 git）时不做跨文件重构；缺 evidence、超条数（fix 与 wontfix 各最多 1、findings 4、request_close 4）或 JSON 非法时整块被丢弃；不自行关单、不建其他子代理、不写 memory
 
 ===/<repository>/rust/crates/omnicrawl-api/===
-Cargo.toml[FV7T]: F:声明本地 API crate 的库与二进制目标及其依赖，HTTP 栈用 axum 加 tokio | R:code:rust/Cargo.toml | A:- | S:这里引入 async 运行时与工作区「内核不引异步运行时」并不冲突：客户端只需一次请求响应，服务端要同时扛住多条 SSE 长连接；ureq 已是既有 HTTP 客户端栈，不得再引入第二个
-README.md[SZ7S]: F:交代 API crate 的移植范围、分工划分、凭据交付方式与跨进程状态存储的实现差异 | R:code:rust/crates/omnicrawl-api/src/app.rs | A:- | S:Python 侧跨进程状态用 SQLite，Rust 侧改成单文件 JSON 快照加跨进程文件锁，语义需逐条对齐；起内核时把解析出的 api_key 明文随帧放进 model 块，内核不再读环境变量
+Cargo.toml[FV7T]: F:声明本地 API crate 的库（omnicrawl_api）与二进制（omnicrawl-api）目标及其依赖，HTTP 栈用 axum 加 tokio，并引决策/抓取/OneJev 三个外部服务 crate | R:code:rust/Cargo.toml | A:- | S:这里引入 async 运行时与工作区「内核不引异步运行时」并不冲突：客户端只需一次请求-响应，服务端要同时扛住多条 SSE 长连接；ureq 已是既有 HTTP 客户端栈，不得再引入第二个；omnicrawl-decision/fetch/onejev 列为依赖是为了启动期外部服务自启动（与 TUI 同口径）
+README.md[SZ7S]: F:交代 API crate 的移植范围、分工划分、凭据交付方式、启动期外部服务自启动、多 worker 监听与跨进程状态存储的实现差异 | R:code:rust/crates/omnicrawl-api/src/app.rs,code:rust/crates/omnicrawl-api/src/service/bootstrap.rs | A:- | S:Python 侧跨进程状态用 SQLite，Rust 改成单文件 JSON 快照+跨进程文件锁；起内核把 api_key 明文随帧放进 model 块，内核不读环境变量；autostart_services 与 TUI 同口径；api.workers>1 用 OMNICRAWL_API_WORKER 拉子进程并 SO_REUSEPORT，不支持的平台退化单进程并告警
 
 ===/<repository>/rust/crates/omnicrawl-api/src/===
 app.rs[IN8M]: F:装配 HTTP 应用：公共路由、Bearer 鉴权中间件、CORS 与框架级错误响应，并把资源路由统一挂在鉴权层之下 | R:code:rust/crates/omnicrawl-api/src/error.rs,code:rust/crates/omnicrawl-api/src/service.rs | A:build_router、build_app、api_routes、merge_guarded、serve、token_matches | S:服务未就绪时 /api/v1 下的资源路由回 503 而不是 404，远程端据此区分「宿主还在起内核」与「接口不存在」；未配置来源白名单时不装 CORS；鉴权比较必须是常量时间
@@ -125,7 +127,7 @@ lib.rs[IN7T]: F:作为 API crate 的模块根，声明 HTTP 面各模块并重�
 main.rs[IN8S]: F:启动本地 API 服务进程：先分流沙盒 launcher 与连接器模式，再装载配置、按 worker 数选运行后端、起内核子进程握手后对外提供服务 | R:code:rust/crates/omnicrawl-api/src/config.rs,code:rust/crates/omnicrawl-api/src/service.rs | A:omnicrawl-api、api.workers | S:沙盒 launcher 与连接器必须在装载 API 配置之前分流，否则会被令牌与监听地址校验拦下；api.workers 大于 1 时切换到跨进程共享存储并启用 SO_REUSEPORT；退出前必须回收内核子进程
 model_discovery.rs[IN7T]: F:提供模型目录的两个网络端口：一次 Profile 的模型列表发现与一次 /models 端点拉取 | R:code:rust/crates/omnicrawl-config/src/models/model_catalog.rs | A:discover_profile、fetch_model_list | S:这里只做网络，目录聚合与失败文案留在 config 侧，避免第二套实现；HTTP 状态不转错误，上游 4xx 与 5xx 的正文要留给诊断，失败分类由本模块给出
 mqtt.rs[IN8L]: F:装配 MQTT 自动化回路：按 planner 选择 agent 或 decision 规划路径，接审计后交给连接器主循环 | R:code:rust/crates/omnicrawl-connectors/src/mqtt/mod.rs,code:rust/crates/omnicrawl-host/src/review.rs | A:run、[mqtt] planner、[mqtt] tools | S:agent 路径审批固定为自动审查且工具表收窄到 [mqtt] tools，白名单同时兑现「有工具可用」与「不被传感器报文牵着乱跑」；两条路径都必须过同一份 validate_plan，动作必须在动作表内、参数按 min 与 max 夹取；决策请求有 60 秒上限
-openapi.rs[IN7L]: F:手工构造 OpenAPI 3.1 文档与 Swagger UI 页面，逐条对照路由清单的路径、方法、标签、参数与请求体模型 | R:code:rust/crates/omnicrawl-api/src/routes/mod.rs | A:/openapi.json、/docs | S:两个端点都在鉴权层之外；这里没有反射，改路由时必须手工同步本文档，否则文档与实现静默漂移；对象显式构造而不是靠 json! 解析嵌套表达式
+openapi.rs[IN7L]: F:手工构造 OpenAPI 3.1 文档与 Swagger UI 页面（FastAPI 自动生成文档的 Rust 等价），逐条对照路由清单的路径、方法、标签、参数与请求体模型 | R:code:rust/crates/omnicrawl-api/src/routes/mod.rs | A:/openapi.json、/docs | S:两个端点都在鉴权层之外（与 /health 同层）；这里没有反射，改路由时必须手工同步本文档，否则文档与实现静默漂移；对象显式构造而不是靠 json! 解析嵌套表达式
 qqbind.rs[IN7S]: F:实现 connector qqbot --bind：打印二维码扫码接收凭据，并把 AppID、AppSecret 与白名单写进 config.toml 的 [qqbot] 段 | R:code:rust/crates/omnicrawl-connectors/src/qqbot/bind.rs | A:run_bind、write_credentials | S:写配置时必须保留其它段；凭据以 AES-256-GCM 加密下发且密钥只在本地；白名单留空即公开访问模式，首次绑定会把扫码者自己的 openid 写进白名单
 runs.rs[IN8L]: F:实现单进程语义下的运行记录与事件流存储：状态机、事件递增 ID 与保留窗口、游标校验、审批与提问的待决与终态规则 | R:code:rust/crates/omnicrawl-api/src/shared_store.rs | A:RunStore、RunRecord、RunEvent、RunStatus、RunStoreError | S:活动运行不因保留上限被回收，否则进行中的任务会从列表里消失；终态运行的审批与提问必须一次性置为终态，重复决议报冲突、未知 ID 报缺失；事件 SSE 分帧形状是与客户端的契约
 service.rs[IN8L]: F:编排 Agent 服务的常驻侧：起内核子进程与握手、单活动运行的宿主驱动、审批与提问的阻塞等待、内核通知到 SSE 事件的翻译，以及进程级选项的装配入口 | R:code:rust/crates/omnicrawl-api/src/service/options.rs,code:rust/crates/omnicrawl-api/src/service/errors.rs,code:rust/crates/omnicrawl-api/src/service/util.rs,code:rust/crates/omnicrawl-api/src/runs.rs | A:AgentService、ServiceInteractor、options_from_process、resolve_kernel_program | S:宿主没有常驻 Agent，会话与项目按需现开现读，文件即事实来源；起内核与运行期重起内核时把 api_key 明文随帧放进 model 块，内核不再读环境变量；服务未就绪时对外回 503 而不是宣称可用；options_from_process、connector_options_from_process、resolve_kernel_program、connector_config_data 是 crate 内其它模块以 crate::service:: 引用的对外面，子模块里必须保持 pub 并由本文件 pub use 转出，收成 pub(super) 会连串报 E0603/E0364；errors 与 util 的项是 pub(super)，只能用普通 use 带进本模块，写成 pub(super) use 会放大可见性并触发 unused_imports
@@ -138,9 +140,9 @@ monitors.rs[IN7S]: F:提供后台 Monitor 任务的只读查询与事件流路�
 projects.rs[IN7S]: F:提供项目列表、概览、创建、导入、重命名、固定、删除与工作区切换路由 | R:code:rust/crates/omnicrawl-api/src/routes/query.rs | A:GET 与 POST /projects、PATCH /projects、DELETE /projects、POST /projects/switch | S:请求体限长按 Pydantic 口径（name 1 到 200、path 0 到 32768），放宽会让越界值进到会话存储；切换工作区要动内核工作区，与只读路由不是同一失败面
 query.rs[IN7S]: F:搬移 FastAPI 与 Pydantic 的取值校验形状：布尔、带界整数、限长字符串，失败回 VALIDATION_ERROR 并带 loc | R:code:rust/crates/omnicrawl-api/src/error.rs | A:last_event_id、query_bool、query_int、body_text、body_int | S:查询参数与请求体的 loc 前缀与 type 取值不同（query 与 body），混用会让客户端按字段定位失效；Last-Event-ID 空头按未提供、负数按 0 处理
 runs.rs[IN8M]: F:提供生成任务的创建、查询、事件流、取消与人工确认和提问答复路由，事件流走 SSE 并按游标续传 | R:code:rust/crates/omnicrawl-api/src/runs.rs,code:rust/crates/omnicrawl-api/src/service.rs | A:POST /runs、GET /runs/{id}、/runs/{id}/events、POST /runs/{id}/cancel、confirmations、questions | S:只能有一个活动运行，第二个提交必须被拒；取消要把待决确认与提问一并置为终态，否则 SSE 订阅方会永久等一个不会来的答复
-sessions.rs[IN8M]: F:提供会话的文件面路由：列表、诊断、事件读取、重命名、删除、导出与 artifact 读取 | R:code:rust/crates/omnicrawl-api/src/service/sessions.rs | A:GET /sessions、/sessions/{id}/events、/diagnostics、PATCH /sessions/{id}、POST /sessions/{id}/export | S:要动内核上下文的三条（新建、恢复、压缩归档当前会话）不在这里；标题上限 200 字符；artifact 读取只允许会话目录内的路径
-settings.rs[IN8L]: F:提供 GET /settings 全量只读与 PUT /settings/<域> 增量写，按域接收白名单字段 | R:code:rust/crates/omnicrawl-api/src/service/settings.rs | A:GET /settings、PUT /settings/system、/model、/tools、/skills、/mcp | S:敏感字段（api_key 与各类令牌）不回传明文也不接受明文写入，只回 has_* 标记；未传字段保持当前值；先构造并校验新配置再原子落盘，落盘失败时磁盘不会被改坏
-subagents.rs[IN7S]: F:提供当前会话后台 SubAgent 任务的查询、取消与事件流控制面路由 | R:code:rust/crates/omnicrawl-ipc/src/bridge.rs | A:GET /subagents、/subagents/{id}、POST /subagents/{id}/cancel、/subagents/events | S:控制面不提供创建任务的能力，远程客户端不能经 HTTP 创建或重新分发任务，任务范围始终是当前会话；任务本体归内核 SubAgentTaskManager，宿主只经协议转发
+sessions.rs[IN8M]: F:提供会话的文件面（生命周期与 artifact）路由：列表、诊断、事件读取、重命名、删除、导出与 artifact 读取 | R:code:rust/crates/omnicrawl-api/src/service/sessions.rs | A:GET /sessions、/sessions/{id}/events、/diagnostics、PATCH /sessions/{id}、POST /sessions/{id}/export | S:要动内核上下文的三条（新建、恢复、压缩/归档当前会话）不在这里；标题上限 200 字符（Python RenameRequest.title max_length），导出 Markdown 上限 2,000,000 字符；artifact 读取只允许会话目录内的路径
+settings.rs[IN8L]: F:提供 GET /settings 全量只读与 PUT /settings/<域> 增量写，按域接收白名单字段 | R:code:rust/crates/omnicrawl-api/src/service/settings.rs | A:GET /settings、PUT /settings/system、/model、/tools、/skills、/mcp | S:敏感字段（api_key / token / 渠道凭据）不回传明文也不接受明文写入，只给 has_* 标记；未传字段保持当前值；写端点与 Python 一样不做「运行中禁改」拦截（下一次读取即生效）；先构造并校验新配置再原子落盘，落盘失败时磁盘不会被改坏（也不存在需要回滚的运行态）
+subagents.rs[IN7S]: F:提供当前会话后台 SubAgent 任务的查询、取消与事件流控制流路由 | R:code:rust/crates/omnicrawl-ipc/src/bridge.rs | A:GET /subagents、/subagents/{id}、POST /subagents/{id}/cancel、/subagents/events | S:控制面不提供创建任务的能力，远程客户端不能经 HTTP 创建或重新分发任务，任务范围始终是当前会话；任务本体归内核 SubAgentTaskManager，宿主经协议 subagent.query 转发；会话级事件流是宿主侧投影（回合内由回合线程喂、回合外由事件泵排空内核通知）
 support.rs[IN7T]: F:提供历史、Skill、MCP 状态与记忆清理的支持路由 | R:code:rust/crates/omnicrawl-api/src/routes/query.rs | A:GET /history、/skills、/mcp、POST /memory/clean | S:历史查询走分页与游标，无界拉全会把整个转录塞进一次响应
 system.rs[IN7T]: F:提供运行期快照路由，返回当前模型、审批模式、推理强度等运行状态 | R:code:rust/crates/omnicrawl-api/src/service/settings.rs | A:GET /runtime | S:-
 
@@ -262,7 +264,6 @@ desensitization.rs[FC8M]: F:读写出网消息脱敏配置：总开关、失败�
 embedding.rs[FC8L]: F:读写向量模型配置：嵌入渠道与重排渠道两组，含地址、模型、维度、批大小与超时 | R:code:rust/crates/omnicrawl-config/src/features/decision_model.rs | A:load_embedding_config、EmbeddingChannelConfig、RerankChannelConfig | S:与 models.toml 和 decision_models.toml 刻意分开：混进对话模型目录会被当成候选模型，与决策模型语义也不同（出坐标而非答案）；未配置或缺凭据时检索退回纯关键词排序是刻意的兜底
 fetch_api.rs[FC8M]: F:读写抓取接口配置：启用开关、监听地址与端口 | R:code:rust/crates/omnicrawl-fetch/src/config.rs | A:load_fetch_api_configuration、save_fetch_api_configuration、FetchApiConfig | S:只接受回环地址：接口不做鉴权，「只有本机程序能调用」是唯一准入控制，绑到全部网卡等于对外提供任意抓取；与 [api] 分开是因为那套要令牌且承载会话与审批
 image_gen.rs[FC8L]: F:读写图像生成配置：五条通道（OpenAI 兼容、Gemini、Grok、DALL·E 3、Midjourney 代理）的地址、凭据、模型与尺寸质量参数 | R:code:rust/crates/omnicrawl-config/src/features/tts_cloud.rs | A:load_image_gen_config、DEFAULT_IMAGE_GEN_MODEL | S:各通道能力不同：DALL·E 3 与 Midjourney 通道不支持参考图，尺寸等参数在 MJ 要写进提示词；凭据只认段里的明文 api_key 并留在本机配置
-knowledge.rs[FC7T]: F:提供知识库工具组的默认开关值 | R:code:rust/crates/omnicrawl-config/src/core/settings.rs | A:DEFAULT_KNOWLEDGE_ENABLED | S:知识库工具整组进表或整组不进表；默认开启，升级后不该悄悄消失；读写走通用功能开关链路，本模块不重复实现同一键的读写
 memory.rs[FC8S]: F:读写记忆功能配置：遗忘时间的可选天数档位、归一化与中文标签，以及后台自动整理（做梦）的开关 | R:code:rust/crates/omnicrawl-session/src/memory.rs,code:rust/crates/omnicrawl-session/src/memory_dream.rs | A:load_memory_config、save_forget_after_days、save_memory_dream、normalize_forget_after_days、FORGET_AFTER_DAYS_CHOICES、DEFAULT_MEMORY_DREAM | S:enabled 仍走通用功能开关链路，两处都能改同一键会让配置与界面不同步；归一化把任意天数折到最近档位，别处再算一次会出现两个值；档位集合是封闭的且界面直接以它为准，只改界面不扩常量会让最长档到不了，只改常量不加标签会让界面显示裸天数；dream 缺省为真但写坏类型时回落默认值而不是报错，一个布尔值不该让整个记忆功能起不来
 mod.rs[FC6T]: F:作为功能配置模块根，声明审批、压缩、工具、运行护栏、子代理、图像、TTS、脱敏、抓取引擎、后台活跃等子模块 | R:code:rust/crates/omnicrawl-config/src/lib.rs | A:- | S:computer_use、decision_model、embedding、fetch_api、fetcher、trigger_api、web_search、tts_cloud、background 等是 Rust 侧新增段，Python 无对映，因此不进 parity 数据集；新增段必须在这里注册，否则配置读写与设置页都拿不到它
 run_guard.rs[FC8L]: F:读写运行护栏与自动续跑配置：重复检测窗口与阈值、最大阻断次数、自动续跑次数上限 | R:code:rust/crates/omnicrawl-cli/src/session/turn/turn_run.rs | A:load_run_guard_config、save_run_guard_config、RunGuardConfig、ContinueConfig、ReasoningGuardConfig | S:续跑次数上限决定失控时能自动重试几次，调大等于放大重复输出的代价；总开关与续跑开关是两级，读配置失败必须按关闭处理，不能默认放开
@@ -530,7 +531,6 @@ grep.rs[XV8L]: F:实现 grep 工具：按正则或精确子串搜索内容，参
 hsts.rs[XV7M]: F:实现 HSTS：记录站点声明过的强制安全传输指令，并据此把后续明文访问升级为 https | R:code:rust/crates/omnicrawl-host/src/tools/web_transport.rs | A:parse_directive、record、is_protected、upgrade | S:不升级就会持续走明文，得到的是一段真实浏览器根本不会经历的交互（301 或降级页），正文与浏览器所见不同；含子域指令要一并记录
 http_cache.rs[XV8L]: F:实现 HTTP 缓存协商：存 ETag 与 Last-Modified，下次带条件头，304 时用缓存副本还原完整响应 | R:code:rust/crates/omnicrawl-host/src/tools/web_transport.rs | A:key_for、apply_conditional、store、reuse | S:只做协商不用缓存跳过请求：跳请求会让抓取拿到一段浏览器不会看到的旧响应；304 还原时要用新响应的头覆盖旧缓存里的头，否则过期指令会被带下去
 image_gen.rs[XV8L]: F:实现图像生成与编辑工具：OpenAI 兼容通道与 Gemini 通道，落盘并回报路径 | R:code:rust/crates/omnicrawl-config/src/features/image_gen.rs | A:DEFAULT_OUTPUT_DIR、DEFAULT_MODEL、DEFAULT_TIMEOUT_SECONDS | S:响应优先取内联 base64，缺时才下载 URL，直接依赖 URL 会在链接过期后拿不到图；落盘目录固定在 Agent 临时目录内，写到工作区会污染项目
-knowledge.rs[XV8L]: F:实现知识库工具：Markdown 加 frontmatter 的读写、检索与索引自动维护 | R:code:rust/crates/omnicrawl-host/src/tools/memory.rs | A:DEFAULT_KNOWLEDGE_DIRNAME、INDEX_FILENAME、MAX_SEARCH_RESULTS | S:知识库位于用户主目录的 .OmniCrawl 下且与工作区无关；所有读写路径必须落在根目录内并拒绝上跳，否则可以写到工作区或系统目录；索引由工具自动维护，手工编辑会被下次重建覆盖
 listing.rs[XV7S]: F:实现 list 工具：非递归或递归列出目录，跳过受保护路径与 Agent 临时目录 | R:code:rust/crates/omnicrawl-host/src/tools/paths.rs | A:list_files、MAX_LIST_ENTRIES | S:只读因此不设工作区边界；必须有条目上限，递归列出大仓库会把上下文一次填满
 memory.rs[XV8L]: F:实现记忆工具：按作用域解析三处存储并转交会话存储层读写 | R:code:rust/crates/omnicrawl-session/src/memory.rs | A:memory_search、memory_read、memory_expand_related、MemoryOptions、default_home | S:作用域路由必须与提示词里的协议一致，路由错会让会话记忆读到用户级事实；未启用时要给明确文案而不是空结果
 mod.rs[XV6T]: F:作为工作区工具执行体模块根，声明文件、搜索、命令、后台任务、知识库、记忆、联网、联网搜索重排序、抓取引擎、视觉与桌面等工具模块 | R:code:rust/crates/omnicrawl-host/src/tools/registry.rs | A:- | S:每个工具一个模块，注册表统一决定哪些进表；工具执行体不得自己决定可见性；联网搜索的重排序在独立的 web_rank 模块，与记忆和知识库用的 decision_search 是两套排序口径；抓取引擎在独立的 fetch_engines 模块，fetcher 只调用它的收口函数
@@ -540,8 +540,6 @@ read.rs[XV8L]: F:实现 read 工具：行窗口读取、超长行截断、行号
 read_image.rs[XV7M]: F:实现本机图片读取：路径校验、签名识别与视觉附件构造 | R:code:rust/crates/omnicrawl-host/src/tools/paths.rs | A:read_local_image、read_image、LocalImage | S:只读本机文件并拒绝 URL 与 data URI，放开就等于给出一条绕过抓取工具的联网通道；相对路径绑定工作区且不得越界；MIME 按文件签名判定而不是按扩展名
 referrer.rs[XV8L]: F:按 Referrer-Policy 计算 Referer 头：决定把发起方的多少信息交给目标 | R:code:rust/crates/omnicrawl-host/src/tools/web_transport.rs | A:referer_for、adopt、apply_header、policy_from_response | S:二级请求不带 Referer 是很突出的特征，但这件事的价值在语义正确而非像不像：策略还要随响应头更新，只在发起时算一次会让后续请求违反站点声明
 registry.rs[XV8L]: F:按配置装配工具声明与执行派发，持有共享运行资源，并提供只替换会话记忆绑定的工具表快照 | R:code:rust/crates/omnicrawl-controllers/src/tool_catalog.rs | A:ToolRegistry、RegistryOptions、for_session、IMPLEMENTED_TOOLS、WINDOWS_RUNNERS | S:切会话不能重建MCP能力表而阻塞UI；快照共享执行器、MCP与监控但独立保存记忆绑定，旧任务不得写入新会话目录，因此 commands 与 knowledge 必须是 Arc 才能克隆共享；声明与执行必须同查工具表，windows_batch 这类新桌面工具要同时进 IMPLEMENTED_TOOLS 与 WINDOWS_RUNNERS 并在派发分支里接上，漏一处就表现为声明了却调不动
-robots.rs[XV7M]: F:实现 robots.txt 解析与判定：按 User-agent 分组匹配并给出明确禁止的路径 | R:code:rust/crates/omnicrawl-host/src/tools/robots_cache.rs | A:Robots、request_path | S:按 RFC 9309 取最具体的匹配组，找不到才用通配组；禁止路径一概不抓并在结果里说明命中的规则，绕过 robots 与「不绕验证码」是同一条底线
-robots_cache.rs[XV7S]: F:实现 robots.txt 的取回与进程内缓存，并在并发抓取同一站点时用锁包住取回 | R:code:rust/crates/omnicrawl-host/src/tools/robots.rs | A:ensure_allowed | S:按来源分键且只在进程内驻留，不为一次工具调用引入磁盘状态；并发抓同一站点必须只取一次，否则一次批量抓取会对同一站点发几十个 robots 请求
 sample.rs[XV7M]: F:实现命令输出采样：超长时保留首尾行并把完整输出落盘 | R:code:rust/crates/omnicrawl-host/src/tools/command.rs | A:COMMAND_OUTPUT_HEAD_CHARS、COMMAND_OUTPUT_TAIL_CHARS | S:按行对齐保留首尾且不切断多字节字符；必须给出落盘路径，否则模型拿到的是被截断且无法回读的输出
 search_common.rs[XV8L]: F:实现搜索类工具共用的遍历、glob 匹配与结果渲染：读忽略文件、保留隐藏文件、排除内部目录 | R:code:rust/crates/omnicrawl-workspace/src/slug.rs | A:SEARCH_EXCLUDED_DIRS、MAX_SEARCH_RESULTS、SEARCH_PARSE_LINE_CAP | S:非 git 目录也要读忽略文件，只读仓库根的规则会让临时目录里的搜索扫出依赖树；内部目录必须排除，否则会搜进 Agent 自己的临时与索引文件
 skills.rs[XV8L]: F:实现 skill_search 工具：按作用域与关键词检索 Skill 索引 | R:code:rust/crates/omnicrawl-extensions/src/skill.rs | A:skill_search、SEARCH_RESULT_LIMIT | S:Skill 目录不再整份注入上下文，改由模型按需检索，正文仍由 read 打开；结果要带上 Skill 文件路径，否则模型无从读取正文
@@ -895,8 +893,6 @@ dropdown.rs[EU7M]: F:管理设置下拉候选与游标确认，将模型参数�
 embedding.rs[EU7M]: F:实现向量模型页的状态与字段：嵌入渠道、重排渠道与维度批大小 | R:code:rust/crates/omnicrawl-config/src/features/embedding.rs | A:向量模型页 | S:嵌入与重排是两组独立渠道，界面合并成一列会让用户只配到其中一组；未配置时检索退回关键词排序，界面要说明这是预期行为
 form_bridge.rs[EU7L]: F:实现表单字段与配置项的双向桥接：类型转换、默认值、校验文案，并给新渠道派生不重复的 profile | R:code:rust/crates/omnicrawl-tui/src/app/support.rs | A:表单桥接、unique_profile_id、validate_channels | S:双向转换必须可往返，只做单向会让用户打开再保存就把未显示的字段写成默认值；类型转换失败要给字段名与期望形态；新建渠道的模板是默认渠道，它的 profile_id 常已被占用且表单里没有该字段，必须按新 key 派生一条不重复的；同一 profile 只允许连接参数完全一致的行共用，否则要到保存时才被判复用
 keys.rs[EU7M]: F:实现设置面板的键位表与按页面类型的分派 | R:code:rust/crates/omnicrawl-tui/src/ui/settings/state.rs | A:键位表 | S:键位必须按页面类型分派，全局一套键位会让文本输入的字符被当成快捷键；退出与保存的键位不能与输入冲突
-knowledge.rs[EU6S]: F:实现知识库页的状态与开关字段 | R:code:rust/crates/omnicrawl-config/src/features/knowledge.rs | A:知识库页 | S:知识库工具整组进表或整组不进表，界面不能提供单个工具开关，否则用户会以为关了一个就只关一个
-knowledge_page.rs[EU6T]: F:实现知识库页的装配与提交 | R:code:rust/crates/omnicrawl-tui/src/ui/settings/state/knowledge.rs | A:知识库页装配 | S:默认开启，界面要明确显示当前值而不是留空让用户猜
 mcp.rs[EU7M]: F:实现 MCP 页的状态与字段：全局开关、服务列表、传输方式与风险等级 | R:code:rust/crates/omnicrawl-mcp/src/config.rs | A:MCP 页 | S:服务列表的命令与参数是本机绝对路径，界面编辑不得把它们写进可提交的项目文件；传输方式与风险等级是闭集，输入自由文本会写出无法解析的配置
 memory.rs[EU7M]: F:实现记忆页的状态与字段：开关、遗忘时间换档、做梦开关，以及两个操作行的展示文案 | R:code:rust/crates/omnicrawl-config/src/features/memory.rs | A:MemoryRow、MemoryState、cycle_forget_after、row_value | S:遗忘时间只有固定档位，界面允许任意天数会在落盘时被归一化成别的值，用户以为设置没生效；换档在末档处夹住不回绕，且档位集合直接取自配置域，界面不得自己再写一份候选表；做梦行在记忆功能关闭时显示记忆已关闭而不是自己关着，否则两开关的关系看不出来
 memory_page.rs[EU6S]: F:实现记忆页的键盘处理：行选择、三个配置行的加减档与翻转、两个操作行与清空二次确认 | R:code:rust/crates/omnicrawl-tui/src/ui/settings/state/memory.rs | A:handle_memory_key、cycle_memory_row、activate_memory_row、request_clear_all | S:配置行改动要立即产出保存事件，只翻本地草稿会让界面显示与配置脱节，随后 Enter 又按取反提交一次把状态翻回去；左方向键在配置行上是减档、只在操作行上才是返回，两处都当返回会让用户只能单向加档；离开页面（含左方向键）必须先取消待确认，否则回来一次按键就能清空全部记忆；Enter 与左右键在配置行上必须同样先翻本地值再发事件，漏翻会让回执到达前的界面值停在旧状态
@@ -1032,3 +1028,316 @@ icon.rs[IN8M]: F:从编进二进制的多尺寸 ICO 里按任务栏实际尺寸�
 
 ===/<repository>/rust/crates/omnicrawl-tray/assets/===
 make_tray_icon.py[XV5S]: F:用 PIL 生成 omnicrawl.ico：品牌金色水滴剪影按多尺寸超采样后逐帧输出 | R:code:rust/crates/omnicrawl-tray/src/icon.rs | A:- | S:帧必须写成 32 位 DIB 而不是 PNG，PNG 帧的尺寸支持依赖 shell 实现细节；AND mask 全零、透明度只由 alpha 决定是 32 位帧的既有约定，漏掉会让 shell 画出黑底；形状在 16px 下必须仍可辨（左侧圆体 + 收窄的尾），两侧边沿圆弧切线出发否则衔接处留折角；帧数由 icon.rs 的单元测试钉住，改 SIZES 要同步改那条断言
+
+===/<repository>/desktop/===
+.gitignore[FZ4T]: F:排除 desktop 的 cargo 构建目录与安装包暂存目录 | R:- | A:- | S:installer/build.ps1 每次清空重建 .stage，忽略它避免暂存产物入库
+Cargo.toml[FV8T]: F:声明桌面端独立工作区的包元数据、依赖与本地 cpui 补丁 | R:code:rust/Cargo.toml,code:desktop/build.rs,code:desktop/src/backend.rs | A:- | S:desktop 是独立工作区，不并入 rust/ 成员表，避免把 cpui→winit 的 GUI 依赖塞进 TUI 与服务端依赖树；version 必须与 rust/ 工作区同步（0.6.0），exe 版本资源由 build.rs 从这里取；内核以 omnicrawl-kernel={package="omnicrawl-cli"} 的 lib 形态编进同一进程；cpui 走 vendor/cpui 本地补丁；windows-sys 开 Win32_Graphics_Dwm 是为了去掉失焦时 DWM 画的白边。
+PARITY.md[SZ7L]: F:记录桌面端与 TUI 的功能对照、逐轮补齐清单、cpui 踩坑记录与离屏出图/自检的验证命令 | R:code:desktop/README.md,code:desktop/src/app.rs | A:- | S:行数与页数是撰写时实况不是契约；cpui 的坑（overflow_hidden 压扁容器、无富文本 span、table 列数必须相等、take_key 收键）是改界面的硬约束；验证命令里的本机编译目录属个人环境
+README.md[SZ8M]: F:交代桌面端与 TUI 的独立实现关系、内核内嵌（omnicrawl_kernel + 进程内管道）、分层文件表、运行参数与自检/离屏快照入口 | R:code:desktop/Cargo.toml,code:desktop/src/main.rs,code:desktop/src/backend.rs | A:omnicrawl-desktop.exe、--probe、--snapshot、--tray-selftest、--autostart-selftest、--kernel-selftest | S:桌面端不复用 TUI 的 app/state/ui，直接接 AgentService，事件名与 docs/API.md 的 SSE 清单一致；ServiceOptions::stream_partials 默认关、HTTP 不开，桌面端打开才下发 reasoning 与 tool.call_* 四条增量；cpui 没有图片控件与读剪贴板接口，附件以路径为通用货币；OMNICRAWL_KERNEL=external 可切外置内核排障；配置栏只做单叶子写入，模型/向量/决策/TTS 对象表单在对象栏。
+build.rs[XV7S]: F:构建期用 rc.exe 把 assets/app.rc 编成 .res 交给链接器，把图标与版本信息写进 exe 资源段 | R:code:desktop/assets/app.rc,code:desktop/Cargo.toml | A:- | S:非 Windows 直接返回；找不到 rc.exe 或编译失败只打 cargo:warning 不拦编译；生成的 .rc 落在 OUT_DIR，图标路径要换绝对路径并用正斜杠（反斜杠在 .rc 字符串里是转义符）；版本号取 CARGO_PKG_VERSION 不另写。
+
+===/<repository>/desktop/assets/===
+app.rc[FV6T]: F:声明 exe 的图标资源（编号 1）与版本信息块，占位符由 build.rs 填充 | R:code:desktop/build.rs,code:desktop/Cargo.toml | A:- | S:文件是 UTF-8，必须 #pragma code_page(65001)，否则 rc.exe 按本地代码页读会把中文写坏甚至 RC2133；@VERSION@/@VERSION4@ 由 build.rs 用 CARGO_PKG_VERSION 替换，版本号只在 Cargo.toml 写一份。
+
+===/<repository>/desktop/installer/===
+build.ps1[OV6T]: F:桌面版打包脚本：cargo 出 release、整理 .stage（exe + fonts + LICENSE）、再调 Inno Setup 编出安装包 | R:code:desktop/installer/omnicrawl.iss,code:desktop/Cargo.toml | A:.\build.ps1、-SkipBuild | S:版本号只从 desktop/Cargo.toml 读；字体是运行时要读的必须随包（程序优先读 exe 旁的 fonts/）；ISCC 按 Inno Setup 7 → 6 → (x86) 6 顺序找；产物在 dist/installer/OmniCrawl-<版本>-setup.exe。
+omnicrawl.iss[OV7S]: F:Inno Setup 安装包脚本：AppId、按当前用户安装、桌面图标任务、文件集、启动项与卸载清理 | R:code:desktop/installer/build.ps1 | A:- | S:AppId 决定升级是否装到同一位置，改了等于换软件；PrivilegesRequired=lowest 默认装到 %LOCALAPPDATA%\Programs 不弹 UAC；CloseApplications=no，靠 taskkill 清在跑实例；卸载删 HKCU Run 的 OmniCrawl Desktop，并可选删 OmniCrawl 与 .OmniCrawl 用户数据。
+
+===/<repository>/desktop/src/===
+agentview.rs[EU7L]: F:设置页「子代理」栏：列出当前工作区可见的 Agent 定义（来源/模型/工具/权限/提示词）并支持新增、编辑与删除 | R:code:desktop/src/app.rs,code:desktop/src/entityview.rs | A:- | S:写盘位置只有工作区 .omnicrawl/agents/<name>.md；内置角色改不动删不掉，靠项目层同名文件按发现顺序（项目>兼容>用户>内置）覆盖；与 entityview 的区别是字段固定且提示词要可滚动编辑区。
+app.rs[EU9L]: F:桌面端接线层：把后端 Update 翻成界面状态、把用户动作翻成 Command，含快捷键、撤回栈、附件与粘贴折叠、标签与只读预览、弹层与托盘动作 | R:code:desktop/src/backend.rs,code:desktop/src/chatview.rs,code:desktop/src/chat.rs,code:desktop/src/views.rs | A:probe、kernel_selftest、Desktop::ui | S:没有 TUI 的状态机：一帧就是读数据→画界面，用户动作在调用处立即产生副作用；换会话带请求号 switch_seq，迟到回执必须丢弃，不能铺到新会话标签；回合在途时点别的会话只切只读预览（磁盘回放），回合结束再真切；被关掉的标签记在 closed_subagents/closed_sessions，否则列表刷新会把它补回来；cpui 的 key_pressed 只是查、挡不住 textarea 读键，浮层要用 ui.take_key 摘掉 ↑↓；剪贴板长文本超过 400 字折成 [[粘贴 #n]] 占位，提交时展开。
+attach.rs[EU8L]: F:「路径即附件」：把拖入文件、粘贴路径与工具卡里的图片路径统一成附件，按扩展名分类与摘要，并解码成 Bitmap 做缩略预览与缓存 | R:code:desktop/src/chatview.rs,code:desktop/src/app.rs,code:desktop/src/lightbox.rs | A:parse_path、find_image_paths、bitmap、preview | S:cpui 没有图片控件也没有读剪贴板接口，路径是三种来源的通用货币；parse_path 只认整段文本就是一个真实文件（去引号/尖括号/file://），混在句子里的不猜；解码按 (路径, 上限) 缓存、文件超 24MB 不解码，svg/avif/ico 不视为可解码图片；点图放大经 lightbox 全局请求队列（preview 拿不到 App 状态）。
+autostart.rs[IC7S]: F:开机自启：读写 HKCU 的 Run 项 OmniCrawl Desktop 值，写入带 --minimized 的带引号绝对路径命令行 | R:code:desktop/src/main.rs,code:desktop/src/app.rs | A:command_line、enabled、set_enabled、registered_command | S:只写 HKCU 不需管理员权限；路径必须带引号否则含空格会被截断；删除不存在的值返回错误码 2 也算成功；非 Windows 的 stub 里 enabled 恒 false、set_enabled 直接报错。
+backend.rs[AW8L]: F:宿主后端：把 AgentService 放在工作线程，主线程用 Command/Update 两条通道收发；80ms 轮询事件、内核内嵌或外置、会话/设置/实体/子代理/监控/OneJev 下载等命令分发，并把会话事件流回放成历史 | R:code:rust/crates/omnicrawl-api/src/service.rs,code:desktop/src/app.rs,code:rust/crates/omnicrawl-host/src/kernel.rs | A:Backend::start、start_ephemeral、embedded_kernel、replay、Command、Update | S:内核默认内嵌：embedded_kernel 造一对 std::io::pipe() 加名为 kernel 的线程跑 omnicrawl_kernel::run_streams，OMNICRAWL_KERNEL 可切外置排障；options.stream_partials=true 才下发 assistant.reasoning 与 tool.call_started/arguments/output 四条增量（HTTP 默认关）；内嵌拿不到子进程 stderr，会话 ID 经内核 Notice 回调转给 api 的 parse_session_ready；切换会话/换工作区要重起内核，两处都必须走同一个 KernelLaunch 工厂，否则嵌入模式退回找 exe；事件取到东西才用 Waker 请求重绘。
+chat.rs[EU8L]: F:对话模型：把事件流沉淀成可渲染的对话块（用户/助手/提示/错误/工具卡/思考），维护流式增长、块高估算校准、视窗取块与折叠锚点 | R:code:desktop/src/chatview.rs,code:desktop/src/app.rs,code:desktop/src/visual.rs | A:Chat、Block、Tool、FoldAnchor | S:cpui 滚动容器没有贴底接口，所以自己管像素偏移 scroll（视窗下沿离内容末尾，0 即贴底），只取盖住视窗的块；块 rev 版本号用于渲染缓存（visual 按 (id, rev) 认条目）；折叠锚点 ViewAnchor 把视窗定位改成从被点块往下铺，避免下方未量块估高误差导致空白；工具卡按 call_id 回填。
+chatview.rs[EU8L]: F:对话区与输入区渲染：自管滚动与滚动条、欢迎页与启动画面、排队预览、命令候选菜单、附件芯片与发送按钮，以及子代理/预览只读页底栏 | R:code:desktop/src/chat.rs,code:desktop/src/attach.rs,code:desktop/src/app.rs | A:transcript、composer、readonly_footer、preview_footer | S:命令候选打开时用 ui.take_key 摘掉 ↑↓，否则多行 textarea 也会挪光标；末尾空格的增删不算输入变化（补全后补的空格不应重开候选，否则 Enter 永远被补全吃掉）；输入框里已是同一条命令时 Enter 直接发送而不是同名补全；对话区用 Style::fill() 在一趟布局里定高，不能按上一帧输入区高度算 max_h（会上下抽动）；子代理与预览页不画输入区。
+chrome.rs[EU7M]: F:窗口外壳：摘掉系统标题栏改自绘，客户区铺满整窗、去 DWM 非客户区白边，处理拖动/最小化/最大化/关闭与圆角 | R:code:desktop/src/app.rs,code:desktop/src/ui.rs | A:adopt、sync、drag、minimize、toggle_maximize、close、TitleAction | S:每帧 sync：winit 建窗后会重贴 WS_CAPTION；拦 WM_NCCALCSIZE 与 DWMWA_NCRENDERING_POLICY/BORDER_COLOR 无效，有效的是 window_proc 截住 WM_NCACTIVATE 直接回 TRUE；拖动走 WM_NCLBUTTONDOWN+HTCAPTION；关闭走 WM_CLOSE 与系统关闭按钮同路。
+clipboard.rs[IU8L]: F:剪贴板直读与写图：按 CF_HDROP → CF_DIB/CF_DIBV5 → CF_UNICODETEXT 的优先级取一种，位图补 BMP 头落盘转 PNG，并支持把 RGBA 写回剪贴板（CF_DIB） | R:code:desktop/src/app.rs,code:desktop/src/lightbox.rs | A:read、write_image、dib_from_rgba、bmp_file、Payload | S:位图那条路只写文件不碰屏幕；剪贴板里的 DIB 没有文件头，bmp_file 补 14 字节 BMP 头（偏移=14+biSize+调色板，小位深或 BI_BITFIELDS 才有调色板）；写回走 CF_DIB 而非 PNG（PNG 要注册自定义格式只有部分程序认）；DIB 高度取正表示自下而上，alpha 一律写满 255；非 Windows 的 read 恒 Empty。
+commands.rs[EU7L]: F:桌面端斜杠命令表与解析：LIST 候选（顺序即菜单顺序）、解析成 Action、按工作区 Skill 生成 /skill:<名> 候选并判定 /skill: 命令 | R:code:desktop/src/app.rs,code:desktop/src/chatview.rs | A:LIST、palette、parse、is_skill_command、Action | S:注册表命令在前、运行期 /skill:<名> 接在后；/skill: 放行当普通对话发出去由内核装技能正文；未接的命令返回明确提示，不让输入悄悄变成模型对话。
+configview.rs[EU8L]: F:设置页配置栏的数据模型与字段表：段→键→值（凭据脱敏），每键的中文名、说明、控件类型与可选项（开关/下拉/步进/文本/列表/只读/固定） | R:code:desktop/src/views.rs,code:desktop/src/app.rs,code:rust/crates/omnicrawl-config/src/core/settings.rs | A:SECTIONS、section_spec、field、sections_from_json、Control | S:没收录的键仍以原始形态出现在「其他设置」不会丢；段顺序与下拉选项来自同一张字段表，新增配置项只需补一行；字段表里多出的定义（本机没开的工具）不显示；凭空造不存在的数字/布尔键会被写成字符串把配置写坏；凭据只显示掩码，脱敏值写回被拒。
+demo.rs[TQ6L]: F:不连后端的示例界面：写死对话、会话、设置、配置、对象清单与子代理等数据，供 --snapshot 离屏出图与无内核时预览版式 | R:code:desktop/src/snapshot.rs,code:desktop/src/main.rs | A:- | S:数据写死、不产生副作用，渲染走与真实界面完全相同的组件；改组件签名时这里的构造也要同步。
+diff.rs[KD6M]: F:行级 diff：对工具卡里的写文件/改文件调用做 LCS 行级对比（同/增/删），并从 Edit_file 结果里的上下文块推出起始行号 | R:code:desktop/src/toolcard.rs | A:ops、for_tool、ToolDiff、Op | S:超过 240 行或 LCS 表超 400000 格直接退化成整段删+增；参数名按内核真实工具：Edit_file 收 old_text/new_text、write_file 收 content（只认 old_string 会永远取不到 diff）；new_text 允许空串（删一段）不能按非空过滤。
+entityview.rs[EU7L]: F:设置页「对象」栏：模型库/渠道/向量/重排序/决策/TTS 六份清单的通用列表与表单（字段表由后端随清单下发），支持新增/编辑/删除（二次确认）/设为当前 | R:code:desktop/src/backend.rs,code:desktop/src/app.rs | A:COLLECTIONS、Pane、Draft、Action | S:与 configview 分工：那边是单叶子键值，这边是多字段可增删的记录；字段表来自 /settings/entities/<集合>，界面不写死字段；同一时刻只开一份 Draft（values 与 fields 同序）；删除是两下（ArmDelete → Delete）。
+git.rs[IW8L]: F:Git 变更面板：读 git status --porcelain=v2 --branch 得分支、同步差与改动清单，行数统计与分支表分步异步获取，写操作（暂存/提交/切换分支/拉取/推送/获取/储藏）全交后台线程 | R:code:desktop/src/app.rs,code:desktop/src/views.rs | A:Panel、Job、Status、Mark、Change | S:写操作一律带 GIT_TERMINAL_PROMPT=0（要密码当场失败而不是挂等看不见的提示）；status 缓存 2 秒、shortstat 10 秒且改动集合变才重算；后台线程读完用 Waker 叫醒界面（空闲不画帧，否则看起来面板打不开）；只读刷新不清选中项；路径参数走 -- 之后。
+highlight.rs[EU6M]: F:代码高亮的极简实现：把一行切成注释/字符串/数字/关键字/普通五类片段（相邻同类合并），供 render_md 拼色 | R:code:desktop/src/render_md.rs | A:split、Kind | S:cpui 没有富文本 span（一行只能一种颜色），高亮靠同一行拼多个短 text 且 gap(0)；不做语法树，跨语言关键字并集宁多认。
+ink.rs[EU6S]: F:前景色在底色上的可用性：把语义色（success/warning/danger）往 foreground 压到 WCAG 正文 4.5:1 再当文字用，半透明底色先合成 | R:code:desktop/src/render_md.rs,code:desktop/src/toolcard.rs | A:on、contrast | S:不改主题色本身（那是按钮底色）；半透明底色先按叠在 surface 上合成再算对比度；最多十档压到 foreground 为止。
+lightbox.rs[EU7M]: F:点开的大图：铺满整窗的遮罩+顶栏+图区，拖动平移、以指针为锚滚轮缩放、夹边界、复制图片或路径；打开请求经全局队列交给 App | R:code:desktop/src/attach.rs,code:desktop/src/app.rs | A:Lightbox、request、take_request、is_open、fit_scale、anchored_offset | S:cpui 的 ui.dialog 宽度写死 512 故自铺整窗；zoom 相对「适合窗口」档（0.2–16）；图比窗口小时最多挪出 40px；OPEN 标志让 attach::preview 在大图开着时不再把按下当点图；原图按 4096 封顶解码。
+log.rs[OO6T]: F:极简日志：把启动、失败、提交等事件追加到 LOCALAPPDATA 下 OmniCrawl/logs/desktop.log，超过 4MB 从 0 重写；OMNI_UI_TRACE 时才写 trace | R:code:desktop/src/main.rs | A:line、trace、dir、path | S:日志目录取 LOCALAPPDATA（装到 Program Files 后程序目录只读），拿不到才退回 exe 旁或临时目录；写不进去就算了，日志失败不影响界面；无分级无轮转。
+logo.rs[EU6T]: F:欢迎页块字 Logo：与 TUI welcome_logo 同一份 8 行字面量，按行高紧挨着画（一行一个文本节点、走等宽栈） | R:code:desktop/src/main.rs,code:rust/crates/omnicrawl-tui/src/ui/fullscreen/rendering/welcome_logo.rs | A:draw、LOGO_FONT、LOGO_SIZE | S:等宽栈必须第一个加进 font_set（LOGO_FONT=Custom(0)）；行首缩进是字形的一部分不能逐行居中，行尾不留空白；只用空格与 █/▒；cpui 多行文本行距 max(字号*1.5,行高) 会把块字拉成横杠，故一行一个文本节点摆进 gap(0) 的列。
+main.rs[EU8L]: F:桌面端入口：GUI 子系统与输出接管、单实例互斥、panic 落日志、--probe/--snapshot/各自检/--tasks-window 分支与建主窗 | R:code:desktop/src/app.rs,code:desktop/src/tray.rs,code:desktop/src/snapshot.rs,code:desktop/src/startup.rs | A:omnicrawl-desktop.exe、--probe、--snapshot、--tray-selftest、--autostart-selftest、--kernel-selftest | S:发布构建是 GUI 子系统（windows_subsystem=windows）：只有界面开关的参数走 GUI 通道（stdout/stderr 落盘），其余命令行用法要接管父控制台；单实例：GUI 且非 --tasks-window 时互斥体+窗口枚举，已有则唤醒退出；窗口尺寸按系统 DPI 折回逻辑像素并留 0.82 余量，否则 125% 缩放下底部输入区落到屏外；字体优先 exe 旁 fonts/，开发态退仓库 assets/fonts；窗口图标与托盘图标同一份 tray::icon::rgba_at 像素；主循环退出后必须 tray::stop()。
+markdown.rs[EU7L]: F:Markdown 子集解析：把模型回复拆成块级结构（标题/段落/列表/任务项/引用/代码块/表格/分隔线/块级公式），行内标记统一降级为纯文字 | R:code:desktop/src/render_md.rs | A:parse、Md | S:cpui 文本只有一种样式没有富文本 span，所以只做块级解析；认不出来的一律当段落保证画得出来；没配对的 $$ 当普通段落不吞后半段；只去成对强调符，`2 * 3 * 4` 的乘号留着。
+math.rs[KU8L]: F:公式的二维排版：解析分式、根号、上下标、文本、希腊字母与间距以及 aligned/matrix/cases 多行环境，算盒子后经 cpui canvas+Painter 一次性画文字与线段 | R:code:desktop/src/render_md.rs | A:is_typesettable、Node、Grid、Ext | S:先量后排再一次性画（Painter::measure 问宽度）；认不出的命令原样留着、认不出的环境整体退回源码（is_typesettable）；分式分子分母缩到 0.92、上下标缩到 0.7 并抬/压基线；基线口径 TOP_TO_BASELINE=0.85 与 cpui baseline_in 对齐；根号三段折线加横线、横线长度按排好的被开方块宽收尾；Vmatrix 双竖线按单竖线画。
+render_md.rs[EU7L]: F:Markdown 渲染：把解析块摊成 cpui 组件（标题三档字号、代码块等宽+底色+高亮、引用底纹、表格对齐、块级公式走 math），并缓存解析与高亮结果 | R:code:desktop/src/markdown.rs,code:desktop/src/highlight.rs,code:desktop/src/math.rs,code:desktop/src/visual.rs | A:Markdown::parse、draw | S:解析贵故缓存（按块 rev 在 visual 里管，文本变了才重算）；代码块最多画 60 行；块间距靠上内边距分档（标题 12/8、正文 4、围栏块 8）；表格列数取最宽一行并补空串（cpui table 少一格会 debug_assert 崩）。
+snapshot.rs[TQ6T]: F:离屏渲染：不建窗口把界面画进内存再存成 32 位 BMP，支持深浅两套主题与多帧收敛 | R:code:desktop/src/demo.rs,code:desktop/src/main.rs | A:render | S:帧数默认跑够让间距/贴底收敛；出图与真窗同一套字体（font_set）；BMP 像素 0xAARRGGBB 写文件要转 BGRA 且自下而上，alpha 统一写 0xff。
+startup.rs[RW7M]: F:启动期三件事：GUI 输出重定向到 console.log 或命令行接管父控制台、单实例互斥体与按标题找窗口、首帧看门狗把隐藏创建的窗口显示出来 | R:code:desktop/src/main.rs,code:desktop/src/log.rs | A:prepare_output、already_running、focus_existing、claim_window、arm_window | S:互斥体只覆盖 Local\ 命名空间，跨完整性级别时 CreateMutexW 会失败，所以 claim_window 另按窗口标题枚举兜底（窗口叠出好几个的来源）；命令行用法下若 stdout 已被重定向到管道/文件必须原样留着，否则 $out = app.exe --probe 白写；--minimized 先把窗口挪到屏外显示再藏进托盘避免开机闪一下。
+tabs.rs[EU7M]: F:顶部标签栏：一个窗口内多开会话（主会话与子代理会话并列）的绘制与点击回动作（选中/关闭/新建/切 Git 面板），不持状态 | R:code:desktop/src/app.rs | A:bar、Tab、TabTarget、Action | S:两类标签代价不同：切主会话要重起内核，切子代理标签只是换只读正文；按可用宽度算能摆几格（至少 1 最多 6）且只摆当前标签收尾的几格，免得把末尾 Git/新建顶出窗口；blank 标记空占位会话，点回来时复活成新空会话而不是报错。
+toolcard.rs[EU8L]: F:对话块渲染：用户气泡、助手 Markdown、提示/错误、工具卡（步骤行+折叠正文+diff 预览+图片预览）与思考段，含缓存形态 Card/Thought 与估高函数 | R:code:desktop/src/diff.rs,code:desktop/src/visual.rs,code:desktop/src/chat.rs | A:draw、card、thought、card_height、thought_height、block_height、approval_preview | S:与 TUI 同规则：标题一行状态色图标+正式名+参数上下文+增删统计，正文缩进铺进消息流不再套定高滚动框（滚轮回翻不再被拽回）；改文件预览最多 80 行、收起正文留首 2 尾 2 行、单行截 400 字、普通输出展开封顶 2000 行；估高常数（STEP_ROW_H=22、行距 18、缩进 28）必须与实量对齐，否则折叠/展开整列会跳；审批预览有 diff 画 diff 否则回落 JSON。
+tray.rs[IU8L]: F:系统托盘与主窗口显隐：后台线程自建隐藏窗口挂 Shell_NotifyIconW，右键菜单/气泡/悬停提示/图标状态，按进程号+标题枚举找主窗口，关窗即隐藏到托盘 | R:code:desktop/src/tray/icon.rs,code:desktop/src/tray/ico.rs,code:desktop/src/main.rs | A:start、stop、close_allowed、hide_main、show_main、notify、set_state、set_tip、pulse、take_actions | S:菜单回调在托盘线程改不了界面状态，只能排进队列由界面下一帧取走执行；图标自己画（tray::icon）不用系统通用图标；生成中靠 pulse(80ms) 叫醒界面图标才转；非 Windows 整块退化成空实现（ready 恒假、关窗就是关窗）；主循环退出后 main.rs 必须调 stop()。
+ui.rs[EU9L]: F:外壳：自绘标题栏（最小化/最大化/关闭/展开侧栏与拖动区）、侧栏（品牌、导航、工作区、用量、任务清单、运行状态，中段可滚两头固定）、发送钮、底部遥测与右侧 Git 变更面板 | R:code:desktop/src/app.rs,code:desktop/src/git.rs,code:desktop/src/chrome.rs | A:titlebar、sidebar、send_button、telemetry、git_panel、SIDEBAR_WIDTH、GIT_PANEL_WIDTH | S:不持状态不发命令，数据由 app 传入、动作以返回值交回；侧栏中段滚动上限必须用「窗口底 − 列顶 − 头 − 脚」算（拿列自身高度算等于没上限）；标题栏每帧 chrome::sync 防 winit 重贴系统标题栏。
+views.rs[EU8L]: F:整页视图：会话列表（按工作区分组/新建/切换/改名/两下删除）、九栏设置页（运行期/模型/工具/子代理/提示词/MCP/Skills/项目/诊断）加配置段与实体清单栏、模型选择器、子代理与后台任务页 | R:code:desktop/src/configview.rs,code:desktop/src/entityview.rs,code:desktop/src/agentview.rs,code:desktop/src/app.rs | A:View、SettingsTab、SettingsData、SettingsAction、SessionsAction、TasksAction、sessions、settings、tasks、model_picker | S:只读数据只回动作不碰后端；SettingsTab::Config/Entities 覆盖 TUI 纯配置页与六份结构化清单，parse 认 config:<段> 与 entities:<集合>；数据包一次传省得参数十几个。
+visual.rs[PW6M]: F:会话正文渲染缓存：按块 id + 内容版本 rev 缓存解析好的 Markdown、工具卡 Card、思考段 Thought，版本变了才重算 | R:code:desktop/src/chat.rs,code:desktop/src/render_md.rs,code:desktop/src/toolcard.rs | A:VisualCache、markdown、card、thought、forget、clear、drop_thoughts | S:即时模式每帧重铺可见块，不缓存则滚动一顿一顿；估高与绘制必须读同一份缓存否则数对不上整列跳；正文列宽变了只作废思考段（其余与宽度无关）。
+
+===/<repository>/desktop/src/tray/===
+ico.rs[XW6S]: F:把算出来的图标写成多尺寸 Windows .ico 文件（ICONDIR + 每档 32 位 BMP DIB + 1bpp 掩码），供 build.rs 用 rc.exe 编进 exe 资源 | R:code:desktop/src/tray/icon.rs,code:desktop/build.rs | A:write | S:每档单独重画不靠缩放；不用 PNG 压缩条目（老图标缓存与安装器认不全）；全透明像素 RGB 一起清零缩小边缘不发黑；biHeight 写两倍（颜色+掩码），掩码全零按 alpha 走。
+icon.rs[KU8L]: F:自绘图标像素与 HICON：从 assets/omnicrawl.png 抠出薯片（亮度作 alpha、颜色归一），叠圆角渐变底与状态环，3×3 超采样算出 RGBA，再经 CreateDIBSection+CreateIconIndirect 裹成 HICON | R:code:desktop/src/tray.rs,code:desktop/src/tray/ico.rs,code:desktop/src/main.rs | A:rgba、rgba_at、hicon、State | S:窗口图标、托盘图标、.ico 与 exe 资源全部同源这份像素；状态只靠颜色与环（空闲满环、生成中扫掠弧、有事等你琥珀、下载中进度环），32 像素上写不下字；3×3 超采样按预乘累加再除回，否则透明边缘发灰；CreateIconIndirect 已复制位图可立即释放；整份仓库只有一个薯片不要另画。
+
+===/<repository>/desktop/vendor/cpui/===
+.cargo_vcs_info.json[FZ3T]: F:cargo 发布时写入的源码版本记录，记 vendored cpui 对应的上游 git sha1 与在仓库内的路径 | R:code:desktop/vendor/cpui/Cargo.toml | A:- | S:自动生成不要手改，升级上游时整份替换。
+Cargo.toml[FV7M]: F:cargo 生成的 cpui 0.3.0 发布清单：包元数据、feature（i18n/jpeg/png/webp/word-break）、lib 与 example/test 目标，并加了本地 [workspace] 段 | R:code:desktop/vendor/cpui/Cargo.toml.orig,code:desktop/Cargo.toml | A:- | S:自动生成，改依赖/feature 要同步 Cargo.toml.orig；本地加的 [workspace] 让 vendored 副本自成工作区能在里面跑自己的测试，否则被当作 desktop 成员目录却不在成员表里而报错；作为路径依赖被 desktop 使用时行为不变。
+Cargo.toml.orig[FV6S]: F:cpui 仓库里的原始清单：依赖（cpui-render/cpui-icons/winit/unicode-*/accesskit/icu_segmenter 及可选 fluent/zune-jpeg/image-webp）与 features | R:code:desktop/vendor/cpui/Cargo.toml | A:- | S:上游发布清单由它生成，改依赖以它为源；integration 测试需 cpui-test 所以发布清单排除了 tests/integration。
+LICENSE[SZ4M]: F:cpui 的 Apache License 2.0 全文 | R:code:desktop/vendor/cpui/NOTICE | A:- | S:随 vendored 副本分发必须保留。
+NOTICE[SZ3T]: F:cpui 的版权与归属声明：Chenyme 与 DEEIX AI，Apache-2.0，渲染层源自 Winc | R:code:desktop/vendor/cpui/LICENSE | A:- | S:许可证不授予使用 CPUI 名称与 logo 的权限。
+README.md[SZ6S]: F:cpui 框架自述：CPU 渲染、无 GPU、即时模式、链式样式、40+ 控件与平台支持 | R:code:desktop/vendor/cpui/Cargo.toml | A:- | S:文中内存/体积/耗时是上游宣传数据，非本仓库实测。
+
+===/<repository>/desktop/vendor/cpui/android/java/dev/cpui/===
+CpuiActivity.java[IU7S]: F:Android 侧的 NativeActivity 子类：让输入法能向 CPUI 文本框组合文字，并把返回键与系统栏 insets 转给 CPUI | R:code:desktop/vendor/cpui/android/java/dev/cpui/CpuiInputView.java | A:backEvent、insetsChanged | S:要在 manifest 里用它代替 android.app.NativeActivity；返回键从 Android 13 起走 OnBackInvokedCallback。
+CpuiInputConnection.java[IU7M]: F:Android 输入法连接：把组合中的文本作为 CPUI 的 preedit、上屏文本提交给 CPUI 并清空缓冲区，空缓冲区的删除请求变成退格 | R:code:desktop/vendor/cpui/android/java/dev/cpui/CpuiInputView.java | A:textEvent | S:事件类型固定为 COMMIT/PREEDIT/BACKSPACE/ENTER/KEY 五种，改常量要两处（Java 与 Rust 侧）同步。
+CpuiInputView.java[IU6T]: F:Android 隐形输入视图：CPUI 文本框获得焦点时抢焦点并向输入法提供 InputConnection | R:code:desktop/vendor/cpui/android/java/dev/cpui/CpuiInputConnection.java | A:onCreateInputConnection | S:只在 active 时才是文本编辑器，否则返回 null。
+
+===/<repository>/desktop/vendor/cpui/examples/===
+canvas.rs[XU5T]: F:cpui 示例：在 ui.canvas 里画 48 根柱状波并随刷新率动画 | R:code:desktop/vendor/cpui/examples/hello.rs | A:- | S:只作框架用法演示，不参与桌面端构建。
+catalog.rs[XU5T]: F:cpui 示例入口：以 900×760 窗口打开控件目录（common/catalog.rs） | R:code:desktop/vendor/cpui/examples/common/catalog.rs | A:- | S:一行一个控件，供文档与快照测试共用。
+gallery.rs[XU5T]: F:cpui 示例入口：以 1040×720 窗口打开控件画廊 | R:code:desktop/vendor/cpui/examples/common/gallery.rs | A:- | S:-
+hello.rs[XU5T]: F:cpui 入门示例：按钮、复选框、文本输入与计数 | R:code:desktop/vendor/cpui/README.md | A:- | S:-
+i18n.rs[XU5T]: F:cpui 示例：用 Fluent 文件提供运行时可切换的中英文翻译 | R:code:desktop/vendor/cpui/examples/locales/en-US/app.ftl,code:desktop/vendor/cpui/examples/locales/zh-CN/app.ftl | A:- | S:需 --features i18n 才能跑。
+icons.rs[XU5T]: F:cpui 示例入口：以 880×640 窗口打开图标浏览器 | R:code:desktop/vendor/cpui/examples/common/icons.rs | A:- | S:-
+list.rs[XU5T]: F:cpui 示例：10 万行虚拟列表 | R:code:desktop/vendor/cpui/README.md | A:- | S:演示只画可见行的虚拟化能力。
+overlay.rs[XU5T]: F:cpui 示例：无装饰、置顶、圆角透背景、锁定后鼠标穿透的秒表悬浮窗 | R:code:desktop/vendor/cpui/examples/theme.rs | A:- | S:-
+theme.rs[XU5S]: F:cpui 示例：运行时切换外观、灰度、强调色、字号、圆角与密度 | R:code:desktop/vendor/cpui/examples/windows.rs | A:- | S:-
+windows.rs[XU5S]: F:cpui 示例：多窗口（各自独立的笔记窗口 + 统一改主题的设置窗） | R:code:desktop/vendor/cpui/examples/theme.rs | A:- | S:演示一进程多窗口的用法。
+
+===/<repository>/desktop/vendor/cpui/examples/common/===
+catalog.rs[XU7L]: F:共享的控件目录：每个控件一行，涵盖全部 40+ 控件与 actions 命令演示 | R:code:desktop/vendor/cpui/examples/catalog.rs | A:- | S:同时被 catalog 示例与快照测试使用，改控件 API 要同步这里。
+gallery.rs[XU7L]: F:共享的控件画廊：文档站与快照测试共用的多控件展示界面 | R:code:desktop/vendor/cpui/examples/gallery.rs | A:- | S:与 catalog 的区别是排版成画廊而非每控件一行。
+icons.rs[XU7L]: F:图标浏览器：按类别分组、可搜索的全部内置图标网格，点击复制 IconName 路径 | R:code:desktop/vendor/cpui/examples/icons.rs | A:- | S:带中文检索词表；示例与文档站图标页共用。
+picture.rs[XU5T]: F:示例用的 480×320 风景位图，程序化生成 RGBA（天空、太阳、两道山） | R:code:desktop/vendor/cpui/examples/common/catalog.rs | A:- | S:按两倍尺寸绘制以在高密度屏保持清晰。
+
+===/<repository>/desktop/vendor/cpui/examples/locales/en-US/===
+app.ftl[XU5T]: F:i18n 示例的英文 Fluent 翻译（笔记窗口标题、文件计数复数、添加/删除） | R:code:desktop/vendor/cpui/examples/i18n.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/examples/locales/zh-CN/===
+app.ftl[XU5T]: F:i18n 示例的中文 Fluent 翻译（与 en-US 同键） | R:code:desktop/vendor/cpui/examples/i18n.rs | A:- | S:与英文版键集必须一致。
+
+===/<repository>/desktop/vendor/cpui/src/===
+access.rs[KG8L]: F:无障碍：把界面描述成 AccessKit 树并执行辅助技术请求的动作，控件在此登记 Access | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:只有辅助技术开启时才建树；改控件登记方式要与上游同步。
+action.rs[KG8L]: F:动作与键位表：由快捷键、按钮与菜单项触发的命名命令（actions! 宏声明） | R:code:desktop/vendor/cpui/src/input.rs | A:- | S:动作靠 TypeId 区分类型，同名不同命令不冲突。
+app.rs[KG8L]: F:应用入口：App trait、Options 窗口选项与 run() 启动事件循环 | R:code:desktop/vendor/cpui/src/app/runner.rs,code:desktop/vendor/cpui/src/app/view.rs | A:App、Options、run、Waker、AppControl | S:桌面端依赖的公开入口；改签名会牵动 desktop 全部界面文件。
+clipboard.rs[KG6M]: F:剪贴板图片：无论系统内部什么格式，读写都统一成 PNG（clipboard_image / copy_image） | R:code:desktop/src/clipboard.rs | A:- | S:读取上限 256MB（解码后）；只处理图片，文本与文件仍由桌面端自己读 Win32。
+context.rs[KG8L]: F:界面状态与帧流水线：复用缓冲区让稳定界面零分配，含 damage/focus/glide/images/labels/pointer/settings/snap/text/touch 子模块 | R:code:desktop/vendor/cpui/src/context/damage.rs,code:desktop/vendor/cpui/src/context/focus.rs | A:Context | S:局部重绘与焦点、按键接管都在这一层；桌面端依赖的 take_key/claim_keys 属 focus.rs。
+date.rs[KD7M]: F:日历日期与时刻类型（Date 显示 2026-03-09，按时间排序），供 calendar/date_picker 控件使用 | R:code:desktop/vendor/cpui/src/lib.rs | A:- | S:Date 是不带时区的格里高利历日期。
+doctest.rs[TQ6T]: F:把文档示例离屏跑两帧的测试夹具 | R:code:desktop/vendor/cpui/src/offscreen.rs | A:- | S:只用于 doctest，不参与运行期。
+drag_out.rs[KD7M]: F:把文本或文件从窗口拖到其它程序：拖出内容（文本/文件/两者）的数据类型与 Ui::drag_out | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:系统执行拖放并回报结束方式。
+edit.rs[KD7M]: F:按字形簇的输入编辑（Unicode 词边界移动）与输入框的撤销历史 | R:code:desktop/vendor/cpui/src/input.rs | A:- | S:按字形簇退格/删除整簇或选区，按字节算会把 emoji 拆坏。
+element.rs[KD6S]: F:布局节点要画什么，以及记录的画布绘制指令（PathList 等） | R:code:desktop/vendor/cpui/src/paint.rs | A:- | S:-
+file_dialog.rs[KD7M]: F:系统文件/目录选择与保存对话框（Ui::file_dialog），异步结果按 id 取回 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:桌面端打开工作区与附件选择用 file_dialog_result(id)；对话框结果晚一帧回来，每帧都得问。
+i18n.rs[KD8L]: F:应用自身文本的 Fluent 翻译：Translations 按语言加载 .ftl，t! 按消息 id 取当前语言，Ui::set_language 切换 | R:code:desktop/vendor/cpui/src/locale.rs | A:Translations、t!、set_language | S:翻译全进程共享；需 --features i18n。
+id.rs[KD6T]: F:跨帧稳定的控件 id：由父 id 加位置或显式 key 派生，配 IdSet/IdMap | R:code:desktop/vendor/cpui/src/ui.rs | A:Id、IdSet、IdMap | S:稳定 id 是焦点、动画、滚动状态跨帧保持的前提。
+inertia.rs[KD7M]: F:惯性滚动：触摸拖动后的减速与鼠标滚轮刻度的滑行 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:每毫秒保留速度比例 DECELERATION=0.998；改它会影响所有滚动的手感。
+input.rs[KD8L]: F:一帧的输入状态：指针、滚轮、按键（Key）、文本与输入法输入，含 Shortcut | R:code:desktop/vendor/cpui/src/context/pointer.rs | A:Input、Key、Shortcut、CursorIcon | S:桌面端读 ui.input() 的 keys/pointer/scroll/pressed；Key 枚举无字母变体，字母组合键用 Shortcut::new('z').ctrl()；textarea 直接读 input.keys，所以浮层要用 ui.take_key 摘键。
+layout.rs[KD8L]: F:弹性布局：自底向上贴合内容、自顶向下分配空间再定位；节点按前序存储使子树连续，缓冲区跨帧复用 | R:code:desktop/vendor/cpui/src/style.rs | A:- | S:布局顺序（fit→distribute→place）是行为契约；桌面端依赖 fill() 在同一趟布局定高。
+lib.rs[KD6S]: F:cpui crate 模块根：声明各模块并重导出 App、Ui、Style、Theme、Options、run 等公开面，含 crate 级文档与示例 | R:code:desktop/vendor/cpui/src/app.rs,code:desktop/vendor/cpui/src/ui.rs | A:- | S:桌面端只依赖这份公开面；改导出会牵动全部界面文件。
+locale.rs[KD7L]: F:框架自带文本（Locale）：警示框按钮、触摸编辑菜单等内置文案，内建 en/zh_cn/zh_tw/ja/ko 等语言 | R:code:desktop/vendor/cpui/src/i18n.rs | A:Locale | S:与 i18n.rs 的应用文本分开：这里是框架自己的界面文案。
+motion.rs[KD7M]: F:动画时长与缓动曲线（Ui::animate_with 用） | R:code:desktop/vendor/cpui/src/context.rs | A:Easing | S:五种 Easing；主题 motion=0 时不做动画。
+offscreen.rs[KD7M]: F:无窗口离屏绘制：Offscreen 目标把界面画进内存并给出快照 | R:code:desktop/src/snapshot.rs | A:Offscreen、Snapshot | S:桌面端 --snapshot 离屏出图直接依赖；字体要用与真窗同一套 FontSet。
+paint.rs[KD8L]: F:按前序绘制布局树：颜色、圆角、路径、描边、文字与图像 | R:code:desktop/vendor/cpui/src/element.rs | A:- | S:绘制与 damage 比较共用同一份 paint 结果。
+platform.rs[KD8L]: F:winit 没有的平台能力，经统一接口供事件循环调用，按目标平台分派 android/apple/linux/web/windows 子模块 | R:code:desktop/vendor/cpui/src/app/runner.rs | A:- | S:平台实现分开编译，桌面端（Windows）只编 windows 分支。
+rich.rs[KD8L]: F:带样式 run 的段落：跳 run 测量、每行拆片、字节与位置互映、绘制；run 依次排在 Context::strings 且共享字号 | R:code:desktop/vendor/cpui/src/ui/rich_text.rs | A:- | S:行折行同纯文本（见 wrap），每行按跨的 run 与书写方向拆片并按视觉顺序排；run 共享字号是行高一致的前提。
+style.rs[KD8L]: F:布局与外观样式（链式方法）：尺寸/边距/间距/背景/圆角/字体/边框等，长度均为逻辑像素 | R:code:desktop/vendor/cpui/src/theme.rs | A:Style | S:桌面端依赖的 .fill()/.min_h()/.overflow_hidden() 等都在这里；文档已警告 overflow_hidden 会把多行容器压扁。
+theme.rs[KD8L]: F:设计令牌（Theme）：颜色、字号、圆角、密度与明暗两套 | R:code:desktop/vendor/cpui/src/style.rs | A:Theme | S:桌面端配色只经 ui.theme() 取，不硬编码十六进制；语义色（success/warning/danger）是按钮底色，当文字用时桌面端经 ink::on 压对比度。
+ui.rs[KD9L]: F:即时模式界面构建器 Ui：声明式控件调用（按钮/文本/输入框/容器/图像/画布/弹层/对话框等）、交互结果（Response）与 Waker/焦点/快捷键入口 | R:code:desktop/vendor/cpui/src/style.rs,code:desktop/vendor/cpui/src/theme.rs | A:Ui、Response、Widget、Kind | S:控件位置来自上一帧布局，所以交互结果在声明处就能拿到；控件 id 由父 id/类型/序号派生，会变的列表要 ui.key；桌面端全部界面调用的入口。
+window.rs[KD8L]: F:Window：窗口身份、开关、标题栏、焦点、请求注意力、屏幕、原生句柄与应用徒标 | R:code:desktop/vendor/cpui/src/app.rs | A:Window | S:桌面端 main.rs 建窗 Options、startup.rs 按标题枚举找窗口都绕不开它；cpui 不给托盘能力，桌面端自建隐藏窗口做托盘。
+wrap.rs[KD8L]: F:无分配的换行：按 Unicode 断行规则与 \n 折行，超宽不可断 run 按字形簇拆，尾空格不占宽，标点挤压按 joint 测量，样式 run 按各自范围测 | R:code:desktop/vendor/cpui/src/wrap/breaks.rs | A:- | S:桌面端 toolcard.rs 估高用的 line_advance(size)=max(size*1.5, 字体度量) 与这里的折行口径必须一致，否则估高与实排不符整列跳。
+
+===/<repository>/desktop/vendor/cpui/src/app/===
+runner.rs[KG8L]: F:多窗口与事件循环：把系统事件转成 Input 并按需绘制，每个窗口各自一份界面状态、应用与字形缓存共享 | R:code:desktop/vendor/cpui/src/app/view.rs | A:- | S:空闲时不画帧，靠 Waker 请求重绘。
+touch.rs[KG6S]: F:触摸手势：把手指事件变成点击、拖动滚动与长按 | R:code:desktop/vendor/cpui/src/app/view.rs | A:- | S:长按 500ms 以上算次要按压且抬起不算点击。
+view.rs[KG8L]: F:单个窗口：界面状态、系统窗口与渲染器、事件同步与输出同步 | R:code:desktop/vendor/cpui/src/app/runner.rs | A:- | S:桌面端遇到的首帧不显示问题源于窗口先隐藏创建，Windows 隐藏窗口收不到 WM_PAINT（desktop startup.rs 有看门狗）。
+
+===/<repository>/desktop/vendor/cpui/src/app/touch/===
+tests.rs[TQ6L]: F:触摸手势的单元测试 | R:code:desktop/vendor/cpui/src/app/touch.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/clipboard/===
+tests.rs[TQ6T]: F:剪贴板图片编解码的单元测试 | R:code:desktop/vendor/cpui/src/clipboard.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/context/===
+damage.rs[KG8L]: F:渲染提示与局部重绘：逐帧比较节点绘制结果找出变化区域，只重画受影响部分 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:基础矩形数与非基础矩形数各有上限，超出折成并集边界。
+focus.rs[KG7M]: F:键盘：焦点移动、把焦点控件滚入视野、被认领的按键与 Esc 处理 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:claim_keys 只是让 key_pressed 不再报告，挡不住 textarea 自己读 input.keys（桌面端用 take_key 从输入里摘掉）；处理顺序决定浮层能否抢到键。
+glide.rs[KG6T]: F:代码驱动滚动（List::scroll_smooth）的滑行剩余距离与「是否同一位置」判定 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:同一位置按半像素或该量级的最小步长判，百万行列表才能到站。
+images.rs[KP6S]: F:缩小绘制图像时按尺寸平均一次并保留结果，重绘时直接拷像素而不再重复平均 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:缓存只在图像显示期间保留；改平均算法会影响缩略图观感。
+labels.rs[KP6S]: F:保留上一趟的换行标签结果：测量文本并折行的开销比其余布局都贵且少变，故缓存复用 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:文本变了必须失效，否则界面显示旧折行。
+pointer.rs[KP8L]: F:指针处理：悬停、点击、拖动、滚轮路由，以及一次按下落在哪个弹层里 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:弹层归属决定按下是否被上层先接（桌面端多处浮层依赖）。
+settings.rs[KP8L]: F:界面设置：主题、外观、语言、insets、键位表、唤醒器与窗口 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:桌面端调用 set_appearance 与 waker 都在这一层。
+snap.rs[KP6S]: F:滚动区停在某个子项上的吸附（Container::snap_start） | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:-
+tests.rs[TQ6T]: F:过渡动画测试：两个方向都快起慢停，反向从当前显示值继续 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:-
+text.rs[KP8L]: F:标签文本：折行、选择、复制与位置映射 | R:code:desktop/vendor/cpui/src/context.rs | A:- | S:与 labels.rs 的分工：那里缓存折行结果，这里做选择/复制/坐标换算。
+touch.rs[KP6S]: F:触摸文本选择：长按、拖动把手与编辑菜单 | R:code:desktop/vendor/cpui/src/context/text.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/context/touch/===
+tests.rs[TQ7M]: F:触摸选择与离屏渲染的交互测试 | R:code:desktop/vendor/cpui/src/context/touch.rs | A:- | S:用 Offscreen 离屏驱动，无需窗口。
+
+===/<repository>/desktop/vendor/cpui/src/edit/===
+tests.rs[TQ6T]: F:输入编辑测试：整字形簇退格/删除与选区 | R:code:desktop/vendor/cpui/src/edit.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/inertia/===
+tests.rs[TQ6S]: F:惯性滚动测试 | R:code:desktop/vendor/cpui/src/inertia.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/input/===
+tests.rs[TQ6T]: F:输入测试：按键之后的文本要等下一趟处理等 | R:code:desktop/vendor/cpui/src/input.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/layout/===
+tests.rs[TQ7L]: F:弹性布局单元测试（固定尺寸、分配与定位） | R:code:desktop/vendor/cpui/src/layout.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/motion/===
+tests.rs[TQ6T]: F:缓动曲线测试 | R:code:desktop/vendor/cpui/src/motion.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/platform/===
+android.rs[KD8L]: F:Android 平台能力（JNI）：insets、系统栏图标、深色模式、剪贴板与经 CpuiActivity 输入视图的输入法支持，及 NDK 帧回调 | R:code:desktop/vendor/cpui/src/platform.rs,code:desktop/vendor/cpui/android/java/dev/cpui/CpuiActivity.java | A:- | S:只 Android 目标编译，Windows 桌面端不编。
+apple.rs[KD7M]: F:Apple 平台能力（winit 缺的）：帧节奏、剪贴板、输入法直出文本、文件对话框、退出前询问与 Dock、iOS 系统文本框输入 | R:code:desktop/vendor/cpui/src/platform.rs | A:- | S:只 Apple 目标编译。
+badge_icon.rs[KD5T]: F:把应用徽标画成图标（Windows 任务栏按钮上的覆盖图） | R:code:desktop/vendor/cpui/src/platform/windows/badge.rs | A:- | S:文字过小则截断改画圆点。
+drops.rs[KD6T]: F:其它程序拖到窗口上的内容（Windows 与 macOS），由系统拖放目标报告并保存到窗口每帧读取一次 | R:code:desktop/vendor/cpui/src/platform.rs | A:- | S:每帧读一次即清空。
+linux.rs[KD8L]: F:Linux/Unix 剪贴板文本与图片（X11 CLIPBOARD，Wayland 经 XWayland）；文件对话框在 file_dialog，桌面设置来自 portal 与 X11 的 xsettings | R:code:desktop/vendor/cpui/src/platform/linux/file_dialog.rs,code:desktop/vendor/cpui/src/platform/linux/portal.rs,code:desktop/vendor/cpui/src/platform/linux/xsettings.rs | A:- | S:后台线程独占连接；图片大者分块收；超过 X11 请求上限的文本发不出去；只 Unix 目标编译。
+screens.rs[KD6S]: F:屏幕位置（逻辑像素，即窗口摆放坐标）：macOS 系统坐标本身是逻辑的，其余平台屏幕按物理像素排列且缩放不同，故从主屏向外按相邻重排（同浏览器做法） | R:code:desktop/vendor/cpui/src/platform.rs | A:- | S:直接各自除缩放会在屏幕间留缝或重叠。
+tests.rs[TQ6S]: F:平台层测试：剪贴板换行转换、快捷键、屏幕布局与 X11 工作区 | R:code:desktop/vendor/cpui/src/platform.rs | A:- | S:-
+time.rs[KD5T]: F:今天的本地日期（std 只有 UTC）与当前用户 id | R:code:desktop/vendor/cpui/src/platform.rs | A:- | S:浏览器下 Instant 用 web-time（std 的 Instant::now 会 panic）。
+web.rs[KD6S]: F:浏览器平台：页面 canvas、剪贴板、本地日期与控制台 | R:code:desktop/vendor/cpui/src/platform.rs | A:- | S:经 wasm_bindgen；桌面端（Windows）不编。
+windows.rs[KD8M]: F:Windows 平台能力（winit 缺的）：剪贴板文本与图片、文件对话框、系统外观、任务栏徽标、鼠标穿透窗口、合成同步帧、触控板平移缩放、新缩放建议位置、无装饰窗口的 Snap Layouts 与内容外缩放框 | R:code:desktop/vendor/cpui/src/platform.rs,code:desktop/vendor/cpui/src/platform/windows/appearance.rs | A:- | S:桌面端（Windows）用的就是这一支；它解释了不少 chrome.rs 里遇到的系统边框与白边现象。
+
+===/<repository>/desktop/vendor/cpui/src/platform/android/===
+frame_clock.rs[KD6T]: F:Android 上按显示刷新请求重绘（系统帧回调），对应 Apple 的 DisplayLink | R:code:desktop/vendor/cpui/src/platform/android.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/platform/apple/===
+clipboard.rs[KD6S]: F:Apple 剪贴板文本与图片：macOS 用 NSPasteboard，iOS 用 UIPasteboard | R:code:desktop/vendor/cpui/src/clipboard.rs | A:- | S:-
+delegate.rs[KD6S]: F:macOS 应用委托方法（winit 未实现）：退出前先问应用、重开已运行应用时通知它 | R:code:desktop/vendor/cpui/src/platform/apple.rs | A:- | S:-
+display_link.rs[KD6S]: F:macOS/iOS 用 CADisplayLink 做帧节奏 | R:code:desktop/vendor/cpui/src/platform/apple.rs | A:- | S:-
+dock.rs[KD5T]: F:macOS Dock：把应用提到前面、请求注意力与图标徽标 | R:code:desktop/vendor/cpui/src/platform/apple.rs | A:- | S:-
+drag.rs[KD7M]: F:Apple 拖出：用窗口视图的拖拽会话把文本或文件拖到其它程序并回报结束方式 | R:code:desktop/vendor/cpui/src/drag_out.rs | A:- | S:-
+drop.rs[KD7M]: F:Apple 拖入：经窗口视图的拖放目标接收其它程序拖来的文件/文本/链接并报告指针位置 | R:code:desktop/vendor/cpui/src/platform/apple.rs | A:- | S:winit 只登记了文件且不报位置，所以视图自己也登记并先接管拖放。
+file_dialog.rs[KD6S]: F:macOS 文件对话框（NSOpenPanel/NSSavePanel），app-modal 方式运行 | R:code:desktop/vendor/cpui/src/platform/apple.rs | A:- | S:winit 禁止重入，故用一次性运行循环定时器在事件之外打开对话框。
+inserted.rs[KD6S]: F:macOS 输入法在按键时直接提交的文本 | R:code:desktop/vendor/cpui/src/platform/apple.rs | A:- | S:-
+text_field.rs[KD7M]: F:iOS 文本输入：经隐形系统 UITextField，组合中文本作 preedit、完成文本提交并清空，空字段退格报 Backspace、回车报 Return | R:code:desktop/vendor/cpui/src/platform/apple.rs | A:- | S:winit 的 iOS 视图只实现 UIKeyInput 不实现 UITextInput，拼音等输入法在那里无法组合，所以自建此通道。
+title_bar.rs[KD6S]: F:macOS 集成标题栏：窗口按钮位置、双击行为与是否缩放 | R:code:desktop/vendor/cpui/src/platform/apple.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/platform/apple/drop/===
+tests.rs[TQ6S]: F:Apple 拖放目标测试 | R:code:desktop/vendor/cpui/src/platform/apple/drop.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/platform/badge_icon/===
+tests.rs[TQ6T]: F:徽标图标绘制测试 | R:code:desktop/vendor/cpui/src/platform/badge_icon.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/platform/linux/===
+dbus.rs[KD7L]: F:自实现的 D-Bus 会话总线连接：消息编解码（portal 设置与文件选择器只需几个调用与信号，不值得引库） | R:code:desktop/vendor/cpui/src/platform/linux/portal.rs | A:- | S:走 UnixStream，带超时。
+file_dialog.rs[KD7M]: F:Linux 文件对话框：优先桌面 portal 文件选择器（Flatpak 等沙盒允许），否则 zenity/kdialog（KDE 先试 kdialog），都没有则无对话框 | R:code:desktop/vendor/cpui/src/platform/linux.rs | A:- | S:在单独线程上等结果。
+portal.rs[KD7M]: F:从 XDG 桌面 portal（org.freedesktop.portal.Settings）读浅/深色外观与 GNOME 字体设置、文本缩放因子 | R:code:desktop/vendor/cpui/src/platform/linux/dbus.rs | A:- | S:winit 在 X11 不知道外观、在 Wayland 不报告变化，且 Wayland 下只有 portal 能拿到 GNOME 字体与缩放；后台线程读并监听变化。
+wayland.rs[KD6S]: F:把 Wayland 窗口经 xdg-foreign 导出，使 portal 对话框能像相对其父窗口一样浮在其上 | R:code:desktop/vendor/cpui/src/platform/linux/file_dialog.rs | A:- | S:-
+xsettings.rs[KD7M]: F:X11 下的桌面字体设置：优先 XSETTINGS（设置守护发布），否则 Xft.* X 资源 | R:code:desktop/vendor/cpui/src/platform/linux/portal.rs | A:- | S:后台线程读取，两者任一变化或另一个设置守护接管时重读。
+
+===/<repository>/desktop/vendor/cpui/src/platform/linux/dbus/===
+tests.rs[TQ7M]: F:D-Bus 编解码与 portal 设置读取的测试 | R:code:desktop/vendor/cpui/src/platform/linux/dbus.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/platform/linux/file_dialog/===
+tests.rs[TQ6S]: F:Linux 文件对话框的 portal/zenity/kdialog 响应解析测试 | R:code:desktop/vendor/cpui/src/platform/linux/file_dialog.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/platform/linux/portal/===
+tests.rs[TQ5T]: F:portal 测试：从真实会话总线与 portal 读取并接收变化通知 | R:code:desktop/vendor/cpui/src/platform/linux/portal.rs | A:- | S:需要真实 portal 报告深色+BGR 再浅色+灰度（见 scripts/portal-test.sh），普通 CI 环境可能跳过。
+
+===/<repository>/desktop/vendor/cpui/src/platform/linux/xsettings/===
+tests.rs[TQ5T]: F:XSETTINGS 属性解析测试 | R:code:desktop/vendor/cpui/src/platform/linux/xsettings.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/platform/windows/===
+appearance.rs[KD6S]: F:系统浅/深色外观、文字大小与字体平滑 | R:code:desktop/vendor/cpui/src/platform/windows.rs | A:- | S:winit 只在未设主题时跟随系统、设了 theme 后 WM_SETTINGCHANGE 会恢复系统标题栏，所以这里自己读并监听；winit 不读文字大小。
+badge.rs[KD7M]: F:应用徽标作为任务栏按钮的覆盖图标（ITaskbarList3::SetOverlayIcon） | R:code:desktop/vendor/cpui/src/platform/badge_icon.rs | A:- | S:任务栏在窗口显示后才建按钮并丢弃之前设的覆盖图，故子类化窗口在 TaskbarButtonCreated 时重设。
+caption.rs[KD7M]: F:自绘标题栏上 Windows 11 的 Snap Layouts：命中测试把最大化按钮位置答为 HTMAXBUTTON，并把随之而来的非客户消息转成客户消息交 winit | R:code:desktop/vendor/cpui/src/platform/windows.rs | A:- | S:指针在该区域时系统发非客户消息与 mouse leave，不转译则自绘按钮不会被悬停/按下/点击。
+drag.rs[KD7M]: F:用 OLE 把文本或文件从窗口拖到其它程序，拖放运行在系统自己的循环里直到按钮松开 | R:code:desktop/vendor/cpui/src/platform/windows.rs | A:- | S:-
+drop.rs[KD7M]: F:其它程序拖到窗口上的文件/文本/链接，经窗口自有的拖放目标接收并报告指针位置 | R:code:desktop/vendor/cpui/src/platform/drops.rs | A:- | S:窗口建时不带 winit 的拖放目标（它只报文件且不报位置）。
+file_dialog.rs[KD7M]: F:Windows 文件对话框（GetOpenFileNameW/GetSaveFileNameW/SHBrowseForFolderW），在单独线程上运行 | R:code:desktop/vendor/cpui/src/platform/windows.rs | A:- | S:对话框所有者若跨线程会粘住两个输入队列让 UI 循环空转，所以对话框线程上建一个隐藏所有者窗口并同时禁用主窗。
+frame.rs[KD6S]: F:无装饰窗口的系统缩放框：放在窗口左/右/下之外，使内容铺到边且边缘可拖拽 | R:code:desktop/vendor/cpui/src/platform/windows.rs | A:- | S:winit 把整窗给内容并按内容尺寸定窗，这里把框加回去；新缩放的尺寸在 rescale 里一并算。
+frame_clock.rs[KD6S]: F:Windows 合成节奏的帧时钟：线程用 DwmFlush 等每次桌面合成后请求重绘（对应 Apple 的 DisplayLink） | R:code:desktop/vendor/cpui/src/platform/windows.rs | A:- | S:-
+rescale.rs[KD6S]: F:窗口移到另一缩放比的屏幕时按系统建议的位置摆放并只改一次尺寸 | R:code:desktop/vendor/cpui/src/platform/windows.rs | A:- | S:winit 自己的摆放可能把大部分窗口留在原屏，缩放反复切来切去跨不过去；尺寸仍取 winit 设的逻辑内容尺寸加缩放框。
+screens.rs[KD5T]: F:各屏幕工作区及其变化（系统向顶层窗口广播） | R:code:desktop/vendor/cpui/src/platform/screens.rs | A:- | S:-
+touchpad.rs[KD7M]: F:精密触控板的平移与拈合（Direct Manipulation）：跟手并在抬手后继续惯性滑行，而非被系统当成滚轮 | R:code:desktop/vendor/cpui/src/platform/windows.rs | A:- | S:窗口把手势交给自有 viewport，手势进行中每帧问一次。
+
+===/<repository>/desktop/vendor/cpui/src/platform/windows/drag/===
+tests.rs[TQ6T]: F:Windows 拖出测试（IDataObject/IDropSource 格式与按键状态） | R:code:desktop/vendor/cpui/src/platform/windows/drag.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/platform/windows/drop/===
+tests.rs[TQ6S]: F:Windows 拖放目标测试 | R:code:desktop/vendor/cpui/src/platform/windows/drop.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/rich/===
+tests.rs[TQ6S]: F:富文本测试：跨 run 测量、标签保持完整与行内片序 | R:code:desktop/vendor/cpui/src/rich.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/theme/===
+tests.rs[TQ6T]: F:主题测试：文字与其底色对比度 | R:code:desktop/vendor/cpui/src/theme.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/ui/===
+accordion.rs[KD7M]: F:手风琴控件：多个可展开节，除非声明否则一次只开一个 | R:code:desktop/vendor/cpui/src/ui/collapsible.rs | A:- | S:与 collapsible 共用箭头与揭示动画常量。
+avatar.rs[KD7M]: F:头像控件：圆形图片或首字母缩写，以及重叠头像组 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:-
+breadcrumb.rs[KD7M]: F:面包屑控件：当前页面路径，各级可点回上层 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:-
+button.rs[KD8L]: F:按钮控件：primary/ghost/icon_only/small 等变体与图标源 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:桌面端只用 cpui 的 button 做动作、不自己搭控件；tooltip 与 clicked() 都走它。
+calendar.rs[KD8L]: F:月历与日期选择器：选单日或日期范围 | R:code:desktop/vendor/cpui/src/date.rs | A:- | S:-
+canvas.rs[KD8L]: F:Ui::canvas 与 Ui::custom_area：记录绘制指令（文字/线/矩形等）交由 App::paint 或在画布内即时绘制 | R:code:desktop/vendor/cpui/src/ui/painter.rs | A:- | S:桌面端 math.rs 的公式排版就靠 canvas+Painter 画文字与线段。
+checkbox.rs[KD5S]: F:复选框控件 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:-
+collapsible.rs[KD7M]: F:可折叠区域控件 | R:code:desktop/vendor/cpui/src/ui/accordion.rs | A:- | S:箭头与揭示动画常量 ARROW/REVEAL 供 accordion/tabs/reorderable 共用。
+color_picker.rs[KD8L]: F:颜色选择器：显示当前颜色的按钮加选色面板 | R:code:desktop/vendor/cpui/src/ui/painter.rs | A:- | S:-
+combobox.rs[KD8L]: F:下拉组合框：字段是可按文本过滤选项的输入框 | R:code:desktop/vendor/cpui/src/ui/select.rs | A:- | S:与 select 的区别：select 的当前值不在选项里会显示空白（无占位符），combobox 才有 placeholder，所以桌面端「可能不属于本组」的选择用 combobox。
+container.rs[KD9L]: F:容器与样式方法（行/列/边距/间距/背景/圆角/填充等），含 Ui::container 的布局与绘制 | R:code:desktop/vendor/cpui/src/ui/scroll.rs | A:- | S:桌面端所有 ui.container(Style::...) 链式调用来自这里；overflow_hidden 会压扁多行容器、fill() 在同一趟布局定高，是桌面端布局不稳的两大坑。
+drag.rs[KD8L]: F:窗口内控件间的拖拽：把一个控件的值拖到另一个控件上放下 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:与 drag_out.rs（拖到其它程序）不同。
+feedback.rs[KD8L]: F:反馈类控件：徽标（badge）、警告（alert）、转圈（spinner）、键位提示（kbd）与空态（empty） | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:桌面端空态用 empty()；注意其 children 是横排动作区，要竖排就把 column 当唯一子项。
+floating_panel.rs[KD8L]: F:浮在窗口上的面板：用户可拖动与调整大小 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:-
+form.rs[KD8L]: F:表单与字段控件 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:-
+icon.rs[KD7M]: F:来自 cpui-icons 图标集的图标，按描边绘制 | R:code:desktop/vendor/cpui/src/ui.rs | A:IconName、IconCategory | S:桌面端工具卡图标映射全部用 cpui 原生 IconName，无图片资源；图标带缓存。
+image.rs[KD7M]: F:Bitmap（行排的非预乘 RGBA 像素，克隆共享数据）与 ui.image 控件 | R:code:desktop/vendor/cpui/src/ui.rs | A:Bitmap | S:每新建一个 Bitmap 算一张新图并重画，跨帧要保留同一个；桌面端 attach.rs 按 (路径,上限) 缓存 Bitmap 正是为此；cpui 没有图片控件以外的读剪贴板/路径接口。
+list.rs[KD8L]: F:虚拟列表：只构建、布局与绘制可见行 | R:code:desktop/vendor/cpui/src/ui/list/rows.rs | A:- | S:行高可变或有 key 时的行高与视口保持逻辑在 rows.rs。
+menu.rs[KD8L]: F:菜单行控件：右键菜单、菜单栏菜单、弹出框与选择列表共用 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:桌面端命令候选菜单与托盘菜单都依赖它。
+menu_bar.rs[KD7M]: F:窗口内菜单栏控件 | R:code:desktop/vendor/cpui/src/ui/menu.rs | A:- | S:-
+number.rs[KD8L]: F:数字输入与数字类型（含步进器） | R:code:desktop/vendor/cpui/src/ui.rs | A:Num | S:-
+pagination.rs[KD7M]: F:分页控件：按页展示数据时的页码控制 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:-
+painter.rs[KD8L]: F:Ui::canvas 的 Painter：任意坐标画字、线段、矩形等，并提供 measure 量字宽 | R:code:desktop/vendor/cpui/src/ui/canvas.rs | A:Painter | S:桌面端 math.rs 的「先量后排再一次性画」直接依赖 Painter::measure；桌面端遇「一维公式压成斜杠」的问题靠它做二维排版。
+popup.rs[KD8L]: F:弹层类控件：工具提示、弹出框、右键菜单、对话框与警告对话框，画在 overlay 上；开合状态由框架按触发控件或应用 key 持有 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:桌面端用 ui.is_dialog_open("models"/"confirm"/"question"/"net") 控制底层滚动；ui.dialog 宽度写死 512，所以大图查看器 lightbox.rs 自铺整窗。
+popup_button.rs[KD6S]: F:打开下拉弹层的按钮控件：select、combobox、日期选择器共用 | R:code:desktop/vendor/cpui/src/ui/select.rs | A:- | S:-
+radio.rs[KD7M]: F:单选按钮控件 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:radio 的标签文字既不换行也不截断（长标题会顶到右侧按钮上），桌面端 views::pick 因此把标签传空串、标题自己画一份可截断的。
+reorderable.rs[KD8L]: F:可重排列表：用户拖动或用键盘把项移到新顺序 | R:code:desktop/vendor/cpui/src/ui/collapsible.rs | A:- | S:-
+resizable.rs[KD7M]: F:可拖分隔条的分栏面板 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:-
+rich_text.rs[KD8L]: F:样式 run 段落控件：同一段里的粗体、斜体、行内代码、链接与标签 | R:code:desktop/vendor/cpui/src/rich.rs | A:- | S:底层测量与绘制在 rich.rs。
+scroll.rs[KD8L]: F:滚动区与滚动条，供 Ui::scroll、虚拟列表、表格与弹层共用 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:桌面端自管对话区像素偏移正是因为滚动容器没有「贴底」接口；但设置页长文本块仍用定高滚动区。
+segmented.rs[KD8L]: F:分段控件：在少数互斥选项里选一个，卡片滑向选中段 | R:code:desktop/vendor/cpui/src/ui/tabs.rs | A:- | S:-
+select.rs[KD7M]: F:下拉选择：一个按钮在其下方列出选项供选一个 | R:code:desktop/vendor/cpui/src/ui/popup_button.rs | A:- | S:当前值不在选项里时显示空白（无占位符），可能不属于本组的用 combobox。
+sidebar.rs[KD6S]: F:侧边栏控件（cpui 内置） | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:与桌面端自己的 ui::sidebar（自绘外壳侧栏）不是同一回事，不要混淆。
+slider.rs[KD8L]: F:滑块控件（范围与数值） | R:code:desktop/vendor/cpui/src/ui/number.rs | A:- | S:-
+steps.rs[KD8L]: F:步骤条控件：依次完成的任务阶段（如向导页） | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:-
+switch.rs[KD5T]: F:开关控件（布尔） | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:桌面端设置页布尔项用 switch。
+table.rs[KD8L]: F:表格控件：固定表头、虚拟化表体，逐格声明 | R:code:desktop/vendor/cpui/src/ui/list.rs | A:- | S:每行格子数必须等于列数（少一个 debug_assert 崩），桌面端 render_md 的表格先取最宽行列数并补空串。
+tabs.rs[KD8L]: F:页签控件 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:桌面端顶部会话标签栏 tabs.rs 是自绘的（不是这个控件）；设置页签可用 tabs。
+text.rs[KD8L]: F:文本控件：单一样式（字号/字重/颜色/等宽）的文本显示与可选中文本 | R:code:desktop/vendor/cpui/src/ui/rich_text.rs | A:- | S:cpui 一行只能一种颜色（无富文本 span），高亮靠同一行拼多个短 text 且 gap(0)；多行文本行距 max(字号*1.5, 行高)。
+text_input.rs[KD8L]: F:单行与多行文本输入：选区、剪贴板、光标定位与输入法 | R:code:desktop/vendor/cpui/src/ui/text_input/editor.rs | A:- | S:输入框直接读 input.keys 挪光标，所以浮层要用 ui.take_key 摘键；桌面端 Enter 默认换行，发送用 Ctrl+Enter。
+text_menu.rs[KD6S]: F:右键点击文本输入或可选中文本时弹出的编辑菜单 | R:code:desktop/vendor/cpui/src/ui/text_input.rs | A:- | S:-
+time_input.rs[KD8L]: F:时刻输入：在一个字段的各段里键入或步进 | R:code:desktop/vendor/cpui/src/ui/number.rs | A:- | S:-
+toast.rs[KD8L]: F:轻提示（toast）：由框架排队并在窗口边缘显示一段时间 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:-
+toggle.rs[KD7M]: F:开关按钮控件（保持按下态） | R:code:desktop/vendor/cpui/src/ui/toggle_group.rs | A:- | S:-
+toggle_group.rs[KD8L]: F:开关组控件：在少数选项里选一个或多个 | R:code:desktop/vendor/cpui/src/ui/toggle.rs | A:- | S:cpui 的坑：toggle_group 再点已选中那一项会把它松开（Option 变 None），桌面端按旧值画不会出现「一个都没选」。
+touch_select.rs[KD6S]: F:触摸文本选择的把手与编辑菜单 | R:code:desktop/vendor/cpui/src/context/touch.rs | A:- | S:-
+tree.rs[KD8L]: F:单选与多选树控件，遵循 WAI-ARIA tree view 键盘行为 | R:code:desktop/vendor/cpui/src/ui.rs | A:- | S:树无状态（展开态记在 id 上），选中值由调用方持有（桌面端 git 面板 selected 即如此）。
+widget.rs[KD8L]: F:控件响应 Response、Widget trait 与 Element（放置控件） | R:code:desktop/vendor/cpui/src/ui.rs | A:Widget、Element、Response | S:桌面端调用 .clicked()/.response()/.rect() 返回的就是这里的 Response。
+
+===/<repository>/desktop/vendor/cpui/src/ui/combobox/===
+tests.rs[TQ5T]: F:combobox 的汉字小写折叠测试 | R:code:desktop/vendor/cpui/src/ui/combobox.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/ui/feedback/===
+tests.rs[TQ5T]: F:反馈控件 Tone 文字在浅色底上的对比度测试 | R:code:desktop/vendor/cpui/src/ui/feedback.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/ui/list/===
+rows.rs[KD7M]: F:虚拟列表跨趟保留的行状态：行高，以及上方行变化时视口内某行保持不动 | R:code:desktop/vendor/cpui/src/ui/list.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/ui/pagination/===
+tests.rs[TQ5T]: F:分页页码项生成测试 | R:code:desktop/vendor/cpui/src/ui/pagination.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/ui/rich_text/===
+tests.rs[TQ5T]: F:富文本 run 样式测试：按 kind 取主题令牌、设置合并覆盖 | R:code:desktop/vendor/cpui/src/ui/rich_text.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/ui/text_input/===
+editor.rs[KD8L]: F:文本输入的编辑核心：字符位置，指针/触摸/按键对文本与光标的作用 | R:code:desktop/vendor/cpui/src/ui/text_input.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/ui/toast/===
+tests.rs[TQ7M]: F:toast 测试：添加、更新、过期、暂停、动作、可见上限与关闭 | R:code:desktop/vendor/cpui/src/ui/toast.rs | A:- | S:-
+
+===/<repository>/desktop/vendor/cpui/src/wrap/===
+breaks.rs[KD6S]: F:段落可断行处：Unicode 断行算法，中文/日文采用严格规则（行首不出现收尾标点、小假名与长音符）；泰/老/高棉/缅文词典分词在 word-break feature 后 | R:code:desktop/vendor/cpui/src/wrap.rs | A:- | S:-
+tests.rs[TQ7M]: F:换行测试（每字符宽 10px 的度量） | R:code:desktop/vendor/cpui/src/wrap.rs | A:- | S:-

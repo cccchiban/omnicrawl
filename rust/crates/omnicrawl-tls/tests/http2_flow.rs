@@ -196,6 +196,7 @@ impl FakeH2Server {
                         stream_id,
                         end_stream: last,
                         data: chunk.to_vec(),
+                        wire_len: chunk.len(),
                     })
                     .expect("DATA"),
                 );
@@ -372,6 +373,7 @@ fn flow_control_windows_are_replenished_so_large_bodies_do_not_stall() {
             stream_id,
             end_stream: last,
             data: chunk.clone(),
+            wire_len: chunk.len(),
         })
         .expect("DATA");
         let feed = client.feed(&data).expect("处理 DATA");

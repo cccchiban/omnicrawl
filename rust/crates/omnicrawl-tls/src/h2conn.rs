@@ -392,6 +392,7 @@ impl ClientConnection {
                 stream_id,
                 end_stream: finish && index == last,
                 data: chunk.to_vec(),
+                wire_len: chunk.len(),
             })?);
         }
         self.connection_send_window -= sendable as i64;
@@ -561,8 +562,11 @@ impl ClientConnection {
                 stream_id,
                 end_stream,
                 data,
+                wire_len,
             } => {
-                let length = data.len() as i64;
+                // 流量控制按整个 DATA 载荷计费（含 PADDED 的 pad length 与填充），
+                // RFC 9113 §6.9.1；按剥离后的数据长度算会少补窗口。
+                let length = wire_len as i64;
                 let stream =
                     self.streams
                         .get_mut(&stream_id)
@@ -939,6 +943,7 @@ fn stream_error_code(error: &FrameError) -> Option<ErrorCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http2::flags;
 
     fn request_headers(path: &str) -> Vec<Header> {
         vec![
@@ -975,6 +980,7 @@ mod tests {
                     stream_id: 1,
                     end_stream: true,
                     data: body.to_vec(),
+                    wire_len: body.len(),
                 })
                 .expect("编码 DATA"),
             );
@@ -1273,6 +1279,58 @@ mod tests {
         assert_eq!(
             connection.stream_state(stream_id),
             Some(StreamState::Closed)
+        );
+    }
+
+    /// 实测 Google 响应：DATA 帧带 PADDED，剥掉 pad length 与填充后的正文才是真实数据；
+    /// 同时窗口补回必须按整个载荷计（含填充），否则服务端窗口会单调下降直到卡死。
+    #[test]
+    fn a_padded_data_frame_stores_only_the_payload_and_counts_the_padding_for_flow_control() {
+        let mut connection = ClientConnection::new();
+        let (stream_id, _request) = connection
+            .send_request(&request_headers("/"), true)
+            .expect("请求");
+        let block = Encoder::new(4096).encode(&[Header::new(":status", "200")]);
+        let mut frames = encode_frame(&Frame::Headers {
+            stream_id,
+            end_stream: false,
+            end_headers: true,
+            fragment: block,
+        })
+        .expect("HEADERS");
+        // 载荷：pad length=4，数据 "hello"（5 字节），尾部 4 字节填充。
+        let mut payload = vec![4u8];
+        payload.extend_from_slice(b"hello");
+        payload.extend_from_slice(&[0u8; 4]);
+        let mut padded = vec![0, 0, payload.len() as u8, 0x0, flags::PADDED | flags::END_STREAM];
+        padded.extend_from_slice(&[0, 0, 0, 1]);
+        padded.extend_from_slice(&payload);
+        frames.extend_from_slice(&padded);
+
+        let before = connection.connection_recv_window;
+        let feed = connection.feed(&frames).expect("应当处理响应");
+        assert_eq!(connection.response_body(stream_id), Some(&b"hello"[..]));
+        assert_eq!(connection.stream_state(stream_id), Some(StreamState::Closed));
+        assert_eq!(connection.connection_recv_window, before, "补过窗口后应回到原值");
+        // 连接级 WINDOW_UPDATE 的增量必须含 pad length 字节与填充（整帧载荷长度）。
+        let mut increments = Vec::new();
+        let mut offset = 0;
+        while offset < feed.outbound.len() {
+            let (frame, used) =
+                parse_frame(&feed.outbound[offset..], DEFAULT_MAX_FRAME_SIZE).expect("解析");
+            offset += used;
+            if let Frame::WindowUpdate {
+                stream_id: 0,
+                increment,
+            } = frame
+            {
+                increments.push(increment);
+            }
+        }
+        assert_eq!(
+            increments,
+            vec![payload.len() as u32],
+            "补回量必须含 pad length 字节与填充，实际 {increments:?}"
         );
     }
 
@@ -1759,6 +1817,7 @@ mod tests {
             stream_id,
             end_stream: false,
             data: vec![0u8; 100],
+            wire_len: 100,
         })
         .expect("编码");
         let error = connection.feed(&bytes).expect_err("超窗口必须报错");

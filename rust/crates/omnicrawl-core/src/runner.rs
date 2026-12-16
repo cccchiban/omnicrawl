@@ -205,10 +205,14 @@ fn check_boundary(
 
 /// 复刻 Python `{value:g}` 的整数秒写法；`%g` 在极大/极小量级会切换指数写法，
 /// 本内核只承诺整数秒与常规小数的文本一致。
+///
+/// 预算常由浮点相减得到（例如 120 秒减去已经过去的耗时），二进制舍入会留下
+/// `119.9999999` 这种尾数；按毫秒四舍五入后再输出，避免把噪声写进给用户看的文案。
 fn format_seconds(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e6 {
-        format!("{}", value as i64)
+    let rounded = (value * 1_000.0).round() / 1_000.0;
+    if rounded.fract() == 0.0 && rounded.abs() < 1e6 {
+        format!("{}", rounded as i64)
     } else {
-        format!("{}", value)
+        format!("{rounded}")
     }
 }

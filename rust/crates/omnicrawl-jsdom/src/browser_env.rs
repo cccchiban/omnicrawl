@@ -53,6 +53,7 @@ pub fn install(context: &mut Context, profile: &Profile) -> JsResult<()> {
     install_date_formatting(context);
     install_document_state(context, profile);
     install_window_identity(context);
+    install_sort(context);
     Ok(())
 }
 
@@ -114,10 +115,12 @@ use location::{install_date_formatting, install_document_state, install_history,
 use media::{install_audio, install_canvas, install_speech, install_webgl};
 use navigator::{install_chrome, install_navigator, install_screen, install_window_metrics};
 use storage::{ctor_with_proto, define_slot_accessor, install_crypto, install_storage};
+use sort::install_sort;
 mod console;
 mod events;
 mod navigator;
 mod location;
 mod media;
 mod codec;
+mod sort;
 mod storage;

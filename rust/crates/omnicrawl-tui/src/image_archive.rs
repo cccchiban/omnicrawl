@@ -15,6 +15,18 @@ use crate::state::PendingImage;
 /// 归档目录（按组件拼接，分隔符与平台一致）。
 const ARCHIVE_SEGMENTS: [&str; 3] = [".omnicrawl", ".agent_tmp", "images"];
 
+/// 工作区里的图片临时目录：粘贴归档与「点击图片打开原图」共用这一个落点。
+///
+/// 与宿主其它图片产物同处（`image_gen`、`windows_screenshot` 也写这里），
+/// 因此 `.agent_tmp` 的定期清理会一并收掉它们。
+pub fn images_directory(workspace_root: &Path) -> PathBuf {
+    let mut path = workspace_root.to_path_buf();
+    for segment in ARCHIVE_SEGMENTS {
+        path.push(segment);
+    }
+    path
+}
+
 /// 把带归档标记的图片写进工作区临时目录，返回写进提问正文的说明段；没有可归档的图片
 /// 或全部落盘失败时返回 `None`。
 ///
@@ -25,7 +37,7 @@ pub fn archive_pasted_images(workspace_root: &Path, images: &[PendingImage]) -> 
     if pending.is_empty() {
         return None;
     }
-    let directory = archive_directory(workspace_root);
+    let directory = images_directory(workspace_root);
     std::fs::create_dir_all(&directory).ok()?;
     let mut lines = Vec::with_capacity(pending.len());
     for image in pending {
@@ -43,14 +55,6 @@ pub fn archive_pasted_images(workspace_root: &Path, images: &[PendingImage]) -> 
         return None;
     }
     Some(format!("粘贴的图片已保存：\n{}", lines.join("\n")))
-}
-
-fn archive_directory(workspace_root: &Path) -> PathBuf {
-    let mut path = workspace_root.to_path_buf();
-    for segment in ARCHIVE_SEGMENTS {
-        path.push(segment);
-    }
-    path
 }
 
 /// 相对工作区的展示路径（正斜杠），路径落在工作区外时给绝对路径。

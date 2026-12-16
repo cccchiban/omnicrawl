@@ -377,7 +377,8 @@ pub(super) struct SubagentsState {
 pub(super) struct SuggestionState {
     pub(crate) enabled: bool,
     pub(crate) skills: Vec<SuggestionSkillRow>,
-    pub(crate) resident_skill: Option<String>,
+    /// 常驻 Skill 名称（多选，按配置顺序）。
+    pub(crate) resident_skills: Vec<String>,
     /// 当前页选中行，包括顶部设置行。
     pub(crate) selected: usize,
     /// 已打开的详情：`(选中的 Skill 下标, 详情内容的滚动起点)`。

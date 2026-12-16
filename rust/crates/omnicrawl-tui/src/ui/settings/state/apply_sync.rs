@@ -168,8 +168,8 @@ impl SettingsState {
                 }
                 self.subagents.status = message;
             }
-            SettingsChange::ResidentSkill { name } => {
-                self.suggestion.resident_skill = name.clone();
+            SettingsChange::ResidentSkills { names } => {
+                self.suggestion.resident_skills = names.clone();
                 self.suggestion.status = message;
             }
             SettingsChange::SuggestionSwitch { enabled } => {
@@ -230,7 +230,10 @@ impl SettingsState {
             }
             SettingsChange::Mcp(change) => self.apply_mcp_succeeded(change, message),
         }
-        self.dropdown = None;
+        // 常驻 Skill 是多选：勾一条就写一次盘，浮层留着让它接着勾下一条。
+        if !matches!(change, SettingsChange::ResidentSkills { .. }) {
+            self.dropdown = None;
+        }
     }
 
     /// MCP 变更成功：把界面状态对齐到刚保存的配置。
@@ -363,7 +366,7 @@ impl SettingsState {
             SettingsChange::Mcp(_) => self.mcp.status.push_str(note),
             SettingsChange::Subagent(_) => self.subagents.status.push_str(note),
             SettingsChange::SuggestionSwitch { .. }
-            | SettingsChange::ResidentSkill { .. } => self.suggestion.status.push_str(note),
+            | SettingsChange::ResidentSkills { .. } => self.suggestion.status.push_str(note),
             SettingsChange::Vision(_) => self.vision.status.push_str(note),
             SettingsChange::Feature { key, .. } => {
                 if key == "memory" {

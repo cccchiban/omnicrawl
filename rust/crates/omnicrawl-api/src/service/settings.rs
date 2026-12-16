@@ -483,7 +483,16 @@ impl AgentService {
         let current = load_settings_snapshot(&env, None)
             .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
         let existing = lookup_leaf(&current, section, key);
-        let toml_value = to_toml_value(value, existing).ok_or_else(|| {
+        let toml_value = match value {
+            // `skills.resident_skills` 在界面上是一条「a、b」文本，但配置里必须是数组。
+            // 通用路径只在「现值已经是数组」时才拆开：键还不存在（用户第一次填）时
+            // 会写成字符串，下一次读取就按类型报错，等于把配置写坏。
+            Value::String(text) if list_setting_keys(section, key) => {
+                Some(TomlValue::Array(split_list_text(&text)))
+            }
+            value => to_toml_value(value, existing),
+        }
+        .ok_or_else(|| {
             ApiError::bad_request("INVALID_SETTING", format!("配置项 {section}.{key} 的值无法识别。"))
         })?;
         if toml_value.is_secret_placeholder() && existing.is_some() {
@@ -506,6 +515,13 @@ impl AgentService {
         // 握手时的模型配置发请求，不会自己去读盘。改完不推一次，前台请求就还用旧模型。
         if section == "llm" {
             self.apply_current_model_from_disk();
+        }
+        // `[skills]` 段：常驻 Skill 与额外路径进的是每轮都带的上下文消息，写完要重建
+        // 一次提示词装配。生成中拿不到运行器锁时当场放弃（下次重建会带新配置），
+        // 不把「已写入」变成错误——配置确实已经落盘了。
+        if section == "skills" {
+            let mode = self.active_mode();
+            let _ = self.rebuild_prompt(&mode);
         }
         self.settings_sections()
     }
@@ -795,6 +811,13 @@ fn split_list_text(text: &str) -> Vec<TomlValue> {
         .collect()
 }
 
+/// 界面上按「a、b」文本编辑、但配置里必须是数组的键。
+///
+/// 目前只有常驻 Skill 列表：键首次写入时现值为空，通用路径会把文本写成字符串。
+fn list_setting_keys(section: &str, key: &str) -> bool {
+    matches!((section, key), ("skills", "resident_skills"))
+}
+
 fn lookup_leaf<'a>(data: &'a TomlTable, section: &str, key: &str) -> Option<&'a TomlValue> {
     let mut current = data.get(section)?;
     for part in key.split('.') {
@@ -914,7 +937,7 @@ fn entity_payload(
 
 #[cfg(test)]
 mod tests {
-    use super::{split_list_text, to_toml_value};
+    use super::{list_setting_keys, split_list_text, to_toml_value};
     use omnicrawl_config::toml::Value as TomlValue;
     use serde_json::json;
 
@@ -953,5 +976,18 @@ mod tests {
             to_toml_value(json!("plain"), Some(&TomlValue::String("old".to_string()))),
             Some(TomlValue::String("plain".to_string()))
         );
+    }
+
+    #[test]
+    fn list_setting_keys_cover_the_resident_skill_list() {
+        // 首次写入（现值不存在）也必须落到数组上，否则读配置时会按类型报错。
+        assert!(list_setting_keys("skills", "resident_skills"));
+        assert!(!list_setting_keys("skills", "extra_paths"));
+        assert!(!list_setting_keys("skills", "resident_skill"));
+        assert!(!list_setting_keys("suggestion", "skills"));
+        let written = split_list_text("kimi-docx、ego-browser");
+        assert_eq!(written.len(), 2);
+        // 清空列表＝写空数组（`[skills] resident_skills = []`）。
+        assert!(split_list_text("").is_empty());
     }
 }

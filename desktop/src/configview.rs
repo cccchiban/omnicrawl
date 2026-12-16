@@ -461,10 +461,16 @@ pub const SECTIONS: &[SectionSpec] = &[
     SectionSpec {
         key: "skills",
         label: "Skills 管理",
-        note: "Skill 的额外路径与常驻选择；「建议 Skill」开关在「提问建议」段。",
-        elsewhere: "",
+        note: "Skill 的额外路径与常驻列表；「建议 Skill」开关在「提问建议」段。",
+        elsewhere: "旧版单值键 resident_skill 已由上面的常驻列表取代；在这里改一次就会自动改写。",
         fields: &[
-            text("resident_skill", "常驻 Skill", "每个回合都带上它；留空 = 不常驻。", "如 ego-browser"),
+            // 常驻是多选：配置里是数组，界面按「、」读写；留空 = 不常驻。
+            list(
+                "resident_skills",
+                "常驻 Skill",
+                "每个回合都带上它们；多个用、分隔，留空 = 不常驻。",
+                "如 ego-browser、kimi-docx",
+            ),
             list("extra_paths", "额外 Skill 目录", "除了内置目录，还去哪儿找 Skill。", "多个路径用、分隔"),
         ],
     },
@@ -771,7 +777,29 @@ pub fn elsewhere(section: &str, key: &str) -> bool {
     match section {
         // 渠道（地址 / Key / 发现开关）在「渠道」栏增删改。
         "llm" => key.starts_with("profiles."),
+        // 旧版单值键已由常驻列表取代：仍留在磁盘上的话按指路处理，不再给一个会写回
+        // 字符串的控件（旁边就有能写数组的那个）。
+        "skills" => key == "resident_skill",
         _ => false,
+    }
+}
+
+/// 整条缺席的键要不要也画出来。
+///
+/// `config.example.toml` 里 `[skills]` 的键都是注释：用户没填过时快照里根本没有这一行，
+/// 按「字段必须有行才画」的规则，桌面端连「在哪儿填」都看不到。这一段缺键补一行空值
+/// 是安全的——留空就等于默认值（无额外路径、不常驻）。
+pub fn renders_missing_keys(section: &str) -> bool {
+    section == "skills"
+}
+
+/// 缺席键的占位行：空值、原始类型（写回时后端按这个键的语义转成数组）。
+pub fn blank_row(field: &Field) -> ConfigRow {
+    ConfigRow {
+        key: field.key.to_string(),
+        kind: "string".to_string(),
+        value: String::new(),
+        secret: false,
     }
 }
 

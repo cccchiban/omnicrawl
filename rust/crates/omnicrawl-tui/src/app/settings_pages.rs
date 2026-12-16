@@ -241,20 +241,29 @@ impl App {
         ))
     }
 
-    pub(super) fn apply_resident_skill(&mut self, name: Option<&str>) -> Result<String, String> {
+    /// 写回常驻 Skill 列表（勾选即保存），并让本会话的上下文消息立刻跟着换。
+    ///
+    /// 常驻正文进的是每轮都带的上下文消息，所以改完必须推一次 `session.settings`；
+    /// 回合在跑时拒绝——那会把正在进行的上下文从模型脚下抽走。
+    pub(super) fn apply_resident_skills(&mut self, names: &[String]) -> Result<String, String> {
         if self.state.turn.is_running() || self.pending_turn_submit.is_some() {
             return Err("请在当前回合结束后修改常驻 Skill。".to_string());
         }
-        if let Some(name) = name {
-            self.prompt.active_skill_messages_for(!self.registry.declarations().is_empty(), name)?;
-        } else {
-            self.prompt.context_messages(!self.registry.declarations().is_empty())?;
+        let previous = self.prompt.resident_skill_names().to_vec();
+        // 先校验再落盘：名字拼错时磁盘上不该留下一条永远加载不到的常驻项。
+        self.prompt.set_resident_skills(names)?;
+        self.prompt.context_messages(!self.registry.declarations().is_empty())?;
+        if let Err(error) = omnicrawl_config::features::skills::save_resident_skills(
+            &ConfigEnvironment::from_process(), None, names,
+        ) {
+            // 落盘失败就把内存里那一步退回去，免得界面显示的和配置对不上。
+            let _ = self.prompt.set_resident_skills(&previous);
+            return Err(format!("设置未完成：{}", error.message()));
         }
-        omnicrawl_config::features::skills::save_resident_skill(
-            &ConfigEnvironment::from_process(), None, name,
-        ).map_err(|error| format!("设置未完成：{}", error.message()))?;
-        self.prompt.set_resident_skill(name)?;
-        Ok(format!("常驻 Skill：{}。", name.unwrap_or("无")))
+        Ok(format!(
+            "常驻 Skill：{}。",
+            resident_skills_label(self.prompt.resident_skill_names())
+        ))
     }
 
     /// 重建四处决策模型重排运行期（记忆搜索、工作日志检索、Skill 检索与联网搜索各一份）。

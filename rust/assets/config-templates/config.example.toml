@@ -318,8 +318,9 @@ enabled = false
 # 与内置作用域一起参与发现，扫描顺序排在最后；同名 Skill 由先扫描到的作用域胜出。
 # [skills]
 # extra_paths = ["./my-skills", "~/.omnicrawl/shared-skills"]
-# 常驻 Skill 默认无，只能设置一个名称；也可在设置的 skills管理 中选择。
-# resident_skill = "python-code-review"
+# 常驻 Skill：默认无，可列多个，按顺序注入每一轮的上下文；也可在设置的 skills管理 里多选。
+# 旧版的单值键 `resident_skill = "名字"` 仍然读得懂，写过一次就会自动迁到 resident_skills。
+# resident_skills = ["python-code-review", "ego-browser"]
 
 # 内置工具开关：默认除 powershell 关闭外，其余全部启用。
 # 只在需要禁用某个工具时取消注释并设为 false。

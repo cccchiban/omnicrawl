@@ -1139,7 +1139,8 @@ fn config_pane(
     if !note.is_empty() {
         ui.text(note).text_sm().muted();
     }
-    if rows.is_empty() {
+    // `[skills]` 整段缺席也是常态（模板里全是注释）：那一段仍按空值把字段画出来。
+    if rows.is_empty() && !configview::renders_missing_keys(section) {
         ui.empty("这一段还没有配置").icon(IconName::Settings);
         return action;
     }
@@ -1165,10 +1166,13 @@ fn config_pane(
     ui.form().children(|ui| {
         if let Some(spec) = spec {
             for field in spec.fields {
-                let Some(row) = rows.iter().find(|row| row.key == field.key) else {
-                    continue;
-                };
-                setting_row(ui, section, field, &row.key, row, edit, &mut action);
+                if let Some(row) = rows.iter().find(|row| row.key == field.key) {
+                    setting_row(ui, section, field, &row.key, row, edit, &mut action);
+                } else if configview::renders_missing_keys(section) {
+                    // 配置里整条缺席也照画：留空＝默认值，用户才知道该在哪儿填。
+                    let blank = configview::blank_row(field);
+                    setting_row(ui, section, field, field.key, &blank, edit, &mut action);
+                }
             }
             if hidden && !spec.elsewhere.is_empty() {
                 ui.text(spec.elsewhere).text_sm().muted();

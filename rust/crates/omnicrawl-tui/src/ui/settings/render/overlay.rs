@@ -79,7 +79,7 @@ pub(super) fn render_dropdown_overlay(frame: &mut Frame, area: Rect, state: &Set
 ///
 /// ```text
 /// › 建议 Skill：开启
-///   常驻 Skill：无
+///   常驻 Skill：kimi-docx、kimi-pdf
 ///
 ///   Skills
 ///      agent-browser-cli            user
@@ -130,7 +130,7 @@ pub(super) fn render_suggestion(frame: &mut Frame, area: Rect, state: &SettingsS
     lines.push(Line::styled(
         fit(&format!("{} 常驻 Skill：{}",
             if selected == 1 { "›" } else { " " },
-            state.resident_skill_name().unwrap_or("无")), width),
+            crate::ui::settings::resident_skills_label(state.resident_skill_names())), width),
         if selected == 1 && focused {
             theme::rich_style(theme::ACCENT_AMBER).add_modifier(Modifier::BOLD)
         } else {

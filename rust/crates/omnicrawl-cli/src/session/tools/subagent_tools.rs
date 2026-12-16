@@ -96,6 +96,18 @@ pub(crate) fn run_computer_use(
             screenshots.push(path);
         }
     }
+    // 子代理常把工作区路径写成 `C:\Users\...\\.omnicrawl/...` 这种不存在的绝对路径，
+    // 也常与工作区相对路径一起回报；不归一会让父代理的 read_image 全部报「不是文件」。
+    let workspace = conn
+        .borrow()
+        .session
+        .as_ref()
+        .and_then(|session| session.workspace.clone())
+        .map(std::path::PathBuf::from);
+    let screenshots = crate::computer_use::normalize_screenshot_paths(
+        &screenshots,
+        workspace.as_deref(),
+    );
     let status = if cancelled_by_parent && outcome.status == "cancelled" {
         "cancelled".to_string()
     } else {

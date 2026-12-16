@@ -69,6 +69,23 @@ impl App {
             .set_commands(commands::command_options_with_skills(&skills));
     }
 
+    /// 读者滚上去看历史时，正在流出的新行不该把他顶走。
+    ///
+    /// `scroll_from_bottom` 是「离底部的距离」，尾部一长高窗口就整体下移：不补偏移的话，
+    /// 模型每吐几行，屏幕上正在读的那段历史就被往上顶一截，读者只能一路往上补滑。
+    /// 这里先把显示缓存同步到最新（拿到这一轮尾部新增的行数），再把偏移一起推高，
+    /// 于是同一行留在原来的屏幕位置；贴底（偏移 0）时不动，照旧跟着最新输出走。
+    ///
+    /// 每帧调用一次，必须排在所有会改动消息流的事情之后、绘制之前。
+    pub fn settle_reading_scroll(&mut self) {
+        let text = conversation::text_area(ui::layout(self.viewport, &self.state).conversation);
+        // `display_line_count` 会触发缓存同步，尾部增长记在缓存里，随后取走。
+        let total = conversation::display_line_count(&self.state, text.width);
+        let growth = self.state.take_tail_growth();
+        self.state
+            .hold_reading_position(growth, total, text.height as usize);
+    }
+
     /// 本帧是否需要重画：三个刷新块（会话 / 输入框 / 底部）自上次绘制以来是否变过，
     /// 再加上终端是否换过尺寸。
     ///

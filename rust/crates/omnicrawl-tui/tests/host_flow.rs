@@ -3556,3 +3556,317 @@ fn new_session_defers_followup_input_until_its_delayed_response() {
 
 /// 一次内核帧的结束符（脚本按行切帧）。
 const NL: &str = "\n";
+
+/// 把当前界面画进 `TestBackend`，返回整屏文本（宽字符只留一格，中文不被空格拆开）。
+fn screen_text(harness: &Harness) -> Vec<String> {
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| omnicrawl_tui::ui::render(frame, &harness.app.state, None))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let width = buffer.area.width as usize;
+    buffer
+        .content
+        .chunks(width)
+        .map(|row| {
+            let mut line = String::new();
+            let mut skip = 0usize;
+            for cell in row {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let symbol = cell.symbol();
+                line.push_str(symbol);
+                skip = unicode_width::UnicodeWidthStr::width(symbol).saturating_sub(1);
+            }
+            line
+        })
+        .collect()
+}
+
+/// `/new` 之后不能只剩一片空白：新会话没有任何对话内容，欢迎页（Logo + 徽标）必须在位，
+/// 回执那一行提示排在 Logo 之后，上一会话的正文则要彻底消失。
+///
+/// 用户报的场景：输入 `/new` 回车后，会话区上方是一大片空白。
+#[test]
+fn a_new_session_keeps_the_welcome_page() {
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().unwrap();
+    harness.app.set_viewport(Rect::new(0, 0, 100, 30));
+    disable_suggestions(&mut harness);
+    // 与真实启动同一条路：先把欢迎页的入场动画跑完，徽标（模型 / 审批模式 / MCP）落定。
+    let started = Instant::now();
+    harness.app.start_welcome_logo_animation(started);
+    harness
+        .app
+        .tick_welcome_logo_animation(started + Duration::from_secs(2));
+
+    // 先跑一轮真实对话，让 `/new` 有东西可清。
+    type_text(&mut harness, "你好");
+    harness.press(KeyCode::Enter);
+    harness.send(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"turn.delta\",\"params\":{\"text\":\"旧会话的回复\"}}\n",
+    );
+    harness.send(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"turn.finished\",\"params\":{\"turn_id\":\"turn-1\",\
+         \"final_text\":\"\",\"reasoning\":\"\",\"model_turns\":1,\"tool_calls\":0,\"paused\":false}}\n",
+    );
+    harness.expect_ready(|app| !app.state.turn.is_running(), "回合收尾");
+    assert!(screen_text(&harness)
+        .iter()
+        .any(|line| line.contains("旧会话的回复")));
+
+    type_text(&mut harness, "/new");
+    harness.press(KeyCode::Enter);
+    let request = harness
+        .frames()
+        .into_iter()
+        .find(|frame| frame.method() == Some("session.new"))
+        .expect("应发出 session.new");
+    harness.send(&format!(
+        "{}\n",
+        Frame::response(
+            request.id().unwrap().clone(),
+            json!({"session_id": "20260102-000000-abcdef"})
+        )
+        .to_line()
+    ));
+    harness.expect_ready(
+        |app| app.current_session_id() == "20260102-000000-abcdef",
+        "等待新会话回执",
+    );
+    harness.app.drain_frames();
+
+    let rows = screen_text(&harness);
+    let logo_row = rows
+        .iter()
+        .position(|line| line.contains("██████"))
+        .unwrap_or_else(|| panic!("新会话必须回到欢迎页（块字 Logo）：{rows:#?}"));
+    let notice_row = rows
+        .iter()
+        .position(|line| line.contains("已新开会话"))
+        .unwrap_or_else(|| panic!("新建回执不能丢：{rows:#?}"));
+    assert!(
+        logo_row < notice_row,
+        "回执提示排在欢迎 Logo 之后，不能把它顶掉：{rows:#?}"
+    );
+    assert!(
+        !rows.iter().any(|line| line.contains("旧会话的回复")),
+        "上一会话的正文必须清干净：{rows:#?}"
+    );
+    // 徽标仍在欢迎块的最后一行：回执提示跟在它后面，不能让四段可点区算错行。
+    let areas = harness.app.state.welcome_badge_areas();
+    assert!(
+        areas.iter().all(Option::is_some),
+        "欢迎页徽标的四段都应可点：{areas:?}"
+    );
+    let badge_row = areas[0].expect("模型名可点").y as usize;
+    assert!(
+        rows[badge_row].contains("APPROVAL"),
+        "徽标行认错了：{rows:#?}"
+    );
+}
+
+/// 会话区上方那几行（输入框与底部 HUD 之前）——它们变了就是读者手里的画面在动。
+///
+/// 右缘两列是滚动条：尾部变长时滑块位置本来就该跟着动（内容离底部更远了），
+/// 那不是「画面在跑」，比对时剔掉。
+fn conversation_rows(rows: &[String]) -> Vec<String> {
+    rows.iter()
+        .take(24)
+        .map(|row| row.trim_end_matches([' ', '█']).to_string())
+        .collect()
+}
+
+/// 模型正在输出时往上翻历史：新到的行不能把读者正在读的那段顶走。
+///
+/// 用户报的场景：输出过程中往上翻，画面上正在读的内容一直往下跑，得一路补滑才能看清。
+#[test]
+fn streaming_holds_the_history_the_reader_scrolled_to() {
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().unwrap();
+    harness.app.set_viewport(Rect::new(0, 0, 100, 30));
+    disable_suggestions(&mut harness);
+
+    // 先攒一段长历史：一轮里吐出 60 条列表行，够在 24 行的会话区里往上滚。
+    type_text(&mut harness, "第一问");
+    harness.press(KeyCode::Enter);
+    let history: String = (0..60)
+        .map(|index| format!("- 历史第 {index} 行\n"))
+        .collect();
+    harness.send(&format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": "turn.delta", "params": {"text": history}})
+    ));
+    harness.send(&format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": "turn.finished", "params": {"turn_id": "turn-1",
+            "final_text": "", "reasoning": "", "model_turns": 1, "tool_calls": 0, "paused": false}})
+    ));
+    harness.expect_ready(|app| !app.state.turn.is_running(), "回合收尾");
+
+    // 本轮继续输出期间，读者往上滚到历史里。
+    type_text(&mut harness, "第二问");
+    harness.press(KeyCode::Enter);
+    harness.send(&format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": "turn.delta", "params": {"text": "- 正在输出\n"}})
+    ));
+    harness.app.drain_frames();
+    harness.app.state.scroll_by(-10);
+    harness.app.settle_reading_scroll();
+    let before = conversation_rows(&screen_text(&harness));
+    let offset_before = harness.app.state.scroll_from_bottom;
+    assert!(offset_before > 0, "这一轮应当已经滚进历史：{offset_before}");
+    assert!(
+        !before.iter().any(|row| row.contains("第一问")),
+        "窗口不能顶在最上面，否则「被顶走」根本看不出来：{before:#?}"
+    );
+
+    // 正文继续长 20 行。
+    let more: String = (0..20)
+        .map(|index| format!("- 续写第 {index} 行\n"))
+        .collect();
+    harness.send(&format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": "turn.delta", "params": {"text": more}})
+    ));
+    harness.expect_ready(
+        |app| {
+            app.state.records.iter().any(
+                |record| matches!(record, Record::Assistant(text) if text.contains("续写第 19 行")),
+            )
+        },
+        "续写增量到达",
+    );
+    harness.app.settle_reading_scroll();
+
+    assert_eq!(
+        conversation_rows(&screen_text(&harness)),
+        before,
+        "尾部在长，读者正在读的那几行必须留在原处（否则只能一路往上补滑）"
+    );
+    assert!(
+        harness.app.state.scroll_from_bottom > offset_before,
+        "尾部新增的行要补进偏移：{} → {}",
+        offset_before,
+        harness.app.state.scroll_from_bottom
+    );
+
+    // 回到底部就恢复跟随：不再补偏移，最新输出照常出现在屏幕上。
+    harness.app.state.scroll_to_bottom();
+    for index in 0..3 {
+        harness.send(&format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "method": "turn.delta", "params": {"text": format!("- 收尾第 {index} 行\n")}})
+        ));
+        let needle = format!("收尾第 {index} 行");
+        harness.expect_ready(
+            |app| {
+                app.state.records.iter().any(
+                    |record| matches!(record, Record::Assistant(text) if text.contains(&needle)),
+                )
+            },
+            "收尾增量到达",
+        );
+        harness.app.settle_reading_scroll();
+    }
+    assert_eq!(
+        harness.app.state.scroll_from_bottom, 0,
+        "贴底时不能被钉在历史里"
+    );
+    let rows = screen_text(&harness);
+    assert!(
+        rows.iter().any(|row| row.contains("收尾第 2 行")),
+        "贴底时要跟着最新输出走：{rows:#?}"
+    );
+}
+
+/// 没有思考内容时不留思考块。
+///
+/// 用户报的场景：某些渠道在思考开始/结束时送来一片空串（也有把占位写成 `"""` 的），
+/// 会话区因此多出一块空暗带 + 一行「⋯ 思考」，点开也读不到任何东西。
+#[test]
+fn empty_reasoning_leftovers_draw_no_thinking_block() {
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().unwrap();
+    harness.app.set_viewport(Rect::new(0, 0, 100, 30));
+    disable_suggestions(&mut harness);
+
+    type_text(&mut harness, "问一句");
+    harness.press(KeyCode::Enter);
+    // 空串一片：连思考记录都不该立起来（记录尾部那条正文是它之后的帧，用来确认空片已被处理）。
+    harness.send(&format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": "turn.reasoning_delta", "params": {"text": ""}})
+    ));
+    harness.send(&format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": "turn.delta", "params": {"text": "答案在下面"}})
+    ));
+    harness.expect_ready(
+        |app| {
+            app.state.records.iter().any(
+                |record| matches!(record, Record::Assistant(text) if text.contains("答案在下面")),
+            )
+        },
+        "正文到达",
+    );
+    assert!(
+        !harness
+            .app
+            .state
+            .records
+            .iter()
+            .any(|record| matches!(record, Record::Reasoning(_))),
+        "空增量不该产生思考记录：{:?}",
+        harness.app.state.records
+    );
+
+    // 占位标点（`"""` / `…`）：记录可以留着，但屏幕上不该出现思考块。
+    for text in ["\"\"\"", "…"] {
+        harness.send(&format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "method": "turn.reasoning_delta", "params": {"text": text}})
+        ));
+    }
+    harness.send(&format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": "turn.delta", "params": {"text": "（结束）"}})
+    ));
+    harness.expect_ready(
+        |app| {
+            app.state.records.iter().any(
+                |record| matches!(record, Record::Assistant(text) if text.contains("（结束）")),
+            )
+        },
+        "收尾正文到达",
+    );
+    harness.send(&format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "method": "turn.finished", "params": {"turn_id": "turn-1",
+            "final_text": "", "reasoning": "", "model_turns": 1, "tool_calls": 0, "paused": false}})
+    ));
+    harness.expect_ready(|app| !app.state.turn.is_running(), "回合收尾");
+
+    let rows = screen_text(&harness);
+    assert!(
+        !rows.iter().any(|row| row.contains("思考")),
+        "没有思考内容时不该出现思考块：{rows:#?}"
+    );
+    // 正文紧跟在用户那一行之后：中间不该再夹一块空暗带。
+    let user_row = rows
+        .iter()
+        .position(|row| row.contains("问一句"))
+        .unwrap_or_else(|| panic!("应有用户消息：{rows:#?}"));
+    let answer_row = rows
+        .iter()
+        .position(|row| row.contains("答案在下面"))
+        .unwrap_or_else(|| panic!("应有正文：{rows:#?}"));
+    assert!(
+        answer_row <= user_row + 2,
+        "用户消息与正文之间不该空出一块：{rows:#?}"
+    );
+}

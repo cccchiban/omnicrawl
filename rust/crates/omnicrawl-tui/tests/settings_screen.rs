@@ -1363,11 +1363,14 @@ fn skills_management_renders_resident_selector_and_mouse_options() {
     state.click(HitAction::PaneRow(1));
     assert_eq!(state.dropdown().unwrap().field, DropdownField::ResidentSkill);
     let buffer = draw(&state, WIDTH, HEIGHT);
-    assert!(text(&buffer).contains("sample-skill"));
+    let overlay = text(&buffer);
+    assert!(overlay.contains("[ ] sample-skill"), "候选带勾选标记：{overlay}");
     assert_eq!(state.click(HitAction::Option(1)), Some(SettingsEvent::Apply(
-        SettingsChange::ResidentSkill { name: Some("sample-skill".to_string()) }
+        SettingsChange::ResidentSkills { names: vec!["sample-skill".to_string()] }
     )));
-    assert_eq!(state.resident_skill_name(), None);
+    // 常驻是多选：点完浮层还在，勾选状态跟着写盘结果回填。
+    assert_eq!(state.dropdown().unwrap().field, DropdownField::ResidentSkill);
+    assert!(state.resident_skill_names().is_empty());
 }
 
 /// 「后台活跃」是左栏的第二项，且能单独进它自己的页。

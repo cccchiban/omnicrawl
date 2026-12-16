@@ -768,6 +768,7 @@ fn click(state: &mut crate::state::AppState, viewport: ratatui::layout::Rect, co
             state.toggle_reasoning_expanded(index);
         }
         // 窗口里没有「重试」与「立即结束」：那两条都要求宿主侧的内核连接。
+        // 「点击图片用默认应用打开」也归主代理：本窗口是只读观察者，没有工作区落点可写原图。
         Some(_) | None => {}
     }
 }

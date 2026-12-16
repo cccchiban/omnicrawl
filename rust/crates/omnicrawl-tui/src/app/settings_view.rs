@@ -129,7 +129,7 @@ impl App {
         .with_decision_models(decision_rows, &default_decision_key, decision_template)
         .with_decision_switches(decision_switches)
         .with_suggestion(suggestion_config.enabled(), suggestion_skills)
-        .with_resident_skill(self.prompt.resident_skill_name().map(str::to_string))
+        .with_resident_skills(self.prompt.resident_skill_names().to_vec())
         .with_embedding_models(
             embedding_rows,
             &default_embedding_key,

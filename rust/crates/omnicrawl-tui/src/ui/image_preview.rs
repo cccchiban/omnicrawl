@@ -14,9 +14,15 @@
 //!
 //! 缩略图的单元格尺寸不自己算，直接从建好的协议上读（[`SlicedProtocol::size`]）：渲染层要用同一组
 //! 行列数铺占位行，尺寸与库内部的取整规则不能有两份实现，否则占位行与图片会对不齐。
+//!
+//! 第四处取舍：**附件原文跟着缩略图一起留在内存里**。终端里那几行字符格只有半个字符的分辨率，
+//! 用户想看清细节就得交给系统默认应用打开原图（[`ImagePreviews::save_original`]），而缩略图是
+//! 降到 640px 的中间结果，拿它去打开等于给用户一张糊图。
 
 use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 
 use base64::Engine;
 use image::DynamicImage;
@@ -74,6 +80,10 @@ pub struct ImagePreviews {
 struct Preview {
     /// 拥有这张图的工具调用；渲染层按 `call_id` 找到它。
     call_id: String,
+    /// 附件原文（Base64 解码后的原始字节）：点击图片交给系统默认应用时要写出的就是这份。
+    bytes: Arc<Vec<u8>>,
+    /// 原文的媒体类型，决定落盘时的扩展名。
+    media_type: String,
     /// 解码并缩小后的源图：终端宽度变化时用它重建缩略图。
     source: DynamicImage,
     /// `protocol` 对应的可用宽度；变了就要重建（软折行结果跟着宽度走）。
@@ -82,12 +92,17 @@ struct Preview {
     protocol: Option<SlicedProtocol>,
     /// 缩略图占用的单元格尺寸；只在 `protocol` 建好时才有值。
     cells: Option<(u16, u16)>,
+    /// 已经写出过的原图路径：同一张图重复点击不重复落盘。
+    written: Option<PathBuf>,
 }
 
 /// 后台解码线程的产物。
 struct Decoded {
     call_id: String,
-    image: Option<DynamicImage>,
+    /// 附件声明的媒体类型（落盘扩展名要用，与解码是否成功无关）。
+    media_type: String,
+    /// 原始字节 + 解码出的图像；任一步失败都是 `None`。
+    image: Option<(Arc<Vec<u8>>, DynamicImage)>,
 }
 
 impl Default for ImagePreviews {
@@ -120,6 +135,7 @@ impl ImagePreviews {
         self.known.insert(call_id.to_string());
         for image in images.iter().take(MAX_IMAGES_PER_CALL) {
             let payload = image.data_base64.clone();
+            let media_type = image.media_type.clone();
             let sender = self.sender.clone();
             let call_id = call_id.to_string();
             self.pending += 1;
@@ -129,7 +145,11 @@ impl ImagePreviews {
                 // 否则 `pending` 永远减不到 0，事件循环会一直按活动帧率空转。
                 let image = std::panic::catch_unwind(|| decode(&payload)).unwrap_or(None);
                 // 接收端已消失（界面退出）时忽略：这条结果本来也没人要了。
-                let _ = sender.send(Decoded { call_id, image });
+                let _ = sender.send(Decoded {
+                    call_id,
+                    media_type,
+                    image,
+                });
             });
         }
     }
@@ -145,7 +165,7 @@ impl ImagePreviews {
                 Ok(decoded) => {
                     self.pending = self.pending.saturating_sub(1);
                     let call_id = decoded.call_id;
-                    let Some(image) = decoded.image else {
+                    let Some((bytes, image)) = decoded.image else {
                         // 解不出来的图不占位置：把调用从「有预览」名单里摘掉。
                         if self.known.remove(&call_id) {
                             changed.push(call_id);
@@ -163,10 +183,13 @@ impl ImagePreviews {
                     }
                     self.entries.push_back(Preview {
                         call_id: call_id.clone(),
+                        bytes,
+                        media_type: decoded.media_type,
                         source: image,
                         width: None,
                         protocol: None,
                         cells: None,
+                        written: None,
                     });
                     changed.push(call_id);
                     changed.extend(evicted);
@@ -238,6 +261,36 @@ impl ImagePreviews {
         self.entry(call_id)?.protocol.as_ref()
     }
 
+    /// 把这张预览对应的**原图**写到 `directory` 下，返回落盘路径。
+    ///
+    /// 点击图片时用它交给系统默认应用打开：终端里只有半块字形缩略图，缩略图的源图又是
+    /// 降到 640px 的中间结果，所以这里落的是附件原文，打开后是完整分辨率。
+    ///
+    /// 同一张图只写一次（结果记在 `written` 上）：用户连点几下不该在临时目录里堆一串副本。
+    /// 文件被外部删掉时（临时目录清理）再写一份新的。
+    pub fn save_original(&mut self, call_id: &str, directory: &Path) -> Result<PathBuf, String> {
+        let index = self
+            .entry_index(call_id)
+            .ok_or_else(|| "原图还没解码完成或已被淘汰".to_string())?;
+        let entry = &mut self.entries[index];
+        if let Some(path) = entry.written.as_ref() {
+            if path.is_file() {
+                return Ok(path.clone());
+            }
+        }
+        std::fs::create_dir_all(directory).map_err(|error| format!("创建目录失败：{error}"))?;
+        let path = directory.join(format!(
+            "preview_{}_{}.{}",
+            file_stem(&entry.call_id),
+            index,
+            extension_for(&entry.media_type)
+        ));
+        std::fs::write(&path, entry.bytes.as_slice())
+            .map_err(|error| format!("写入图片失败：{error}"))?;
+        entry.written = Some(path.clone());
+        Ok(path)
+    }
+
     /// 丢掉全部预览（会话被清空 / 重放时用）。
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -245,7 +298,13 @@ impl ImagePreviews {
     }
 
     fn entry(&self, call_id: &str) -> Option<&Preview> {
-        self.entries.iter().find(|entry| entry.call_id == call_id)
+        self.entries.get(self.entry_index(call_id)?)
+    }
+
+    fn entry_index(&self, call_id: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| entry.call_id == call_id)
     }
 
     fn forget(&mut self, call_id: &str) {
@@ -253,16 +312,52 @@ impl ImagePreviews {
     }
 }
 
-/// 后台线程里的解码：Base64 → 按内容认格式解码 → 缩到 [`MAX_SOURCE_EDGE`]。
-fn decode(payload: &str) -> Option<DynamicImage> {
+/// 后台线程里的解码：Base64 → 原始字节 → 按内容认格式解码 → 缩到 [`MAX_SOURCE_EDGE`]。
+///
+/// 原始字节与缩略图一起返回：显示只要后者，点击「用默认应用打开」要前者。
+fn decode(payload: &str) -> Option<(Arc<Vec<u8>>, DynamicImage)> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload)
         .ok()?;
     let image = image::load_from_memory(&bytes).ok()?;
+    let bytes = Arc::new(bytes);
     if image.width() > MAX_SOURCE_EDGE || image.height() > MAX_SOURCE_EDGE {
-        return Some(image.thumbnail(MAX_SOURCE_EDGE, MAX_SOURCE_EDGE));
+        return Some((bytes, image.thumbnail(MAX_SOURCE_EDGE, MAX_SOURCE_EDGE)));
     }
-    Some(image)
+    Some((bytes, image))
+}
+
+/// 媒体类型 → 落盘扩展名；认不出来时按 PNG（`read_image` 与截图都出 PNG）。
+///
+/// 只按声明值取，不再嗅探文件签名：写出去的这份是给别的应用读的，
+/// 扩展名与实际内容对不上只会让默认应用更打不开。
+fn extension_for(media_type: &str) -> &'static str {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => "png",
+    }
+}
+
+/// 文件名里能留的字符：锚点键是 `call_id` 或 `user-image-N`，其中的分隔符在 Windows 上非法。
+fn file_stem(key: &str) -> String {
+    let stem: String = key
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if stem.is_empty() {
+        "image".to_string()
+    } else {
+        stem
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +376,16 @@ mod tests {
         }
     }
 
+    /// 每个用例一个独立的临时目录；不预先建出来（落盘方法自己创建）。
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "omnicrawl-tui-image-open-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        directory
+    }
+
     /// 等后台解码结果到达；超时说明解码线程没能回结果。
     fn wait_for_previews(previews: &mut ImagePreviews) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -295,10 +400,32 @@ mod tests {
 
     #[test]
     fn decode_accepts_a_real_png_and_rejects_garbage() {
-        let image = decode(PNG_PIXEL).expect("合法 PNG 应当解码成功");
+        let (original, image) = decode(PNG_PIXEL).expect("合法 PNG 应当解码成功");
         assert_eq!((image.width(), image.height()), (1, 1));
+        // 原文与解码结果是同一份字节：点击打开靠的就是它。
+        assert_eq!(
+            original.as_slice(),
+            base64::engine::general_purpose::STANDARD
+                .decode(PNG_PIXEL)
+                .expect("样本本身是合法 Base64")
+        );
         assert!(decode("不是图片").is_none());
         assert!(decode("").is_none());
+    }
+
+    /// 直接塞一张「已解码」的预览（跳过附件解码，只测缩略图尺寸）。
+    fn raw_preview(call_id: &str, source: DynamicImage) -> Preview {
+        Preview {
+            call_id: call_id.to_string(),
+            // 这些用例只关心缩略图几何，原文留空即可。
+            bytes: Arc::new(Vec::new()),
+            media_type: "image/png".to_string(),
+            source,
+            width: None,
+            protocol: None,
+            cells: None,
+            written: None,
+        }
     }
 
     #[test]
@@ -337,13 +464,7 @@ mod tests {
         let source: DynamicImage =
             image::ImageBuffer::from_pixel(100, 1000, image::Rgba([9u8, 9, 9, 255])).into();
         let mut previews = ImagePreviews::new();
-        previews.entries.push_back(Preview {
-            call_id: "tall".to_string(),
-            source,
-            width: None,
-            protocol: None,
-            cells: None,
-        });
+        previews.entries.push_back(raw_preview("tall", source));
         previews.ensure_protocols(200);
         let (width, height) = previews.block_size("tall", 200).expect("块尺寸");
         assert_eq!(height, MAX_PREVIEW_ROWS, "高度收到上限");
@@ -357,13 +478,7 @@ mod tests {
         let source: DynamicImage =
             image::ImageBuffer::from_pixel(4000, 200, image::Rgba([3u8, 3, 3, 255])).into();
         let mut previews = ImagePreviews::new();
-        previews.entries.push_back(Preview {
-            call_id: "wide".to_string(),
-            source,
-            width: None,
-            protocol: None,
-            cells: None,
-        });
+        previews.entries.push_back(raw_preview("wide", source));
         previews.ensure_protocols(40);
         let (width, height) = previews.block_size("wide", 40).expect("块尺寸");
         assert_eq!(width, 40, "宽度收到可用宽度");
@@ -375,13 +490,7 @@ mod tests {
         let source: DynamicImage =
             image::ImageBuffer::from_pixel(10, 10, image::Rgba([7u8, 7, 7, 255])).into();
         let mut previews = ImagePreviews::new();
-        previews.entries.push_back(Preview {
-            call_id: "small".to_string(),
-            source,
-            width: None,
-            protocol: None,
-            cells: None,
-        });
+        previews.entries.push_back(raw_preview("small", source));
         previews.ensure_protocols(120);
         let (width, height) = previews.block_size("small", 120).expect("块尺寸");
         assert_eq!((width, height), (1, 1), "放大只会糊掉像素");
@@ -451,5 +560,59 @@ mod tests {
         }
         assert!(!previews.is_pending(), "解码线程应当报完结果");
         assert!(previews.entries.is_empty(), "解不出来的图不留占位");
+    }
+
+    /// 点击图片交给系统默认应用：落盘的是附件**原文**，不是 640px 的缩略图。
+    #[test]
+    fn the_original_bytes_are_written_out_for_the_default_app() {
+        let directory = scratch("open");
+        let mut previews = ImagePreviews::new();
+        previews.register("call-1", &[attachment(PNG_PIXEL)]);
+        assert!(wait_for_previews(&mut previews));
+
+        let path = previews
+            .save_original("call-1", &directory)
+            .expect("应当落盘");
+        assert_eq!(
+            path.extension().and_then(|value| value.to_str()),
+            Some("png")
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("应当读到落盘的原图"),
+            base64::engine::general_purpose::STANDARD
+                .decode(PNG_PIXEL)
+                .expect("样本本身是合法 Base64")
+        );
+        // 重复点击复用同一个文件：临时目录里不该堆出一串副本。
+        assert_eq!(
+            previews.save_original("call-1", &directory).ok().as_deref(),
+            Some(path.as_path())
+        );
+        assert_eq!(
+            std::fs::read_dir(&directory).expect("目录应当存在").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_image_without_a_decoded_preview_cannot_be_opened() {
+        let directory = scratch("unknown");
+        let mut previews = ImagePreviews::new();
+        let error = previews
+            .save_original("nope", &directory)
+            .expect_err("没有这张图时不该落盘");
+        assert!(error.contains("还没解码"), "{error}");
+        assert!(!directory.exists(), "失败时不该凭空建目录");
+        assert_eq!(extension_for("image/jpeg"), "jpg");
+        assert_eq!(extension_for("IMAGE/WEBP"), "webp");
+        assert_eq!(extension_for("application/octet-stream"), "png");
+    }
+
+    #[test]
+    fn the_file_name_drops_separators_windows_cannot_hold() {
+        assert_eq!(file_stem("call-1"), "call-1");
+        assert_eq!(file_stem("user-image-7"), "user-image-7");
+        assert_eq!(file_stem("mcp/x:1"), "mcp_x_1");
+        assert_eq!(file_stem(""), "image");
     }
 }

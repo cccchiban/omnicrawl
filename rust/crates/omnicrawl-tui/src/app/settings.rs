@@ -51,8 +51,8 @@ impl App {
             SettingsChange::DecisionSwitch { key, enabled } => {
                 self.apply_decision_switch(key, *enabled)?
             }
-            SettingsChange::ResidentSkill { name } => {
-                self.apply_resident_skill(name.as_deref())?
+            SettingsChange::ResidentSkills { names } => {
+                self.apply_resident_skills(names)?
             }
             SettingsChange::SuggestionSwitch { enabled } => {
                 self.apply_suggestion_switch(*enabled)?
@@ -193,7 +193,7 @@ impl App {
                     ..SessionModelSettings::default()
                 })
             }
-            SettingsChange::ResidentSkill { .. } => Some(SessionModelSettings {
+            SettingsChange::ResidentSkills { .. } => Some(SessionModelSettings {
                 context_messages: self.prompt.context_messages(!self.registry.declarations().is_empty()).ok(),
                 ..SessionModelSettings::default()
             }),

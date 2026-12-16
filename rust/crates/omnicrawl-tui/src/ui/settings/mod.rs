@@ -105,6 +105,17 @@ pub fn row_label(key: &str) -> String {
     label.to_string()
 }
 
+/// 常驻 Skill 的展示文本：`["a", "b"]` → `a、b`；空列表显示「无」。
+///
+/// 面板那一行与写盘后的状态行共用这一份文案，两处说法不会各写一套。
+pub fn resident_skills_label(names: &[String]) -> String {
+    if names.is_empty() {
+        "无".to_string()
+    } else {
+        names.join("、")
+    }
+}
+
 /// 子任务设置页的一个高级参数（对映 Python 的 `_SUBAGENT_ADVANCED_LABELS` 与
 /// `_SUBAGENT_ADVANCED_OPTIONS`，键顺序与 `SUBAGENT_ADVANCED_SETTING_KEYS` 一致）。
 pub struct SubagentAdvancedSpec {

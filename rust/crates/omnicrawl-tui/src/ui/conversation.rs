@@ -8,9 +8,9 @@
 //! 记录先按真实列宽软折行，再进入窗口计算，因此终端自己的换行不会打乱滚动位置。
 //!
 //! 每行可带一个 [`LineHit`]：鼠标点击落在该行时由 [`hit_test`] 解析成工具卡展开 /
-//! 收起动作（对映 Python `ToolDisclosure` 的提示行点击展开、展开态点击卡片收起）。
-//! 点击目标的解析不能只看「第几条记录」——同一条记录会折成多行，因此命中信息跟着
-//! 显示行一起产出。
+//! 收起动作（对映 Python `ToolDisclosure` 的提示行点击展开、展开态点击卡片收起），
+//! 图片块的那几行解析成「用系统默认应用打开原图」。点击目标的解析不能只看「第几条记录」
+//! ——同一条记录会折成多行，因此命中信息跟着显示行一起产出。
 
 use std::borrow::Cow;
 use std::cell::Ref;
@@ -55,6 +55,8 @@ const MESSAGE_PAD: &str = " ";
 const USER_STRIPE: &str = " ";
 /// 欢迎 Logo 的垂直下移行数（对映 CSS `#welcome-logo { offset: 0 4 }`）。
 const LOGO_OFFSET_ROWS: usize = 4;
+/// 欢迎页最多再挂多少条系统提示（见 [`welcome_page`]）：超过就交回正常记录流。
+const WELCOME_NOTICE_BUDGET: usize = 32;
 
 /// 一行显示行上的可点击目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +71,12 @@ pub enum LineHit {
     RetryTurn { index: usize },
     /// 思考段：点击在折叠与展开之间切换（`index` 是该记录在消息流里的下标）。
     Reasoning { index: usize },
+    /// 图片块的某一行：点击用系统默认应用打开这张图的原图。
+    ///
+    /// `key` 是图片锚点——工具卡用 `call_id`，用户消息用 `image_key`，两者共用同一份
+    /// [`ImagePreviews`](crate::ui::image_preview::ImagePreviews)。终端里只有半块字形缩略图，
+    /// 想看细节只能交给外部应用。
+    OpenImage { key: String },
 }
 
 /// 工具卡标题行右侧的「立即结束」按钮。
@@ -143,12 +151,15 @@ impl DisplayLine {
         }
     }
 
-    /// 图片块的占位行：空白格 + 图片标记，命中与卡片其余部分同效（点图片也能收起卡片）。
+    /// 图片块的占位行：空白格 + 图片标记，点击用系统默认应用打开这张图。
+    ///
+    /// 图片自己吃掉这一行的点击（原先与卡片其余部分同效、点一下收起卡片）：缩略图只有半个
+    /// 字符格的分辨率，用户在这里最想做的事是「给我看原图」；要收起卡片点标题行即可。
     fn image_placeholder(call_id: &str, offset: u16) -> Self {
         Self {
             line: Line::raw(""),
-            hit: Some(LineHit::ToolCard {
-                call_id: call_id.to_string(),
+            hit: Some(LineHit::OpenImage {
+                key: call_id.to_string(),
             }),
             image: Some(ImageRow {
                 call_id: call_id.to_string(),
@@ -158,12 +169,15 @@ impl DisplayLine {
         }
     }
 
-    /// 用户消息的图片块占位行：与工具卡同样的空白格 + 图片标记，但没有点击命中
-    /// （用户消息不可折叠，点上去不该有动作）。
+    /// 用户消息的图片块占位行：与工具卡同样的空白格 + 图片标记，点击同样打开原图。
+    ///
+    /// 用户消息本身不可折叠，所以这里不存在「点击与折叠撞车」的问题。
     fn user_image_placeholder(image_key: &str, offset: u16) -> Self {
         Self {
             line: Line::raw(""),
-            hit: None,
+            hit: Some(LineHit::OpenImage {
+                key: image_key.to_string(),
+            }),
             image: Some(ImageRow {
                 call_id: image_key.to_string(),
                 offset,
@@ -475,6 +489,11 @@ pub struct ConversationCache {
     total: usize,
     /// 还需要重算的起始记录下标（绝对下标）；等于 `first_index + chunks.len()` 时缓存是干净的。
     dirty_from: usize,
+    /// 上一次结算以来**尾部**新增的显示行数（新记录、正在流出的增量）。
+    ///
+    /// 读者滚上去看历史时，`AppState::hold_reading_position` 用这个数把滚动偏移一起推高，
+    /// 画面上的同一行才不会被正在流出的正文顶走。
+    tail_growth: usize,
     /// 已重算的记录块数（**只给测试**：钉住「流式只重算最后一条」的性能约定）。
     #[cfg(test)]
     pub rebuilds: usize,
@@ -497,6 +516,11 @@ impl ConversationCache {
     /// `AppState` 据此把 `records` 的前缀一并裁掉，避免「显示缓存有上限、记录没有」。
     pub fn retained_from_record(&self) -> usize {
         self.first_index
+    }
+
+    /// 取走「尾部新增的显示行数」，并清零（每帧结算一次）。
+    pub fn take_tail_growth(&mut self) -> usize {
+        std::mem::take(&mut self.tail_growth)
     }
 
     /// `records` 被裁掉前 `removed` 条之后，把缓存里的记录下标同步左移。
@@ -572,38 +596,55 @@ impl ConversationCache {
     /// 把缓存同步到 `state.records` 的当前内容；只重算脏掉的块。
     fn sync(&mut self, state: &AppState, width: u16) {
         let width = width.max(1);
-        let empty = state.records.is_empty();
+        let empty = welcome_page(state);
         if self.width != width || self.empty != empty {
             self.width = width;
             self.empty = empty;
             self.reset_blocks();
+            // 重排（换宽度）或换会话都不是「尾部长高」，读者手里的位置无从保持。
+            self.tail_growth = 0;
         }
         if empty {
-            // 空会话首屏只画欢迎 Logo 与下方徽标：内容只随入场动画变化（由 `mark_all_dirty` 触发重算）。
-            if self.chunks.is_empty() || self.dirty_from == 0 {
-                let lines = welcome_logo_lines(state, width);
-                #[cfg(test)]
-                {
-                    self.rebuilds += 1;
-                }
-                self.total = lines.len();
-                self.starts.clear();
-                self.starts.push(0);
-                self.chunks.clear();
-                self.chunks.push(lines);
-                self.dirty_from = 1;
+            // 空会话首屏 = 欢迎 Logo + 徽标，其后才是跟进的系统提示（`/new` 的回执等）。
+            //
+            // 这一屏只有十几行，且内容会随入场动画、徽标悬停与追加的提示变化，而这些
+            // 变化都不经过脏标记（`touch_appended` 只重画、`mark_all_dirty` 才重算），
+            // 因此这里每帧重算一次：成本与「一行提示把整屏顶成空白」的代价不可同日而语。
+            let mut lines = welcome_logo_lines(state, width);
+            for index in 0..state.records.len() {
+                lines.extend(record_lines(state, index, width));
             }
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+            self.total = lines.len();
+            self.starts.clear();
+            self.starts.push(0);
+            self.chunks.clear();
+            self.chunks.push(lines);
+            self.dirty_from = 1;
+            // 首屏不跟滚动走（`/new` 本来就把偏移清零），不记账。
+            self.tail_growth = 0;
             return;
         }
+        // 这一轮要重算的行是不是只在尾部（新记录、最后一条的流式增量）？
+        // 只有尾部增长才该推动读者的滚动偏移；展开上方某张工具卡让画面跟着跳是反人性。
+        // 缓存还空着（首次建、整块重来）时没有「原来的画面」可言，一律不算。
+        let total_before = self.total;
+        let mut tail_only = !self.chunks.is_empty()
+            && self.dirty_from >= self.first_index + self.chunks.len().saturating_sub(1);
         // 整块失效（重放 / 全局开关）：被裁掉的前缀行数也可能变了，
         // 连前缀一起重算，缓存行号与真实内容才继续对齐。
         if self.dirty_from < self.first_index {
             self.reset_blocks();
+            tail_only = false;
         }
         let records_len = state.records.len();
         // 记录少到连缓存已裁掉的前缀都覆盖不住了：前缀行数随之变化，整块重算。
         if records_len < self.first_index {
             self.reset_blocks();
+            tail_only = false;
         }
         let clean_end = self.first_index + self.chunks.len();
         // 记录被回滚 / 重放而变少：多出来的块丢掉，并从新的尾部起重算。
@@ -619,6 +660,8 @@ impl ConversationCache {
             } + 1;
             // 脏点只夹到新尾部之内：`mark_all_dirty` 置的 0 必须保留（整块都要重算）。
             self.dirty_from = self.dirty_from.min(self.first_index + keep);
+            // 记录变少不是「长高」，读者的位置不再有对应内容。
+            tail_only = false;
         }
         // 脏点早于缓存起点（整块失效）：旧前缀的行数可能已经变了，
         // 连前缀一起重算，缓存行号与真实内容才继续对齐。
@@ -628,6 +671,7 @@ impl ConversationCache {
             self.chunks.clear();
             self.starts.clear();
             self.dirty_from = 0;
+            tail_only = false;
             0
         } else {
             let truncate_to = self.dirty_from - self.first_index;
@@ -661,6 +705,13 @@ impl ConversationCache {
         self.total = cursor + 1;
         self.dirty_from = records_len;
         self.trim_prefix();
+        if tail_only {
+            // 只记正向增长：尾部变短（思考段收口、卡片收起）时读者看到的内容其实没动，
+            // 减回去反而会把他往前拖。
+            self.tail_growth = self
+                .tail_growth
+                .saturating_add(self.total.saturating_sub(total_before));
+        }
     }
 
     /// 丢掉窗口再也够不到的前缀块。
@@ -724,8 +775,9 @@ fn image_width(width: u16) -> u16 {
 
 /// 全部记录的显示行（已按宽度折行，并应用 2000 行上限）。
 ///
-/// 没有任何记录时（空会话首屏）只展示欢迎 Logo，与 Python 侧 `#welcome-logo`
-/// 在首条消息出现前可见、清空会话后重新出现的语义一致。
+/// 还没有任何对话内容时（空会话首屏）先展示欢迎 Logo，与 Python 侧 `#welcome-logo`
+/// 在首条消息出现前可见、清空会话后重新出现的语义一致；系统提示（`/new` 回执等）排在
+/// Logo 之后，不取代它。
 pub fn display_lines(state: &AppState, width: u16) -> Vec<DisplayLine> {
     let cache = cache_of(state, width);
     let len = cache.visible_len();
@@ -774,15 +826,18 @@ const RECORD_MAX_LINES: usize = CONVERSATION_MAX_LINES + 200;
 
 /// 单条记录的显示行：先放一条分隔空行，再按记录类型铺内容。
 ///
-/// 「思考显示」关闭时思考段整块不出现（连它上面那行空行也不占位），因此这里可能返回空块。
+/// 「思考显示」关闭、或这条思考根本没有正文时，思考段整块不出现（连它上面那行空行也不占位），
+/// 因此这里可能返回空块。
 fn record_lines(state: &AppState, index: usize, width: u16) -> Vec<DisplayLine> {
     let width = width.max(1) as usize;
     let mut lines: Vec<DisplayLine> = Vec::new();
     let Some(record) = state.records.get(index) else {
         return lines;
     };
-    if matches!(record, Record::Reasoning(_)) && !state.show_thinking {
-        return lines;
+    if let Record::Reasoning(text) = record {
+        if !state.show_thinking || !reasoning_has_content(text) {
+            return lines;
+        }
     }
     lines.push(DisplayLine::plain(Line::raw("")));
     match record {
@@ -896,6 +951,27 @@ struct RuntimeStatusLine {
     esc: Option<(u16, u16)>,
 }
 
+/// 会话是否还停在首屏（欢迎页）：一条**对话内容**都没有，最多只有少量系统提示。
+///
+/// `Notice` 记录（`/new` 的回执、压缩计量、会话中断说明）也进消息流，但它们不是「谁说过
+/// 的话」：首条消息之前欢迎 Logo 必须一直可见。此前用 `records.is_empty()` 判定，`/new`
+/// 回执那一条提示就把 Logo 顶掉，新会话只剩一行灰字和一大片空白。
+///
+/// 提示条数有预算：偶尔几条提示仍算首屏，攒到几十条说明这一屏已经在当记录流看了，
+/// 交回正常路径（那里有 2000 行窗口与记录裁剪，不会因为提示越攒越多而不受控）。
+pub fn welcome_page(state: &AppState) -> bool {
+    state.records.len() <= WELCOME_NOTICE_BUDGET
+        && state
+            .records
+            .iter()
+            .all(|record| matches!(record, Record::Notice(_)))
+}
+
+/// 欢迎页那一块的行数：下移留白 + 块字 + 徽标（不含其后的系统提示）。
+fn welcome_block_len(state: &AppState) -> usize {
+    LOGO_OFFSET_ROWS + state.logo.text().split_lines().len()
+}
+
 /// 欢迎 Logo 的显示行：绝对定位覆盖层（对映 CSS `#welcome-logo { position: absolute;
 /// offset: 0 4; padding: 0 2; content-align: center top; text-wrap: nowrap }`）。
 ///
@@ -947,7 +1023,8 @@ fn highlight_badge_segment(line: &StyledText, badge: &StyledText, index: usize) 
 
 /// 欢迎页徽标可点段的屏幕矩形（顺序与 [`welcome_logo::badge_segments`] 一致）。
 ///
-/// 徽标只在空会话首屏出现、且固定是最后一行；位置由文本区宽度与居中偏移算出，
+/// 徽标只在欢迎页出现，且固定是**欢迎块的最后一行**（其后可能还跟着 `/new` 回执一类
+/// 系统提示行，因此不能用「整屏最后一行」定位）。位置由文本区宽度与居中偏移算出，
 /// 与 [`welcome_logo_lines`] 用同一套算法。徽标不可见时返回全 `None`。
 fn welcome_badge_areas(
     state: &AppState,
@@ -956,13 +1033,13 @@ fn welcome_badge_areas(
     start: usize,
 ) -> [Option<Rect>; BADGE_SEGMENT_COUNT] {
     let mut areas = [None; BADGE_SEGMENT_COUNT];
-    if !state.records.is_empty() || total == 0 {
+    if !welcome_page(state) || total == 0 {
         return areas;
     }
     let Some(badge) = state.logo.subtitle() else {
         return areas;
     };
-    let index = total - 1;
+    let index = welcome_block_len(state).saturating_sub(1);
     if index < start || index - start >= usize::from(text.height) {
         return areas;
     }
@@ -1434,6 +1511,11 @@ fn push_reasoning(
     expanded: bool,
     visible: usize,
 ) {
+    // 这条思考没有正文（空串 / 只有空白 / 只有 `"""`、`…` 这类占位标点）时整块不画：
+    // 否则屏幕上会留下一条空暗带 + 一行「⋯ 思考」，点开也读不到任何东西。
+    if !reasoning_has_content(text) {
+        return;
+    }
     // 思考块的暗底灰字：必须写成 `on <背景色>`，否则会被当成前景色（暗底暗字）。
     let style = theme::rich_style(&format!(
         "{} on {} italic",
@@ -1470,6 +1552,16 @@ fn push_reasoning(
         background_line(&hint, style, width),
         LineHit::Reasoning { index },
     ));
+}
+
+/// 思考正文里有没有「真内容」。
+///
+/// 判据是**有没有字母或数字**（CJK 也算字母），而不是「串是否为空」：有些渠道在思考段
+/// 开始/结束时送来一片空白，也有把占位写成 `"""`、`…`、`...` 的——这些画出来只是一条
+/// 空暗带加一行「⋯ 思考」，读者既看不到内容，点开也没有东西可展开。
+/// 只按标点判空，是因为空白与标点都不承载可读信息，而任何一段真正的思考都至少含一个字。
+fn reasoning_has_content(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
 }
 
 /// 取字符串前 `chars` 个字符；`chars` 不小于全长时原样借用。
@@ -1657,8 +1749,8 @@ fn push_subagent_view_button(lines: &mut Vec<DisplayLine>, card: &ToolCard, stat
 /// **不等图片解码完**：先按最终行数把块占出来，图片到了直接覆盖上去，卡片不会先排一次短的
 /// 再把下面的内容挤开。
 ///
-/// 占位行本身是空白（图片不在文本缓冲里），但必须仍带 `ToolCard` 命中：用户点在图片上
-/// 与点在卡片其它部分一样能收起/展开。
+/// 占位行本身是空白（图片不在文本缓冲里），但必须仍带 `OpenImage` 命中：用户点在图片上
+/// 是「用系统默认应用打开原图」，不是收起卡片。
 fn push_image_block(
     lines: &mut Vec<DisplayLine>,
     card: &ToolCard,
@@ -2660,17 +2752,71 @@ mod tests {
             rendered[LOGO_OFFSET_ROWS + 2]
         );
 
-        // 首条记录进来后 Logo 让位；清空会话后重新出现（动画已落定为静态字形）。
-        state.notice("第一条提示".to_string());
+        // 系统提示（`/new` 的回执就是这一种）不算对话内容：Logo 留在原处，提示排在它后面。
+        state.notice("已新开会话。".to_string());
+        let with_notice = plain(&display_lines(&state, 40));
+        assert!(
+            with_notice[LOGO_OFFSET_ROWS + 2]
+                .trim_start()
+                .starts_with("██████"),
+            "一条提示不该把欢迎 Logo 顶掉（`/new` 之后只剩空白即此）：{with_notice:?}"
+        );
+        assert!(
+            with_notice
+                .iter()
+                .skip(LOGO_OFFSET_ROWS + 8)
+                .any(|line| line.trim_start().starts_with("· 已新开会话")),
+            "提示行要接在 Logo 之后，不能连回执一起丢掉：{with_notice:?}"
+        );
+
+        // 真正的对话内容进来后 Logo 才让位；清空会话后重新出现（动画已落定为静态字形）。
+        state
+            .records
+            .push(Record::User(crate::state::UserRecord::text_only("你好")));
         let with_record = plain(&display_lines(&state, 40));
-        assert!(with_record
-            .iter()
-            .any(|line| line.trim_start().starts_with("· 第一条提示")));
         assert!(!with_record.iter().any(|line| line.contains("██████")));
         state.records.clear();
         assert_eq!(
             plain(&display_lines(&state, 40)).len(),
             LOGO_OFFSET_ROWS + 8
+        );
+    }
+
+    /// 只有「尾部在长」才算新行：流式正文、新记录是尾部；展开上面某张卡不是。
+    ///
+    /// 读者滚上去看历史时，`AppState::hold_reading_position` 靠这个数把偏移一起推高；
+    /// 要是把上方的变动也算进来，读者手里的画面会被莫名往前推。
+    #[test]
+    fn tail_growth_counts_only_the_messages_tail() {
+        let mut state = AppState::new("prj".to_string(), "m".to_string(), ApprovalMode::Manual);
+        state
+            .records
+            .push(Record::User(crate::state::UserRecord::text_only("第一问")));
+        state.records.push(Record::Reasoning(
+            (0..12)
+                .map(|index| format!("思考第 {index} 行"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+        state
+            .records
+            .push(Record::Assistant("第一答的一行".to_string()));
+        let _ = display_lines(&state, 60);
+        assert_eq!(state.take_tail_growth(), 0, "首次建缓存不是尾部增长");
+
+        // 尾部追加一条记录（与流式落尾同一条路径）：算尾部增长。
+        state.notice("新到的提示".to_string());
+        let _ = display_lines(&state, 60);
+        let growth = state.take_tail_growth();
+        assert!(growth > 0, "尾部追加应当记账，实际 {growth}");
+
+        // 上方那条思考段展开（折叠几行 → 全文十二行）：脏点在前面的块，不算尾部。
+        state.toggle_reasoning_expanded(1);
+        let _ = display_lines(&state, 60);
+        assert_eq!(
+            state.take_tail_growth(),
+            0,
+            "上方记录变长不是尾部增长（否则读者手里的画面会被往前推）"
         );
     }
 
@@ -2929,6 +3075,41 @@ mod tests {
             "全量结果以同一前缀开头：{:?}",
             plain(&full)
         );
+    }
+
+    #[test]
+    fn reasoning_without_readable_text_draws_no_block() {
+        // 空串、空白、以及 `"""` / `…` / `...` 这类占位标点：都不是可读的思考内容。
+        for text in ["", "   ", "\n", "\"\"\"", "…", "...", "——"] {
+            let mut lines = Vec::new();
+            push_reasoning(&mut lines, text, 40, 0, false, text.chars().count());
+            assert!(
+                lines.is_empty(),
+                "没有正文时连空暗带和提示行都不该出现：{text:?} → {:?}",
+                plain(&lines)
+            );
+        }
+
+        // 整条记录也整块不占位：连它上面那行分隔空行都省掉，屏幕上不留空洞。
+        let mut state = AppState::new("prj".to_string(), "m".to_string(), ApprovalMode::Manual);
+        state.records.push(Record::Reasoning("\"\"\"".to_string()));
+        let rendered = plain(&display_lines(&state, 40));
+        assert!(
+            rendered.iter().all(|line| line.trim().is_empty()),
+            "空思考段只剩记录流末尾那条留白，不该有内容行：{rendered:?}"
+        );
+
+        // 真内容照常画：正文 + 提示行（分隔空行与末尾留白不算）。
+        state.records[0] = Record::Reasoning("想一下".to_string());
+        state.touch_conversation();
+        let rendered = plain(&display_lines(&state, 40));
+        let painted: Vec<&String> = rendered
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(painted.len(), 2, "正文 + 提示：{rendered:?}");
+        assert!(painted[0].contains("想一下"), "{rendered:?}");
+        assert!(painted[1].contains("⋯ 思考"), "{rendered:?}");
     }
 
     #[test]
@@ -3303,10 +3484,10 @@ mod tests {
             assert_eq!(text_of(&line.line).trim(), "", "占位行本身是空白格");
             assert_eq!(
                 line.hit,
-                Some(LineHit::ToolCard {
-                    call_id: "c1".to_string()
+                Some(LineHit::OpenImage {
+                    key: "c1".to_string()
                 }),
-                "点图片与点卡片其它部分同效"
+                "点图片 = 用系统默认应用打开原图"
             );
         }
     }
@@ -3363,7 +3544,7 @@ mod tests {
             "解码期间应有提示行：{rendered:?}"
         );
 
-        // 解码完成后换成整块占位行，且不带点击命中（用户消息不可折叠）。
+        // 解码完成后换成整块占位行，且点击命中是「打开原图」（用户消息不可折叠）。
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while Instant::now() < deadline && !state.tick_image_previews() {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3371,8 +3552,13 @@ mod tests {
         let lines = display_lines(&state, 80);
         let block: Vec<&DisplayLine> = lines.iter().filter(|line| line.image.is_some()).collect();
         assert!(!block.is_empty(), "用户消息的图片要占出块");
+        let key = block[0].image.as_ref().expect("占位行").call_id.clone();
         for line in block {
-            assert_eq!(line.hit, None, "用户消息的图片块没有点击动作");
+            assert_eq!(
+                line.hit,
+                Some(LineHit::OpenImage { key: key.clone() }),
+                "用户消息的图片同样点开原图"
+            );
             assert_eq!(text_of(&line.line).trim(), "", "占位行本身是空白格");
         }
     }
@@ -3661,10 +3847,15 @@ mod tests {
     /// 与 `record_lines` + 2000 行上限同源，因此「缓存结果 == 这里的结果」足以证明
     /// 增量重算没有漏掉任何一条记录的改动。
     fn display_lines_uncached(state: &AppState, width: u16) -> Vec<DisplayLine> {
-        if state.records.is_empty() {
-            return welcome_logo_lines(state, width);
-        }
         let mut lines: Vec<DisplayLine> = Vec::new();
+        if welcome_page(state) {
+            // 欢迎页：Logo 在前，系统提示跟在其后（与缓存里的排法一致）。
+            lines.extend(welcome_logo_lines(state, width));
+            for index in 0..state.records.len() {
+                lines.extend(record_lines(state, index, width));
+            }
+            return lines;
+        }
         for index in 0..state.records.len() {
             lines.extend(record_lines(state, index, width));
         }

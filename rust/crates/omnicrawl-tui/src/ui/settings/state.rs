@@ -574,7 +574,8 @@ pub struct SettingsValues {
     pub suggestion_enabled: bool,
     /// 提问建议页下方列表里的 Skill（本机已索引的那些）。
     pub suggestion_skills: Vec<SuggestionSkillRow>,
-    pub resident_skill: Option<String>,
+    /// 常驻 Skill 名称（可多选，按注入顺序）。
+    pub resident_skills: Vec<String>,
     pub memory_enabled: bool,
     /// 工作日志开关（`[worklog] enabled`）。
     pub worklog_enabled: bool,
@@ -657,7 +658,7 @@ impl SettingsValues {
             decision_local: DecisionLocalValues::default(),
             suggestion_enabled: false,
             suggestion_skills: Vec::new(),
-            resident_skill: None,
+            resident_skills: Vec::new(),
             memory_enabled: false,
             worklog_enabled:
                 omnicrawl_config::features::worklog::DEFAULT_WORKLOG_ENABLED,
@@ -734,8 +735,9 @@ impl SettingsValues {
         self
     }
 
-    pub fn with_resident_skill(mut self, name: Option<String>) -> Self {
-        self.resident_skill = name;
+    /// 覆盖常驻 Skill 的名称（可多个，按注入顺序）。
+    pub fn with_resident_skills(mut self, names: Vec<String>) -> Self {
+        self.resident_skills = names;
         self
     }
 
@@ -970,7 +972,8 @@ pub enum SettingsChange {
     DecisionSwitch { key: String, enabled: bool },
     /// 提问建议页的开关（写回 `config.toml` 的 `[suggestion] skills`）。
     SuggestionSwitch { enabled: bool },
-    ResidentSkill { name: Option<String> },
+    /// 常驻 Skill 列表（写回 `[skills] resident_skills`；空列表＝不常驻）。
+    ResidentSkills { names: Vec<String> },
     /// 决策模型页的自部署分区：写尺寸/设备、准备环境、下载/删除尺寸、切渠道、启停服务。
     DecisionLocal(DecisionLocalChange),
     /// 保存一页表单：字段值按该页字段表的顺序给出。
@@ -1019,7 +1022,8 @@ const MCP_HINT: &str = "↑↓ 选择  ←→/Enter/空格 修改  S 管理 Serv
 const MCP_SERVERS_HINT: &str = "↑↓ 选择  Enter 编辑  Space 启用/禁用  A 添加  D 删除  Esc 返回";
 const MCP_EDITOR_HINT: &str = "↑↓/Tab 换字段  ←→ 换档  Enter 编辑  Ctrl+S 保存  Esc 取消";
 const SUBAGENTS_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换或换档  Esc 返回";
-const SUGGESTION_HINT: &str = "↑↓ 选择  Enter 修改或看详情  Esc 返回";
+/// Skills 管理页：常驻可以多选，展开候选后用空格逐条勾选（浮层不收起）。
+const SUGGESTION_HINT: &str = "↑↓ 选择  Enter 展开候选或看详情  空格 勾选常驻  Esc 返回";
 const SUGGESTION_DETAIL_HINT: &str = "↑↓/滚轮 滚动  Esc 返回列表";
 /// 提问建议页详情区一次显示的描述行数。
 pub const SUGGESTION_DETAIL_ROWS: usize = 4;
@@ -1257,7 +1261,7 @@ impl SettingsState {
             suggestion: SuggestionState {
                 enabled: values.suggestion_enabled,
                 skills: values.suggestion_skills,
-                resident_skill: values.resident_skill,
+                resident_skills: values.resident_skills,
                 selected: 0,
                 detail: None,
                 status: String::new(),

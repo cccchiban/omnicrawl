@@ -72,7 +72,10 @@ foreground 各自的 `available`、`reason`、`detail`）、`order` 与 `recomme
 
 - 拿到目标窗口后，第一步永远是 `windows_control` 的 `action=tree`（`window_handle` 必填）。
   它一次返回整窗的语义结构：缩进文本 `tree` 里每行是
-  `control_type "名称" #自动化ID [可用的操作] =值 checked=状态 disabled offscreen`。
+  `control_type "名称" #自动化ID [可用的操作] =值 checked=状态 disabled offscreen focused`。
+- `focused` 标的是持有键盘焦点的控件：多标签浏览器里每个标签页的 document
+  会同时出现在树里且都 `offscreen=false`，只有带 `focused` 的那个是当前画面；
+  读页面内容、点页面元素都按它走。
 - `[invoke]` 表示可点击，`[value]` 表示可读写文本，`[toggle]` 表示可勾选，`[select]` 表示可选中。
   想做什么动作，先看目标控件有没有对应的标记，没有就不要试——试一次就是一次失败的调用。
 - `tree` 里已经有控件名、值、勾选态、禁用/离屏状态，这些**都不需要截图确认**。
@@ -88,6 +91,8 @@ foreground 各自的 `available`、`reason`、`detail`）、`order` 与 `recomme
   如果你已经知道接下来要做的五步以上是什么，就不该分五轮做。
 - 顺序：`windows_window` 的 `action=list` 拿标题与句柄 → `windows_batch` 带 `dry_run: true`
   先跑一遍确认坐标落点与步骤数 → 去掉 `dry_run` 执行 → 结尾用一次 `shot` 验收。
+- 每个 `shot` 步骤（`as` 是标签）都会单独落盘并作为图片附件返回，结果里 `shots` 数组给出每条
+  的 `label` 与 `path`；想分步留存滚动后的画面就在脚本里多放几个 `shot`，不必拆成多次调用。
 - 顶层给 `window`（标题片段）或 `window_handle` 定位，`coord` 选 `client`（客户区）最稳；
   相对坐标必须有窗口，否则整份脚本在动手前就报错。
 - 能后台就后台：显式写 `mode: "background"`，整段脚本跑完前台窗口和鼠标位置都不变；
@@ -177,3 +182,6 @@ foreground 各自的 `available`、`reason`、`detail`）、`order` 与 `recomme
   "screenshots": ["确实截过图的路径，没截就是空数组"]
 }
 ```
+
+`screenshots` 里的路径照抄工具结果里给出的 `path`（它是工作区相对路径）；不要自己拼
+`C:\Users\...` 之类的绝对路径，也不要去掉 `.omnicrawl` 前缀。

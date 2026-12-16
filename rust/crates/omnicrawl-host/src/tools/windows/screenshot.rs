@@ -24,7 +24,7 @@ use super::window::describe_window;
 
 pub const DEFAULT_MAX_DIMENSION: i64 = 2_048;
 /// 操作后确认截图的尺寸上限：只需看清结果，不需要全分辨率。
-const SNAPSHOT_MAX_DIMENSION: i64 = 1_280;
+pub const SNAPSHOT_MAX_DIMENSION: i64 = 1_280;
 /// 操作到截图的等待：给界面时间重绘，又不至于让每次点击都明显变慢。
 const SNAPSHOT_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 const MIN_MODEL_IMAGE_DIMENSION: i64 = 256;
@@ -79,16 +79,7 @@ pub fn windows_screenshot(
 
 /// 操作后的确认截图：优先当前前台窗口，没有可用前台窗口时退回整个虚拟桌面。
 pub fn active_window_snapshot(paths: &WorkspacePaths) -> Result<Snapshot, ToolError> {
-    let desktop = virtual_desktop_bounds()?;
-    let foreground = unsafe { ffi::GetForegroundWindow() } as isize;
-    if let Some((bounds, window)) = foreground_window(foreground, &desktop) {
-        let mut snapshot = capture_region_snapshot(paths, "window", &bounds, SNAPSHOT_MAX_DIMENSION)?;
-        if let Value::Object(map) = &mut snapshot.payload {
-            map.insert("window".to_string(), window);
-        }
-        return Ok(snapshot);
-    }
-    capture_region_snapshot(paths, "desktop", &desktop, SNAPSHOT_MAX_DIMENSION)
+    active_window_snapshot_with_dimension(paths, SNAPSHOT_MAX_DIMENSION)
 }
 
 /// 指定目标的确认截图：后台操作传目标句柄，前台操作传 `None`。
@@ -99,13 +90,38 @@ pub fn target_snapshot(
     paths: &WorkspacePaths,
     handle: Option<isize>,
 ) -> Result<Snapshot, ToolError> {
+    target_snapshot_with_dimension(paths, handle, SNAPSHOT_MAX_DIMENSION)
+}
+
+/// 指定目标的确认截图，可指定长边上限（`windows_batch` 的 `shot` 用它落盘）。
+pub fn target_snapshot_with_dimension(
+    paths: &WorkspacePaths,
+    handle: Option<isize>,
+    max_dimension: i64,
+) -> Result<Snapshot, ToolError> {
     match handle {
         Some(handle) => {
             let target = Target::resolve(handle)?;
-            capture_window_snapshot(paths, &target, CaptureMethod::Auto, SNAPSHOT_MAX_DIMENSION)
+            capture_window_snapshot(paths, &target, CaptureMethod::Auto, max_dimension)
         }
-        None => active_window_snapshot(paths),
+        None => active_window_snapshot_with_dimension(paths, max_dimension),
     }
+}
+
+fn active_window_snapshot_with_dimension(
+    paths: &WorkspacePaths,
+    max_dimension: i64,
+) -> Result<Snapshot, ToolError> {
+    let desktop = virtual_desktop_bounds()?;
+    let foreground = unsafe { ffi::GetForegroundWindow() } as isize;
+    if let Some((bounds, window)) = foreground_window(foreground, &desktop) {
+        let mut snapshot = capture_region_snapshot(paths, "window", &bounds, max_dimension)?;
+        if let Value::Object(map) = &mut snapshot.payload {
+            map.insert("window".to_string(), window);
+        }
+        return Ok(snapshot);
+    }
+    capture_region_snapshot(paths, "desktop", &desktop, max_dimension)
 }
 
 /// 把当前画面挂到一次桌面操作的结果上。

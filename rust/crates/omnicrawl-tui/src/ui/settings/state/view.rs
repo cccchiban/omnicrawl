@@ -47,8 +47,14 @@ impl SettingsState {
         &self.suggestion.skills
     }
 
-    pub fn resident_skill_name(&self) -> Option<&str> {
-        self.suggestion.resident_skill.as_deref()
+    /// 常驻 Skill 名称（渲染层用；空表示不常驻）。
+    pub fn resident_skill_names(&self) -> &[String] {
+        &self.suggestion.resident_skills
+    }
+
+    /// 某一项是否已勾选为常驻（下拉候选的高亮与勾选标记用）。
+    pub fn is_resident_skill(&self, name: &str) -> bool {
+        self.suggestion.resident_skills.iter().any(|item| item == name)
     }
 
     pub fn suggestion_selected(&self) -> usize {

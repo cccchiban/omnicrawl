@@ -496,6 +496,7 @@ fn build_response(encoder: &mut Encoder, stream_id: u32, status: &str, body: &[u
                     stream_id,
                     end_stream: last,
                     data: chunk.to_vec(),
+                    wire_len: chunk.len(),
                 })
                 .expect("DATA"),
             );

@@ -338,18 +338,30 @@ fn extract_json_object(text: &str) -> Option<Map<String, Value>> {
 /// 从子代理的工具调用记录里收集截图路径。
 ///
 /// `windows_screenshot` 把路径放在顶层 `path`；`windows_input` / `windows_control` /
-/// `windows_window` 的确认截图放在 `screenshot.path`。子代理不一定把路径写进收尾 JSON，
-/// 这里补一份以防它漏掉，去重后按时间顺序返回。
+/// `windows_window` 的确认截图放在 `screenshot.path`；`windows_batch` 的 `shot` 步骤
+/// 各有一张，放在 `shots[].path`。子代理不一定把路径写进收尾 JSON，这里补一份以防它漏掉，
+/// 去重后按时间顺序返回。
 pub fn collect_screenshots(observations: &[String]) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for output in observations {
         let Ok(value) = serde_json::from_str::<Value>(output) else {
             continue;
         };
-        for candidate in [value.get("path"), value.pointer("/screenshot/path")] {
-            let Some(path) = candidate.and_then(Value::as_str) else {
-                continue;
-            };
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(path) = value.get("path").and_then(Value::as_str) {
+            candidates.push(path);
+        }
+        if let Some(path) = value.pointer("/screenshot/path").and_then(Value::as_str) {
+            candidates.push(path);
+        }
+        if let Some(items) = value.get("shots").and_then(Value::as_array) {
+            for item in items {
+                if let Some(path) = item.get("path").and_then(Value::as_str) {
+                    candidates.push(path);
+                }
+            }
+        }
+        for path in candidates {
             let path = path.trim();
             if path.is_empty() || paths.iter().any(|item| item == path) {
                 continue;
@@ -363,6 +375,67 @@ pub fn collect_screenshots(observations: &[String]) -> Vec<String> {
         paths.drain(0..paths.len() - keep);
     }
     paths
+}
+
+/// 把截图路径收敛成父代理能直接读取的形式，并去重。
+///
+/// 子代理回传的路径可能来自它自己的拼接：`C:\Users\...\.omnicrawl\...` 这种路径并不存在
+/// （真实文件在工作区的 `.omnicrawl` 目录下），也常与工作区相对路径同时出现。父代理按
+/// 这些路径调 `read_image` 会失败，因此这里按真实文件位置归一：工作区内的绝对路径转相对，
+/// 不存在的路径按 `.omnicrawl/` 后缀找回工作区内的那一份，并按大小写不敏感口径去重。
+pub fn normalize_screenshot_paths(
+    paths: &[String],
+    workspace: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for raw in paths {
+        let candidate = normalize_screenshot_path(raw, workspace);
+        if candidate.is_empty() {
+            continue;
+        }
+        let key = candidate.replace('/', "\\").to_lowercase();
+        if seen.iter().any(|item| item == &key) {
+            continue;
+        }
+        seen.push(key);
+        normalized.push(candidate);
+    }
+    normalized
+}
+
+fn normalize_screenshot_path(raw: &str, workspace: Option<&std::path::Path>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let slash = trimmed.replace('/', "\\");
+    let Some(workspace) = workspace else {
+        return slash;
+    };
+    let path = std::path::Path::new(trimmed);
+    if path.is_absolute() {
+        if path.is_file() {
+            return match path.strip_prefix(workspace) {
+                Ok(relative) => relative.to_string_lossy().to_string(),
+                Err(_) => slash,
+            };
+        }
+        // 绝对路径不存在：按 `.omnicrawl` 后缀在工作区里找同一份文件。
+        let lower = slash.to_lowercase();
+        if let Some(index) = lower.find("\\.omnicrawl\\") {
+            let relative = &slash[index + 1..];
+            if workspace.join(relative).is_file() {
+                return relative.to_string();
+            }
+        }
+        return slash;
+    }
+    // 相对路径按 `read_image` 的口径绑工作区，而不是进程当前目录。
+    if workspace.join(trimmed).is_file() {
+        return trimmed.replace('/', "\\");
+    }
+    slash
 }
 
 /// 一次桌面子回合的结果：线程里产出，主线程据此投影给模型。
@@ -665,5 +738,65 @@ mod tests {
             json!({"action": "list", "controls": []}).to_string(),
         ];
         assert_eq!(collect_screenshots(&observations), vec!["click.png"]);
+    }
+
+    #[test]
+    fn batch_shot_steps_count_as_screenshots() {
+        let observations = vec![json!({
+            "action": "batch",
+            "shots": [
+                {"label": "after_scroll_1", "path": ".omnicrawl/.agent_tmp/images/a.png"},
+                {"label": "after_scroll_2", "path": ".omnicrawl/.agent_tmp/images/b.png"},
+            ]
+        })
+        .to_string()];
+        assert_eq!(
+            collect_screenshots(&observations),
+            vec![
+                ".omnicrawl/.agent_tmp/images/a.png",
+                ".omnicrawl/.agent_tmp/images/b.png"
+            ]
+        );
+    }
+
+    /// 子代理回报的绝对路径可能根本不存在（真实文件在工作区 `.omnicrawl` 下），
+    /// 归一后应只剩工作区相对路径，且与已有的相对写法去重。
+    #[test]
+    fn screenshot_paths_are_normalized_to_workspace_relative() {
+        let workspace = std::env::temp_dir().join(format!(
+            "omnicrawl-shot-normalize-{}",
+            std::process::id()
+        ));
+        let image = workspace
+            .join(".omnicrawl")
+            .join(".agent_tmp")
+            .join("images")
+            .join("shot.png");
+        std::fs::create_dir_all(image.parent().expect("图片目录")).expect("建图片目录");
+        std::fs::write(&image, b"png").expect("写图片");
+
+        let bogus = "C:\\Users\\Administrator\\.omnicrawl\\.agent_tmp\\images\\shot.png";
+        let relative = ".omnicrawl\\.agent_tmp\\images\\shot.png";
+        let paths = vec![bogus.to_string(), relative.to_string()];
+        let normalized = normalize_screenshot_paths(&paths, Some(&workspace));
+        assert_eq!(normalized, vec![relative.to_string()]);
+        assert!(
+            workspace.join(&normalized[0]).is_file(),
+            "归一后的路径必须真的是父代理能读到的文件"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn screenshot_paths_dedupe_case_insensitively() {
+        let paths = vec![
+            "a\\shot.png".to_string(),
+            "A\\SHOT.PNG".to_string(),
+            "b\\shot.png".to_string(),
+        ];
+        assert_eq!(
+            normalize_screenshot_paths(&paths, None),
+            vec!["a\\shot.png", "b\\shot.png"]
+        );
     }
 }

@@ -169,7 +169,8 @@ use crate::ui::fullscreen::input::menu::{MenuAction, MenuKey};
 use crate::ui::fullscreen::input::sessions_menu::SessionMenuItem;
 use crate::ui::queue::{self, QueueHit};
 use crate::ui::settings::{
-    nearest_compaction_percent, reasoning_label, split_token, subagent_switch_value, BackgroundValues,
+    nearest_compaction_percent, reasoning_label, resident_skills_label, split_token,
+    subagent_switch_value, BackgroundValues,
     ChannelRow,
     DecisionLocalChange,
     DecisionLocalValues, DecisionRow, DecisionSwitchRow, EmbeddingRow, FetcherRow, FieldValue,
@@ -199,6 +200,8 @@ const WHEEL_STEP: isize = 3;
 
 mod approval_keys;
 mod host_commands;
+// 点击会话里的图片 → 原图落盘后交给系统默认应用。
+mod image_open;
 mod input;
 mod kernel_flow;
 mod onejev;

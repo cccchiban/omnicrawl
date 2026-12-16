@@ -21,7 +21,10 @@ use super::super::paths::WorkspacePaths;
 use super::args::ensure_allowed_keys;
 use super::batch_plan;
 use super::batch_run;
-use super::screenshot::{snapshot_attachments_for, DesktopOutcome};
+use super::screenshot::{
+    snapshot_attachments_for, target_snapshot_with_dimension, DesktopOutcome,
+    SNAPSHOT_MAX_DIMENSION,
+};
 
 const MAX_NOTES: usize = 40;
 
@@ -42,7 +45,35 @@ pub fn windows_batch(
 ) -> Result<DesktopOutcome, ToolError> {
     ensure_allowed_keys(arguments, &ALLOWED_KEYS)?;
     let plan = batch_plan::parse(arguments)?;
-    let report = batch_run::run(&plan)?;
+    let mut shot_images = Vec::new();
+    let report = {
+        let mut capture = |_label: &str, handle: Option<isize>| -> Result<Value, ToolError> {
+            let snapshot =
+                target_snapshot_with_dimension(paths, handle, SNAPSHOT_MAX_DIMENSION)?;
+            shot_images.push(snapshot.attachment);
+            Ok(snapshot.payload)
+        };
+        if plan.dry_run {
+            batch_run::run_with_shot_capture(&plan, None)?
+        } else {
+            batch_run::run_with_shot_capture(&plan, Some(&mut capture))?
+        }
+    };
+
+    let shots: Vec<Value> = report
+        .shots
+        .iter()
+        .map(|shot| {
+            let mut row = json!({ "label": shot.label });
+            if let Value::Object(map) = &shot.payload {
+                for (key, value) in map {
+                    row[key.as_str()] = value.clone();
+                }
+            }
+            row
+        })
+        .collect();
+    let shot_labels: Vec<&str> = report.shots.iter().map(|shot| shot.label.as_str()).collect();
 
     let mut payload = json!({
         "action": "batch",
@@ -53,7 +84,8 @@ pub fn windows_batch(
         "stopped_at": report.stopped_at,
         "notes": trimmed(&report.notes),
         "samples": report.samples,
-        "shot_labels": report.shots,
+        "shot_labels": shot_labels,
+        "shots": shots,
     });
 
     // 预演不碰桌面，因此也不该产生「操作后截图」：让模型看到的是它写的脚本走了哪条路。
@@ -66,7 +98,9 @@ pub fn windows_batch(
         } else {
             None
         };
-        snapshot_attachments_for(paths, &mut payload, handle)
+        let mut images = snapshot_attachments_for(paths, &mut payload, handle);
+        images.extend(shot_images);
+        images
     };
 
     Ok(DesktopOutcome {
@@ -210,5 +244,35 @@ mod tests {
                 .any(|item| item.as_str().unwrap_or_default().contains("中间省略")),
             "{folded:?}"
         );
+    }
+
+    /// `shot` 步骤必须真的留下一张截图：结果里带 label 与 path，并作为视觉附件交出去。
+    #[test]
+    fn shot_steps_capture_real_frames() {
+        let (paths, root) = paths("shot-steps");
+        let outcome = windows_batch(
+            &paths,
+            &arguments(json!({
+                "steps": [
+                    {"op": "shot", "as": "first"},
+                    {"op": "wait", "ms": 1},
+                    {"op": "shot", "as": "second"}
+                ]
+            })),
+        )
+        .expect("截图脚本应当成功");
+        let payload: Value = serde_json::from_str(&outcome.output).expect("结果是 JSON");
+        let shots = payload["shots"].as_array().expect("shots 应是数组");
+        assert_eq!(shots.len(), 2, "{payload}");
+        assert_eq!(shots[0]["label"], "first");
+        assert_eq!(shots[1]["label"], "second");
+        assert!(
+            shots[0]["path"].as_str().unwrap_or_default().ends_with(".png"),
+            "shot 应带落盘路径：{shots:?}"
+        );
+        assert_eq!(payload["shot_labels"], json!(["first", "second"]));
+        // 两张 shot + 收尾的确认截图，都要以视觉附件交出去。
+        assert_eq!(outcome.images.len(), 3, "每张 shot 都应附上图片");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -87,7 +87,7 @@ pub mod flags {
     pub const END_STREAM: u8 = 0x1;
     /// HEADERS 的 END_HEADERS。
     pub const END_HEADERS: u8 = 0x4;
-    /// HEADERS 的 PADDED。
+    /// DATA / HEADERS / PUSH_PROMISE 的 PADDED。
     pub const PADDED: u8 = 0x8;
     /// HEADERS / CONTINUATION 的 PRIORITY（仅 HEADERS 有）。
     pub const PRIORITY: u8 = 0x20;
@@ -173,6 +173,9 @@ pub enum Frame {
         stream_id: u32,
         end_stream: bool,
         data: Vec<u8>,
+        /// 帧载荷的原始长度（含 PADDED 的 pad length 与填充字节）。
+        /// 流量控制按整个载荷计费（RFC 9113 §6.9.1），不能按剥离后的 `data` 长度算。
+        wire_len: usize,
     },
     /// HEADERS：流号、END_STREAM / END_HEADERS、头部块片段。
     Headers {
@@ -275,6 +278,7 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>, FrameError> {
             stream_id,
             end_stream,
             data,
+            ..
         } => {
             require_nonzero("DATA", *stream_id)?;
             let mut flags = 0u8;
@@ -444,10 +448,18 @@ pub fn parse_frame(data: &[u8], max_frame_size: usize) -> Result<(Frame, usize),
                     stream_id,
                 });
             }
+            // PADDED 的 DATA 首字节是填充长度，随后是数据与填充字节：
+            // 不剥离会把 pad length 与填充当正文（实测 Google 的响应整段 body 前多了 1 个 0xe7）。
+            let body = if frame_flags & flags::PADDED != 0 {
+                strip_padding(payload, "DATA")?
+            } else {
+                payload
+            };
             Frame::Data {
                 stream_id,
                 end_stream: frame_flags & flags::END_STREAM != 0,
-                data: payload.to_vec(),
+                data: body.to_vec(),
+                wire_len: payload.len(),
             }
         }
         Some(FrameType::Headers) => {
@@ -665,6 +677,7 @@ pub fn split_data(stream_id: u32, data: &[u8], max_frame_size: usize) -> Vec<Vec
             stream_id,
             end_stream: true,
             data: Vec::new(),
+            wire_len: 0,
         };
         out.push(encode_frame(&frame).expect("空 DATA 一定合法"));
         return out;
@@ -676,6 +689,7 @@ pub fn split_data(stream_id: u32, data: &[u8], max_frame_size: usize) -> Vec<Vec
             stream_id,
             end_stream: index == last,
             data: chunk.to_vec(),
+            wire_len: chunk.len(),
         };
         out.push(encode_frame(&frame).expect("分片一定合法"));
     }
@@ -725,6 +739,7 @@ mod tests {
             stream_id: 1,
             end_stream: false,
             data: b"hi".to_vec(),
+            wire_len: 2,
         };
         let bytes = encode_frame(&frame).expect("应当编码");
         assert_eq!(bytes.len(), HEADER_LEN + 2);
@@ -771,6 +786,7 @@ mod tests {
                 stream_id: 1,
                 end_stream: true,
                 data: b"body".to_vec(),
+                wire_len: 4,
             },
             Frame::Headers {
                 stream_id: 3,
@@ -948,6 +964,7 @@ mod tests {
             stream_id: 0,
             end_stream: false,
             data: Vec::new(),
+            wire_len: 0,
         };
         assert!(matches!(
             encode_frame(&frame),
@@ -989,6 +1006,48 @@ mod tests {
             Frame::Headers { fragment, .. } => assert_eq!(fragment, vec![0x82, 0x86]),
             other => panic!("应为 HEADERS，得到 {other:?}"),
         }
+    }
+
+    /// Google 响应实测：DATA 帧带 PADDED 时首字节是 pad length、末尾是填充字节，
+    /// 不剥离会把它们当正文（整段 body 前多出一个 0xe7，gzip 解压因此失败）。
+    #[test]
+    fn padded_data_has_its_padding_stripped_and_reports_the_wire_length() {
+        let mut payload = vec![3u8]; // 填充长度 3
+        payload.extend_from_slice(&[0x1f, 0x8b, 0x08]);
+        payload.extend_from_slice(&[0, 0, 0]);
+        let mut bytes = vec![0, 0, payload.len() as u8, 0x0, flags::PADDED | flags::END_STREAM];
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend_from_slice(&payload);
+        let (frame, _) = parse_frame(&bytes, DEFAULT_MAX_FRAME_SIZE).expect("应当解析");
+        match frame {
+            Frame::Data {
+                data,
+                wire_len,
+                end_stream,
+                ..
+            } => {
+                assert_eq!(data, vec![0x1f, 0x8b, 0x08]);
+                assert_eq!(wire_len, payload.len(), "流控按整个载荷（含填充）计费");
+                assert!(end_stream);
+            }
+            other => panic!("应为 DATA，得到 {other:?}"),
+        }
+    }
+
+    /// 实测响应里 pad length 大于剩余载荷长度时必须报错而不是切出空数据。
+    #[test]
+    fn data_padding_longer_than_the_payload_is_rejected() {
+        let mut payload = vec![9u8, 0xab];
+        payload.push(0);
+        let mut bytes = vec![0, 0, payload.len() as u8, 0x0, flags::PADDED, 0, 0, 0, 1];
+        bytes.extend_from_slice(&payload);
+        assert!(matches!(
+            parse_frame(&bytes, DEFAULT_MAX_FRAME_SIZE),
+            Err(FrameError::BadLength {
+                frame: "DATA",
+                ..
+            })
+        ));
     }
 
     #[test]

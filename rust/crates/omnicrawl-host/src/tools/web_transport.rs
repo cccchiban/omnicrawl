@@ -135,14 +135,27 @@ fn inflate_brotli(body: &[u8]) -> Result<Vec<u8>, WebError> {
 
 fn inflate_gzip(body: &[u8]) -> Result<Vec<u8>, WebError> {
     // 传输层可能已经解过压却仍保留着响应头：没有 gzip 魔数就说明正文已是明文。
+    // 但明文必须是真能读的文本——二进制乱码（例如被截断或前面混进了别的字节）要明确报错，
+    // 而不是以「状态 200 + 乱码」原样透给上层。
     if !body.starts_with(&[0x1f, 0x8b]) {
-        return Ok(body.to_vec());
+        if looks_like_text(body) {
+            return Ok(body.to_vec());
+        }
+        return Err(WebError::new(
+            WebErrorKind::Other,
+            "服务端声明了 gzip，但响应体缺少 gzip 魔数且不是可读文本。".to_string(),
+        ));
     }
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(body)
         .read_to_end(&mut out)
         .map_err(|error| WebError::new(WebErrorKind::Other, format!("gzip 解压失败：{error}")))?;
     Ok(out)
+}
+
+/// 正文能不能当文本读：合法 UTF-8 且不含 NUL。
+fn looks_like_text(body: &[u8]) -> bool {
+    !body.contains(&0) && std::str::from_utf8(body).is_ok()
 }
 
 /// `deflate` 在实践中有两种写法：zlib 包装与裸流脚本。先按 zlib 解，失败再按裸流解。
@@ -942,6 +955,30 @@ mod tests {
             error.message.contains("不支持的压缩编码"),
             "{}",
             error.message
+        );
+    }
+
+    /// 声明了 gzip 但正文不是 gzip 且不是可读文本（例如被混进了前导字节的压缩体）：
+    /// 必须报错，不能原样把二进制当正文透给上层。
+    #[test]
+    fn a_corrupt_gzip_declared_body_is_reported_instead_of_passed_through() {
+        let mut garbled = vec![0xe7];
+        garbled.extend_from_slice(&gzip("网页正文"));
+        let error = decode_content(garbled, Some("gzip")).expect_err("应当报错");
+        assert!(
+            error.message.contains("gzip"),
+            "报错要指出 gzip：{}",
+            error.message
+        );
+    }
+
+    /// 服务端把明文正文标成 gzip（头写错或上游已解压）时仍按明文放行。
+    #[test]
+    fn a_plain_body_mislabelled_as_gzip_is_passed_through() {
+        let payload = "<html>纯文本</html>".as_bytes().to_vec();
+        assert_eq!(
+            decode_content(payload.clone(), Some("gzip")).expect("可读文本按明文放行"),
+            payload
         );
     }
 

@@ -395,7 +395,7 @@ fn fetch_one_inner(
         let static_text = if plan.max_html {
             String::new()
         } else {
-            extract_main_text(&html_text, plan.max_chars)
+            extract_page_text(&html_text, plan.max_chars)
         };
         let wants_scripts = plan.run_scripts
             && if status >= 400 {
@@ -545,7 +545,7 @@ fn fetch_one_inner(
         // 脚本重建出的正文才是这一页的真实内容；没有就当静态提取的结果。
         match rendered {
             Some(text) => text,
-            None => extract_main_text(&html_text, plan.max_chars),
+            None => extract_page_text(&html_text, plan.max_chars),
         }
     };
     if !plan.max_html && gate_page && content.trim().is_empty() {
@@ -1074,6 +1074,47 @@ pub fn extract_main_text(html_text: &str, max_chars: usize) -> String {
     truncate(&collapse_whitespace(&text), max_chars)
 }
 
+/// 正文提取入口：先按常规取可见正文，拿不到时才用 `<noscript>` 里的降级文本兜底。
+pub fn extract_page_text(html_text: &str, max_chars: usize) -> String {
+    let primary = extract_main_text(html_text, max_chars);
+    if !primary.trim().is_empty() {
+        return primary;
+    }
+    let fallback = extract_noscript_text(html_text, max_chars);
+    if fallback.trim().is_empty() {
+        primary
+    } else {
+        fallback
+    }
+}
+
+/// 正文为空时的兜底：`<noscript>` 里的降级文本。
+///
+/// 有的站点把完整正文只放在 `<noscript>` 里给搜索引擎与无脚本读者（如 AI Studio 的文档页），
+/// 服务器不下发可见的 SSR 正文，沙箱也渲染不出外部 bundle。`extract_main_text` 按常规
+/// 跳过 `<noscript>`，这时若确实什么也没拿到，再从 `<noscript>` 里取。
+pub fn extract_noscript_text(html_text: &str, max_chars: usize) -> String {
+    let document = Html::parse_document(html_text);
+    // html5ever 在 scripting 开启时把 `<noscript>` 的内容当原始文本（不解析标签、不解实体），
+    // 因此取到的是一段含 `<pre>` 与 `&gt;` 的字符串，再按片段解析一次才拿到真正的正文。
+    let mut raw = String::new();
+    for element in document.select(noscript_selector()) {
+        raw.push_str(&element.text().collect::<String>());
+    }
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let fragment = Html::parse_fragment(&raw);
+    let mut text = String::new();
+    append_text(fragment.root_element(), &mut text);
+    truncate(&collapse_whitespace(&text), max_chars)
+}
+
+fn noscript_selector() -> &'static Selector {
+    static SELECTOR: OnceLock<Selector> = OnceLock::new();
+    SELECTOR.get_or_init(|| Selector::parse("noscript").expect("noscript 选择器应当合法"))
+}
+
 /// 正文容器的候选选择器：按优先级只解析一次。
 fn container_selectors() -> &'static [Selector] {
     static SELECTORS: OnceLock<Vec<Selector>> = OnceLock::new();
@@ -1370,6 +1411,39 @@ mod tests {
         let text = extract_main_text(&long, 10);
         assert_eq!(text.chars().count(), 10);
         assert!(text.ends_with('…'));
+    }
+
+    /// AI Studio 文档页实测形态：可见正文为空（`<app-root>` 只有脚本壳），
+    /// 完整正文在 `<noscript><pre>` 里。静态提取为空时兜底取回这段降级正文。
+    #[test]
+    fn a_page_whose_only_text_is_in_noscript_falls_back_to_it() {
+        let html = "<html><head><title>文档</title></head><body>\
+<app-root></app-root><noscript><pre># 标题\n\n&gt; 引用\n\n正文段落。</pre></noscript>\
+</body></html>";
+        assert_eq!(extract_main_text(html, 1000), "", "可见正文应为空");
+        let fallback = extract_noscript_text(html, 1000);
+        assert!(fallback.contains("# 标题"), "兜底应取回 noscript 正文：{fallback}");
+        assert!(fallback.contains("正文段落。"));
+        // 实体要被还原：`&gt;` 不该以转义串出现在正文里。
+        assert!(fallback.contains("> 引用"), "{fallback}");
+
+        let transport = RecordingTransport::new(200, html);
+        let options = FetcherOptions {
+            transport: transport.clone(),
+            proxy: Some(String::new()),
+            ..FetcherOptions::default()
+        };
+        let entry = fetch_one(&options, "https://noscript.example/docs/page", &test_plan());
+        assert!(entry.error.is_none(), "{:?}", entry.error);
+        assert!(entry.content.contains("# 标题"), "{}", entry.content);
+    }
+
+    /// 有可见正文时 `<noscript>` 里的文字仍按常规跳过，不混进结果。
+    #[test]
+    fn noscript_text_is_not_merged_when_visible_text_exists() {
+        let html = "<html><body><p>正文内容</p><noscript>降级文本</noscript></body></html>";
+        assert_eq!(extract_main_text(html, 1000), "正文内容");
+        assert!(!extract_main_text(html, 1000).contains("降级文本"));
     }
 
     /// 挑战页形态（NGA 实测）：脚本把通行凭证写进 cookie，300ms 后 `location.replace` 到

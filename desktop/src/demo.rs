@@ -1120,7 +1120,7 @@ fn demo_config() -> Vec<crate::configview::ConfigSection> {
             key: "skills".to_string(),
             rows: vec![
                 row("extra_paths", "array", "D:\\skills、D:\\team-skills"),
-                row("resident_skill", "string", ""),
+                row("resident_skills", "array", "ego-browser、kimi-docx"),
             ],
         },
     ]

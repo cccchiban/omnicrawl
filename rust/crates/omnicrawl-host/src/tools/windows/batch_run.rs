@@ -108,6 +108,13 @@ impl Frame {
     }
 }
 
+/// 一张 `shot` 步骤的结果：脚本给的标签与截图元数据（预演时为 Null）。
+#[derive(Debug, Clone)]
+pub struct ShotRecord {
+    pub label: String,
+    pub payload: Value,
+}
+
 /// 整份计划的执行情况。
 pub struct Report {
     pub completed: usize,
@@ -115,15 +122,27 @@ pub struct Report {
     pub stopped_at: Option<usize>,
     pub notes: Vec<String>,
     pub samples: Vec<Value>,
-    pub shots: Vec<String>,
+    pub shots: Vec<ShotRecord>,
     /// `background` / `foreground`：给结果与截图定位用。
     pub mode: &'static str,
     /// 脚本最终指向的窗口（后台模式截它的图）。
     pub target: Option<isize>,
 }
 
+/// 一次 `shot` 的执行器：把截图留到调用方给的存储里。
+///
+/// 只有 `batch.rs` 有 `WorkspacePaths`（决定截图落盘目录），所以执行器只收一个回调；
+/// 预演与不带存储的单元测试传 `None`，`shot` 退化成只记标签。
+pub type ShotCapture<'a> = &'a mut dyn FnMut(&str, Option<isize>) -> Result<Value, ToolError>;
+
 /// 执行整份计划。`expect` 不成立时按各自的 `on_error` 决定是否停下。
-pub fn run(plan: &Plan) -> Result<Report, ToolError> {
+///
+/// `capture` 是 `shot` 步骤的截图落盘实现；传 `None` 时 `shot` 只记标签（预演与
+/// 不关心截图的测试走这条路）。
+pub fn run_with_shot_capture(
+    plan: &Plan,
+    mut capture: Option<ShotCapture<'_>>,
+) -> Result<Report, ToolError> {
     let dry_run = plan.dry_run;
     let total = expanded_len(&plan.steps);
     let background = match plan.mode {
@@ -155,7 +174,7 @@ pub fn run(plan: &Plan) -> Result<Report, ToolError> {
     };
 
     for op in &plan.steps {
-        if let Some(index) = run_op(op, &mut frame, dry_run, &mut report)? {
+        if let Some(index) = run_op(op, &mut frame, dry_run, &mut report, &mut capture)? {
             report.stopped_at = Some(index);
             break;
         }
@@ -181,11 +200,12 @@ fn run_op(
     frame: &mut Frame,
     dry_run: bool,
     report: &mut Report,
+    capture: &mut Option<ShotCapture<'_>>,
 ) -> Result<Option<usize>, ToolError> {
     if let Op::Repeat { times, body } = op {
         for _ in 0..*times {
             for inner in body {
-                if let Some(index) = run_op(inner, frame, dry_run, report)? {
+                if let Some(index) = run_op(inner, frame, dry_run, report, capture)? {
                     return Ok(Some(index));
                 }
             }
@@ -452,8 +472,35 @@ fn run_op(
             }
         }
         Op::Shot { as_name } => {
-            report.shots.push(as_name.clone());
-            StepOutcome::note_only(format!("截图 {as_name}"))
+            if dry_run {
+                report.shots.push(ShotRecord {
+                    label: as_name.clone(),
+                    payload: Value::Null,
+                });
+                StepOutcome::note_only(format!("预演：跳过截图 {as_name}"))
+            } else if let Some(capture) = capture.as_mut() {
+                match capture(as_name, frame.handle) {
+                    Ok(payload) => {
+                        report.shots.push(ShotRecord {
+                            label: as_name.clone(),
+                            payload,
+                        });
+                        StepOutcome::note_only(format!("截图 {as_name}"))
+                    }
+                    Err(error) => {
+                        return Err(ToolError::new(format!(
+                            "截图 {as_name} 失败：{}",
+                            error.message
+                        )))
+                    }
+                }
+            } else {
+                report.shots.push(ShotRecord {
+                    label: as_name.clone(),
+                    payload: Value::Null,
+                });
+                StepOutcome::note_only(format!("截图 {as_name}"))
+            }
         }
         // 函数开头已经把 repeat 展开掉了：这里只剩防御性分支，不是可执行的路径。
         Op::Repeat { .. } => StepOutcome::note_only("repeat 已展开"),
@@ -840,7 +887,7 @@ mod tests {
         .expect("参数对象")
         .clone();
         let plan = batch_plan::parse(&arguments).expect("后台脚本应当解析成功");
-        let report = run(&plan).expect("后台脚本应当跑完");
+        let report = run_with_shot_capture(&plan, None).expect("后台脚本应当跑完");
 
         assert_eq!(report.mode, "background", "必须走后台通道");
         // 顶层 window_handle 会先摊成一条 window 预置步骤，所以是 50 次点击 + 1。

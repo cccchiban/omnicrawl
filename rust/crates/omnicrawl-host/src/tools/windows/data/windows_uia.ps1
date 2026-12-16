@@ -80,6 +80,7 @@ function Get-ElementSummary([System.Windows.Automation.AutomationElement]$Elemen
         process_id = [int]$Element.Current.ProcessId
         is_enabled = [bool]$Element.Current.IsEnabled
         is_offscreen = [bool]$Element.Current.IsOffscreen
+        has_focus = [bool]$Element.Current.HasKeyboardFocus
         bounds = [PSCustomObject]@{
             left = ConvertTo-Pixel $rect.X
             top = ConvertTo-Pixel $rect.Y
@@ -207,6 +208,7 @@ function Add-TreeNodes {
             class_name = $summary.class_name
             is_enabled = $summary.is_enabled
             is_offscreen = $summary.is_offscreen
+            has_focus = $summary.has_focus
             bounds = $summary.bounds
             patterns = $patterns
             value = Get-ElementValueText $Element

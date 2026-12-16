@@ -607,6 +607,8 @@ impl App {
                 // 对映 Python：缩略态点卡片无效，展开态点卡片才是收起。
                 self.state.collapse_tool(&call_id);
             }
+            // 图片块独占自己的点击：终端里只有缩略图，点它要的是原图（由系统默认应用打开）。
+            Some(LineHit::OpenImage { key }) => self.open_image_in_default_app(&key),
             Some(LineHit::Reasoning { index }) => {
                 self.state.toggle_reasoning_expanded(index);
             }

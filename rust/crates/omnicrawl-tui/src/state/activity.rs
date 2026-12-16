@@ -312,6 +312,32 @@ impl AppState {
             self.touch_conversation_view();
         }
 
+        /// 取走「上次结算以来尾部新增的显示行数」。
+        pub fn take_tail_growth(&mut self) -> usize {
+            self.conversation_cache.get_mut().take_tail_growth()
+        }
+
+        /// 读者滚上去看历史时，把尾部新增的行补进滚动偏移——画面上的同一行留在原处。
+        ///
+        /// `scroll_from_bottom` 是「离底部的距离」：尾部一长高，窗口就整体下移，正在流出的
+        /// 正文会把读者正在读的历史一行行往上顶，他只能一路往上补滑。贴底（偏移为 0）时
+        /// 不动，继续跟着最新输出走。
+        ///
+        /// `total` / `height` 与渲染同一口径（`display_line_count` 与文本区高度），
+        /// 偏移上界对齐「贴到最顶」：留着超出的部分会让之后的向下滚动先空走几格。
+        pub fn hold_reading_position(&mut self, growth: usize, total: usize, height: usize) {
+            if growth == 0 || self.scroll_from_bottom == 0 {
+                return;
+            }
+            let limit = total.saturating_sub(height);
+            let next = self.scroll_from_bottom.saturating_add(growth).min(limit);
+            if next == self.scroll_from_bottom {
+                return;
+            }
+            self.scroll_from_bottom = next;
+            self.touch_conversation_view();
+        }
+
         /// 在输入框上方那一行显示一条瞬时提示（拖选复制等）。
         pub fn show_notice_line(&mut self, text: impl Into<String>, now: Instant) {
             self.notice_line = Some((text.into(), now));

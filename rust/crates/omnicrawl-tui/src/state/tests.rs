@@ -86,6 +86,36 @@ mod tests {
         assert_eq!(state.records[2], Record::Assistant("回答结束".to_string()));
     }
 
+    /// 空增量不立记录：渠道在思考开始/结束时送来的空串曾让会话区多出一条空思考段。
+    #[test]
+    fn empty_deltas_never_create_records() {
+        let mut state = state();
+        let now = Instant::now();
+        state.begin_turn(
+            "t1".to_string(),
+            "问一句".to_string(),
+            Vec::new(),
+            Vec::new(),
+        );
+        state.apply(
+            &HostEvent::ReasoningDelta(TextPayload { text: "".into() }),
+            now,
+        );
+        state.apply(&HostEvent::Delta(TextPayload { text: "".into() }), now);
+        assert_eq!(state.records.len(), 1, "只剩用户那条：{:?}", state.records);
+
+        // 已经有思考段时，随后的空片也不该改变它的内容。
+        state.apply(
+            &HostEvent::ReasoningDelta(TextPayload { text: "想".into() }),
+            now,
+        );
+        state.apply(
+            &HostEvent::ReasoningDelta(TextPayload { text: "".into() }),
+            now,
+        );
+        assert_eq!(state.records[1], Record::Reasoning("想".to_string()));
+    }
+
     /// 思考段按时间铺开：大突发不会在同一帧里整段蹦出，但几帧内一定能铺完。
     #[test]
     fn reasoning_reveal_spreads_a_burst_across_frames() {
@@ -3326,6 +3356,42 @@ mod streaming_tests {
         let after_notice = state.refresh_versions();
         assert_eq!(after_notice.conversation, after_selection.conversation + 1);
         assert_eq!(after_notice.bottom, after_selection.bottom);
+    }
+
+    /// 读者滚上去看历史时，尾部新增的行要把偏移一起推高，画面上的同一行才留在原处。
+    ///
+    /// 用户报的场景：模型正在输出时往上翻历史，正文每长几行画面就被顶下去一截，
+    /// 只能一路往上补滑。贴底（偏移 0）时不能补，否则就看不到最新输出了。
+    #[test]
+    fn reading_history_holds_the_line_when_the_tail_grows() {
+        let mut state = AppState::new(
+            "proj".to_string(),
+            "model".to_string(),
+            ApprovalMode::Manual,
+        );
+        state.scroll_by(-8);
+        assert_eq!(state.scroll_from_bottom, 8);
+
+        // 尾部新增 3 行：偏移跟着 +3，可见窗口原地不动。
+        state.hold_reading_position(3, 200, 20);
+        assert_eq!(state.scroll_from_bottom, 11, "尾部增长要把偏移一起推高");
+
+        // 贴底时不补：继续跟随最新输出。
+        state.scroll_to_bottom();
+        state.hold_reading_position(3, 200, 20);
+        assert_eq!(state.scroll_from_bottom, 0, "贴底时不该被钉在历史里");
+
+        // 没有新增行就什么也不做。
+        state.scroll_by(-8);
+        state.hold_reading_position(0, 200, 20);
+        assert_eq!(state.scroll_from_bottom, 8);
+
+        // 上界对齐「贴到最顶」：超出部分会让之后的向下滚动先空走几格。
+        state.hold_reading_position(500, 200, 20);
+        assert_eq!(
+            state.scroll_from_bottom, 180,
+            "最多推到最顶（总行数 − 可见高），不能留下用不到的偏移"
+        );
     }
 
     /// 空闲时 `tick_activity` 什么也不做；回合在跑时它维持 spinner 与活动耗时。

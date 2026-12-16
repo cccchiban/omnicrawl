@@ -61,9 +61,14 @@ impl SettingsState {
             }
             // 视觉页的候选没有「当前值」：游标停在第一项。
             DropdownField::VisionAdd => OptionValue::Text(String::new()),
-            DropdownField::ResidentSkill => {
-                OptionValue::Text(self.suggestion.resident_skill.clone().unwrap_or_default())
-            }
+            // 常驻候选是多选：光标停在第一个已勾选的项上，没勾时停在「全部取消」。
+            DropdownField::ResidentSkill => OptionValue::Text(
+                self.suggestion
+                    .resident_skills
+                    .first()
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             // 表单页的模型项与文本项都按字段值定位游标。
             DropdownField::Form(index) => {
                 let Some(form) = self.form() else {
@@ -107,9 +112,18 @@ impl SettingsState {
         match field {
             DropdownField::ModelParam(row) => self.model_param_options(row),
             DropdownField::ResidentSkill => {
-                let mut options = vec![("无".to_string(), OptionValue::Text(String::new()))];
+                // 多选：第一行是「全部取消」（取值空串），其余每项带勾选标记。
+                let mut options = vec![("全部取消".to_string(), OptionValue::Text(String::new()))];
                 options.extend(self.suggestion.skills.iter().map(|skill| {
-                    (skill.name.clone(), OptionValue::Text(skill.name.clone()))
+                    let mark = if self.is_resident_skill(&skill.name) {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    (
+                        format!("{mark} {}", skill.name),
+                        OptionValue::Text(skill.name.clone()),
+                    )
                 }));
                 options
             }
@@ -203,19 +217,43 @@ impl SettingsState {
         }
     }
 
+    /// 常驻候选浮层里按空格：勾上 / 取消当前项，「全部取消」清空整份列表。
+    ///
+    /// 浮层不收起：常驻本来就是复选，勾完这一条接着勾下一条是常态。
+    pub(super) fn toggle_resident_candidate(&mut self) -> Option<SettingsEvent> {
+        let dropdown = self.dropdown?;
+        if dropdown.field != DropdownField::ResidentSkill {
+            return None;
+        }
+        let (_, option) = self.options_for(dropdown.field).get(dropdown.selected)?.clone();
+        let OptionValue::Text(value) = option else {
+            return None;
+        };
+        let mut names = self.suggestion.resident_skills.clone();
+        if value.is_empty() {
+            if names.is_empty() {
+                return None;
+            }
+            names.clear();
+        } else if let Some(index) = names.iter().position(|name| *name == value) {
+            names.remove(index);
+        } else {
+            names.push(value);
+        }
+        Some(SettingsEvent::Apply(SettingsChange::ResidentSkills { names }))
+    }
+
     /// 确认候选：值未变则不动作（Textual `Select` 只在值真正变化时触发保存）。
+    ///
+    /// 常驻候选例外：它是多选，勾选由空格逐条生效，`Enter` 只负责收起浮层。
     pub(super) fn confirm_dropdown(&mut self) -> Option<SettingsEvent> {
         let dropdown = self.dropdown.take()?;
+        if dropdown.field == DropdownField::ResidentSkill {
+            return None;
+        }
         let options = self.options_for(dropdown.field);
         let (_, value) = options.get(dropdown.selected)?.clone();
         match (dropdown.field, value) {
-            (DropdownField::ResidentSkill, OptionValue::Text(value)) => {
-                let name = if value.is_empty() { None } else { Some(value) };
-                if name == self.suggestion.resident_skill {
-                    return None;
-                }
-                Some(SettingsEvent::Apply(SettingsChange::ResidentSkill { name }))
-            }
             // 模型管理页的参数行：选中即保存。
             (DropdownField::ModelParam(ModelParamRow::Channel), OptionValue::Model(key)) => {
                 if key == self.model_management.model_key {

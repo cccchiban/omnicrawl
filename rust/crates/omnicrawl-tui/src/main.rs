@@ -304,6 +304,9 @@ fn event_loop(
         app.state.tick_reasoning_reveal(Instant::now());
         // 工具卡图片预览：后台解码完的缩略图在这里接进状态（新图会让会话区重算那一张卡）。
         app.state.tick_image_previews();
+        // 读者滚上去看历史时，把这一帧新长出来的尾部行补进滚动偏移：
+        // 不补的话，正在流出的正文会把他正在读的那段历史一路顶上去，只能不停往上滑。
+        app.settle_reading_scroll();
         // 三块刷新（用户要求）：会话 / 输入框 / 底部。三块自上次绘制以来都没变时
         // 整帧跳过绘制——空闲的 TUI 不再以 20fps 空转，也不重算任何一块的内容。
         // 尺寸变化（resize 事件）与模态弹层都由 `needs_redraw` 一并覆盖。

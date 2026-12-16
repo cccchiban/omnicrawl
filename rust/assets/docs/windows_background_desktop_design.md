@@ -45,6 +45,8 @@
   不静默成功。
 - **UIA 仍是 PowerShell 子进程**：P1 的原生 `IUIAutomation` 没做，`windows_control` 的行为与性能
   维持原样。它是后台语义动作的首选，但不是「必需项」，先用消息通道兜住坐标类动作。
+  UIA 摘要/树节点带 `has_focus`（`tree` 行里写作 `focused`）：多标签浏览器的每个标签页
+  document 都在树里且都 `offscreen=false`，只有持有键盘焦点的那个是当前画面。
 
 **校验与批处理（P3）**——`lease.rs` + `input.rs` + `batch.rs` / `batch_plan.rs` / `batch_run.rs`：
 
@@ -59,6 +61,9 @@
   「有 `window` / `window_handle` 且脚本里没有 `focus`」；写了 `focus` 就走旧前台路径。
   后台模式下 `focus` 只表示「后续动作以这个窗口为目标」，不切前台；`expect` 从目标窗口的帧取样；
   `shot` 截目标窗口。
+- `shot` 步骤真落盘：每个带 `as` 标签的 `shot` 单独取帧（`batch.rs` 通过
+  `batch_run::run_with_shot_capture` 注入截图回调），结果里 `shots` 给出 label / path /
+  source_bounds / image，并把每张都作为视觉附件返回；不是只记一个标签。
 - 租约用 **`Local\omnicrawl.desktop.lease`**，不是设计稿的 `Global\`：同会话串行已经足够，
   `Global\` 在跨会话或被高完整性进程持有时会平白多出一类权限失败。
   `WAIT_ABANDONED` 视为成功（上一个持有者已经退出），拿不到时返回

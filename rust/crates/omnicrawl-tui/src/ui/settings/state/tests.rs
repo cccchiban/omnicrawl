@@ -3170,53 +3170,78 @@ fn native_compaction_setting_defaults_on_and_can_be_switched_off() {
 }
 
 #[test]
-fn resident_skill_selector_is_single_choice_and_can_clear() {
+fn resident_skill_selector_is_multi_choice_and_can_clear() {
     let mut state = suggestion_state();
     goto(&mut state, "suggestion");
     state.handle_key(KeyCode::Enter);
     state.handle_key(KeyCode::Down);
-    assert_eq!(state.resident_skill_name(), None);
+    assert!(state.resident_skill_names().is_empty());
     state.handle_key(KeyCode::Enter);
     assert_eq!(state.dropdown().unwrap().field, DropdownField::ResidentSkill);
+    // 「全部取消」+ 两个 Skill。
     assert_eq!(state.dropdown_options().len(), 3);
     state.handle_key(KeyCode::Down);
-    let first = SettingsChange::ResidentSkill { name: Some("kimi-docx".to_string()) };
-    assert_eq!(state.handle_key(KeyCode::Enter), Some(SettingsEvent::Apply(first.clone())));
-    assert_eq!(state.resident_skill_name(), None);
+    let first = SettingsChange::ResidentSkills {
+        names: vec!["kimi-docx".to_string()],
+    };
+    assert_eq!(state.handle_key(KeyCode::Char(' ')), Some(SettingsEvent::Apply(first.clone())));
+    assert!(state.resident_skill_names().is_empty(), "写盘成功前界面不动");
     state.apply_succeeded(&first, "已保存".to_string());
-    assert_eq!(state.resident_skill_name(), Some("kimi-docx"));
+    assert_eq!(state.resident_skill_names(), vec!["kimi-docx".to_string()]);
+    // 浮层还开着：勾完一条接着勾下一条。
+    assert_eq!(state.dropdown().unwrap().field, DropdownField::ResidentSkill);
+    assert_eq!(state.dropdown_options()[1].0, "[x] kimi-docx");
+    assert_eq!(state.dropdown_options()[2].0, "[ ] kimi-pdf");
+    state.handle_key(KeyCode::Down);
+    let second = SettingsChange::ResidentSkills {
+        names: vec!["kimi-docx".to_string(), "kimi-pdf".to_string()],
+    };
+    assert_eq!(state.handle_key(KeyCode::Char(' ')), Some(SettingsEvent::Apply(second.clone())));
+    state.apply_succeeded(&second, "已保存".to_string());
+    assert_eq!(
+        state.resident_skill_names(),
+        vec!["kimi-docx".to_string(), "kimi-pdf".to_string()]
+    );
+    // 再按一次空格＝取消这一条。
+    let untick = SettingsChange::ResidentSkills {
+        names: vec!["kimi-docx".to_string()],
+    };
+    assert_eq!(state.handle_key(KeyCode::Char(' ')), Some(SettingsEvent::Apply(untick.clone())));
+    state.apply_succeeded(&untick, "已保存".to_string());
+    // Enter 只收起浮层，不再产出变更。
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    assert!(state.dropdown().is_none());
+    // 重新展开时光标停在第一个已勾选项上。
     state.handle_key(KeyCode::Enter);
     assert_eq!(state.dropdown().unwrap().selected, 1);
-    state.handle_key(KeyCode::Down);
-    let second = SettingsChange::ResidentSkill { name: Some("kimi-pdf".to_string()) };
-    assert_eq!(state.handle_key(KeyCode::Enter), Some(SettingsEvent::Apply(second.clone())));
-    state.apply_failed("写入失败".to_string());
-    assert_eq!(state.resident_skill_name(), Some("kimi-docx"));
-    state.apply_succeeded(&second, "已保存".to_string());
-    assert_eq!(state.resident_skill_name(), Some("kimi-pdf"));
-    state.handle_key(KeyCode::Enter);
-    state.handle_key(KeyCode::Up);
     state.handle_key(KeyCode::Esc);
-    assert_eq!(state.resident_skill_name(), Some("kimi-pdf"));
+    assert!(state.dropdown().is_none());
+    // 第一行「全部取消」清空整份列表。
     state.handle_key(KeyCode::Enter);
-    let clear = SettingsChange::ResidentSkill { name: None };
+    let clear = SettingsChange::ResidentSkills { names: Vec::new() };
     assert_eq!(state.click(HitAction::Option(0)), Some(SettingsEvent::Apply(clear.clone())));
     state.apply_succeeded(&clear, "已清除".to_string());
-    assert_eq!(state.resident_skill_name(), None);
+    assert!(state.resident_skill_names().is_empty());
 }
 
 #[test]
 fn resident_skill_selector_supports_empty_installation_and_stale_selection() {
-    let mut state = SettingsState::new(SettingsValues::new(128_000, 80, vec![])
-        .with_resident_skill(Some("missing".to_string())));
+    let mut state = SettingsState::new(
+        SettingsValues::new(128_000, 80, vec![])
+            .with_resident_skills(vec!["missing".to_string()]),
+    );
     goto(&mut state, "suggestion");
     state.handle_key(KeyCode::Enter);
     state.handle_key(KeyCode::Down);
     state.handle_key(KeyCode::Enter);
+    // 一个 Skill 都没装时只剩「全部取消」一行。
     assert_eq!(state.dropdown_options().len(), 1);
-    assert_eq!(state.handle_key(KeyCode::Enter), Some(SettingsEvent::Apply(
-        SettingsChange::ResidentSkill { name: None }
-    )));
+    assert_eq!(
+        state.handle_key(KeyCode::Char(' ')),
+        Some(SettingsEvent::Apply(SettingsChange::ResidentSkills {
+            names: Vec::new(),
+        }))
+    );
     assert_eq!(super::super::row_label("suggestion"), "skills管理");
 }
 

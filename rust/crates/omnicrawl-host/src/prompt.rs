@@ -79,7 +79,8 @@ pub struct PromptRuntime {
     skill_manager: Option<SkillManager>,
     templates_dir: Option<PathBuf>,
     extra_skill_paths: Vec<String>,
-    resident_skill: Option<String>,
+    /// 常驻 Skill 名称：每一轮都注入正文，按顺序拼接。
+    resident_skills: Vec<String>,
     /// 无人值守入口追加的额外约束（触发接口的「没有人在终端前」等）。
     ///
     /// 放在装配结果之后而不是模板里：模板对所有入口共用，而这条约束只对无人值守入口成立。
@@ -118,7 +119,7 @@ impl PromptRuntime {
             skill_manager: None,
             templates_dir,
             extra_skill_paths: skills_config.extra_paths,
-            resident_skill: skills_config.resident_skill,
+            resident_skills: skills_config.resident_skills,
             system_prompt_append: Mutex::new(String::new()),
             env: env.clone(),
         };
@@ -155,13 +156,15 @@ impl PromptRuntime {
             .as_ref()
             .map(|manager| manager.diagnostics())
             .unwrap_or_default();
-        if let Some(name) = self.resident_skill_name() {
-            if self.load_skill(name).is_none() {
-                diagnostics.push(omnicrawl_extensions::skill::SkillDiagnostic::warning(
-                    format!("未找到常驻 Skill：{name}，已跳过正文注入。"),
-                    "skills.resident_skill",
-                ));
-            }
+        if let Some(name) = self
+            .resident_skill_names()
+            .iter()
+            .find(|name| self.load_skill(name).is_none())
+        {
+            diagnostics.push(omnicrawl_extensions::skill::SkillDiagnostic::warning(
+                format!("未找到常驻 Skill：{name}，已跳过正文注入。"),
+                "skills.resident_skills",
+            ));
         }
         diagnostics
     }
@@ -193,26 +196,55 @@ impl PromptRuntime {
         Some(active_skill_context_for(&skill))
     }
 
-    pub fn resident_skill_name(&self) -> Option<&str> {
-        self.resident_skill.as_deref()
+    /// 当前常驻 Skill 的名称（按配置顺序，空表示不常驻）。
+    pub fn resident_skill_names(&self) -> &[String] {
+        &self.resident_skills
     }
 
+    /// 常驻 Skill 的正文块；一个都取不到时不注入。
+    ///
+    /// 名字在配置里但本机装不上（Skill 被删、路径没配）时按「跳过这一条」处理：
+    /// 常驻是加成而不是硬依赖，缺一条不该让整轮对话起不来。
+    fn resident_skill_context(&self) -> Option<String> {
+        let loaded: Vec<Skill> = self
+            .resident_skills
+            .iter()
+            .filter_map(|name| self.load_skill(name))
+            .collect();
+        if loaded.is_empty() {
+            return None;
+        }
+        let skills: Vec<&Skill> = loaded.iter().collect();
+        Some(active_skill_context_for_all(&skills))
+    }
+
+    /// 常驻 Skill 的检索命中结果（prompt cache 身份、建议展示共用）。
     pub fn resident_skill_matches(&self) -> Vec<omnicrawl_extensions::skill::SkillMatchResult> {
-        self.resident_skill_name().and_then(|name| self.load_skill(name))
-            .map(|skill| vec![omnicrawl_extensions::skill::SkillMatchResult {
-                skill, score: 1.0, reason: "常驻 Skill".to_string(),
-            }])
-            .unwrap_or_default()
+        self.resident_skills
+            .iter()
+            .filter_map(|name| self.load_skill(name))
+            .map(|skill| omnicrawl_extensions::skill::SkillMatchResult {
+                skill,
+                score: 1.0,
+                reason: "常驻 Skill".to_string(),
+            })
+            .collect()
     }
 
-    pub fn set_resident_skill(&mut self, name: Option<&str>) -> Result<(), String> {
-        let name = name.map(str::trim).filter(|name| !name.is_empty());
-        if let Some(name) = name {
+    /// 整份替换常驻列表：任何一条装不上都整体拒绝（先把话说明白，别静默丢一半）。
+    pub fn set_resident_skills(&mut self, names: &[String]) -> Result<(), String> {
+        let mut resolved: Vec<String> = Vec::with_capacity(names.len());
+        for name in names {
+            let name = name.trim();
+            if name.is_empty() || resolved.iter().any(|kept| kept == name) {
+                continue;
+            }
             if self.load_skill(name).is_none() {
                 return Err(format!("未找到 Skill：{name}。"));
             }
+            resolved.push(name.to_string());
         }
-        self.resident_skill = name.map(str::to_string);
+        self.resident_skills = resolved;
         Ok(())
     }
 
@@ -223,14 +255,16 @@ impl PromptRuntime {
     ) -> Result<Vec<Value>, String> {
         let name = name.trim();
         let manual = self.load_skill(name).ok_or_else(|| format!("未找到 Skill：{name}。"))?;
-        let resident = self.resident_skill_name()
-            .filter(|resident| *resident != name)
-            .and_then(|resident| self.load_skill(resident));
-        let context = match resident.as_ref() {
-            Some(resident) => active_skill_context_for_all(&[resident, &manual]),
-            None => active_skill_context_for(&manual),
-        };
-        self.build_context_messages_with(has_tools, Some(&context))
+        // 常驻在前、手动在后；同名时手动那次顶掉常驻那一份，不重复注入。
+        let mut loaded: Vec<Skill> = self
+            .resident_skills
+            .iter()
+            .filter(|resident| resident.as_str() != name)
+            .filter_map(|resident| self.load_skill(resident))
+            .collect();
+        loaded.push(manual);
+        let skills: Vec<&Skill> = loaded.iter().collect();
+        self.build_context_messages_with(has_tools, Some(&active_skill_context_for_all(&skills)))
     }
 
     /// 当前活动模式（未启用时为空串，与 Python 的 `active_mode` 同义）。
@@ -311,8 +345,7 @@ impl PromptRuntime {
     ///
     /// `has_tools` 由调用方按当前工具表给出（工具开关会改这张表）。
     pub fn context_messages(&self, has_tools: bool) -> Result<Vec<Value>, String> {
-        let resident = self.resident_skill_name()
-            .and_then(|name| self.active_skill_context(name));
+        let resident = self.resident_skill_context();
         self.build_context_messages_with(has_tools, resident.as_deref())
     }
 
@@ -607,11 +640,14 @@ mod tests {
         assert_eq!(runtime.active_mode(), "");
     }
 
-    fn resident_runtime() -> (PromptRuntime, PathBuf) {
-        let root = std::env::temp_dir().join(format!("oc-resident-prompt-{}", std::process::id()));
+    /// 常驻回归用的临时工作区；`tag` 区分各测试用例——测试并行跑，
+/// 共用一个目录时先结束的用例会把别处的 Skill 文件删掉。
+    fn resident_runtime(tag: &str) -> (PromptRuntime, PathBuf) {
+        let root = std::env::temp_dir()
+            .join(format!("oc-resident-prompt-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let env = ConfigEnvironment::new(&root, "test");
-        omnicrawl_config::features::skills::save_resident_skill(&env, None, None).unwrap();
+        omnicrawl_config::features::skills::save_resident_skills(&env, None, &[]).unwrap();
         let workspace = root.join("workspace");
         let mut runtime = PromptRuntime::load(&env, PromptOptions::new(&workspace)).unwrap();
         for (name, body) in [("oc-resident-alpha", "ALPHA_INSTRUCTION"), ("oc-resident-beta", "BETA_INSTRUCTION")] {
@@ -631,12 +667,16 @@ mod tests {
             .collect::<Vec<_>>().join("\n")
     }
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
     #[test]
-    fn resident_skill_remains_in_baseline_and_deduplicates_manual_calls() {
-        let (mut runtime, root) = resident_runtime();
-        assert_eq!(runtime.resident_skill_name(), None);
+    fn resident_skills_remain_in_baseline_and_deduplicate_manual_calls() {
+        let (mut runtime, root) = resident_runtime("baseline");
+        assert!(runtime.resident_skill_names().is_empty());
         assert!(skill_text(runtime.context_messages(true).unwrap()).is_empty());
-        runtime.set_resident_skill(Some("oc-resident-alpha")).unwrap();
+        runtime.set_resident_skills(&names(&["oc-resident-alpha"])).unwrap();
         for _ in 0..2 {
             let text = skill_text(runtime.context_messages(true).unwrap());
             assert_eq!(text.matches("ALPHA_INSTRUCTION").count(), 1);
@@ -653,11 +693,37 @@ mod tests {
         assert!(baseline.contains("ALPHA_INSTRUCTION"));
         assert!(!baseline.contains("BETA_INSTRUCTION"));
         assert_eq!(runtime.resident_skill_matches().len(), 1);
-        assert!(runtime.set_resident_skill(Some("oc-missing-resident")).is_err());
-        assert_eq!(runtime.resident_skill_name(), Some("oc-resident-alpha"));
-        runtime.set_resident_skill(None).unwrap();
+        assert!(runtime.set_resident_skills(&names(&["oc-missing-resident"])).is_err());
+        assert_eq!(runtime.resident_skill_names(), names(&["oc-resident-alpha"]).as_slice());
+        runtime.set_resident_skills(&[]).unwrap();
         assert!(skill_text(runtime.context_messages(true).unwrap()).is_empty());
         assert!(runtime.resident_skill_matches().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multiple_resident_skills_are_injected_in_order_and_deduplicated() {
+        let (mut runtime, root) = resident_runtime("multi");
+        runtime
+            .set_resident_skills(&names(&[" oc-resident-beta ", "oc-resident-alpha", "oc-resident-beta"]))
+            .unwrap();
+        assert_eq!(
+            runtime.resident_skill_names(),
+            names(&["oc-resident-beta", "oc-resident-alpha"]).as_slice(),
+            "顺序按配置保留，重复项丢掉"
+        );
+        let text = skill_text(runtime.context_messages(true).unwrap());
+        assert_eq!(text.matches("BETA_INSTRUCTION").count(), 1);
+        assert_eq!(text.matches("ALPHA_INSTRUCTION").count(), 1);
+        assert!(
+            text.find("BETA_INSTRUCTION") < text.find("ALPHA_INSTRUCTION"),
+            "按常驻顺序拼接：{text}"
+        );
+        assert_eq!(runtime.resident_skill_matches().len(), 2);
+        // 手动调用其中一个：常驻那一份被顶掉，另一条常驻照旧跟着。
+        let manual = skill_text(runtime.active_skill_messages_for(true, "oc-resident-beta").unwrap());
+        assert_eq!(manual.matches("BETA_INSTRUCTION").count(), 1);
+        assert_eq!(manual.matches("ALPHA_INSTRUCTION").count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -665,11 +731,16 @@ mod tests {
     fn missing_resident_skill_is_reported_without_blocking_context() {
         let root = std::env::temp_dir().join(format!("oc-missing-resident-{}", std::process::id()));
         let env = ConfigEnvironment::new(&root, "test");
-        omnicrawl_config::features::skills::save_resident_skill(&env, None, Some("oc-missing-resident")).unwrap();
+        omnicrawl_config::features::skills::save_resident_skills(
+            &env,
+            None,
+            &["oc-missing-resident".to_string()],
+        )
+        .unwrap();
         let runtime = PromptRuntime::load(&env, PromptOptions::new(root.join("workspace"))).unwrap();
-        assert_eq!(runtime.resident_skill_name(), Some("oc-missing-resident"));
+        assert_eq!(runtime.resident_skill_names(), names(&["oc-missing-resident"]).as_slice());
         assert!(runtime.context_messages(true).is_ok());
-        assert!(runtime.skill_diagnostics().iter().any(|item| item.path == "skills.resident_skill"));
+        assert!(runtime.skill_diagnostics().iter().any(|item| item.path == "skills.resident_skills"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

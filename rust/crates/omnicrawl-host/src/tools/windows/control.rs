@@ -642,6 +642,11 @@ fn tree_line(node: &Value) -> String {
     if node.get("is_offscreen").and_then(Value::as_bool) == Some(true) {
         marks.push("offscreen".to_string());
     }
+    // 多标签浏览器里每个标签页的 document 都会同时出现在 UIA 树里且 offscreen=false；
+    // 只有持有键盘焦点的那个才是用户正在看的页面。
+    if node.get("has_focus").and_then(Value::as_bool) == Some(true) {
+        marks.push("focused".to_string());
+    }
     if !marks.is_empty() {
         line.push_str(&format!(" {}", marks.join(" ")));
     }
@@ -967,6 +972,28 @@ mod tests {
         assert!(line.contains("checked=on"), "{line}");
         assert!(line.contains("disabled"), "{line}");
         assert!(line.contains("offscreen"), "{line}");
+    }
+
+    /// 多标签浏览器里每个标签页的 document 都在树里且都不是离屏，只有持有键盘焦点
+    /// 的那一个才是当前可见的页面；树行必须标出 `focused`，否则模型分不清该读哪个。
+    #[test]
+    fn tree_lines_mark_the_focused_document() {
+        let focused = json!({
+            "depth": 1,
+            "control_type": "document",
+            "name": "哔哩哔哩",
+            "has_focus": true,
+            "is_offscreen": false,
+        });
+        assert!(tree_line(&focused).contains("focused"), "{}", tree_line(&focused));
+        let background = json!({
+            "depth": 1,
+            "control_type": "document",
+            "name": "动态",
+            "has_focus": false,
+            "is_offscreen": false,
+        });
+        assert!(!tree_line(&background).contains("focused"));
     }
 
     /// 长控件名与整段正文会撑爆一行；截断必须按字符算，不能切出半个汉字。

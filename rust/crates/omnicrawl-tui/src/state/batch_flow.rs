@@ -326,6 +326,12 @@ impl AppState {
         }
 
         pub(super) fn append_streamed(&mut self, text: &str, reasoning: bool) {
+            // 空增量什么也不改：它既不会让已有正文变长，也不该凭空立一条空记录。
+            // 早期版本的思考段就是这么来的——渠道在思考开始/结束时送来一片空串，会话区
+            // 因此多出一条 `Record::Reasoning("")`，画出来是一块空暗带 + 一行「⋯ 思考」。
+            if text.is_empty() {
+                return;
+            }
             let target = |record: &Record| match record {
                 Record::Reasoning(_) => reasoning,
                 Record::Assistant(_) => !reasoning,
