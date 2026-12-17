@@ -9,6 +9,7 @@ use crate::agentview;
 use crate::backend::{ModelList, SessionRow};
 use crate::configview::{self, ConfigSection};
 use crate::entityview;
+use crate::mcpview;
 
 /// 整页视图由侧栏切换。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,6 +178,20 @@ pub struct SettingsData<'a> {
     pub agent_busy: bool,
     /// 子代理栏：已经点过一次「删」、等第二次确认的那一条。
     pub agent_pending: &'a mut Option<String>,
+    /// MCP 栏：全局设置与 Server 清单（还没读到时为 `None`）。
+    pub mcp_settings: Option<&'a mcpview::McpSettings>,
+    /// MCP 栏：配置读不出来的原因（空串表示没问题）。
+    pub mcp_load_error: &'a str,
+    /// MCP 栏：上一次保存成功的一句话回执。
+    pub mcp_notice: &'a str,
+    /// MCP 栏：正在编辑的 Server 表单。
+    pub mcp_draft: &'a mut Option<mcpview::Draft>,
+    /// MCP 栏：上一次保存失败的原因（成功时清空）。
+    pub mcp_error: &'a str,
+    /// MCP 栏：写入在途。
+    pub mcp_busy: bool,
+    /// MCP 栏：已经点过一次「删」、等第二次确认的那台 Server。
+    pub mcp_pending: &'a mut Option<String>,
     /// 托盘状态一行（已挂上 / 启动中 / 失败 / 该平台没有）。
     pub tray: &'a str,
     /// 是否已登记开机自启（读注册表现状，不读本实例记忆）。
@@ -280,6 +295,9 @@ pub enum SettingsAction {
     AgentArmDelete(String),
     /// 子代理栏：删某一条。
     AgentDelete(String),
+    /// MCP 栏：面板里点出来的动作（开关 / 新增 / 编辑 / 保存 / 删除 / 重读），
+    /// 由 `app` 翻成后端命令或表单状态。
+    Mcp(mcpview::Action),
     /// 系统集成：翻开机自启。
     ToggleAutostart,
     /// 系统集成：下载当前那一档的 OneJev 权重。
@@ -828,6 +846,22 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                 }
             }
             SettingsTab::Mcp => {
+                // 与 TUI 的 MCP 面板对映：全局开关、策略、默认超时与 Server 的增删改都在
+                // 这一栏里直接做（保存即写盘并热重连）；连接状态只读，摆在最后。
+                let pending = data.mcp_pending.clone();
+                let pane = mcpview::PaneData {
+                    settings: data.mcp_settings,
+                    load_error: data.mcp_load_error,
+                    notice: data.mcp_notice,
+                    error: data.mcp_error,
+                    busy: data.mcp_busy,
+                    pending_delete: pending.as_deref(),
+                };
+                let picked = mcpview::pane(ui, &pane, data.mcp_draft.as_mut());
+                if !matches!(picked, mcpview::Action::None) {
+                    action = SettingsAction::Mcp(picked);
+                }
+                ui.separator();
                 ui.text("MCP 状态").text_sm().muted();
                 if data.mcp.is_empty() {
                     ui.empty("还没有读到 MCP 状态").icon(IconName::PanelRight);

@@ -77,6 +77,12 @@ pub struct Demo {
     prompt_history: Vec<(String, String)>,
     prompt_query: String,
     mcp: String,
+    /// MCP 栏的示例配置（可编辑面）：两台 Server，展示全局开关与清单。
+    mcp_settings: Option<crate::mcpview::McpSettings>,
+    mcp_draft: Option<crate::mcpview::Draft>,
+    mcp_pending: Option<String>,
+    mcp_error: String,
+    mcp_notice: String,
     diagnostics: String,
     models: ModelList,
     skills: Vec<(String, String)>,
@@ -499,6 +505,11 @@ impl Demo {
             rename: "unsafe 用法盘点".to_string(),
             tab,
             mcp: "已连接 2 个 Server：worklog（12 个工具）、filesystem（4 个工具）。\n最近一次重载：12-01 09:31，耗时 840ms。".to_string(),
+            mcp_settings: Some(demo_mcp_settings()),
+            mcp_draft: None,
+            mcp_pending: None,
+            mcp_error: String::new(),
+            mcp_notice: String::new(),
             diagnostics: "{\n  \"session_id\": \"20261201-093012-7f3a\",\n  \"events\": 128,\n  \"tool_calls\": 9,\n  \"tokens\": { \"input\": 18240, \"output\": 1362 },\n  \"compactions\": 0\n}".to_string(),
             models: ModelList {
                 current: "claude-sonnet-4.5".to_string(),
@@ -790,10 +801,10 @@ impl App for Demo {
                                 matches!(tab.target, crate::tabs::TabTarget::Subagent { .. })
                             });
                             if on_subagent {
-                                chatview::transcript(ui, &mut self.sub_chat, false);
+                                chatview::transcript(ui, &mut self.sub_chat);
                                 chatview::readonly_footer(ui, false);
                             } else if let Some(shown) = self.preview.as_mut() {
-                                chatview::transcript(ui, shown, false);
+                                chatview::transcript(ui, shown);
                                 let title = self
                                     .tabs
                                     .get(self.active_tab)
@@ -801,7 +812,7 @@ impl App for Demo {
                                     .unwrap_or("会话");
                                 chatview::preview_footer(ui, title);
                             } else {
-                                chatview::transcript(ui, &mut self.chat, false);
+                                chatview::transcript(ui, &mut self.chat);
                                 let palette =
                                     commands::palette(self.composer.as_str(), &self.skills);
                                 chatview::composer(
@@ -862,6 +873,13 @@ impl App for Demo {
                                 agent_error: "",
                                 agent_busy: false,
                                 agent_pending: &mut self.agent_pending,
+                                mcp_settings: self.mcp_settings.as_ref(),
+                                mcp_load_error: "",
+                                mcp_notice: self.mcp_notice.as_str(),
+                                mcp_draft: &mut self.mcp_draft,
+                                mcp_error: self.mcp_error.as_str(),
+                                mcp_busy: false,
+                                mcp_pending: &mut self.mcp_pending,
                                 tray: "已挂到通知区（左键显隐 · 右键直达新会话 · 气泡提醒）",
                                 autostart: self.autostart,
                                 onejev: self.onejev.as_str(),
@@ -1228,6 +1246,45 @@ fn demo_entities() -> Vec<crate::entityview::Pane> {
         fields,
         rows,
     }]
+}
+
+/// MCP 栏的示例配置：一台 stdio（带环境变量）、一台 streamable_http。
+fn demo_mcp_settings() -> crate::mcpview::McpSettings {
+    use crate::mcpview::{McpServer, McpSettings};
+    McpSettings {
+        enabled: true,
+        allow_external_network_tools: false,
+        require_confirmation_for_write: true,
+        require_confirmation_for_command: true,
+        audit_log_enabled: true,
+        default_timeout_seconds: 30,
+        servers: vec![
+            McpServer {
+                name: "worklog".to_string(),
+                enabled: true,
+                transport: "stdio".to_string(),
+                risk_level: "trusted".to_string(),
+                command: "uvx".to_string(),
+                args: vec!["worklog-mcp".to_string(), "--stdio".to_string()],
+                url: String::new(),
+                timeout_seconds: 60,
+                env: vec![("WORKLOG_HOME".to_string(), "D:\\worklog".to_string())],
+                headers: vec![],
+            },
+            McpServer {
+                name: "tools3000".to_string(),
+                enabled: true,
+                transport: "streamable_http".to_string(),
+                risk_level: "restricted".to_string(),
+                command: String::new(),
+                args: vec![],
+                url: "http://127.0.0.1:8765/mcp".to_string(),
+                timeout_seconds: 30,
+                env: vec![],
+                headers: vec![("X-Client".to_string(), "omnicrawl".to_string())],
+            },
+        ],
+    }
 }
 
 /// 子代理栏的示例清单：三条（项目 / 用户 / 内置各一条），把来源标签与摘要都露出来。

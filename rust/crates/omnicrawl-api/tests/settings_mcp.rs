@@ -139,6 +139,7 @@ struct Harness {
     config_path: PathBuf,
     recorder: Recorder,
     script: Script,
+    service: Arc<AgentService>,
 }
 
 impl Harness {
@@ -172,13 +173,14 @@ impl Harness {
         options.env = ConfigEnvironment::new(root.join("home"), std::env::consts::OS);
         let service = Arc::new(AgentService::with_runner(options, runner));
         let address = spawn(build_router_with_state(
-            ApiState::new(config()).with_service(service),
+            ApiState::new(config()).with_service(Arc::clone(&service)),
         ));
         Self {
             address,
             config_path,
             recorder,
             script,
+            service,
         }
     }
 
@@ -379,6 +381,83 @@ fn upsert_keeps_unset_server_fields_and_reloads_runtime() {
         params["model"]["tools"].is_array(),
         "工具声明应当整体替换：{params}"
     );
+}
+
+/// MCP 换表（重建工具表）后审批站及时换成新的一份，并保持界面接管（可审批）。
+#[test]
+fn mcp_reload_refreshes_approval_stations_and_keeps_interactive() {
+    let harness = Harness::new("approvals");
+    harness.service.set_sandbox_approvals_interactive(true);
+    harness.script.acknowledge_session_settings(2);
+
+    let reply = harness.put(json!({"enabled": true}));
+    assert_eq!(reply.status, 200, "响应体：{}", reply.body);
+    let data = reply.data();
+    assert_eq!(data["applied"], json!(true));
+    assert_eq!(data["requires_restart"], json!(false));
+    assert_eq!(data["mcp"]["enabled"], json!(true));
+
+    let net = harness.service.net_approvals().expect("换表后应记下网络审批站");
+    let escape = harness
+        .service
+        .escape_approval()
+        .expect("换表后应记下跳出沙盒授权站");
+    assert!(
+        net.is_interactive(),
+        "换表后网络审批站应保持界面接管"
+    );
+    assert!(
+        escape.is_interactive(),
+        "换表后跳出沙盒授权站应保持界面接管"
+    );
+
+    // 再 reload 一次：两个审批站都应换成新实例，并继续保持界面接管。
+    harness.script.acknowledge_session_settings(3);
+    let again = harness.put(json!({"enabled": true}));
+    assert_eq!(again.status, 200, "响应体：{}", again.body);
+    let again_data = again.data();
+    assert_eq!(again_data["applied"], json!(true));
+    assert_eq!(again_data["requires_restart"], json!(false));
+    assert_eq!(again_data["mcp"]["enabled"], json!(true));
+
+    let net_new = harness.service.net_approvals().expect("再次换表后应记下网络审批站");
+    let escape_new = harness
+        .service
+        .escape_approval()
+        .expect("再次换表后应记下跳出沙盒授权站");
+    assert!(
+        !Arc::ptr_eq(&net, &net_new),
+        "再次换表后网络审批站应换新"
+    );
+    assert!(
+        !Arc::ptr_eq(&escape, &escape_new),
+        "再次换表后跳出沙盒授权站应换新"
+    );
+    assert!(
+        net_new.is_interactive(),
+        "再次换表后网络审批站应保持界面接管"
+    );
+    assert!(
+        escape_new.is_interactive(),
+        "再次换表后跳出沙盒授权站应保持界面接管"
+    );
+
+    // 新授权站真的可用：挂起请求能收到回答并按批准返回。
+    let station = Arc::clone(&escape_new);
+    let worker = thread::spawn(move || {
+        station.authorize_with_timeout("whoami", std::time::Duration::from_secs(5))
+    });
+    let mut pending = None;
+    for _ in 0..500 {
+        pending = escape_new.pending();
+        if pending.is_some() {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let pending = pending.expect("应出现待决的跳出沙盒请求");
+    assert!(escape_new.answer(pending.id, true));
+    assert!(worker.join().expect("等待线程").is_approved());
 }
 
 /// 整表替换 + `delete_server`：两种写法都能改 Server 列表。

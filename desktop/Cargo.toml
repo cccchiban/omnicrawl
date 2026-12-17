@@ -27,6 +27,10 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 omnicrawl-api = { path = "../rust/crates/omnicrawl-api" }
 omnicrawl-config = { path = "../rust/crates/omnicrawl-config" }
+# MCP 设置栏：直接读写 [mcp] 段（与 TUI 的 apply_mcp 同一条路径：读 → 改 → 回读校验 → 热重连）。
+omnicrawl-mcp = { path = "../rust/crates/omnicrawl-mcp" }
+# 启动参数按 shlex(posix) 切分，与 TUI / HTTP 写端点同一规则。
+omnicrawl-controllers = { path = "../rust/crates/omnicrawl-controllers" }
 # 内核本身：包名仍是 `omnicrawl-cli`（同一个 crate 同时编出 `omnicrawl` 二进制），
 # 这里要的是它的 lib 形态 `omnicrawl_kernel`——桌面端把内核嵌进自己的进程里跑，
 # 产品因此不再需要旁边那个 `omnicrawl.exe`。

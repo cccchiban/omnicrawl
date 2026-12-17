@@ -40,7 +40,7 @@
 | 能力 | 实现位置 |
 | --- | --- |
 | 代码语法高亮（注释/字符串/数字/关键字） | `highlight.rs` + `render_md.rs::code_line` |
-| 空会话欢迎页、内核连接前的启动画面 | `chatview.rs::welcome` / `splash` |
+| 空会话欢迎页（内核装配期也直接显示，进度走侧栏状态） | `chatview.rs::welcome` |
 | Ctrl+Z 撤回栈（输入框内容逐帧快照，上限 120 份） | `app.rs`（`undo` / `last_composer`） |
 | 会话删除（删除 → 确认删除两下，切页自动撤销） | `views.rs::sessions` + `app.rs::pending_delete` |
 | 设置页拆成 6 栏，可按栏拉数据 | `views.rs::settings` + `Command::Load*`（第三轮扩到 8 栏） |
@@ -86,7 +86,7 @@
 | 图片解码缓存 | `attach::bitmap()`：按 `(路径, 上限)` 缓存 `Bitmap`（内部 `Arc`，取出来画只加引用计数），64 条封顶；文件 > 24 MB 不解码 |
 | 拖入文件成附件 | `Ui::dropped_files()` 每帧清空，`Desktop` 每帧收一次，落到 `attach: Vec<Attachment>`（编号 `#n`、按扩展名分类、带大小与图片尺寸） |
 | 粘贴识别 | `attach::parse_path()`：整段文本（去引号/尖括号/`file://` 前缀）能落到真实文件上，就转成附件并从输入框清走；混在句子里的路径不猜 |
-| 附件条 | `chatview::composer`：`#n 图片 · demo.png · 4 KB · 480×280` + 「预览 / 收起 / 复制路径 / 移除」，删除后编号自动连号 |
+| 附件条 | `chatview::composer`：`[ #n 图片 ]` / `[ #n PDF ]`（方括号 + 编号 + 类型，与 TUI 的 `[ #1 Image ]` 同形）+ 「预览 / 收起 / 复制路径 / 移除」，删除后编号自动连号 |
 | 拖选复制 | cpui 有 `Ui::copy_text()`（写系统剪贴板），附件条与工具卡预览都挂了「复制路径」，复制的是完整路径+文件名 |
 | 图例随消息发出 | `Desktop::submit()`：正文保持原样，附件追加 `\n#1 = C:\...` 图例；命令不吃图例（`/review src` 不能被路径串味） |
 | 出图入口 | `--attach <文件>`：给 `--snapshot chat` 挂一个附件，截图里能直接看预览链路 |

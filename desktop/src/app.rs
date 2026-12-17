@@ -20,6 +20,7 @@ use crate::commands::{self, Action};
 use crate::configview::ConfigSection;
 use crate::entityview::{self, Pane as EntityPane};
 use crate::lightbox;
+use crate::mcpview;
 use crate::tabs::{self, Tab, TabTarget};
 use crate::tray::{self, IconState, Level};
 use crate::ui;
@@ -318,6 +319,8 @@ pub struct Desktop {
     chat: Chat,
     composer: String,
     status: String,
+    /// 首次启动的装配期（界面先画欢迎页并持续排帧，收到 `Ready` 或失败后停下）。
+    booting: bool,
     running: bool,
     run_id: Option<String>,
     usage: Usage,
@@ -344,7 +347,22 @@ pub struct Desktop {
     settings_tab: SettingsTab,
     /// 设置页其它几栏的数据。
     models: ModelList,
+    /// MCP 栏：连接状态文本（只读）。
     mcp: String,
+    /// MCP 栏：配置快照（全局开关 + Server 清单，还没读到时为 `None`）。
+    mcp_settings: Option<mcpview::McpSettings>,
+    /// MCP 栏：配置读不出来的原因（空串表示没问题）。
+    mcp_load_error: String,
+    /// MCP 栏：上一次保存成功的一句话回执。
+    mcp_notice: String,
+    /// MCP 栏：正在编辑的 Server 表单。
+    mcp_draft: Option<mcpview::Draft>,
+    /// MCP 栏：上一次保存失败的原因（成功时清空）。
+    mcp_error: String,
+    /// MCP 栏：是否有写入在途。
+    mcp_busy: bool,
+    /// MCP 栏：已经点过一次「删」、等第二次确认的那台 Server。
+    mcp_pending: Option<String>,
     skills: Vec<(String, String)>,
     projects: Vec<(String, String, bool)>,
     diagnostics: String,
@@ -401,6 +419,8 @@ pub struct Desktop {
     appearance_applied: Appearance,
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)。
     net: Option<(u64, String, u64)>,
+    /// 跳出沙盒授权的待决请求：(编号, 命令摘要, 剩余秒数)。
+    escape: Option<(u64, String, u64)>,
     /// 正在等第二次点击的删除目标（会话 id）。
     pending_delete: Option<String>,
     /// 输入框的历史快照，Ctrl+Z 用。
@@ -589,7 +609,8 @@ impl Desktop {
             backend: Backend::start(),
             chat: Chat::new(),
             composer: String::new(),
-            status: "正在启动内核…".to_string(),
+            status: "启动中…".to_string(),
+            booting: true,
             running: false,
             run_id: None,
             usage: Usage::default(),
@@ -616,6 +637,13 @@ impl Desktop {
             settings_tab: SettingsTab::Runtime,
             models: ModelList::default(),
             mcp: String::new(),
+            mcp_settings: None,
+            mcp_load_error: String::new(),
+            mcp_notice: String::new(),
+            mcp_draft: None,
+            mcp_error: String::new(),
+            mcp_busy: false,
+            mcp_pending: None,
             skills: Vec::new(),
             projects: Vec::new(),
             diagnostics: String::new(),
@@ -645,6 +673,7 @@ impl Desktop {
             appearance: Appearance::System,
             appearance_applied: Appearance::System,
             net: None,
+            escape: None,
             pending_delete: None,
             undo: Vec::new(),
             palette: chatview::PaletteState::default(),
@@ -695,7 +724,12 @@ impl Desktop {
     fn pump(&mut self) {
         for update in self.backend.drain() {
             match update {
+                Update::Stage(stage) => {
+                    // 内核还在装配：界面已经显示欢迎页，这里只把侧栏状态换成当前阶段。
+                    self.status = stage;
+                }
                 Update::Ready { model, workspace } => {
+                    self.booting = false;
                     self.model_label = model.clone();
                     self.meta.model = model.clone();
                     self.meta.workspace = workspace.clone();
@@ -769,6 +803,7 @@ impl Desktop {
                     }
                 }
                 Update::Failed(detail) => {
+                    self.booting = false;
                     crate::log::line(&format!("失败：{detail}"));
                     self.chat.push_error(&detail);
                     // 后端 / 内核没了：这一轮不会再有工具结果，卡片统一收口。
@@ -936,7 +971,41 @@ impl Desktop {
                     self.backend.send(Command::ListSessions);
                 }
                 Update::Models(rows) => self.models = rows,
-                Update::Mcp(text) => self.mcp = text,
+                Update::Mcp {
+                    settings,
+                    status,
+                    error,
+                } => {
+                    self.mcp_settings = settings;
+                    self.mcp = status;
+                    self.mcp_load_error = error;
+                    self.mcp_busy = false;
+                }
+                Update::McpSaved {
+                    settings,
+                    status,
+                    notice,
+                    error,
+                    close_form,
+                } => {
+                    // 写成功＝配置换成刚读回来的那一份；只有「保存 Server」才收表单，
+                    // 改全局开关时不能把正在填的草稿顺手关掉。
+                    self.mcp_settings = settings;
+                    self.mcp = status;
+                    self.mcp_load_error = error;
+                    self.mcp_notice = notice;
+                    self.mcp_error.clear();
+                    self.mcp_pending = None;
+                    if close_form {
+                        self.mcp_draft = None;
+                    }
+                    self.mcp_busy = false;
+                }
+                Update::McpFailed(message) => {
+                    // 失败时表单与草稿留着：改一处再存即可。
+                    self.mcp_error = message;
+                    self.mcp_busy = false;
+                }
                 Update::Skills(rows) => self.skills = rows,
                 Update::Projects(rows) => self.projects = rows,
                 Update::Diagnostics(text) => self.diagnostics = text,
@@ -980,6 +1049,7 @@ impl Desktop {
                     self.backend.send(Command::LoadSystemPrompt);
                 }
                 Update::NetApproval(pending) => self.net = pending,
+                Update::EscapeApproval(pending) => self.escape = pending,
                 Update::Config(sections) => self.config = sections,
                 Update::SandboxNote(note) => self.config_note = note,
                 Update::Entity(pane) => {
@@ -1041,9 +1111,12 @@ impl Desktop {
                 self.usage.live = 0;
                 self.usage.rate = self.stream.rate();
             }
-            "tool.call_started" => self
-                .chat
-                .tool_call_started(text("tool_call_id"), text("tool")),
+            "tool.call_started" => {
+                let call_id = text("tool_call_id");
+                if self.chat.tool_call_started(call_id, text("tool")) {
+                    self.chat.mark_tool_reveal(call_id);
+                }
+            }
             "tool.call_arguments" => self
                 .chat
                 .tool_arguments(text("tool_call_id"), text("delta")),
@@ -1059,8 +1132,10 @@ impl Desktop {
                         .get("arguments")
                         .cloned()
                         .unwrap_or(Value::Object(Default::default()));
-                    self.chat
-                        .tool_started(text("tool_call_id"), tool, arguments);
+                    let call_id = text("tool_call_id");
+                    if self.chat.tool_started(call_id, tool, arguments) {
+                        self.chat.mark_tool_reveal(call_id);
+                    }
                 }
             }
             "tool.completed" => {
@@ -1283,7 +1358,10 @@ impl Desktop {
             "subagent.retry" => chat.push_notice(&format!("重试：{}", text("message"))),
             "subagent.tool.started" => {
                 let arguments = data.get("arguments").cloned().unwrap_or(Value::Null);
-                chat.tool_started(text("call_id"), text("tool"), arguments);
+                let call_id = text("call_id");
+                if chat.tool_started(call_id, text("tool"), arguments) {
+                    chat.mark_tool_reveal(call_id);
+                }
             }
             "subagent.tool.completed" => {
                 let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -1382,7 +1460,7 @@ impl Desktop {
                 self.palette.closed = true;
                 return;
             }
-            if self.net.is_some() || !ui.input().preedit.is_empty() {
+            if self.net.is_some() || self.escape.is_some() || !ui.input().preedit.is_empty() {
                 return;
             }
             if self.pending.is_some() {
@@ -1544,6 +1622,7 @@ impl Desktop {
             && !self.on_subagent_tab()
             && !self.on_preview()
             && self.net.is_none()
+            && self.escape.is_none()
             && self.pending.is_none()
             && !self.model_picker
             && !self.palette.effort_open
@@ -2075,11 +2154,13 @@ impl Desktop {
             }
             Action::Models => self.open_model_picker(),
             Action::Settings => {
+                self.reset_mcp_transient();
                 self.settings_tab = SettingsTab::Runtime;
                 self.load_settings_tab(SettingsTab::Runtime);
                 self.view = View::Settings;
             }
             Action::OpenSettings(tab) => {
+                self.reset_mcp_transient();
                 self.settings_tab = tab;
                 self.load_settings_tab(tab);
                 self.view = View::Settings;
@@ -2134,6 +2215,90 @@ impl Desktop {
             Action::Quit => self.should_quit = true,
             Action::Blocked(why) => self.chat.push_notice(&why),
             Action::Usage(usage) => self.chat.push_notice(&format!("用法：{usage}")),
+        }
+    }
+
+    /// 离开 MCP 栏（换栏 / 重新进设置）时把只对那一栏成立的临时态作废：
+/// 编辑表单、报错、待确认删除与上一次回执都不该跟着跑到别处去。
+    fn reset_mcp_transient(&mut self) {
+        self.mcp_draft = None;
+        self.mcp_error.clear();
+        self.mcp_pending = None;
+        self.mcp_notice.clear();
+    }
+
+    /// MCP 栏点出来的动作：表单状态在这里改，落盘统一发给后端 `SaveMcp`。
+    fn on_mcp_action(&mut self, action: mcpview::Action) {
+        match action {
+            mcpview::Action::None => {}
+            mcpview::Action::Refresh => {
+                self.mcp_pending = None;
+                self.backend.send(Command::LoadMcp);
+            }
+            mcpview::Action::SetGlobals(globals) => {
+                self.mcp_pending = None;
+                self.mcp_error.clear();
+                self.mcp_busy = true;
+                self.backend
+                    .send(Command::SaveMcp(mcpview::Change::Globals(globals)));
+            }
+            mcpview::Action::New => {
+                // 新建草稿的超时取全局默认值，省得每次从 30 改起。
+                let timeout = self
+                    .mcp_settings
+                    .as_ref()
+                    .map(|settings| settings.default_timeout_seconds)
+                    .unwrap_or(30);
+                self.mcp_pending = None;
+                self.mcp_error.clear();
+                self.mcp_draft = Some(mcpview::Draft::blank(timeout));
+            }
+            mcpview::Action::Edit(name) => {
+                self.mcp_pending = None;
+                if let Some(server) = self
+                    .mcp_settings
+                    .as_ref()
+                    .and_then(|settings| settings.servers.iter().find(|item| item.name == name))
+                {
+                    self.mcp_draft = Some(mcpview::Draft::of(server));
+                    self.mcp_error.clear();
+                }
+            }
+            mcpview::Action::Save => {
+                // 表单先留在原地（成功时后端推 `McpSaved` 且 `close_form` 为真才关，
+                // 失败时内容不丢）：环境变量、请求头敲了一半再让人重敲一遍不可接受。
+                if let Some(draft) = self.mcp_draft.clone() {
+                    self.mcp_busy = true;
+                    self.mcp_error.clear();
+                    self.mcp_pending = None;
+                    self.backend
+                        .send(Command::SaveMcp(mcpview::Change::SaveServer(Box::new(draft))));
+                }
+            }
+            mcpview::Action::Cancel => {
+                self.mcp_draft = None;
+                self.mcp_error.clear();
+                self.mcp_pending = None;
+            }
+            mcpview::Action::ToggleServer { name, enabled } => {
+                self.mcp_pending = None;
+                self.mcp_error.clear();
+                self.mcp_busy = true;
+                self.backend
+                    .send(Command::SaveMcp(mcpview::Change::SetServerEnabled { name, enabled }));
+            }
+            mcpview::Action::ArmDelete(name) => {
+                // 第一次点只挂起，按钮变「确认删除」；点别处或刷新就作废。
+                self.mcp_pending = Some(name);
+                self.mcp_error.clear();
+            }
+            mcpview::Action::Delete(name) => {
+                self.mcp_pending = None;
+                self.mcp_error.clear();
+                self.mcp_busy = true;
+                self.backend
+                    .send(Command::SaveMcp(mcpview::Change::DeleteServer { name }));
+            }
         }
     }
 
@@ -2207,6 +2372,44 @@ impl Desktop {
         }
         if ui.is_dialog_open("net") {
             ui.close_dialog("net");
+        }
+        // 跳出沙盒授权：工具线程正卡在等这一句回答，同样优先于工具审批。
+        if let Some((id, command, remaining)) = self.escape.clone() {
+            if !ui.is_dialog_open("escape") {
+                ui.open_dialog("escape");
+            }
+            let mut answer = None;
+            let _ = ui.dialog("escape").title("模型请求跳出沙盒").children(|ui| {
+                ui.text(command.as_str()).mono().text_sm();
+                ui.text(format_args!("还有 {remaining} 秒，超时按拒绝处理。"))
+                    .text_sm()
+                    .muted();
+                ui.text("批准后仅这条命令以宿主身份执行；后续跳出沙盒请求会重新询问。")
+                    .text_sm()
+                    .muted();
+                ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    if ui.button("拒绝").clicked() {
+                        answer = Some(false);
+                    }
+                    if ui.button("批准").primary().clicked() {
+                        answer = Some(true);
+                    }
+                });
+            });
+            if let Some(approved) = answer {
+                self.backend.send(Command::AnswerEscape { id, approved });
+                self.escape = None;
+                ui.close_dialog("escape");
+                self.chat.push_notice(&if approved {
+                    "已授权模型跳出沙盒执行本次命令（仅本次有效，后续调用需重新批准）".to_string()
+                } else {
+                    "已拒绝模型跳出沙盒执行命令".to_string()
+                });
+            }
+            return;
+        }
+        if ui.is_dialog_open("escape") {
+            ui.close_dialog("escape");
         }
         if self.pending.is_none() {
             if ui.is_dialog_open("confirm") {
@@ -2349,7 +2552,7 @@ impl Desktop {
     /// 输入栏和 `/model` 共用模型选择窗口。
     fn model_dialog(&mut self, ui: &mut Ui<'_>) {
         // 真要卡住回合的弹层（网络审批 / 工具确认 / 追问）优先，选择器先收起来，别叠两层模态。
-        if self.net.is_some() || self.pending.is_some() {
+        if self.net.is_some() || self.escape.is_some() || self.pending.is_some() {
             self.model_picker = false;
         }
         if !self.model_picker {
@@ -2725,6 +2928,10 @@ impl App for Desktop {
             }
         }
         self.pump();
+        if self.booting {
+            // 内核还在装配：欢迎页已经画出来，持续排帧让 Stage/Ready 更新及时反映到侧栏。
+            ui.request_repaint();
+        }
         self.apply_tray_actions();
         self.sync_tray();
         // 系统文件夹选择器关掉了：选中一个目录才换根，取消（空列表）就当没点过。
@@ -2804,6 +3011,13 @@ impl App for Desktop {
                 settings_tab,
                 models,
                 mcp,
+                mcp_settings,
+                mcp_load_error,
+                mcp_notice,
+                mcp_draft,
+                mcp_error,
+                mcp_busy,
+                mcp_pending,
                 skills,
                 projects,
                 diagnostics,
@@ -3031,7 +3245,7 @@ impl App for Desktop {
                                 let showing_preview = opened.is_none() && preview.is_some();
                                 match opened {
                                     Some(chat) => {
-                                        chatview::transcript(ui, chat, false);
+                                        chatview::transcript(ui, chat);
                                         let running = tabs
                                             .get(*active_tab_index)
                                             .map(|tab| tab.running)
@@ -3042,7 +3256,7 @@ impl App for Desktop {
                                         let (_, shown) = preview
                                             .as_mut()
                                             .expect("showing_preview 成立时预览必然在");
-                                        chatview::transcript(ui, shown, false);
+                                        chatview::transcript(ui, shown);
                                         let title = tabs
                                             .get(*active_tab_index)
                                             .map(|tab| tab.title.as_str())
@@ -3050,7 +3264,7 @@ impl App for Desktop {
                                         chatview::preview_footer(ui, title);
                                     }
                                     None => {
-                                        chatview::transcript(ui, chat, *status == "正在启动内核…");
+                                        chatview::transcript(ui, chat);
                                         // 切会话要重起内核，旧正文会留到 `Update::History` 到货；
                                         // 这一层等待遮罩让「已经点动了」当场可见。
                                         chatview::switch_scrim(ui, chat, switching);
@@ -3139,6 +3353,13 @@ impl App for Desktop {
                                     agent_error: agent_error.as_str(),
                                     agent_busy: *agent_busy,
                                     agent_pending,
+                                    mcp_settings: mcp_settings.as_ref(),
+                                    mcp_load_error: mcp_load_error.as_str(),
+                                    mcp_notice: mcp_notice.as_str(),
+                                    mcp_draft,
+                                    mcp_error: mcp_error.as_str(),
+                                    mcp_busy: *mcp_busy,
+                                    mcp_pending,
                                     tray: if !crate::tray::enabled() {
                                         "已关闭（--no-tray）"
                                     } else {
@@ -3328,6 +3549,7 @@ impl App for Desktop {
                 self.entity_error_pane.clear();
                 self.config_edit = None;
                 self.config_note.clear();
+                self.reset_mcp_transient();
                 self.settings_tab = tab;
                 self.load_settings_tab(tab);
             }
@@ -3549,6 +3771,7 @@ impl App for Desktop {
                 self.agent_busy = true;
                 self.backend.send(Command::DeleteAgent(name));
             }
+            SettingsAction::Mcp(action) => self.on_mcp_action(action),
             SettingsAction::ToggleAutostart => {
                 // 注册表是唯一真相：写完立刻回读，界面显示的是「现在到底有没有」。
                 let target = !self.autostart;

@@ -45,18 +45,27 @@ pub fn resolve_kernel_program(env: &ConfigEnvironment, explicit: Option<&Path>) 
 /// `.agent_sessions`（与 Python 同一套布局）。系统提示词与上下文消息走 `PromptRuntime`
 /// 装配（模板 / AGENTS.md / Skill / 运行环境），装不出来才回落到配置文本。
 pub fn options_from_process(env: &ConfigEnvironment) -> Result<ServiceOptions, String> {
-    options_from_process_profile(env, true)
+    options_from_process_profile(env, true, true)
+}
+/// 懒加载启动用的服务选项：与 [`options_from_process`] 同源，但**不**在启动线程上做
+/// MCP 能力发现（无缓存时也先跳过）。调用方拿到快速就绪的服务后，自己把
+/// [`omnicrawl_mcp::McpClientManager::discover`] 放到后台线程跑完，再经
+/// `AgentService::install_mcp_manager` 换上带能力的管理器——避免某个慢 MCP Server
+/// 把整个内核握手拖住。
+pub fn options_from_process_lazy(env: &ConfigEnvironment) -> Result<ServiceOptions, String> {
+    options_from_process_profile(env, true, false)
 }
 /// 连接器宿主的服务选项：与 API 同源，但**不挂隔离工作区**。
 ///
 /// 远程连接器改的是用户当前那个工作区，会话也在同一份目录里；再套一层 worktree 会让
 /// 「远程改的文件」落在隔离区、退出才 apply，与本地工作区看到的不是同一份事实。
 pub fn connector_options_from_process(env: &ConfigEnvironment) -> Result<ServiceOptions, String> {
-    options_from_process_profile(env, false)
+    options_from_process_profile(env, false, true)
 }
 pub(super) fn options_from_process_profile(
     env: &ConfigEnvironment,
     isolate: bool,
+    discover_mcp_now: bool,
 ) -> Result<ServiceOptions, String> {
     let llm = load_llm_config(env).map_err(|error| error.to_string())?;
     if llm.model.trim().is_empty() {
@@ -114,7 +123,7 @@ pub(super) fn options_from_process_profile(
     options.prompt = prompt;
     options.env = env.clone();
     // MCP 是增量能力：配置读不到只告警；管理器建好后同时进工具表与 `/mcp` 状态。
-    let mcp = build_mcp_manager(env, &options.workspace_root);
+    let mcp = build_mcp_manager(env, &options.workspace_root, discover_mcp_now);
     options.registry_options.mcp = mcp.clone();
     options.mcp = mcp;
     // 后台任务管理器同理：工具表与 `/monitors` 必须看到同一批任务。
@@ -438,7 +447,11 @@ pub(super) fn project_directory_name(name: &str) -> String {
     }
 }
 /// MCP 管理器：配置读不到或未启用时按空表处理，工具表与状态面共用同一个句柄。
-pub(super) fn build_mcp_manager(env: &ConfigEnvironment, workspace: &Path) -> Option<Arc<McpClientManager>> {
+pub(super) fn build_mcp_manager(
+    env: &ConfigEnvironment,
+    workspace: &Path,
+    discover_now: bool,
+) -> Option<Arc<McpClientManager>> {
     let config = match omnicrawl_mcp::load_mcp_config(env, None) {
         Ok(config) => config,
         Err(error) => {
@@ -448,7 +461,8 @@ pub(super) fn build_mcp_manager(env: &ConfigEnvironment, workspace: &Path) -> Op
     };
     let manager = Arc::new(McpClientManager::new(config, workspace));
     // 与 TUI 同口径：有缓存清单就直接声明，首次调用某个 Server 的工具时再连接。
-    if !manager.has_cached_capabilities() {
+    // `discover_now == false` 是桌面的懒加载启动：连无缓存时的同步发现也留到后台做。
+    if discover_now && !manager.has_cached_capabilities() {
         manager.discover();
     }
     for diagnostic in manager.diagnostics() {

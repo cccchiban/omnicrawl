@@ -472,6 +472,14 @@ mod tests {
     }
 
     #[test]
+    fn chip_uses_number_and_kind() {
+        let chip = Attachment::new(1, "memo.txt".into()).chip();
+        assert!(chip.starts_with("#1 文本 ·"), "{chip}");
+        let image = Attachment::new(2, "demo.png".into()).chip();
+        assert!(image.starts_with("#2 图片 ·"), "{image}");
+    }
+
+    #[test]
     fn json_paths_from_arguments() {
         let file = std::env::temp_dir().join("omni_attach_args.png");
         std::fs::write(&file, b"x").unwrap();

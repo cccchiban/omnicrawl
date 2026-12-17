@@ -119,6 +119,19 @@ impl AgentService {
             let workspace = self.workspace_root();
             let manager = Arc::new(McpClientManager::new(config, workspace));
             manager.discover();
+            self.install_mcp_manager(manager)
+        }
+
+        /// 装入一份已经完成能力发现的 MCP 管理器：重建工具表、把新声明下发给内核，
+        /// 并替换状态句柄。
+        ///
+        /// 从 [`Self::reload_mcp`] 拆出来给后台预热用：发现可能很慢（逐个拉起 Server），
+        /// 可以放在别的线程上做完，再回到这里做一次很快的安装；安装期间遇到回合在途时
+        /// 按 `try_lock` 快速失败，调用方可隔一会儿拿同一个管理器重试，不必重新发现。
+        pub fn install_mcp_manager(
+            &self,
+            manager: Arc<McpClientManager>,
+        ) -> Result<McpReload, ApiError> {
             let diagnostics: Vec<String> = manager
                 .diagnostics()
                 .iter()
@@ -150,6 +163,9 @@ impl AgentService {
                             None,
                         )
                     })?;
+                // 重建已经换上新沙盒（新审批站）：趁还持有 runner 锁直接刷新，
+                // 不等下发结果、也不走 remember_net_approvals 的 try_lock（持锁时必失败）。
+                self.adopt_sandbox_approvals(runner.registry().sandbox());
                 // 新声明整体替换内核侧的工具表：模型下一轮才看得到新增/消失的 MCP 能力。
                 let declarations = runner.registry().declarations();
                 let params = SessionSettingsParams {

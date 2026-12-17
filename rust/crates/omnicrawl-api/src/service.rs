@@ -87,7 +87,7 @@ use util::*;
 // 这几个原本就是 `pub`，crate 内其它模块用 `crate::service::` 取。
 pub use options::{
     connector_config_data, connector_options_from_process, options_from_process,
-    resolve_kernel_program,
+    options_from_process_lazy, resolve_kernel_program,
 };
 
 /// 内核连接工厂：给一个「内核通知」接收器，返回一条已连上的协议连接。
@@ -287,6 +287,10 @@ pub struct AgentService {
     ///
     /// 不能每次现取：`runner` 的锁被整段回合占着，而网络审批恰好发生在回合进行中。
     net_approval: Mutex<Option<Arc<omnicrawl_host::sandbox::net_approval::ApprovalStation>>>,
+    /// 跳出沙盒授权站：与网络审批同一套刷新方式（工具表重建后由 `remember_net_approvals` 更新）。
+    escape_approval: Mutex<Option<Arc<omnicrawl_host::sandbox::escape::EscapeStation>>>,
+    /// 界面是否接管沙盒审批（网络审批 + 跳出沙盒）：工具表重建后据此恢复交互状态。
+    sandbox_approvals_interactive: AtomicBool,
     options: ServiceOptions,
 }
 
@@ -528,6 +532,8 @@ impl AgentService {
             mcp: Mutex::new(mcp),
             agent_temp: Mutex::new(None),
             net_approval: Mutex::new(None),
+            escape_approval: Mutex::new(None),
+            sandbox_approvals_interactive: AtomicBool::new(false),
             options,
         }
     }
@@ -553,7 +559,49 @@ impl AgentService {
             .and_then(|guard| guard.clone())
     }
 
-    /// 从当前运行器上摘下网络审批站并存下来（工具表重建后、启动握手后各调一次）。
+    /// 跳出沙盒授权站（界面接管后每帧从这里取待决请求）。
+    pub fn escape_approval(
+        &self,
+    ) -> Option<Arc<omnicrawl_host::sandbox::escape::EscapeStation>> {
+        self.escape_approval
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// 界面接管/释放沙盒审批（网络审批 + 跳出沙盒）。
+    ///
+    /// 工具表重建会换新站，但这里记住开关，`remember_net_approvals` 刷新时会按它恢复交互状态。
+    pub fn set_sandbox_approvals_interactive(&self, interactive: bool) {
+        self.sandbox_approvals_interactive
+            .store(interactive, Ordering::Relaxed);
+        if let Some(station) = self.net_approvals() {
+            station.set_interactive(interactive);
+        }
+        if let Some(station) = self.escape_approval() {
+            station.set_interactive(interactive);
+        }
+    }
+
+    /// 把某份沙盒的网络审批站与跳出沙盒授权站记成本服务当前使用的那一份，
+    /// 并按记住的界面开关恢复交互状态（不碰 `runner` 锁，持锁路径也可直接调用）。
+    pub(super) fn adopt_sandbox_approvals(&self, sandbox: &omnicrawl_host::sandbox::Sandbox) {
+        let interactive = self
+            .sandbox_approvals_interactive
+            .load(Ordering::Relaxed);
+        let station = sandbox.approvals();
+        station.set_interactive(interactive);
+        if let Ok(mut slot) = self.net_approval.lock() {
+            *slot = Some(station);
+        }
+        let escape = sandbox.escape();
+        escape.set_interactive(interactive);
+        if let Ok(mut slot) = self.escape_approval.lock() {
+            *slot = Some(escape);
+        }
+    }
+
+    /// 从当前运行器上摘下网络审批站与跳出沙盒授权站并存下来（工具表重建后、启动握手后各调一次）。
     pub(super) fn remember_net_approvals(&self) {
         let Ok(guard) = self.runner.try_lock() else {
             return;
@@ -561,10 +609,7 @@ impl AgentService {
         let Some(runner) = guard.as_ref() else {
             return;
         };
-        let station = runner.registry().sandbox().approvals();
-        if let Ok(mut slot) = self.net_approval.lock() {
-            *slot = Some(station);
-        }
+        self.adopt_sandbox_approvals(runner.registry().sandbox());
     }
 
     /// 换运行状态后端：`api.workers > 1` 时切到跨进程共享存储（默认是内存）。

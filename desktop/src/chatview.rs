@@ -63,7 +63,7 @@ fn footer(ui: &mut Ui<'_>, icon: IconName, label: &str, note: &str, accent: bool
 }
 
 /// 对话区：只画盖住视窗的那几块，滚轮改变 `Chat::scroll`。
-pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
+pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat) {
     // 这一帧动没动过滚动位置：滚动条要不要露出来看它（见 [`scrollbar`]）。
     let scroll_before = chat.scroll;
     // 拖动优先。大图打开时滚轮只缩放图片，正文也要停下上一格的余量。
@@ -104,16 +104,11 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat, starting: bool) {
     let mut body_box = (0.0f32, 0.0f32);
 
     let pane = ui.container(pane_style).children_with_response(|ui| {
-        // 空对话直接铺满整块：欢迎页/启动画面要居中，别被下面的贴底算盘挤成 0 高。
+        // 空对话直接铺满整块：欢迎页要居中，别被下面的贴底算盘挤成 0 高。
+        // 内核还在装配时也照常画欢迎页（不换成启动画面），装配进度只放侧栏状态里。
         if chat.is_empty() {
             ui.container(Style::column().fill().items_center().justify_center())
-                .children(|ui| {
-                    if starting {
-                        splash(ui);
-                    } else {
-                        welcome(ui);
-                    }
-                });
+                .children(welcome);
             return;
         }
         // 视窗高度还没量到过（这一格第一次排）：这一帧只让外层容器量出高度，正文留到
@@ -490,19 +485,6 @@ fn welcome(ui: &mut Ui<'_>) {
     });
 }
 
-/// 内核还没握手时的启动画面。
-///
-/// 块字与欢迎页同一份：握手通常只有一两帧，但从标题换成块字会闪一下「换了张脸」，
-/// 索性两个状态都用块字，就绪后只是下面那行说明换成欢迎文案。
-fn splash(ui: &mut Ui<'_>) {
-    let theme = ui.theme();
-    crate::logo::draw(ui, crate::logo::LOGO_SIZE);
-    ui.container(Style::default().h(theme.spacing * 2.0));
-    ui.text("正在连接内核… 依次装配配置、工具表与 MCP，就绪后这里换成欢迎页。")
-        .text_sm()
-        .muted();
-}
-
 /// 排队里的一条消息：正文一份（已展开粘贴占位符）+ 随它走的图片张数。
 ///
 /// 图片本体是 base64，界面不重复持有；撤回时按张数提示，正文原样回到输入框。
@@ -602,6 +584,11 @@ fn short_name(name: &str, limit: usize) -> String {
         let head: String = name.chars().take(limit).collect();
         format!("{head}…")
     }
+}
+
+/// 附件芯片上的占位文字：`[ #1 图片 ]` / `[ #2 PDF ]`。
+fn attach_label(item: &Attachment) -> String {
+    format!("[ #{} {} ]", item.index, item.kind.label())
 }
 
 /// 输入框里是否已经是这条命令：补全后 `app` 会补一个空格，末尾空白因此不算区别。
@@ -1022,12 +1009,7 @@ pub fn composer(
                                     })
                                     .size(12)
                                     .text_color(theme.muted_foreground);
-                                    ui.text(format_args!(
-                                        "#{} {}",
-                                        item.index,
-                                        short_name(&item.name, 18)
-                                    ))
-                                    .text_size(11.5);
+                                    ui.text(attach_label(item)).text_size(11.5);
                                     if is_image {
                                         let (icon, tip) = if item.open {
                                             (IconName::EyeOff, "收起预览")
@@ -1334,7 +1316,7 @@ mod tests {
         struct Scene(Chat);
         impl App for Scene {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                transcript(ui, &mut self.0, false);
+                transcript(ui, &mut self.0);
             }
         }
 
@@ -1387,7 +1369,7 @@ mod tests {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.container(Style::column().w(600.0).h(400.0))
                     .children(|ui| {
-                        transcript(ui, &mut self.chat, false);
+                        transcript(ui, &mut self.chat);
                         switch_scrim(ui, &self.chat, self.switching);
                     });
             }
@@ -1447,7 +1429,7 @@ mod tests {
         impl App for Scene {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.container(Style::column().w(760.0).h(560.0))
-                    .children(|ui| transcript(ui, &mut self.chat, false));
+                    .children(|ui| transcript(ui, &mut self.chat));
             }
         }
 
@@ -1541,7 +1523,7 @@ mod tests {
         impl App for Scene {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.container(Style::column().w(760.0).h(560.0))
-                    .children(|ui| transcript(ui, &mut self.chat, false));
+                    .children(|ui| transcript(ui, &mut self.chat));
             }
         }
 
@@ -1619,7 +1601,7 @@ mod tests {
         impl App for Scene {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.container(Style::column().w(600.0).h(400.0))
-                    .children(|ui| transcript(ui, &mut self.chat, false));
+                    .children(|ui| transcript(ui, &mut self.chat));
             }
         }
 
@@ -1738,7 +1720,7 @@ mod tests {
         impl App for Scene {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.container(Style::column().w(600.0).h(400.0))
-                    .children(|ui| transcript(ui, &mut self.chat, false));
+                    .children(|ui| transcript(ui, &mut self.chat));
             }
         }
 
@@ -1827,7 +1809,7 @@ mod tests {
         impl App for Scene {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.container(Style::column().w(600.0).h(400.0))
-                    .children(|ui| transcript(ui, &mut self.chat, false));
+                    .children(|ui| transcript(ui, &mut self.chat));
             }
         }
 
@@ -2037,6 +2019,14 @@ mod tests {
     fn attachment_names_are_shortened_by_chars() {
         assert_eq!(short_name("短名字", 4), "短名字");
         assert_eq!(short_name("一二三四五六", 4), "一二三四…");
+    }
+
+    /// 附件芯片显示成 `[ #n 类型 ]`：方括号 + 编号 + 类型，与 TUI 的 `[ #1 Image ]` 同形。
+    #[test]
+    fn attachment_chip_is_a_bracketed_number_and_kind() {
+        assert_eq!(attach_label(&Attachment::new(1, "demo.png".into())), "[ #1 图片 ]");
+        assert_eq!(attach_label(&Attachment::new(2, "报告.pdf".into())), "[ #2 PDF ]");
+        assert_eq!(attach_label(&Attachment::new(3, "memo.txt".into())), "[ #3 文本 ]");
     }
 
     /// 补全后补的那个空格不算「用户改了字」：否则候选立刻再摊开，第二次 Enter 又被
@@ -2332,7 +2322,7 @@ mod tests {
                     let mut chat = Chat::new();
                     chat.push_user("先前的一条消息");
                     chat.push_assistant(&"前面有一段很长的回复。".repeat(40));
-                    transcript(ui, &mut chat, false);
+                    transcript(ui, &mut chat);
                     let (_, block) = ui
                         .container(Style::column().w_fill())
                         .children_with_response(|ui| {

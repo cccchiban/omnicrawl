@@ -7,16 +7,22 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufReader;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cpui::Waker;
-use omnicrawl_api::service::{options_from_process, resolve_kernel_program, KernelLaunch};
+use omnicrawl_api::service::{options_from_process_lazy, resolve_kernel_program, KernelLaunch};
 use omnicrawl_api::AgentService;
-use omnicrawl_config::core::runtime::ConfigEnvironment;
+use omnicrawl_config::core::runtime::{resolve_config_path, ConfigEnvironment};
+use omnicrawl_config::core::settings::{
+    save_mcp_config, McpConfigData, McpPolicyData, McpServerData,
+};
 use omnicrawl_config::models::llm::{load_llm_config, LlmConfig};
+use omnicrawl_mcp::config::{load_mcp_config, valid_server_name};
+use omnicrawl_mcp::{McpClientManager, McpConfig};
 use omnicrawl_config::models::model_catalog::{
     detect_model_options, ensure_current_model_option, ModelOption, MODEL_LIST_TIMEOUT_SECONDS,
 };
@@ -28,6 +34,7 @@ use serde_json::{Map, Value};
 use crate::agentview::AgentCatalog;
 use crate::configview::{sections_from_json, ConfigSection};
 use crate::entityview::Pane as EntityPane;
+use crate::mcpview::{self, McpGlobals, McpServer, McpSettings};
 
 /// 事件轮询间隔：与 API 服务的事件泵同量级，肉眼看不出延迟，也不空转 CPU。
 const POLL: Duration = Duration::from_millis(80);
@@ -53,6 +60,11 @@ pub enum Command {
     },
     /// 回答沙盒内的网络连接审批。
     AnswerNet {
+        id: u64,
+        approved: bool,
+    },
+    /// 回答跳出沙盒授权（模型请求以宿主身份执行命令）。
+    AnswerEscape {
         id: u64,
         approved: bool,
     },
@@ -103,6 +115,8 @@ pub enum Command {
     /// 设置页的其它几栏：模型目录、MCP 状态、Skills、项目、诊断。
     LoadModels,
     LoadMcp,
+    /// MCP 栏：把一次改动写回 `[mcp]` 段，回读校验通过后重建 MCP 连接与工具表。
+    SaveMcp(crate::mcpview::Change),
     LoadSkills,
     LoadProjects,
     LoadDiagnostics,
@@ -217,6 +231,8 @@ pub enum HistoryItem {
 
 /// 后端 → 主线程。
 pub enum Update {
+    /// 启动阶段提示（只更新侧栏状态文案，不阻塞界面）。
+    Stage(String),
     /// 内核握手与工具表就绪。
     Ready { model: String, workspace: String },
     /// 启动失败或运行失败（文案来自服务端，已脱敏）。
@@ -283,8 +299,22 @@ pub enum Update {
     Renamed(String),
     /// 输入栏与设置页共用同一份模型目录。
     Models(ModelList),
-    /// MCP 状态文本。
-    Mcp(String),
+    /// MCP 栏：配置快照（`None` 表示读不出来，原因在 `error`）+ 连接状态文本。
+    Mcp {
+        settings: Option<mcpview::McpSettings>,
+        status: String,
+        error: String,
+    },
+    /// MCP 保存成功：最新配置 + 连接状态 + 一句话回执；`close_form` 为真时收起编辑表单。
+    McpSaved {
+        settings: Option<mcpview::McpSettings>,
+        status: String,
+        notice: String,
+        error: String,
+        close_form: bool,
+    },
+    /// MCP 保存失败：原因给界面，表单与草稿留着继续改。
+    McpFailed(String),
     /// Skills 列表。
     Skills(Vec<(String, String)>),
     /// 项目（工作区）列表：(名字, 路径, 是否当前)。
@@ -318,6 +348,8 @@ pub enum Update {
     Mode(String),
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)；`None` 表示没有待决。
     NetApproval(Option<(u64, String, u64)>),
+    /// 跳出沙盒授权的待决请求：(编号, 命令摘要, 剩余秒数)；`None` 表示没有待决。
+    EscapeApproval(Option<(u64, String, u64)>),
     /// `config.toml` 的段快照（设置页配置栏）。
     Config(Vec<ConfigSection>),
     /// 一份结构化清单（读成功 / 写成功之后回推最新内容）。
@@ -419,13 +451,21 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     }
 
     let environment = ConfigEnvironment::from_process();
-    let mut options = match options_from_process(&environment) {
+    // 启动阶段文案：界面首帧已经画成正常欢迎页，这里只更新侧栏状态，说明内核装配到哪一步。
+    let _ = updates.send(Update::Stage("装配配置…".to_string()));
+    // 桌面端启动走懒加载：MCP 能力发现不占着握手线程做（无缓存时同步 discover 可能被
+    // 慢 Server 拖住好几秒），先让内核尽快就绪，再在后台预热并换上新工具表。
+    let mut options = match options_from_process_lazy(&environment) {
         Ok(options) => options,
         Err(detail) => {
             let _ = updates.send(Update::Failed(detail));
             return;
         }
     };
+    let mcp_warming = options
+        .mcp
+        .as_ref()
+        .is_some_and(|manager| manager.enabled() && !manager.has_cached_capabilities());
     let program = resolve_kernel_program(&environment, None);
     // 内核没在 PATH 里、但和桌面程序放在同一目录时就用它：免去用户改 PATH。
     let program = sibling_kernel(&program).unwrap_or(program);
@@ -441,6 +481,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     }
     let model = options.model.model.clone();
     let workspace = options.workspace_root.display().to_string();
+    let _ = updates.send(Update::Stage("启动内核…".to_string()));
     // 内核默认就在本进程里跑（见 `embedded_kernel`）；`OMNICRAWL_KERNEL` 只留给排障。
     let service = match kernel_source(&environment, &program) {
         KernelSource::Embedded => {
@@ -460,13 +501,25 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
         }
     };
     service.start_event_pump();
-    // 沙盒网络审批：桌面端接管之后，代理线程的「要不要放行」才会来问界面；
+    // 沙盒审批（网络审批 + 跳出沙盒授权）：桌面端接管之后，等待中的线程才会来问界面；
     // 没有界面接管时宿主按拒绝处理，不会把命令拖住一个超时。
-    let net_station = service.net_approvals();
-    if let Some(station) = net_station.as_ref() {
-        station.set_interactive(true);
-    }
+    service.set_sandbox_approvals_interactive(true);
     let _ = updates.send(Update::Ready { model, workspace });
+    // 后台任务把结果塞进这只队列，由工作线程下一拍统一转成 Update 并唤醒界面
+    // （界面空闲时不画帧，直接跨线程发更新会叫不醒它）。
+    let background: Arc<Mutex<Vec<Update>>> = Arc::new(Mutex::new(Vec::new()));
+    let mcp_warming = Arc::new(AtomicBool::new(mcp_warming));
+    if mcp_warming.load(Ordering::SeqCst) {
+        let warm_service = Arc::clone(&service);
+        let warm_updates = Arc::clone(&background);
+        let warm_flag = Arc::clone(&mcp_warming);
+        let warm_env = environment.clone();
+        let _ = thread::Builder::new()
+            .name("mcp-warmup".to_string())
+            .spawn(move || {
+                warm_mcp_in_background(warm_service, warm_env, warm_updates, warm_flag);
+            });
+    }
 
     let mut waker: Option<Waker> = None;
     // 当前在途回合：run_id 与事件游标。
@@ -475,6 +528,8 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     let mut dirty = false;
     // 上一轮看到的网络审批（用于去重，避免每秒都因为倒计时而重画）。
     let mut net_seen: Option<(u64, String, u64)> = None;
+    // 上一轮看到的跳出沙盒授权（同样按值去重）。
+    let mut escape_seen: Option<(u64, String, u64)> = None;
     // 在途的权重下载：有就每轮取一次进度，变了才推。
     let mut model_fetch: Option<ModelFetch> = None;
     let mut discovery: Option<JoinHandle<ModelList>> = None;
@@ -595,7 +650,10 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             }
             Ok(Command::SwitchSession(id, request)) => {
                 session_request = request;
-                match service.switch_session(&id, None) {
+                // 切会话时工作区跟着会话走：读到目标会话记录的落点才换根，读不到（或就是
+                // 当前根）就沿用当前工作区。与 `POST /sessions/{id}/resume`、TUI 的 `/resume` 同口径。
+                let follow = session_follow_workspace(&service, &id);
+                match service.switch_session(&id, follow.as_deref()) {
                     Ok(switched) => {
                         subagent_cursor = 0;
                         let history = replay(&service, &switched);
@@ -605,6 +663,18 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                             items: history,
                         });
                         push!(dirty, Update::Switched { request });
+                        if follow.is_some() {
+                            // 换了根 = 换了提示词、Skill 目录与项目列表：与「切工作区 / 在新工作区
+                            // 新建会话」同一条收尾，让侧栏工作区、项目清单与设置页跟着回读一遍。
+                            push!(dirty, Update::Projects(project_rows(&service)));
+                            push!(
+                                dirty,
+                                Update::Ready {
+                                    model: service.current_model(),
+                                    workspace: service.workspace_root().display().to_string(),
+                                }
+                            );
+                        }
                     }
                     Err(error) => {
                         // 目标会话已不存在（转录被删、空占位被丢弃、记录被清理）：刷新列表把那一行
@@ -755,7 +825,34 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                     push!(dirty, Update::Models(models));
                 }
             }
-            Ok(Command::LoadMcp) => push!(dirty, Update::Mcp(service.mcp_status())),
+            Ok(Command::LoadMcp) => {
+                let (settings, error) = read_mcp_settings(&service);
+                push!(
+                    dirty,
+                    Update::Mcp {
+                        settings,
+                        status: mcp_status_for_ui(&service, &mcp_warming),
+                        error,
+                    }
+                );
+            }
+            Ok(Command::SaveMcp(change)) => match apply_mcp_change(&service, &change) {
+                Ok(notice) => {
+                    let close_form = change.closes_form();
+                    let (settings, error) = read_mcp_settings(&service);
+                    push!(
+                        dirty,
+                        Update::McpSaved {
+                            settings,
+                            status: mcp_status_for_ui(&service, &mcp_warming),
+                            notice,
+                            error,
+                            close_form,
+                        }
+                    );
+                }
+                Err(message) => push!(dirty, Update::McpFailed(message)),
+            },
             Ok(Command::LoadSkills) => push!(dirty, Update::Skills(skill_rows(&service))),
             Ok(Command::LoadAgents) => push!(
                 dirty,
@@ -934,7 +1031,12 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
             Ok(Command::AnswerNet { id, approved }) => {
-                if let Some(station) = net_station.as_ref() {
+                if let Some(station) = service.net_approvals() {
+                    station.answer(id, approved);
+                }
+            }
+            Ok(Command::AnswerEscape { id, approved }) => {
+                if let Some(station) = service.escape_approval() {
                     station.answer(id, approved);
                 }
             }
@@ -1082,14 +1184,29 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 push!(dirty, Update::ReviewProbe(verdict));
             }
             Ok(Command::BootServices) => {
-                // 三条外部服务都幂等：已在跑就复用，不会起第二份进程。
-                let lines = service
-                    .autostart_services()
-                    .into_iter()
-                    .map(|line| line.text())
-                    .collect::<Vec<_>>();
-                let onejev = service.onejev_status();
-                push!(dirty, Update::Boot { lines, onejev });
+                // 启动期三条外部服务放到自己的线程里：拉起/探测可能要等端口或起进程，
+                // 不该堵住后端循环（之后还有其他命令要处理）。结果回后台队列，下一拍推给界面。
+                let worker = Arc::clone(&service);
+                let results = Arc::clone(&background);
+                let spawned = thread::Builder::new()
+                    .name("boot-services".to_string())
+                    .spawn(move || {
+                        let lines = worker
+                            .autostart_services()
+                            .into_iter()
+                            .map(|line| line.text())
+                            .collect::<Vec<_>>();
+                        let onejev = worker.onejev_status();
+                        if let Ok(mut queued) = results.lock() {
+                            queued.push(Update::Boot { lines, onejev });
+                        }
+                    });
+                if let Err(error) = spawned {
+                    push!(
+                        dirty,
+                        Update::Notice(format!("启动服务线程没起来：{error}"))
+                    );
+                }
             }
             Ok(Command::FetchModel) => {
                 if model_fetch.is_some() {
@@ -1150,6 +1267,13 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             Err(RecvTimeoutError::Timeout) => {}
         }
 
+        // 后台线程回传的结果（MCP 后台预热、启动期外部服务）：转成普通更新并在本轮唤醒界面。
+        if let Ok(mut queued) = background.lock() {
+            for update in queued.drain(..) {
+                push!(dirty, update);
+            }
+        }
+
         if let Some((run_id, cursor)) = active.as_mut() {
             let mut done = false;
             if let Ok(events) = service.events_after(run_id, *cursor) {
@@ -1200,7 +1324,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
         }
 
         // 网络审批：轮询队列第一条。变了才推（剩余秒数算在内，面板上的倒计时才会走）。
-        if let Some(station) = net_station.as_ref() {
+        if let Some(station) = service.net_approvals() {
             let now = std::time::Instant::now();
             let next = station
                 .pending()
@@ -1211,6 +1335,24 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             if next != net_seen {
                 net_seen = next.clone();
                 push!(dirty, Update::NetApproval(next));
+            }
+        }
+        // 跳出沙盒授权：同样轮询第一条，变了才推。
+        if let Some(station) = service.escape_approval() {
+            let now = std::time::Instant::now();
+            let next = station
+                .pending()
+                .filter(|pending| pending.remaining_seconds(now) > 0)
+                .map(|pending| {
+                    (
+                        pending.id,
+                        pending.command.clone(),
+                        pending.remaining_seconds(now),
+                    )
+                });
+            if next != escape_seen {
+                escape_seen = next.clone();
+                push!(dirty, Update::EscapeApproval(next));
             }
         }
 
@@ -1259,11 +1401,9 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
         }
     }
 
-    // 退出前收尾：先交还网络审批的接管权（等着的请求按拒绝收场，不留在原地等超时），
+    // 退出前收尾：先交还沙盒审批的接管权（等着的请求按拒绝收场，不留在原地等超时），
     // 再走隔离工作区的 apply / 清理。
-    if let Some(station) = net_station.as_ref() {
-        station.set_interactive(false);
-    }
+    service.set_sandbox_approvals_interactive(false);
     service.close();
 }
 
@@ -1381,6 +1521,384 @@ fn load_models(env: &ConfigEnvironment) -> (ModelList, Option<JoinHandle<ModelLi
 ///
 /// 读之前先按会话索引同步一次：会话不写 `projects.json`，桌面端也没有导入入口，
 /// 不补这一步这一栏永远是空的。同步失败不挡显示，退回只读列表。
+/// 读 MCP 配置并转成设置页「MCP」栏的快照；读不出来时返回 `(None, 原因)`。
+fn read_mcp_settings(service: &AgentService) -> (Option<McpSettings>, String) {
+    match load_mcp_config(service.environment(), None) {
+        Ok(config) => (Some(mcp_settings_from_config(&config)), String::new()),
+        Err(error) => (None, error.message().to_string()),
+    }
+}
+
+/// 启动期 MCP 还在后台预热时，状态里不要调 `mcp_status()`：那份管理器尚未发现能力，
+/// `format_status()` 会触发一次同步发现（和后台线程重复拉起 Server）。预热结束后再问真实状态。
+fn mcp_status_for_ui(service: &AgentService, warming: &AtomicBool) -> String {
+    if warming.load(Ordering::SeqCst) {
+        "MCP 正在后台预热，完成后自动刷新。".to_string()
+    } else {
+        service.mcp_status()
+    }
+}
+
+/// 后台预热 MCP：懒加载启动时跳过同步发现，内核就绪后在这里补完，再把新工具表换上。
+///
+/// 发现放在本线程（不占握手、不占 runner 锁）；安装碰到回合在途时按 `RUN_ACTIVE`
+/// 隔一会儿拿同一份已发现的管理器重试，不重复拉起 Server。发现期间配置若被改过，
+/// 丢掉过期结果按新配置重来，避免覆盖用户刚保存的设置。
+fn warm_mcp_in_background(
+    service: Arc<AgentService>,
+    environment: ConfigEnvironment,
+    updates: Arc<Mutex<Vec<Update>>>,
+    warming: Arc<AtomicBool>,
+) {
+    struct ClearWarming(Arc<AtomicBool>);
+    impl Drop for ClearWarming {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _clear = ClearWarming(Arc::clone(&warming));
+    let workspace = service.workspace_root();
+    for _round in 0..3 {
+        let Ok(config) = load_mcp_config(&environment, None) else {
+            crate::log::line("MCP 后台预热跳过：配置读取失败");
+            return;
+        };
+        let manager = Arc::new(McpClientManager::new(config.clone(), workspace.clone()));
+        manager.discover();
+        // 发现期间用户可能刚在设置页改过 MCP：这一份已过期，关掉按新配置重来。
+        if load_mcp_config(&environment, None)
+            .ok()
+            .is_some_and(|fresh| fresh != config)
+        {
+            manager.close();
+            continue;
+        }
+        let mut installed = false;
+        let mut stale = false;
+        for _attempt in 0..240 {
+            if load_mcp_config(&environment, None)
+                .ok()
+                .is_some_and(|latest| latest != config)
+            {
+                stale = true;
+                break;
+            }
+            match service.install_mcp_manager(Arc::clone(&manager)) {
+                Ok(reload) => {
+                    crate::log::line(&format!(
+                        "MCP 后台预热完成：{} 个工具（诊断 {} 条）",
+                        reload.tool_count,
+                        reload.diagnostics.len()
+                    ));
+                    let (settings, error) = read_mcp_settings(&service);
+                    let status = service.mcp_status();
+                    warming.store(false, Ordering::SeqCst);
+                    if let Ok(mut queued) = updates.lock() {
+                        queued.push(Update::Mcp {
+                            settings,
+                            status,
+                            error,
+                        });
+                    }
+                    installed = true;
+                    break;
+                }
+                Err(error) if error.code == "RUN_ACTIVE" => {
+                    thread::sleep(Duration::from_millis(500));
+                }
+                Err(error) => {
+                    crate::log::line(&format!("MCP 后台预热失败：{}", error.message));
+                    manager.close();
+                    return;
+                }
+            }
+        }
+        if installed {
+            return;
+        }
+        manager.close();
+        if !stale {
+            crate::log::line("MCP 后台预热放弃：内核一直有回合在途");
+            return;
+        }
+    }
+}
+
+/// `McpConfig`（读取器形态）→ 界面用的配置快照。
+fn mcp_settings_from_config(config: &McpConfig) -> McpSettings {
+    McpSettings {
+        enabled: config.enabled,
+        allow_external_network_tools: config.policy.allow_external_network_tools,
+        require_confirmation_for_write: config.policy.require_confirmation_for_write,
+        require_confirmation_for_command: config.policy.require_confirmation_for_command,
+        audit_log_enabled: config.policy.audit_log_enabled,
+        default_timeout_seconds: config.default_timeout_seconds,
+        servers: config
+            .servers
+            .iter()
+            .map(|(_, server)| McpServer {
+                name: server.name.clone(),
+                enabled: server.enabled,
+                transport: server.transport.clone(),
+                risk_level: server.risk_level.clone(),
+                command: server.command.clone().unwrap_or_default(),
+                args: server.args.clone(),
+                url: server.url.clone().unwrap_or_default(),
+                timeout_seconds: server.timeout_seconds,
+                env: server
+                    .env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+                headers: server
+                    .headers
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// MCP 配置（读取器形态）→ 可写回配置（`omnicrawl-config` 的形态）；
+/// 与 TUI 的 `mcp_config_data` 同一口径（整段 `[mcp]` 读出来再改，别的段原样不动）。
+fn mcp_config_data(config: &McpConfig) -> McpConfigData {
+    McpConfigData {
+        enabled: config.enabled,
+        default_timeout_seconds: config.default_timeout_seconds,
+        servers: config
+            .servers
+            .iter()
+            .map(|(_, server)| {
+                let mut env = omnicrawl_config::toml::Table::new();
+                for (key, value) in &server.env {
+                    env.insert(
+                        key.clone(),
+                        omnicrawl_config::toml::Value::String(value.clone()),
+                    );
+                }
+                let mut headers = omnicrawl_config::toml::Table::new();
+                for (key, value) in &server.headers {
+                    headers.insert(
+                        key.clone(),
+                        omnicrawl_config::toml::Value::String(value.clone()),
+                    );
+                }
+                (
+                    server.name.clone(),
+                    McpServerData {
+                        enabled: server.enabled,
+                        transport: server.transport.clone(),
+                        command: server.command.clone().unwrap_or_default(),
+                        args: server.args.clone(),
+                        url: server.url.clone().unwrap_or_default(),
+                        env,
+                        headers,
+                        timeout_seconds: server.timeout_seconds,
+                        risk_level: server.risk_level.clone(),
+                    },
+                )
+            })
+            .collect(),
+        policy: McpPolicyData {
+            require_confirmation_for_write: config.policy.require_confirmation_for_write,
+            require_confirmation_for_command: config.policy.require_confirmation_for_command,
+            allow_external_network_tools: config.policy.allow_external_network_tools,
+            audit_log_enabled: config.policy.audit_log_enabled,
+        },
+    }
+}
+
+/// 编辑草稿 → 可写回的 Server 数据。
+///
+/// 环境变量与请求头在界面上是 `KEY=VALUE;…`：留空表示保持原值；参数按
+/// `shlex.split(posix=True)` 切分，与 TUI 编辑器同一口径。
+fn mcp_server_data(
+    draft: &mcpview::Draft,
+    previous: Option<&McpServerData>,
+) -> Result<McpServerData, String> {
+    let transport = if draft.transport.trim().is_empty() {
+        "stdio".to_string()
+    } else {
+        draft.transport.trim().to_string()
+    };
+    let args = omnicrawl_controllers::subagents::shlex_split(draft.args.trim(), true)
+        .unwrap_or_else(|_| draft.args.split_whitespace().map(str::to_string).collect());
+    let env = parse_mcp_pairs(&draft.env, previous.map(|server| &server.env), "环境变量")?;
+    let headers = parse_mcp_pairs(
+        &draft.headers,
+        previous.map(|server| &server.headers),
+        "请求头",
+    )?;
+    let risk_level = if draft.risk_level.trim().is_empty() {
+        "restricted".to_string()
+    } else {
+        draft.risk_level.trim().to_string()
+    };
+    Ok(McpServerData {
+        enabled: draft.enabled,
+        transport,
+        command: draft.command.trim().to_string(),
+        args,
+        url: draft.url.trim().to_string(),
+        env,
+        headers,
+        timeout_seconds: draft.timeout_seconds,
+        risk_level,
+    })
+}
+
+/// 解析 `KEY=VALUE;KEY2=VALUE2` 形式的表；留空保持原值，格式错时拒绝保存。
+fn parse_mcp_pairs(
+    text: &str,
+    previous: Option<&omnicrawl_config::toml::Table>,
+    label: &str,
+) -> Result<omnicrawl_config::toml::Table, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(previous.cloned().unwrap_or_default());
+    }
+    let mut table = omnicrawl_config::toml::Table::new();
+    for item in trimmed.split(';') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = item.split_once('=') else {
+            return Err(format!("设置未完成：{label}格式必须是 KEY=VALUE。"));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("设置未完成：{label}格式必须是 KEY=VALUE。"));
+        }
+        table.insert(
+            key.to_string(),
+            omnicrawl_config::toml::Value::String(value.to_string()),
+        );
+    }
+    Ok(table)
+}
+
+/// 按写前快照还原配置文件；`None` 表示写之前文件不存在，那就把它删掉（与 TUI 同一处理）。
+fn restore_mcp_config_file(path: &std::path::Path, snapshot: Option<&[u8]>) {
+    let result = match snapshot {
+        Some(bytes) => std::fs::write(path, bytes),
+        None => std::fs::remove_file(path),
+    };
+    if let Err(error) = result {
+        eprintln!("MCP 配置回滚失败（{}）：{error}", path.display());
+    }
+}
+
+/// MCP 栏一次改动的落盘全流程：读 → 改 → 写前快照 → 写盘 → 回读校验（失败按字节还原）→ 热重连。
+///
+/// 回读校验与 `PUT /settings/mcp`、TUI 的 `apply_mcp` 同一条口径：写前用读取器的名称规则
+/// 预检（字符集、重名），写后把整份配置回读一遍——传输、地址、超时边界只有读取器全覆盖，
+/// 它才是「配置合法」的唯一真相。回读失败即还原写前快照，磁盘不会停在读取器拒绝的内容上。
+fn apply_mcp_change(service: &AgentService, change: &mcpview::Change) -> Result<String, String> {
+    let environment = service.environment();
+    let config = load_mcp_config(environment, None)
+        .map_err(|error| format!("设置未完成：{}", error.message()))?;
+    let mut data = mcp_config_data(&config);
+    match change {
+        mcpview::Change::Globals(McpGlobals {
+            enabled,
+            allow_external_network_tools,
+            require_confirmation_for_write,
+            require_confirmation_for_command,
+            audit_log_enabled,
+            default_timeout_seconds,
+        }) => {
+            data.enabled = *enabled;
+            data.default_timeout_seconds = *default_timeout_seconds;
+            data.policy = McpPolicyData {
+                require_confirmation_for_write: *require_confirmation_for_write,
+                require_confirmation_for_command: *require_confirmation_for_command,
+                allow_external_network_tools: *allow_external_network_tools,
+                audit_log_enabled: *audit_log_enabled,
+            };
+        }
+        mcpview::Change::SaveServer(draft) => {
+            let name = draft.name.trim().to_string();
+            if name.is_empty() {
+                return Err("设置未完成：Server 名称不能为空。".to_string());
+            }
+            // 名称字符集由读取器定义，预检一次让错误当面就说清楚，而不是等到下次读取。
+            if !valid_server_name(&name) {
+                return Err(format!(
+                    "设置未完成：Server 名称只能包含小写字母、数字、下划线和连字符：{name}。"
+                ));
+            }
+            let original = draft.original_name.as_deref();
+            let duplicate = data.servers.iter().any(|(key, _)| key == &name)
+                && original != Some(name.as_str());
+            if duplicate {
+                return Err("设置未完成：Server 名称不能重复。".to_string());
+            }
+            let previous = original
+                .and_then(|key| data.servers.iter().find(|(name, _)| name == key))
+                .map(|(_, server)| server.clone());
+            let server = mcp_server_data(draft.as_ref(), previous.as_ref())?;
+            if let Some(original) = original {
+                if original != name {
+                    data.servers.retain(|(key, _)| key != original);
+                }
+            }
+            match data.servers.iter_mut().find(|(key, _)| key == &name) {
+                Some(entry) => entry.1 = server,
+                None => data.servers.push((name, server)),
+            }
+        }
+        mcpview::Change::SetServerEnabled { name, enabled } => {
+            if let Some(entry) = data.servers.iter_mut().find(|(key, _)| key == name) {
+                entry.1.enabled = *enabled;
+            }
+        }
+        mcpview::Change::DeleteServer { name } => {
+            data.servers.retain(|(key, _)| key != name);
+        }
+    }
+    // 写前把配置文件原样快照一份：回读校验失败时按字节还原，被拒的保存不留下任何痕迹。
+    let config_file = resolve_config_path(environment, None)
+        .map_err(|error| format!("设置未完成：{}", error.message()))?;
+    let snapshot = std::fs::read(&config_file).ok();
+    let path = save_mcp_config(environment, &data, None)
+        .map_err(|error| format!("设置未完成：{}", error.message()))?;
+    let reloaded = match load_mcp_config(environment, None) {
+        Ok(config) => config,
+        Err(error) => {
+            restore_mcp_config_file(&config_file, snapshot.as_deref());
+            return Err(format!("设置未完成：{}", error.message()));
+        }
+    };
+    // 与 TUI 一样按新配置重建 MCP 管理器与工具表；`reload_mcp` 内部会先关旧连接再发现。
+    let note = match service.reload_mcp(reloaded) {
+        Ok(outcome) => {
+            let mut extra = String::new();
+            if !outcome.diagnostics.is_empty() {
+                extra.push_str(&format!("；诊断：{}", outcome.diagnostics.join("；")));
+            }
+            if outcome.requires_restart {
+                format!("MCP 设置已保存到 {}，重启后生效{extra}。", path.display())
+            } else {
+                let tools = if outcome.tool_count > 0 {
+                    format!("，工具表已重建（{} 个 MCP 工具）", outcome.tool_count)
+                } else {
+                    "，工具表已重建".to_string()
+                };
+                format!("MCP 设置已保存到 {}{tools}{extra}。", path.display())
+            }
+        }
+        // 保存本身已成功（磁盘是合法的）；只是运行期这次没换上（例如回合在途），如实说清楚。
+        Err(error) => format!(
+            "MCP 设置已保存到 {}，但运行期未重连：{}",
+            path.display(),
+            error.message
+        ),
+    };
+    Ok(note)
+}
+
 fn project_rows(service: &AgentService) -> Vec<(String, String, bool)> {
     let entries = match service.sync_projects() {
         Ok(entries) => entries,
@@ -1426,6 +1944,37 @@ fn settings_update(service: &AgentService) -> Update {
 }
 
 /// 拉一次会话列表（`ListSessions` 与删除后刷新共用）。
+/// 切会话时要跟过去的工作区：目标会话索引里记录的落点。
+///
+/// 与 `POST /sessions/{id}/resume`（API）和 TUI 的 `/resume` 同一口径：
+/// 路径非空、目录还在、且不是当前根时才换根；否则返回 `None` 沿用当前工作区。
+fn session_follow_workspace(
+    service: &AgentService,
+    session_id: &str,
+) -> Option<std::path::PathBuf> {
+    let entries = service.list_sessions(200, false).ok()?;
+    let entry = entries
+        .into_iter()
+        .find(|entry| entry.session_id == session_id)?;
+    followed_workspace(&service.workspace_root(), &entry.workspace_root)
+}
+
+/// `session_follow_workspace` 的纯判断部分（好单测）：记录的工作区值 → 要不要换过去。
+fn followed_workspace(
+    current: &std::path::Path,
+    recorded: &str,
+) -> Option<std::path::PathBuf> {
+    let root = recorded.trim();
+    if root.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(root);
+    if !path.is_dir() || path == current {
+        return None;
+    }
+    Some(path)
+}
+
 fn sessions_update(service: &AgentService) -> Update {
     match service.list_sessions(50, false) {
         Ok(entries) => {
@@ -1867,5 +2416,117 @@ mod tests {
         let items = fold(&raw);
         assert_eq!(items.len(), 1);
         assert!(matches!(items[0], HistoryItem::Assistant(_)));
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    fn sample_config() -> McpConfig {
+        let mut server = omnicrawl_mcp::McpServerConfig::new("demo", "stdio");
+        server.command = Some("uvx".into());
+        server.args = vec!["demo-mcp".into(), "--stdio".into()];
+        server.env.insert("TOKEN".into(), "abc".into());
+        server.headers.insert("X-Key".into(), "k".into());
+        server.timeout_seconds = 45;
+        server.risk_level = "trusted".into();
+        let mut config = McpConfig::default();
+        config.enabled = true;
+        config.default_timeout_seconds = 30;
+        config.servers.push(("demo".to_string(), server));
+        config.policy.allow_external_network_tools = true;
+        config
+    }
+
+    #[test]
+    fn settings_snapshot_and_config_data_round_trip() {
+        let config = sample_config();
+        let view = mcp_settings_from_config(&config);
+        assert!(view.enabled);
+        assert!(view.allow_external_network_tools);
+        assert_eq!(view.default_timeout_seconds, 30);
+        assert_eq!(view.servers.len(), 1);
+        assert_eq!(view.servers[0].name, "demo");
+        assert_eq!(view.servers[0].command, "uvx");
+        assert_eq!(view.servers[0].args, vec!["demo-mcp", "--stdio"]);
+        assert_eq!(
+            view.servers[0].env,
+            vec![("TOKEN".to_string(), "abc".to_string())]
+        );
+        let data = mcp_config_data(&config);
+        assert!(data.enabled);
+        assert!(data.policy.allow_external_network_tools);
+        assert_eq!(data.servers.len(), 1);
+        let (name, server) = &data.servers[0];
+        assert_eq!(name, "demo");
+        assert_eq!(server.transport, "stdio");
+        assert_eq!(server.args, vec!["demo-mcp", "--stdio"]);
+        assert_eq!(server.env.get("TOKEN").and_then(|value| value.as_str()), Some("abc"));
+        assert_eq!(server.headers.get("X-Key").and_then(|value| value.as_str()), Some("k"));
+        assert_eq!(server.timeout_seconds, 45);
+    }
+
+    #[test]
+    fn server_data_parses_pairs_and_blank_keeps_previous() {
+        let previous = mcp_config_data(&sample_config()).servers[0].1.clone();
+        let mut draft = mcpview::Draft::blank(30);
+        draft.name = "demo".into();
+        draft.command = " uvx ".into();
+        draft.args = "demo-mcp \"two words\"".into();
+        draft.env = "A=1;B=x=y".into();
+        draft.timeout_seconds = 45;
+        let data = mcp_server_data(&draft, Some(&previous)).unwrap();
+        assert_eq!(data.command, "uvx");
+        assert_eq!(data.args, vec!["demo-mcp", "two words"]);
+        assert_eq!(data.env.get("A").and_then(|value| value.as_str()), Some("1"));
+        assert_eq!(data.env.get("B").and_then(|value| value.as_str()), Some("x=y"));
+        assert_eq!(data.risk_level, "restricted");
+
+        // 留空保持磁盘原值（凭据不会因为一次编辑被抹掉）。
+        draft.env = "  ".into();
+        draft.headers = String::new();
+        let kept = mcp_server_data(&draft, Some(&previous)).unwrap();
+        assert_eq!(kept.env.get("TOKEN").and_then(|value| value.as_str()), Some("abc"));
+        assert_eq!(kept.headers.get("X-Key").and_then(|value| value.as_str()), Some("k"));
+
+        // 格式错（没有 `=`）必须拒绝保存。
+        draft.env = "NOEQUALS".into();
+        assert!(mcp_server_data(&draft, Some(&previous)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn followed_workspace_switches_only_to_existing_different_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "omnicrawl-follow-ws-{}",
+            std::process::id()
+        ));
+        let current = base.join("current");
+        let other = base.join("other");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        assert_eq!(
+            followed_workspace(&current, other.to_str().unwrap()),
+            Some(other.clone())
+        );
+        // 就是当前根：不换，省一次没必要的提示词重建。
+        assert_eq!(
+            followed_workspace(&current, current.to_str().unwrap()),
+            None
+        );
+        // 没记录 / 目录已不存在：沿用当前工作区。
+        assert_eq!(followed_workspace(&current, "   "), None);
+        assert_eq!(
+            followed_workspace(&current, base.join("missing").to_str().unwrap()),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

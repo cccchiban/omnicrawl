@@ -13,7 +13,12 @@
 //! 用户看到的就是「改文件的内容看不了上面、一滚就跳回去」。正文铺进消息流之后，滚动
 //! 只由对话区那一层负责，翻上去就停在那里。
 
-use cpui::{Color, IconName, Style, Theme, Ui};
+use std::f32::consts::TAU;
+
+use cpui::{
+    Color, ColorStop, Easing, GradientShape, IconName, LineCap, Path, Rect, Sizing, StrokeStyle,
+    Style, Theme, Ui,
+};
 use serde_json::Value;
 
 use crate::attach;
@@ -105,6 +110,13 @@ const MONO_CHAR_W: f32 = 7.2;
 const PREVIEW_W: f32 = 420.0;
 const PREVIEW_H: f32 = 260.0;
 const PREVIEW_MAX: usize = 2;
+
+/// 工具卡入场展开的基准时长系数（乘以 `theme.motion`）。
+const REVEAL_FACTOR: f32 = 4.0;
+/// 「调用中」流光扫过整行一次的时长（秒）。
+const SHEEN_SECONDS: f32 = 1.45;
+/// 「调用中」旋转指示器转一圈的时长（秒）。
+const SPIN_SECONDS: f32 = 0.9;
 
 /// 一块画完之后的回执。
 #[derive(Default)]
@@ -393,6 +405,7 @@ fn step_row(
     detail: &str,
     icon_color: Color,
     chevron: Option<bool>,
+    running: bool,
     tail: impl FnOnce(&mut Ui<'_>),
 ) -> bool {
     let theme = ui.theme();
@@ -407,6 +420,10 @@ fn step_row(
         // 悬停只铺一层浅底：整行可点，得让人看出来能点，但不做成卡片。
         .hover(|style| style.bg(theme.secondary))
         .children_with_response(|ui| {
+            // 绝对定位的背景层：不占布局、不挡指针，压在文字底下做「运行中」流光。
+            if running {
+                running_sheen(ui);
+            }
             ui.icon(icon).size(15).text_color(icon_color);
             ui.text(label)
                 .text_sm()
@@ -440,6 +457,119 @@ fn step_row(
     row.clicked()
 }
 
+/// 工具卡刚立起来时的入场进度：`(缓动后的进度 0–1, 是否还在展开)`。
+///
+/// 没盖时间戳（历史回放 / 示例数据）、主题关闭动效或已经过了展开时长都直接算 1。
+fn reveal_progress(theme: &Theme, tool: &Tool) -> (f32, bool) {
+    if theme.motion <= 0.0 {
+        return (1.0, false);
+    }
+    let Some(born) = tool.reveal_at else {
+        return (1.0, false);
+    };
+    let seconds = (theme.motion * REVEAL_FACTOR).clamp(0.28, 0.6);
+    let t = born.elapsed().as_secs_f32() / seconds;
+    if t >= 1.0 {
+        return (1.0, false);
+    }
+    let eased = Easing::CubicBezier(0.22, 1.0, 0.36, 1.0).at(t.clamp(0.0, 1.0));
+    (eased, true)
+}
+
+/// 从左到右展开一行：外层按进度收窄并裁剪，内层保持完整行宽，文字不会跟着重新折行。
+fn reveal_row<R>(ui: &mut Ui<'_>, progress: f32, content: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    if progress >= 1.0 {
+        return content(ui);
+    }
+    let full_w = ui.available_width().max(1.0);
+    let mut result = None;
+    ui.container(
+        Style::row()
+            .w(full_w * progress)
+            .h(STEP_ROW_H)
+            .overflow_hidden()
+            // 随进度一起淡入，展开边缘不至于生硬。
+            .opacity(0.35 + 0.65 * progress),
+    )
+    .children(|ui| {
+        ui.container(Style::row().w(full_w).h(STEP_ROW_H))
+            .children(|ui| {
+                result = Some(content(ui));
+            });
+    });
+    result.expect("入场行已布局")
+}
+
+/// 「调用中」的流光：一层沿行从左到右匀速扫过的浅色渐变，完全由帧时钟驱动。
+fn running_sheen(ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    if theme.motion <= 0.0 {
+        return;
+    }
+    let accent = theme.accent;
+    let radius = theme.radius_sm;
+    let elapsed = ui.elapsed().as_secs_f32();
+    ui.container(Style::row().absolute().inset(0))
+        .children(|ui| {
+            ui.canvas(Sizing::FILL, Sizing::FILL)
+                .pointer_events_none()
+                .paint(move |p| {
+                    let (w, h) = p.size();
+                    if w <= 0.0 || h <= 0.0 {
+                        return;
+                    }
+                    let band = (w * 0.36).clamp(48.0, 220.0);
+                    let phase = (elapsed / SHEEN_SECONDS).fract();
+                    let x = -band + phase * (w + band);
+                    let peak = accent.a * 0.16;
+                    let stops = [
+                        ColorStop::new(accent.alpha(0.0), 0.0),
+                        ColorStop::new(accent.alpha(peak), 0.5),
+                        ColorStop::new(accent.alpha(0.0), 1.0),
+                    ];
+                    p.fill_gradient(
+                        Rect::new(x, 0.0, band, h),
+                        radius,
+                        GradientShape::Linear(90.0),
+                        &stops,
+                    );
+                });
+        });
+}
+
+/// 「调用中」的旋转指示器：淡色底环 + 一段圆头弧线，按连续角度旋转（没有离散跳格）。
+fn running_indicator(ui: &mut Ui<'_>, color: Color) {
+    let spin = if ui.theme().motion > 0.0 {
+        ui.elapsed().as_secs_f32() / SPIN_SECONDS
+    } else {
+        0.0
+    };
+    ui.canvas(12.0, 12.0)
+        .pointer_events_none()
+        .paint(move |p| {
+            let (w, h) = p.size();
+            let (cx, cy) = (w / 2.0, h / 2.0);
+            let r = (w.min(h) / 2.0 - 1.35).max(1.0);
+            p.circle((cx, cy), r, 1.35, color.alpha(color.a * 0.22));
+            let start = (spin - 0.2) * TAU;
+            let sweep = 0.68 * TAU;
+            let steps = 32;
+            let mut arc = Path::new();
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let angle = start + sweep * t;
+                let (sin, cos) = angle.sin_cos();
+                let at = (cx + r * cos, cy + r * sin);
+                if i == 0 {
+                    arc.move_to(at.0, at.1);
+                } else {
+                    arc.line_to(at.0, at.1);
+                }
+            }
+            p.stroke_path(&arc, StrokeStyle::new(1.55).cap(LineCap::Round), color);
+        });
+}
+
 /// 思考段折叠时露最新几行（对映 TUI 的 `REASONING_TAIL`）。
 const REASONING_TAIL: usize = 5;
 
@@ -467,6 +597,7 @@ fn thinking_row(ui: &mut Ui<'_>, block: &Block, thought: &Thought) -> Drawn {
                 thought.first.as_str(),
                 theme.muted_foreground,
                 foldable.then_some(block.expanded),
+                false,
                 |_| {},
             ) {
                 drawn.toggle = Some((block.id, FoldAnchor::Top));
@@ -623,33 +754,47 @@ fn tool_row(ui: &mut Ui<'_>, block: &Block, card: &Card) -> Drawn {
     };
     let mut drawn = Drawn::default();
     let (status_icon, status_label, status_color) = status_of(&theme, tool);
+    // 参数还在流里、或已开始执行但还没拿到结果：行内显示运行中动效。
+    let running = tool.ok.is_none();
+    let (reveal, revealing) = reveal_progress(&theme, tool);
     let body = &card.body;
     // 文件变更工具的正文不折叠（TUI 同样豁免）；其余工具按「藏没藏行」决定折不折。
     let expandable = card.foldable;
-    let clicked = step_row(
-        ui,
-        card.icon,
-        card.title.as_str(),
-        card.detail.as_str(),
-        status_color,
-        expandable.then_some(tool.expanded),
-        |ui| {
-            // 零就不写：新建文件时挂一个「−0」只是噪声。
-            if card.added > 0 {
-                ui.text(format!("+{}", card.added))
-                    .text_sm()
-                    .text_color(ink::on(&theme, theme.background, theme.success));
-            }
-            if card.removed > 0 {
-                ui.text(format!("−{}", card.removed))
-                    .text_sm()
-                    .text_color(ink::on(&theme, theme.background, theme.danger));
-            }
-            ui.text("·").text_sm().text_color(theme.muted_foreground);
-            ui.icon(status_icon).size(12).text_color(status_color);
-            ui.text(status_label).text_sm().text_color(status_color);
-        },
-    );
+    let clicked = reveal_row(ui, reveal, |ui| {
+        step_row(
+            ui,
+            card.icon,
+            card.title.as_str(),
+            card.detail.as_str(),
+            status_color,
+            expandable.then_some(tool.expanded),
+            running,
+            |ui| {
+                // 零就不写：新建文件时挂一个「−0」只是噪声。
+                if card.added > 0 {
+                    ui.text(format!("+{}", card.added))
+                        .text_sm()
+                        .text_color(ink::on(&theme, theme.background, theme.success));
+                }
+                if card.removed > 0 {
+                    ui.text(format!("−{}", card.removed))
+                        .text_sm()
+                        .text_color(ink::on(&theme, theme.background, theme.danger));
+                }
+                ui.text("·").text_sm().text_color(theme.muted_foreground);
+                if running {
+                    running_indicator(ui, status_color);
+                } else {
+                    ui.icon(status_icon).size(12).text_color(status_color);
+                }
+                ui.text(status_label).text_sm().text_color(status_color);
+            },
+        )
+    });
+    if theme.motion > 0.0 && (running || revealing) {
+        // 运行中的流光 / 旋转指示器与入场展开都靠逐帧重绘推进。
+        ui.request_repaint();
+    }
     if clicked && expandable {
         drawn.toggle = Some((block.id, FoldAnchor::Top));
     }
@@ -1452,6 +1597,7 @@ mod tests {
             expanded: false,
             pending: false,
             raw_arguments: String::new(),
+            reveal_at: None,
         }
     }
 
@@ -1964,5 +2110,212 @@ mod tests {
             Some(9),
             "再点思考正文该请求收起"
         );
+    }
+
+    /// 入场展开只改裁剪宽度，不改行高：展开途中块高仍是 22，整列不会跟着跳。
+    #[test]
+    fn reveal_row_clips_left_to_right_without_changing_height() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+
+        struct Probe {
+            width: f32,
+            progress: f32,
+            drawn: f32,
+        }
+
+        impl App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let (_, response) = ui
+                    .container(Style::column().w(self.width))
+                    .children_with_response(|ui| {
+                        reveal_row(ui, self.progress, |ui| {
+                            ui.container(
+                                Style::row()
+                                    .w_fill()
+                                    .h(STEP_ROW_H)
+                                    .bg(Color::hex(0x00ff66)),
+                            );
+                        });
+                    });
+                self.drawn = response.rect().h;
+            }
+        }
+
+        let shot = |progress: f32| -> (f32, Vec<u32>) {
+            let mut target = Offscreen::new(460.0, 80.0, 1.0).unwrap();
+            let mut ctx = Context::new(Theme::dark());
+            let mut app = Probe {
+                width: 400.0,
+                progress,
+                drawn: 0.0,
+            };
+            for _ in 0..3 {
+                ctx.frame(&mut target, &mut app);
+            }
+            let snap = target.snapshot();
+            // 容器只占 400 宽，取右侧外面的角落当背景色，免受展开层影响。
+            let bg = snap.pixels[(79 * snap.width as usize) + 459];
+            let row = &snap.pixels[11 * snap.width as usize..12 * snap.width as usize];
+            let left = row[40..180].iter().filter(|&&p| p != bg).count();
+            let right = row[240..380].iter().filter(|&&p| p != bg).count();
+            (app.drawn, vec![left as u32, right as u32])
+        };
+
+        let (h0, at0) = shot(0.0);
+        let (h_mid, at_mid) = shot(0.5);
+        let (h_full, at_full) = shot(1.0);
+        assert!((h0 - STEP_ROW_H).abs() < 0.5, "起点的行高应保持 {STEP_ROW_H}：{h0}");
+        assert!(
+            (h_mid - STEP_ROW_H).abs() < 0.5,
+            "展开中的行高应保持 {STEP_ROW_H}：{h_mid}"
+        );
+        assert!((h_full - STEP_ROW_H).abs() < 0.5, "终点的行高应保持 {STEP_ROW_H}：{h_full}");
+        assert_eq!(at0, vec![0, 0], "进度 0 时整行都还没露出来");
+        assert!(
+            at_mid[0] > 0 && at_mid[1] == 0,
+            "进度过半时只露左半边：左 {:?} 右 {:?}",
+            at_mid[0],
+            at_mid[1]
+        );
+        assert!(
+            at_full[0] > 0 && at_full[1] > 0,
+            "进度满时整行都可见：左 {:?} 右 {:?}",
+            at_full[0],
+            at_full[1]
+        );
+    }
+
+    /// 入场进度：只有盖了时间戳的新卡片才播；走完后、关掉动效时直接是 1。
+    #[test]
+    fn reveal_progress_starts_at_zero_and_finishes() {
+        use std::time::{Duration, Instant};
+
+        let theme = Theme::dark();
+        let mut card = tool("bash", serde_json::json!({ "command": "ls" }));
+        assert_eq!(reveal_progress(&theme, &card), (1.0, false));
+        card.reveal_at = Some(Instant::now());
+        let (start, active) = reveal_progress(&theme, &card);
+        assert!(active && start < 0.1, "刚立起来的卡片应从头展开：{start} {active}");
+        card.reveal_at = Some(Instant::now() - Duration::from_millis(220));
+        let (mid, active) = reveal_progress(&theme, &card);
+        assert!(active && mid > 0.4 && mid < 1.0, "中途应在半开：{mid} {active}");
+        card.reveal_at = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(reveal_progress(&theme, &card), (1.0, false));
+
+        let mut still = Theme::dark();
+        still.motion = 0.0;
+        card.reveal_at = Some(Instant::now());
+        assert_eq!(reveal_progress(&still, &card), (1.0, false), "关掉动效应直接显示");
+    }
+
+    /// 工具运行期间逐帧请求重绘，画面随时间连续变化；完成后停止占帧。
+    #[test]
+    fn running_tool_animates_every_frame_and_stops_when_done() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+        use std::time::{Duration, Instant};
+
+        struct Probe {
+            block: Block,
+            visuals: VisualCache,
+        }
+
+        impl App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let (block, visuals) = (&self.block, &mut self.visuals);
+                ui.container(Style::column().w(520.0))
+                    .children(|ui| {
+                        draw(ui, block, visuals);
+                    });
+            }
+        }
+
+        let mut card = tool("bash", serde_json::json!({ "command": "cargo test" }));
+        card.pending = false;
+        card.ok = None;
+        card.reveal_at = None;
+        let block = Block {
+            id: 5,
+            kind: Kind::Tool,
+            text: String::new(),
+            tool: Some(card),
+            expanded: false,
+            rev: 1,
+        };
+        let mut app = Probe {
+            block,
+            visuals: VisualCache::default(),
+        };
+        let mut target = Offscreen::new(560.0, 120.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let epoch = Instant::now();
+        let step = |ctx: &mut Context, target: &mut Offscreen, app: &mut Probe, ms: u64| {
+            ctx.input.time = Some(epoch + Duration::from_millis(ms));
+            ctx.frame(target, app).repaint
+        };
+        for n in 0..3 {
+            step(&mut ctx, &mut target, &mut app, n * 16);
+        }
+        let before = target.snapshot().pixels.clone();
+        let repaint = step(&mut ctx, &mut target, &mut app, 160);
+        let after = target.snapshot().pixels.clone();
+        assert!(repaint, "调用中必须每帧续帧，旋转指示器和流光才会动");
+        assert!(before != after, "不同时刻的运行中画面应连续变化");
+
+        app.block.tool.as_mut().expect("工具").ok = Some(true);
+        app.block.rev += 1;
+        for n in 0..6 {
+            step(&mut ctx, &mut target, &mut app, 300 + n * 16);
+        }
+        let repaint = step(&mut ctx, &mut target, &mut app, 500);
+        assert!(!repaint, "工具结束后应停止动画，不能一直占着帧时钟");
+    }
+
+    /// 主题关闭动效时，运行中的工具卡不请求逐帧重绘。
+    #[test]
+    fn running_tool_honours_reduced_motion() {
+        use cpui::{App, Context, Offscreen, Style, Theme, Ui};
+        use std::time::{Duration, Instant};
+
+        struct Probe {
+            block: Block,
+            visuals: VisualCache,
+        }
+
+        impl App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let (block, visuals) = (&self.block, &mut self.visuals);
+                ui.container(Style::column().w(520.0))
+                    .children(|ui| {
+                        draw(ui, block, visuals);
+                    });
+            }
+        }
+
+        let mut card = tool("bash", serde_json::json!({ "command": "cargo test" }));
+        card.ok = None;
+        card.reveal_at = None;
+        let mut theme = Theme::dark();
+        theme.motion = 0.0;
+        let mut app = Probe {
+            block: Block {
+                id: 6,
+                kind: Kind::Tool,
+                text: String::new(),
+                tool: Some(card),
+                expanded: false,
+                rev: 1,
+            },
+            visuals: VisualCache::default(),
+        };
+        let mut target = Offscreen::new(560.0, 120.0, 1.0).unwrap();
+        let mut ctx = Context::new(theme);
+        let epoch = Instant::now();
+        for n in 0..4 {
+            ctx.input.time = Some(epoch + Duration::from_millis(n * 16));
+            let out = ctx.frame(&mut target, &mut app);
+            if n == 3 {
+                assert!(!out.repaint, "关掉动效后运行中卡片不应持续请求重绘");
+            }
+        }
     }
 }

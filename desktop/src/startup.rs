@@ -43,6 +43,17 @@ pub fn already_running() -> bool {
     }
 }
 
+/// 放掉本进程占着的单实例互斥体。
+///
+/// 只给「即将提权重启自己」用：管理员实例马上要起来接替本进程，互斥体若还占着，
+/// 新实例会在 `already_running` 这一步把自己当成重复实例直接退出。
+pub fn release_instance_lock() {
+    #[cfg(windows)]
+    {
+        imp::release_instance_lock();
+    }
+}
+
 /// 把已有实例的窗口叫到前面（它可能正藏在托盘里）。
 pub fn focus_existing(title: &'static str) {
     #[cfg(windows)]
@@ -192,6 +203,15 @@ mod imp {
         }
         INSTANCE.store(handle as isize, Ordering::Relaxed);
         unsafe { GetLastError() == ERROR_ALREADY_EXISTS }
+    }
+
+    /// 关闭并清零单实例互斥体句柄（见上层 `release_instance_lock`）。
+    pub fn release_instance_lock() {
+        let previous = INSTANCE.swap(0, Ordering::Relaxed);
+        if previous != 0 {
+            // SAFETY: previous 是 `CreateMutexW` 交出的合法句柄，只在这里归还一次。
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(previous as *mut c_void) };
+        }
     }
 
     /// 桌面上有没有「别人」的、标题为 `title` 的窗口；有就返回它的 pid。

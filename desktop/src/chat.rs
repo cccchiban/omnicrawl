@@ -1,7 +1,7 @@
 //! 对话模型：事件流在这里沉淀成可渲染的块，界面只读数据，不做翻译。
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -57,6 +57,11 @@ pub struct Tool {
     pub pending: bool,
     /// 半截 JSON 原文，只用于展示（`arguments` 要等 `tool.started` 才有完整值）。
     pub raw_arguments: String,
+    /// 卡片刚刚立起来的时刻：渲染层据此做一次从左到右的入场展开。
+    ///
+    /// `None` 表示不做入场动画（历史回放、示例数据、测试）；只有实时事件流新建的卡片
+    /// 才由 `mark_tool_reveal` 盖上这个时间戳。
+    pub reveal_at: Option<Instant>,
 }
 
 /// 对话里的一块。
@@ -869,7 +874,8 @@ impl Chat {
     ///
     /// 已经因为 `tool.call_started` 立过卡片时走「回填」分支：更新参数、摘掉 pending 标记，
     /// 不新建第二张卡。
-    pub fn tool_started(&mut self, call_id: &str, name: &str, arguments: Value) {
+    /// 返回是否新建了一张卡片（回填已有的「参数流中」卡片时返回 `false`）。
+    pub fn tool_started(&mut self, call_id: &str, name: &str, arguments: Value) -> bool {
         self.begin_run();
         if let Some(tool) = self.tool_mut(call_id) {
             // 回填：历史回放里 `tool_result` 那一半不带名字，空名不能把请求那一半写好的名字盖掉。
@@ -879,7 +885,7 @@ impl Chat {
             tool.arguments = arguments;
             tool.pending = false;
             self.touch(call_id);
-            return;
+            return false;
         }
         let name = if name.trim().is_empty() { "tool" } else { name };
         let id = self.push(Kind::Tool, String::new());
@@ -895,15 +901,19 @@ impl Chat {
                 expanded: false,
                 pending: false,
                 raw_arguments: String::new(),
+                reveal_at: None,
             });
             block.rev = block.rev.wrapping_add(1);
         }
+        true
     }
 
     /// 模型开始吐一个工具调用（参数还在流里）：先把步骤行立起来。
-    pub fn tool_call_started(&mut self, call_id: &str, name: &str) {
+    ///
+    /// 返回是否新建了卡片（重复事件忽略并返回 `false`）。
+    pub fn tool_call_started(&mut self, call_id: &str, name: &str) -> bool {
         if self.tool_mut(call_id).is_some() {
-            return;
+            return false;
         }
         self.close_reasoning();
         self.streaming = None;
@@ -919,8 +929,17 @@ impl Chat {
                 expanded: false,
                 pending: true,
                 raw_arguments: String::new(),
+                reveal_at: None,
             });
             block.rev = block.rev.wrapping_add(1);
+        }
+        true
+    }
+
+    /// 给实时新建的工具卡片盖上入场时间戳；之后渲染层做一次从左到右的展开。
+    pub fn mark_tool_reveal(&mut self, call_id: &str) {
+        if let Some(tool) = self.tool_mut(call_id) {
+            tool.reveal_at = Some(Instant::now());
         }
     }
 

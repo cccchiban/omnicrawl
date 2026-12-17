@@ -33,6 +33,7 @@ mod log;
 mod logo;
 mod markdown;
 mod math;
+mod mcpview;
 mod render_md;
 mod snapshot;
 mod startup;
@@ -64,11 +65,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::id(),
         args
     ));
+    // 沙盒运行时自动提权：Windows AppContainer 真隔离需要管理员权限（回环豁免 / ACL 授权）。
+    // 未提权时用 UAC 拉起管理员实例并退出当前进程；用户拒绝则记日志后按普通权限继续。
+    let sandbox_environment = omnicrawl_config::core::runtime::ConfigEnvironment::from_process();
+    let sandbox_window = gui && !args.iter().any(|arg| arg == "--tasks-window");
+    let needs_admin = sandbox_window
+        && omnicrawl_host::sandbox::elevation::sandbox_needs_elevation(&sandbox_environment);
     // 只留一个实例：托盘里那份才是「应用」，再双击把它的窗口叫出来就好，
     // 不要多起一份内核、多占一份配置与托盘图标。`--tasks-window` 是第二个视图，允许并存。
-    if gui && !args.iter().any(|arg| arg == "--tasks-window") && startup::already_running() {
+    if sandbox_window && startup::already_running() {
         startup::focus_existing(tray::WINDOW_TITLE);
         return Ok(());
+    }
+    if needs_admin {
+        // 管理员实例马上要起来接替本进程：先放掉本进程占着的单实例互斥体，
+        // 否则新实例启动时会把还在退出的旧进程判成「已有实例」然后自己退出。
+        startup::release_instance_lock();
+        match omnicrawl_host::sandbox::elevation::relaunch_elevated() {
+            omnicrawl_host::sandbox::elevation::Elevation::Relaunched => return Ok(()),
+            omnicrawl_host::sandbox::elevation::Elevation::Failed(reason) => {
+                crate::log::line(&format!(
+                    "自动获取管理员权限失败，继续以普通权限运行：{reason}"
+                ));
+                // 提权没成，把刚让出去的单实例互斥体重新占回来（返回值此时应为 false）。
+                let _ = startup::already_running();
+            }
+            omnicrawl_host::sandbox::elevation::Elevation::NotNeeded => {}
+        }
     }
     // 崩溃也要留痕：内核线程与界面线程在同一个进程里，任何一个 panic 都只打到 stderr，
     // 而从资源管理器/开机自启拉起来时 stderr 没人看。原始 hook 保留，控制台里照旧有输出。

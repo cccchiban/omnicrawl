@@ -710,11 +710,11 @@ pub const SECTIONS: &[SectionSpec] = &[
     SectionSpec {
         key: "mcp",
         label: "MCP",
-        note: "单个服务器的开关、传输方式与地址在下面按服务器分组；环境变量在 config.toml 里维护。",
+        note: "热重连与 Server 的增删改（含环境变量与请求头）都在「MCP」栏做，保存即写回 config.toml 并重连；这里是按 config.toml 原样铺开的逐项快照。",
         elsewhere: "",
         fields: &[
             toggle("enabled", "启用 MCP", ""),
-            int("default_timeout_seconds", "默认超时", "单个服务器没单独设时用它。", 5, 3600, 5, "秒"),
+            int("default_timeout_seconds", "默认超时", "单个服务器没单独设时用它。", 5, 360, 5, "秒"),
             toggle("policy.require_confirmation_for_write", "写操作需确认", ""),
             toggle("policy.require_confirmation_for_command", "命令需确认", ""),
             toggle("policy.allow_external_network_tools", "允许外部网络工具", ""),
@@ -737,7 +737,7 @@ const MCP_SERVER_FIELDS: &[Field] = &[
     text("command", "启动命令", "stdio 用。", "可执行文件路径"),
     list("args", "启动参数", "stdio 用。", "参数，用、分隔"),
     text("url", "服务地址", "HTTP 用。", "http://127.0.0.1:3000/mcp"),
-    int("timeout_seconds", "超时", "", 5, 3600, 5, "秒"),
+    int("timeout_seconds", "超时", "上限 360 秒。", 5, 360, 5, "秒"),
     choice("risk_level", "风险级别", "", MCP_RISKS),
 ];
 
