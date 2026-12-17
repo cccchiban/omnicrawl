@@ -41,6 +41,27 @@ fn prerelease_is_older_than_the_same_release() {
 }
 
 #[test]
+fn prerelease_identifiers_follow_semver_ordering() {
+    assert!(is_newer("1.0.0-beta.10", "1.0.0-beta.2"));
+    assert!(!is_newer("1.0.0-beta.2", "1.0.0-beta.10"));
+    assert!(is_newer("1.0.0-rc.1", "1.0.0-beta.99"));
+    assert!(is_newer("1.0.0-beta", "1.0.0-alpha"));
+    assert!(is_newer("1.0.0-alpha.1", "1.0.0-alpha"));
+    // semver：纯数字标识符优先级低于字母标识符。
+    assert!(is_newer("1.0.0-alpha", "1.0.0-1"));
+    assert!(!is_newer("1.0.0-1", "1.0.0-alpha"));
+}
+
+#[test]
+fn build_metadata_is_ignored_when_comparing_versions() {
+    assert!(is_newer("1.2.3+build.2", "1.2.2"));
+    assert!(!is_newer("1.2.3+build.1", "1.2.3"));
+    assert!(!is_newer("1.2.3", "1.2.3+build.1"));
+    assert!(is_newer("1.0.0-beta.2+build.9", "1.0.0-beta.1+build.1"));
+    assert!(!is_newer("1.0.0+build-1", "1.0.0"));
+}
+
+#[test]
 fn version_prefixes_and_padding_are_tolerated() {
     // registry 不会给 `v` 前缀，但缓存文件可能被手改；解析不出的段当 0。
     assert!(is_newer("v0.5.0", "0.4.2"));

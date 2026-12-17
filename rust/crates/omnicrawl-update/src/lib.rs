@@ -253,14 +253,62 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
         (None, None) => false,
         (None, Some(_)) => true,
         (Some(_), None) => false,
-        (Some(left), Some(right)) => left > right,
+        (Some(left), Some(right)) => {
+            compare_prerelease(left, right) == std::cmp::Ordering::Greater
+        }
     }
 }
 
-/// 拆出 `1.2.3-beta.1` 的主干与预发布后缀。
+/// 按 semver 规则比较两段预发布版本：逐段比较，纯数字段按数值比较，
+/// 数字段低于字母段，段数少且前缀相同时更旧。
+fn compare_prerelease(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut left_parts = left.split('.');
+    let mut right_parts = right.split('.');
+    loop {
+        match (left_parts.next(), right_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(left_part), Some(right_part)) => {
+                let ordering = compare_prerelease_identifier(left_part, right_part);
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+        }
+    }
+}
+
+/// 单个预发布标识符比较：纯数字按数值（去前导零后先比长度再比字典序），
+/// 避免超长数字溢出；数字标识符优先级低于字母标识符。
+fn compare_prerelease_identifier(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let left_numeric = !left.is_empty() && left.bytes().all(|byte| byte.is_ascii_digit());
+    let right_numeric = !right.is_empty() && right.bytes().all(|byte| byte.is_ascii_digit());
+    match (left_numeric, right_numeric) {
+        (true, true) => {
+            let left_trimmed = left.trim_start_matches('0');
+            let right_trimmed = right.trim_start_matches('0');
+            left_trimmed
+                .len()
+                .cmp(&right_trimmed.len())
+                .then_with(|| left_trimmed.cmp(right_trimmed))
+        }
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => left.cmp(right),
+    }
+}
+
+/// 拆出 `1.2.3-beta.1+build.5` 的主干与预发布后缀，构建元数据按 semver 忽略。
 fn split_prerelease(version: &str) -> (&str, Option<&str>) {
     let version = version.trim();
     let version = version.strip_prefix('v').unwrap_or(version);
+    let version = version
+        .split_once('+')
+        .map(|(before_build, _build)| before_build)
+        .unwrap_or(version);
     match version.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (version, None),
