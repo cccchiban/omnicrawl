@@ -11,8 +11,18 @@ pub fn split_text_billed(text: &str, max_billed: usize) -> Vec<String> {
 }
 
 /// 通用切块：`weight` 给出一个片段的度量，合并后不得超过 `limit`。
+///
+/// 单个字符的权重可能高于调用方给的 `limit`（例如计费口径下汉字算 2，而 `limit`
+/// 为 1），字符不可再分，因此有效上限会抬升到最重单字符的权重，保证每块都不越界。
 fn split_with(text: &str, weight: impl Fn(&str) -> usize, limit: usize) -> Vec<String> {
-    let limit = limit.max(1);
+    let mut limit = limit.max(1);
+    if let Some(max_char_weight) = text
+        .chars()
+        .map(|character| weight(&character.to_string()))
+        .max()
+    {
+        limit = limit.max(max_char_weight);
+    }
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
     for sentence in split_sentences(text) {
@@ -122,5 +132,15 @@ mod tests {
     fn billed_hard_split_respects_the_budget() {
         let chunks = split_text_billed("你好你好你好你好", 4);
         assert_eq!(chunks, vec!["你好", "你好", "你好", "你好"]);
+    }
+
+    #[test]
+    fn billed_budget_below_single_character_weight_is_raised() {
+        let chunks = split_text_billed("你好", 1);
+        assert_eq!(chunks, vec!["你", "好"]);
+        // 单个汉字计费权重为 2，最小可行上限是 2，而不是请求的 1。
+        assert!(chunks
+            .iter()
+            .all(|chunk| split_text_billed_weight(chunk) <= 2));
     }
 }

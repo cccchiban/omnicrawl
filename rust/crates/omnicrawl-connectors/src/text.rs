@@ -33,6 +33,23 @@ pub fn split_text(text: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
     for line in cleaned.split('\n') {
+        if line.chars().count() > MAX_TEXT_CHARS {
+            // 单行本身就超过上限：先落盘已有累积，再把这一行按字符数硬切。
+            if !current.is_empty() {
+                parts.push(std::mem::take(&mut current));
+            }
+            let characters: Vec<char> = line.chars().collect();
+            let chunk_count = characters.chunks(MAX_TEXT_CHARS).len();
+            for (index, chunk) in characters.chunks(MAX_TEXT_CHARS).enumerate() {
+                let piece: String = chunk.iter().collect();
+                if index + 1 == chunk_count {
+                    current = piece;
+                } else {
+                    parts.push(piece);
+                }
+            }
+            continue;
+        }
         let boundary = line.is_empty() || line.starts_with(['-', '*', '#', '>']);
         let candidate = if current.is_empty() {
             line.to_string()
@@ -339,5 +356,16 @@ mod tests {
         assert!(parts
             .iter()
             .all(|part| part.chars().count() <= MAX_TEXT_CHARS));
+    }
+
+    #[test]
+    fn single_overlong_line_is_hard_split_within_limit() {
+        let text = "a".repeat(MAX_TEXT_CHARS * 2 + 100);
+        let parts = split_text(&text);
+        assert_eq!(
+            parts.iter().map(|part| part.chars().count()).collect::<Vec<_>>(),
+            vec![MAX_TEXT_CHARS, MAX_TEXT_CHARS, 100]
+        );
+        assert_eq!(parts.concat(), text);
     }
 }
