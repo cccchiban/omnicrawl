@@ -726,7 +726,12 @@ impl App {
             }
         }
 
+        // 与渲染顺序一致：先网络审批，再跳出沙盒授权，最后才轮到工具审批面板。
         if self.handle_net_approval_key(key) {
+            return;
+        }
+
+        if self.handle_escape_approval_key(key) {
             return;
         }
 
@@ -848,6 +853,27 @@ impl App {
                 true
             }
             MenuAction::Redraw | MenuAction::Hidden => true,
+        }
+    }
+
+    /// 待决的跳出沙盒授权优先吃 Y/N：工具线程正卡在等这一句回答，越早回答越好。
+    ///
+    /// 与网络审批相同，只认明确的三键（`y`/`n`/`Esc`），其余按键放行给输入框。
+    pub(super) fn handle_escape_approval_key(&mut self, key: KeyEvent) -> bool {
+        if self.state.escape_approval.is_none() {
+            return false;
+        }
+        match key.code {
+            // 面板既然挂着，这三个键一律消费：站点未接受（过期/已撤销）也不能落进输入框。
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.answer_escape_approval(true);
+                true
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.answer_escape_approval(false);
+                true
+            }
+            _ => false,
         }
     }
 

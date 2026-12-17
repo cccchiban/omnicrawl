@@ -328,6 +328,10 @@ fn build_sandbox(
         sandbox
             .approvals()
             .set_interactive(options.net_approval_interactive);
+        // 跳出沙盒授权站与网络审批共用「界面是否接管」开关：无界面时一律立即拒绝。
+        sandbox
+            .escape()
+            .set_interactive(options.net_approval_interactive);
         return sandbox;
     }
     let temp_dir = paths.root().join(".omnicrawl").join(".agent_tmp");
@@ -347,6 +351,9 @@ fn build_sandbox(
     };
     sandbox
         .approvals()
+        .set_interactive(options.net_approval_interactive);
+    sandbox
+        .escape()
         .set_interactive(options.net_approval_interactive);
     sandbox
 }

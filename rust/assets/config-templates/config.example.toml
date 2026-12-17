@@ -223,6 +223,12 @@ review_model = ""
 #
 # 模式与平台必须对应：写成另一平台的档位会**直接报错**（不会悄悄退化成不隔离）。
 #
+# 管理员权限：Windows 真隔离（enabled = true 且 mode = "appcontainer"）启动时会自动请求
+# UAC 提权（回环豁免 / 目录 ACL 授权需要管理员）；用户拒绝则按普通权限继续，不重复弹窗。
+# 跳出沙盒：真隔离下模型可对 bash / powershell 传 `unsandboxed: true` 请求以宿主身份执行；
+# 每次调用都需用户在界面上逐次授权，批准仅对当次调用有效（下次重新询问）。
+# 只读/可写范围可用 `[sandbox.fs] readable` / `writable` 显式扩缩，沙盒不会自动放开工作区外目录。
+#
 # Windows：工作区可读写，宿主用户目录（含 ~/.ssh、~/.OmniCrawl）不可读。
 # 沙盒内 PowerShell 优先用 7.* 最新安装（按 `PowerShell\7`、`7.4` 这类目录的版本号挑选），
 # 首次使用时在容器里实测一次；环境异常加载不出 cmdlet 时自动回退 Windows PowerShell 5.1。

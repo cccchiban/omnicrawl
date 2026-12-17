@@ -83,6 +83,11 @@ fn sandbox_launcher_exit(args: &[String]) -> Option<ExitCode> {
 
 fn run() -> Result<ExitCode, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 沙盒提权辅助进程：普通权限的 TUI 用 UAC 拉起的隐藏管理员进程，只负责写目录 ACL
+    // 与回环豁免；不是辅助进程时立刻返回 None 继续 TUI 主流程。必须在任何终端输出前分流。
+    if let Some(code) = omnicrawl_host::sandbox::elevation::dispatch_broker(&args) {
+        return Ok(ExitCode::from(code as u8));
+    }
     // 沙盒 launcher 必须最先分流：它的 argv 是用户的原始命令，不能被下面的参数解析吃掉。
     // 非 Linux 平台由 `intercept` 直接返回 `None`（该模块在那些平台上不存在）。
     if let Some(code) = sandbox_launcher_exit(&args) {
@@ -112,6 +117,15 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let environment = ConfigEnvironment::from_process();
+    // Windows 真隔离需要管理员权限（写目录 ACL / 回环豁免）：未提权时用 UAC 拉起一个
+    // 隐藏的提权辅助进程（只做这两件管理员操作）；TUI 本身保持普通权限留在当前终端，
+    // 不换令牌、不换控制台、不另开窗口。
+    // 提权失败不阻断启动——沙盒准备会失败并如实报错（失败即关闭，不会退回宿主身份执行命令）。
+    if omnicrawl_host::sandbox::elevation::sandbox_needs_elevation(&environment) {
+        if let Err(reason) = omnicrawl_host::sandbox::elevation::start_broker() {
+            eprintln!("[sandbox] 自动提权失败，继续以普通权限运行：{reason}");
+        }
+    }
     let context = detect_project_context(&environment, None);
     let workspace = context.workspace_root;
     // 默认会话根与 Python 宿主、本地 API 同址（`~/.OmniCrawl/.agent_sessions`，不绑工作区）：
@@ -286,6 +300,8 @@ fn event_loop(
         app.tick_monitor_events(now);
         // 沙盒 `ask` 档的网络审批：代理线程在等，界面每帧取一次待决请求。
         app.tick_net_approvals();
+        // 跳出沙盒授权：工具线程在等用户批准，界面每帧取一次待决请求。
+        app.tick_escape_approvals();
         // 审查相关配置的外部改动（`config.toml` / `decision_models.toml`）：无需重启即生效。
         app.tick_review_config();
         // 闲置的 stdio MCP 连接按 `[mcp] idle_release_seconds` 回收（默认 600 秒）。

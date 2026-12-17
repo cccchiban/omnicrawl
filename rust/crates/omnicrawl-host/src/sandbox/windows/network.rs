@@ -25,6 +25,15 @@ impl Drop for LoopbackExemption {
 /// 它是控制台子系统程序：不设 `CREATE_NO_WINDOW` 时，在没有控制台的父进程里
 /// （脱离式常驻服务、托盘拉起的整理链）会新建一个可见的命令行窗口。
 pub(super) fn run_checknetisolation(action: &str, sid: &str) -> Result<(), String> {
+    if crate::sandbox::elevation::is_elevated() {
+        return run_checknetisolation_local(action, sid);
+    }
+    // 普通权限进程执行 CheckNetIsolation 会被拒绝：交给隐藏的提权辅助进程执行。
+    crate::sandbox::elevation::request_loopback(action, sid)
+}
+
+/// 实际执行 `CheckNetIsolation.exe`：只在当前进程已是管理员令牌（或由辅助进程调用）时使用。
+pub(super) fn run_checknetisolation_local(action: &str, sid: &str) -> Result<(), String> {
     let mut command = std::process::Command::new("CheckNetIsolation.exe");
     command.args(["LoopbackExempt", action, &format!("-p={sid}")]);
     hide_console(&mut command);

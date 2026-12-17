@@ -194,25 +194,34 @@ impl Isolation {
         }
 
         let config = sandbox.config();
-        for entry in config.writable.iter().chain(config.readable.iter()) {
-            let resolved = if Path::new(entry).is_absolute() {
-                PathBuf::from(entry)
-            } else {
-                workspace.join(entry)
-            };
-            if !resolved.exists() {
-                continue;
-            }
-            let access = if config.writable.contains(entry) {
-                FULL_CONTROL_FOR_SANDBOX
-            } else {
-                READ_EXECUTE
-            };
+        // `[sandbox.fs] writable` 是用户显式选择的可写目录，可能尚不存在（例如构建输出目录）。
+        // 以前这里对不存在的路径直接跳过，导致「配置了但不生效」；现在先创建再授权。
+        // 仍然只在显式配置时放行，绝不自动放开任意写目录。
+        for entry in &config.writable {
+            let resolved = resolve_configured_path(&workspace, entry);
+            ensure_writable_directory(&resolved)?;
             grant_ancestors(&resolved, sid, &mut granted);
-            grant(&resolved, sid, access, resolved.is_dir()).map_err(|error| {
+            grant(&resolved, sid, FULL_CONTROL_FOR_SANDBOX, resolved.is_dir()).map_err(|error| {
                 format!("无法给 {} 授予沙盒访问权：{error}", resolved.display())
             })?;
         }
+        for entry in &config.readable {
+            let resolved = resolve_configured_path(&workspace, entry);
+            if !resolved.exists() {
+                continue;
+            }
+            grant_ancestors(&resolved, sid, &mut granted);
+            grant(&resolved, sid, READ_EXECUTE, resolved.is_dir()).map_err(|error| {
+                format!("无法给 {} 授予沙盒访问权：{error}", resolved.display())
+            })?;
+        }
+
+        // 沙盒内 bash 由自带的 `omnicrawl-brush.exe` 解释（Git Bash 在容器里起不来）。
+        // 它通常和主程序装在同一个安装目录（如 `...\@omnicrawl\cli-win32-x64\host\`），
+        // 那个目录对容器默认不可读，直接 spawn 会以「拒绝访问 (os error 5)」失败（退出码 126）。
+        // 这里只给这**一个文件**授读取执行权，并给它的祖先目录补只遍历权：全是不可继承 ACE，
+        // 走快速路径毫秒级，不触碰无关子树。
+        prepare_sandbox_bash(sid);
 
         // 解释器根目录：`node`/`npm`/`python`/`cargo` 常装在用户目录下，容器默认读不到。
         //
@@ -624,5 +633,85 @@ impl Isolation {
             };
         }
         Ok(Some(job))
+    }
+}
+
+/// 相对路径按工作区根解析，绝对路径原样使用（与 `Sandbox::check_*` 同一语义）。
+fn resolve_configured_path(workspace: &Path, entry: &str) -> PathBuf {
+    if Path::new(entry).is_absolute() {
+        PathBuf::from(entry)
+    } else {
+        workspace.join(entry)
+    }
+}
+
+/// 确保 `[sandbox.fs] writable` 显式声明的目录存在；创建失败则返回错误（fail-closed）。
+fn ensure_writable_directory(path: &Path) -> Result<(), String> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(path).map_err(|error| {
+        format!(
+            "无法创建 `[sandbox.fs] writable` 指定的目录 {}：{error}",
+            path.display()
+        )
+    })
+}
+
+/// 让容器能读到、能执行 `find_sandboxed_bash` 选中的 `omnicrawl-brush.exe`。
+///
+/// 只授权那一个可执行文件（不可继承 ACE）加它祖先目录的只遍历权：安装目录/`target/`
+/// 往往很大，若改成对目录做可继承授予会把整棵目录树重算一遍继承。
+fn prepare_sandbox_bash(sid: *mut c_void) {
+    let Some(executable) =
+        crate::tools::command::find_sandboxed_bash(&|name| std::env::var(name).ok())
+    else {
+        return;
+    };
+    let mut granted: Vec<PathBuf> = Vec::new();
+    grant_ancestors(&executable, sid, &mut granted);
+    if !has_access(&executable, sid, READ_EXECUTE) {
+        if let Err(error) = grant(&executable, sid, READ_EXECUTE, false) {
+            // 不致命：真不可读时命令会以真实错误返回，且这里只保留原因便于排查。
+            eprintln!(
+                "[sandbox] 无法给 sandbox bash 执行体 {} 授予读取执行权：{error}",
+                executable.display()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `[sandbox.fs] writable` 指定但尚不存在的目录必须先被创建出来，否则沙盒永远写不进去。
+    #[test]
+    fn a_configured_writable_directory_is_created_when_missing() {
+        let base =
+            std::env::temp_dir().join(format!("omnicrawl-writable-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("build_temp").join("nested");
+        assert!(!target.exists());
+        ensure_writable_directory(&target).expect("应创建缺失的可写目录");
+        assert!(target.is_dir());
+        // 已存在时幂等。
+        ensure_writable_directory(&target).expect("已存在的目录不应报错");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn configured_paths_resolve_against_the_workspace() {
+        let workspace = std::env::temp_dir().join("omnicrawl-workspace");
+        assert_eq!(
+            resolve_configured_path(&workspace, "out\\build"),
+            workspace.join("out\\build")
+        );
+        let absolute = std::env::temp_dir().join("build_temp");
+        let absolute_text = absolute.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_configured_path(&workspace, &absolute_text),
+            absolute
+        );
     }
 }

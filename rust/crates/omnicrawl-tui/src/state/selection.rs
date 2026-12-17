@@ -168,3 +168,14 @@ pub struct NetApprovalPanel {
     /// 剩余秒数：到点由代理线程自己按超时拒绝。
     pub remaining_seconds: u64,
 }
+
+/// 一条待决的「跳出沙盒」授权（模型请求以宿主身份执行命令）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscapeApprovalPanel {
+    /// 授权站里的编号：回答时要带回去配对。
+    pub id: u64,
+    /// 展示给用户的命令摘要（单行、已截断）。
+    pub command: String,
+    /// 剩余秒数：到点由等待线程按超时拒绝。
+    pub remaining_seconds: u64,
+}

@@ -285,6 +285,10 @@ impl App {
     /// 会话，换会话即作废（授权只对说出口的那个会话有效）。
     pub(super) fn retarget_session_memory(&mut self) {
         self.state.clear_skip_approval();
+        // 跳出沙盒授权仅对单次调用有效，不存在跨会话保留的长期授权；
+        // 换会话时顺手撤销上一个会话遗留的待决请求（等待线程按拒绝返回）。
+        self.registry.sandbox().escape().cancel_all();
+        self.state.escape_approval = None;
         self.sync_session_memory();
         self.registry = Arc::new(self.registry.for_session(self.registry_options.memory.session_id.clone()));
     }

@@ -71,5 +71,9 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Pipes",
     # 沙盒：io::Error 包装 Win32 错误码。
     "Win32_System_IO",
+    # 沙盒自动提权：ShellExecuteExW（runas）拉起管理员实例/隐藏的提权辅助进程。
+    # SHELLEXECUTEINFOW 还要求 Win32_System_Registry（结构体里的 hkeyClass 字段）。
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
 ] }
 

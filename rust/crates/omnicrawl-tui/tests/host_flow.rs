@@ -3870,3 +3870,49 @@ fn empty_reasoning_leftovers_draw_no_thinking_block() {
         "用户消息与正文之间不该空出一块：{rows:#?}"
     );
 }
+
+/// 网络审批与跳出沙盒授权同时挂起时，Y/N/Esc 按渲染顺序先答网络审批、再答跳出沙盒；
+/// 站点未接受（此处为空站）时按键仍被消费，且绝不提示「已授权」。
+#[test]
+fn net_and_escape_approvals_share_keys_in_render_order() {
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.state.net_approval = Some(omnicrawl_tui::state::NetApprovalPanel {
+        id: 1,
+        target: "https://example.com:443".to_string(),
+        remaining_seconds: 9,
+    });
+    harness.app.state.escape_approval = Some(omnicrawl_tui::state::EscapeApprovalPanel {
+        id: 1,
+        command: "whoami".to_string(),
+        remaining_seconds: 9,
+    });
+
+    harness.press(KeyCode::Char('y'));
+    assert!(
+        harness.app.state.net_approval.is_none(),
+        "第一次 Y 应先回答网络审批"
+    );
+    assert!(
+        harness.app.state.escape_approval.is_some(),
+        "跳出沙盒授权此时应保持待决"
+    );
+    let first = notices(&harness).last().cloned().unwrap_or_default();
+    assert!(first.contains("网络连接"), "提示应指向网络审批：{first}");
+    assert!(harness.app.state.composer.is_empty(), "按键不该落进输入框");
+
+    harness.press(KeyCode::Char('y'));
+    assert!(
+        harness.app.state.escape_approval.is_none(),
+        "第二次按键轮到跳出沙盒授权"
+    );
+    let second = notices(&harness).last().cloned().unwrap_or_default();
+    assert!(
+        second.contains("失效"),
+        "站点未接受的授权应明确提示已失效：{second}"
+    );
+    assert!(
+        !second.contains("已授权"),
+        "站点未接受的授权不能提示已授权：{second}"
+    );
+    assert!(harness.app.state.composer.is_empty(), "按键仍应被消费");
+}

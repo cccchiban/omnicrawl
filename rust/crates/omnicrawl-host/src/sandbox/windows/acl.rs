@@ -1,19 +1,21 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
-    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    GetAce, ACE_HEADER, DACL_SECURITY_INFORMATION,
+    GetAce, InitializeSecurityDescriptor, MakeSelfRelativeSD, SetFileSecurityW,
+    SetSecurityDescriptorDacl, ACE_HEADER, DACL_SECURITY_INFORMATION, SECURITY_DESCRIPTOR,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
 
 use super::base::*;
 use super::environment::normalize_path;
+use super::network::format_sid;
 
 /// DACL 编辑的进程级串行化。
 ///
@@ -31,7 +33,24 @@ static DACL_EDIT: Mutex<()> = Mutex::new(());
 /// 实测 `D:\ProgramData\Anaconda3`（19.5 万文件 / 2.3 万目录）单次约 50 秒，
 /// `C:\Program Files\nodejs` 约 39 秒。所以调用方必须先查 [`has_access`]，
 /// 只在确实缺权时写——否则每次启动都要重付一次这个代价。
+///
+/// 不可继承（`inherit == false`）的授予走 [`write_non_inherited_dacl`]（`SetFileSecurityW`），
+/// 耗时可忽略，见该函数的注释。
 pub(super) fn grant(path: &Path, sid: *mut c_void, access: u32, inherit: bool) -> Result<(), String> {
+    if crate::sandbox::elevation::is_elevated() {
+        return apply_grant(path, sid, access, inherit);
+    }
+    // 普通权限进程自己没有 WRITE_DAC：交给启动时拉起的隐藏提权辅助进程执行。
+    crate::sandbox::elevation::request_grant(&format_sid(sid), path, access, inherit)
+}
+
+/// 实际写 DACL：只在当前进程已是管理员令牌（或由提权辅助进程调用）时使用。
+pub(super) fn apply_grant(
+    path: &Path,
+    sid: *mut c_void,
+    access: u32,
+    inherit: bool,
+) -> Result<(), String> {
     edit_ace(path, sid, access, inherit, GRANT_ACCESS)
 }
 
@@ -128,6 +147,14 @@ fn equal_sid_in_ace(ace_sid: *mut c_void, sid: *mut c_void) -> bool {
 
 /// 撤掉针对容器 SID 的 ACE（测试与将来退出清理用）。
 pub(super) fn revoke(path: &Path, sid: *mut c_void) -> Result<(), String> {
+    if crate::sandbox::elevation::is_elevated() {
+        return apply_revoke(path, sid);
+    }
+    crate::sandbox::elevation::request_revoke(&format_sid(sid), path)
+}
+
+/// 实际撤 ACE：只在当前进程已是管理员令牌（或由提权辅助进程调用）时使用。
+pub(super) fn apply_revoke(path: &Path, sid: *mut c_void) -> Result<(), String> {
     edit_ace(path, sid, 0, false, REVOKE_ACCESS)
 }
 
@@ -187,17 +214,25 @@ fn edit_ace(
         return Err(io_error(&format!("构造 {} 的 ACL", path.display()), status));
     }
 
-    // SAFETY: new_dacl 有效；其余输出参数为空表示"不改"。
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            wide_path.as_ptr() as *mut u16,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            new_dacl,
-            std::ptr::null_mut(),
-        )
+    // 不可继承的授予走 `SetFileSecurityW` 快速路径：不触发全子树继承重算。
+    // 可继承授予与撤销仍用 `SetNamedSecurityInfoW`——它们本来就需要把变更传播到子项
+    //（撤销一条可继承 ACE 时也必须把子项上继承来的副本一并清掉）。
+    let fast = mode == GRANT_ACCESS && !inherit;
+    let status = if fast {
+        write_non_inherited_dacl(path, new_dacl)
+    } else {
+        // SAFETY: new_dacl 有效；其余输出参数为空表示"不改"。
+        unsafe {
+            SetNamedSecurityInfoW(
+                wide_path.as_ptr() as *mut u16,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_dacl,
+                std::ptr::null_mut(),
+            )
+        }
     };
     // SAFETY: 两块内存都由系统分配、都由本函数负责归还，且各自归还一次。
     unsafe {
@@ -205,9 +240,84 @@ fn edit_ace(
         LocalFree(descriptor);
     }
     if status != 0 {
-        return Err(io_error(&format!("写入 {} 的 ACL", path.display()), status));
+        return Err(write_acl_error(path, status));
     }
     Ok(())
+}
+
+/// 只写这一层对象的 DACL，**不触发子树继承扫描**；返回 0 表示成功，否则是 Win32 错误码。
+///
+/// 背景（实测）：`SetNamedSecurityInfoW` 即便只加一条不可继承 ACE，也会遍历整棵子树
+/// （2 万文件目录 4.4 秒；`D:\PythonProject` 33.3 秒；卷根 `D:\` 230.8 秒）。提权辅助进程
+/// 是单线程串行处理的，一次 230 秒的卷根授予会把后面所有请求一起堵死，客户端 60 秒超时
+/// 后还留下悬空 OVERLAPPED，最终把宿主进程写崩。
+///
+/// 换用 `SetFileSecurityW` + 自建的自相对安全描述符（只带 DACL，控制位 0，不带
+/// `SE_DACL_AUTO_INHERIT_REQ`）后，实测同一 2 万文件目录 1.2ms、子项一个都不变。
+/// 注意这里只适用于 `inherit == false` 的授予：可继承 ACE 需要传播给子项，仍须走
+/// `SetNamedSecurityInfoW`。
+fn write_non_inherited_dacl(path: &Path, new_dacl: *mut windows_sys::Win32::Security::ACL) -> u32 {
+    /// `SECURITY_DESCRIPTOR_REVISION`（windows-sys 0.52 未导出该常量）。
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    // 绝对格式 SD：只装 DACL。
+    let mut absolute: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    let absolute_ptr = &mut absolute as *mut SECURITY_DESCRIPTOR as *mut c_void;
+    // SAFETY: absolute 是本地变量，大小由类型保证。
+    if unsafe { InitializeSecurityDescriptor(absolute_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+        return unsafe { GetLastError() };
+    }
+    // SAFETY: absolute 已初始化；new_dacl 有效且在本函数返回前不会被释放。
+    if unsafe { SetSecurityDescriptorDacl(absolute_ptr, 1, new_dacl, 0) } == 0 {
+        return unsafe { GetLastError() };
+    }
+    // 先问所需长度，再生成自相对副本（SetFileSecurityW 要求自相对格式）。
+    let mut length: u32 = 0;
+    // SAFETY: 传入空缓冲区只是查询长度，返回值必然为 0、长度写入 length。
+    unsafe { MakeSelfRelativeSD(absolute_ptr, std::ptr::null_mut(), &mut length) };
+    if length == 0 {
+        return unsafe { GetLastError() };
+    }
+    let mut relative = vec![0u8; length as usize];
+    // SAFETY: relative 的容量是刚查询到的 length，足够容纳转换结果。
+    if unsafe { MakeSelfRelativeSD(absolute_ptr, relative.as_mut_ptr() as *mut c_void, &mut length) } == 0 {
+        return unsafe { GetLastError() };
+    }
+    let wide_path = wide(&path.to_string_lossy());
+    // SAFETY: wide_path 以 NUL 结尾；relative 有效且在本调用期间存活。
+    let ok = unsafe {
+        SetFileSecurityW(
+            wide_path.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            relative.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if ok == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    }
+}
+
+/// `SetNamedSecurityInfoW` 失败时的可读错误。
+///
+/// 错误码 5（`ERROR_ACCESS_DENIED`）是这里最常见、也最容易被误读的一种：它表示当前令牌
+/// 对目标目录没有 `WRITE_DAC`。UAC 过滤令牌下 `Administrators` 组只作「拒绝」用，
+/// 而工作区从父目录继承的 ACL 只给了 `Authenticated Users` 修改（不含「更改权限」），
+/// 目录所有者又是 `BUILTIN\Administrators`——于是管理员账户下仍报「写入 … 的 ACL 失败：
+/// 拒绝访问」。这里把原因与出路直接写进错误，而不是让用户去猜错误码。
+fn write_acl_error(path: &Path, code: u32) -> String {
+    if code != 5 {
+        return io_error(&format!("写入 {} 的 ACL", path.display()), code);
+    }
+    format!(
+        "写入 {} 的 ACL失败（错误码 5）：拒绝访问。\
+         当前进程没有修改该目录权限的权限（缺少「更改权限」/WRITE_DAC，通常是因为未以管理员身份运行，\
+         且该目录由管理员创建、普通用户只有修改权）。\
+         解决办法：以管理员身份运行 OmniCrawl（沙盒启用时启动会自动请求 UAC 提权），\
+         或为当前用户补授完全控制后重试：icacls \"{}\" /grant \"%USERNAME%\":(OI)(CI)F",
+        path.display(),
+        path.display()
+    )
 }
 
 /// 给通往 `target` 的每一级父目录补「只遍历」权。
@@ -216,9 +326,9 @@ fn edit_ace(
 /// 访问检查。所以即便工作区自己授了权，父目录没有 package SID 的遍历权时，进程也到不了
 /// 工作区——表现为「路径不存在」而不是「拒绝访问」，极易误判。
 ///
-/// **先查再写**：只有当前权限不够遍历时才改 DACL。这一条是可用性要求，不是优化——
-/// 给卷根（`D:\`）写可继承 ACE 会触发全卷继承传播，实测一次 108 秒。多数系统的卷根
-/// 已经给了 `Authenticated Users`/`Everyone` 遍历权，本来就够用。
+/// **先查再写**：只有当前权限不够遍历时才改 DACL。给卷根（`D:\`）写可继承 ACE 会触发
+/// 全卷继承传播，实测一次 108 秒；不可继承的只遍历 ACE 走 `SetFileSecurityW` 快速路径，
+/// 每级毫秒级（见 [`write_non_inherited_dacl`]）。
 pub(super) fn grant_ancestors(target: &Path, sid: *mut c_void, granted: &mut Vec<PathBuf>) {
     let mut current = target.parent();
     while let Some(directory) = current {

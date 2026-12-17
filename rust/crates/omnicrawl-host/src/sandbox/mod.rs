@@ -16,6 +16,8 @@ use std::sync::Mutex;
 
 use omnicrawl_config::features::sandbox::{NetPolicy, SandboxConfig, SandboxMode};
 
+pub mod elevation;
+pub mod escape;
 pub mod gate;
 pub mod net_approval;
 pub mod proxy;
@@ -105,6 +107,8 @@ pub struct Sandbox {
     net: Mutex<NetState>,
     /// 网络审批站：把代理线程的"要不要放行"接到界面上。无界面时按拒绝处理。
     approvals: std::sync::Arc<net_approval::ApprovalStation>,
+    /// 跳出沙盒的一次性授权站：模型用 `unsandboxed: true` 请求宿主执行时在这里等用户逐次批准。
+    escape: std::sync::Arc<escape::EscapeStation>,
     /// 最近一次折算出的资源限额摘要（`/sandbox` 展示"实际设了几项"）。
     ///
     /// 限额只在 `Isolation::prepare` 里建，那条路径只在真正要跑命令时才走；
@@ -265,6 +269,7 @@ impl Sandbox {
             capability: LinuxCapabilityCache::default(),
             net: Mutex::new(NetState::default()),
             approvals: std::sync::Arc::new(net_approval::ApprovalStation::new()),
+            escape: std::sync::Arc::new(escape::EscapeStation::new()),
             #[cfg(target_os = "linux")]
             limits: std::sync::Mutex::new(None),
         }
@@ -288,6 +293,7 @@ impl Sandbox {
             capability: LinuxCapabilityCache::default(),
             net: Mutex::new(NetState::default()),
             approvals: std::sync::Arc::new(net_approval::ApprovalStation::new()),
+            escape: std::sync::Arc::new(escape::EscapeStation::new()),
             #[cfg(target_os = "linux")]
             limits: std::sync::Mutex::new(None),
         }
@@ -300,6 +306,11 @@ impl Sandbox {
     /// 网络审批站。界面启动时用它打开交互，并在每帧取待决请求。
     pub fn approvals(&self) -> std::sync::Arc<net_approval::ApprovalStation> {
         std::sync::Arc::clone(&self.approvals)
+    }
+
+    /// 跳出沙盒授权站。界面启动时用它打开交互，并在每帧取待决请求。
+    pub fn escape(&self) -> std::sync::Arc<escape::EscapeStation> {
+        std::sync::Arc::clone(&self.escape)
     }
 
     /// 记录最近一次折算出的资源限额摘要。
@@ -484,6 +495,7 @@ impl Sandbox {
             net: Mutex::new(NetState::default()),
             // 代理线程问的必须是界面接管的那一个，因此这里克隆同一个站。
             approvals: std::sync::Arc::clone(&self.approvals),
+            escape: std::sync::Arc::clone(&self.escape),
             #[cfg(target_os = "linux")]
             limits: std::sync::Mutex::new(None),
         }
@@ -674,6 +686,33 @@ impl Sandbox {
 
     // ── 命令级判定（P0 的对外入口）────────────────────────────
 
+    /// 命令里涉及、且不在沙盒允许范围内的路径（去重并保持出现顺序）。
+    ///
+    /// 纯查询，无副作用：不写入 dry-run 的 `decisions`。
+    pub fn blocked_paths_in_command(&self, command: &str) -> Vec<String> {
+        if !self.is_on() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for candidate in command_paths(command) {
+            let path = Path::new(&candidate);
+            if self.is_inside_allowed(
+                path,
+                self.config
+                    .writable
+                    .iter()
+                    .chain(self.config.readable.iter()),
+            ) {
+                continue;
+            }
+            let resolved = path_text(&self.resolve(path));
+            if !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+        out
+    }
+
     /// 对一条 shell 命令做 dry-run 判定，返回要附在输出里的提示。
     ///
     /// 沙盒关闭或真隔离模式下都返回空串：关闭时无事可报，真隔离时拦截图件本身就够
@@ -747,7 +786,20 @@ fn command_paths(command: &str) -> Vec<String> {
             )
     }) {
         let token = raw.trim();
-        if token.is_empty() || token.len() < 3 {
+        if token.is_empty() {
+            continue;
+        }
+        collect_env_paths(token, &mut out);
+        if let Some((name, value)) = token.split_once('=') {
+            let name = name.strip_prefix("$env:").unwrap_or(name);
+            if is_env_name(name) {
+                if looks_like_path(value) {
+                    out.push(value.to_string());
+                }
+                continue;
+            }
+        }
+        if token.len() < 3 {
             continue;
         }
         if !looks_like_path(token) {
@@ -756,6 +808,58 @@ fn command_paths(command: &str) -> Vec<String> {
         out.push(token.to_string());
     }
     out
+}
+
+/// 从 token 中抽取 `$env:NAME` 与 `%NAME%` 引用；宿主环境变量值是绝对路径时一并列出。
+fn collect_env_paths(token: &str, out: &mut Vec<String>) {
+    let lower = token.to_ascii_lowercase();
+    let mut search = 0;
+    while let Some(offset) = lower[search..].find("$env:") {
+        let start = search + offset + 5;
+        let name: String = token[start..]
+            .chars()
+            .take_while(|value| value.is_ascii_alphanumeric() || *value == '_')
+            .collect();
+        if is_env_name(&name) {
+            push_env_path(&name, out);
+        }
+        search = start;
+        if search >= token.len() {
+            break;
+        }
+    }
+    let mut rest = token;
+    while let Some(open) = rest.find('%') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('%') else {
+            break;
+        };
+        let name = &after[..close];
+        if is_env_name(name) {
+            push_env_path(name, out);
+        }
+        rest = &after[close + 1..];
+    }
+}
+
+fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|value| value.is_ascii_alphanumeric() || value == '_')
+}
+
+fn push_env_path(name: &str, out: &mut Vec<String>) {
+    let Ok(value) = std::env::var(name) else {
+        return;
+    };
+    let value = value.trim().trim_matches('"');
+    // 形如 PATH 的多条目值不是单个路径，不做猜测。
+    if value.is_empty() || value.contains(';') || value.contains('\n') {
+        return;
+    }
+    if Path::new(value).is_absolute() {
+        out.push(value.to_string());
+    }
 }
 
 /// 是否像一个文件路径（绝对路径、盘符、或带分隔符的相对路径）。
@@ -1298,5 +1402,57 @@ mod tests {
         assert!(looks_like_path(r"C:\data\a.csv"));
         assert!(looks_like_path("./build.py"));
         assert!(looks_like_path(r"\\server\share\a.txt"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocked_paths_in_command_extracts_assignments_and_filters_whitelist() {
+        let mut config = enabled(SandboxMode::Off);
+        config.writable = vec![r"D:\data".to_string()];
+        config.readable = vec![r"C:\tools".to_string()];
+        let sandbox = sandbox(config);
+        let command = r#"$env:CARGO_TARGET_DIR = "G:/compile/cargo-target"; CARGO_TARGET_DIR=G:/compile/cargo-target copy C:\tools\node.exe D:\data\a.csv C:\outside\b.txt .\inside.txt D:\work\src\main.rs D:\work\.omnicrawl\.agent_tmp\sandbox\a.tmp C:\outside\b.txt"#;
+        let blocked = sandbox.blocked_paths_in_command(command);
+        assert_eq!(
+            blocked,
+            vec![
+                r"G:\compile\cargo-target".to_string(),
+                r"C:\outside\b.txt".to_string()
+            ]
+        );
+        assert!(
+            sandbox.decisions().is_empty(),
+            "纯查询不得写入 dry-run 记录"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocked_paths_in_command_resolves_env_var_references() {
+        let name = "OMNICRAWL_SANDBOX_TEST_TARGET_DIR";
+        std::env::set_var(name, r"C:\omnicrawl-env-target");
+        let sandbox = sandbox(enabled(SandboxMode::Off));
+        assert_eq!(
+            sandbox.blocked_paths_in_command(r"cd $env:OMNICRAWL_SANDBOX_TEST_TARGET_DIR"),
+            vec![r"C:\omnicrawl-env-target".to_string()]
+        );
+        assert_eq!(
+            sandbox.blocked_paths_in_command(r"xcopy %OMNICRAWL_SANDBOX_TEST_TARGET_DIR% .\x"),
+            vec![r"C:\omnicrawl-env-target".to_string()]
+        );
+        std::env::remove_var(name);
+        assert!(sandbox.decisions().is_empty());
+    }
+
+    #[test]
+    fn blocked_paths_are_empty_inside_or_when_disabled() {
+        let disabled = Sandbox::disabled(r"D:\work", r"D:\work\.omnicrawl\.agent_tmp");
+        assert!(disabled
+            .blocked_paths_in_command(r"copy C:\outside\a.txt .\b")
+            .is_empty());
+        let sandbox = sandbox(enabled(SandboxMode::Off));
+        assert!(sandbox
+            .blocked_paths_in_command(r"python .\build.py 输出\a.png")
+            .is_empty());
     }
 }

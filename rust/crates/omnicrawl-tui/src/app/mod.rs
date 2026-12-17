@@ -219,6 +219,8 @@ mod ticks;
 
 mod net_approval;
 
+mod escape_approval;
+
 mod settings;
 
 mod lifecycle;

@@ -1035,7 +1035,9 @@ Windows PowerShell 5.1 不需要这一步（它的 cmdlet 直接从 `$PSHOME` �
 `Isolation::prepare` 增加一步：给 `system_drive_roots()`（系统盘根）补
 `TRAVERSE_ONLY`（不可继承）遍历 ACE，仅在 `can_traverse` 判定不足时才写。
 
-- 代价极小：卷根本来就有一批同类 ACE，且这条不可继承、不触发子树传播；
+- 代价极小：卷根本来就有一批同类 ACE。~~且这条不可继承、不触发子树传播~~ ——
+  这条假设在 2026-12-17 被实测推翻，见 §22.5；现在改为走 `SetFileSecurityW` 快速路径，
+  「代价极小」才真正成立；
 - 失败不致命：写不进去时容器内仍会回退到 5.1，命令照跑。
 
 修完后同一条容器内实测：`Write-Output` → `write-output-ok`、`Get-ChildItem
@@ -1060,6 +1062,24 @@ Windows PowerShell 5.1 不需要这一步（它的 cmdlet 直接从 `$PSHOME` �
 - `cargo test -p omnicrawl-host --lib sandbox`：68 通过 / 0 失败。
 - `tools::` 全量 482 通过 / 4 失败，4 项仍是既有环境基线（无效窗口句柄 42、
   受限桌面会话下截图被拒），与本次改动无关。
+
+### 22.5 修订：不可继承 ACE 仍会触发全子树扫描（2026-12-17）
+
+实测推翻「不可继承 ACE 代价极小」：`SetNamedSecurityInfoW` 即便只加**不可继承** ACE 也会遍历整棵
+子树——2 万文件目录 4.4 秒、`D:\PythonProject` 33.3 秒、卷根 `D:\` 230.8 秒；客户端 60 秒超时后
+还留下悬空 OVERLAPPED，230 秒后 broker 回包时宿主进程被无声写崩（TUI「调用 bash 5 分钟后自动退出」）。
+
+修法：
+
+- `acl::edit_ace` 对 `GRANT_ACCESS && !inherit` 改走 `SetFileSecurityW` + 自建自相对 SD（只带 DACL、
+  控制位 0 不带 `SE_DACL_AUTO_INHERIT_REQ`）：2 万文件目录 1.2ms，且子项完全不变。可继承授予与撤销
+  仍走 `SetNamedSecurityInfoW`（它们本来就需要传播）。
+- `Isolation::prepare` 新增 `prepare_sandbox_bash`：只给 `find_sandboxed_bash` 选中的
+  `omnicrawl-brush.exe` 授 `READ_EXECUTE`（不可继承）+ 祖先只遍历权，解决安装目录对 AppContainer
+  不可读导致的「拒绝访问 (os error 5)」退出码 126。
+- `broker.rs` 客户端 `ensure_connected`/`io` 超时后先 `CancelIoEx` 再 `GetOverlappedResult(..., TRUE)`
+  等挂起的 OVERLAPPED 真正结束；并把通道标记为作废，后续请求直接报错而不是复用错位管道。
+- 复测（新工作区首次准备 + 沙盒内 bash）：总计约 6 秒，`exit 0`，工作区可写。
 
 ## 23. P5 实施记录：沙盒内的外部进程与配置自愈（2026-11-07）
 
@@ -1240,3 +1260,57 @@ brush 的职责恰恰是执行任意命令。这是两者根本的区别，所�
 `cargo test -p omnicrawl-host --lib`（关注 `appcontainer_keeps_the_tool_table_as_configured`、
 `bash_refusal_names_the_missing_brush_executable` 两条改名后的用例）、
 以及真机 AppContainer 下 `bash -c 'echo hi'` 与 `cat/管道/退出码` 的实跑。
+
+## 26. 沙盒失败自明性与一次性跳出授权（2026-12-17）
+
+### 26.1 工具回执说明沙盒边界与出路
+
+沙盒内的越界失败（拒绝访问、路径找不到、链接器/环境变量指向工作区外目录）以前只是一段普通
+shell 错误，模型无从判断是沙盒拦的，只能反复重试或瞎猜。现在 `tools/command.rs` 统一处理：
+
+- 沙盒内命令以非零退出码结束时，在回执末尾追加 `[sandbox] 边界说明`：沙盒内只能读写工作区、
+  沙盒临时目录以及 `[sandbox.fs] readable`/`writable` 显式配置的目录，且不继承宿主环境变量
+  （如 `CARGO_TARGET_DIR`、`RUSTUP_HOME`、`CARGO_HOME`、`LIBCLANG_PATH`、`CMAKE_TOOLCHAIN_FILE`）；
+  给出两条出路——把必需的具体目录加入 `[sandbox.fs] readable`/`writable`（不鼓励放开整个用户
+  目录或含凭据的 `~/.cargo` 根），或在本次调用传 `unsandboxed: true`（仅本次有效、需用户批准）。
+- 沙盒准备失败（`SANDBOX_UNAVAILABLE`）、沙盒内解释器不可用、启动失败（`SANDBOX_SPAWN_FAILED`）
+  的错误回执同样附上这段说明，并明确「不会自动回退到宿主身份」；失败方向仍是关闭。
+
+### 26.2 `[sandbox.fs] writable` 对不存在的目录也能生效
+
+`Isolation::prepare` 以前对配置里不存在的路径直接 `continue`，导致显式配置的构建输出目录
+（如 `D:/build_temp`）首次使用时并不生效。现在对 `[sandbox.fs] writable` 条目先
+`create_dir_all` 再授予完全控制，创建失败则返回错误、拒绝执行；`readable` 条目仍只在存在时授权。
+仍然只在用户显式配置时放行，**不会**自动授予 `USERPROFILE`、`APPDATA`、`~/.cargo` 根或任意
+写目录。
+
+### 26.3 `unsandboxed` 改为一次性授权
+
+`EscapeStation` 去掉会话级 `granted` 布尔与 `is_granted`/`grant`/`revoke`：每次
+`unsandboxed: true` 请求都必须由用户在界面上重新批准，批准只放行当次调用；
+同一次 `bash`/`powershell` 调用内（主命令与 `diagnostic_command`）共用这一次批准，只询问一次。
+TUI 面板、桌面端对话框与提示、工具描述（`agent_tools.json`）以及 `config.example.toml` 已同步
+更新为「仅本次有效，后续需重新批准」。换会话时撤销未决请求（`cancel_all`）。
+
+## 27. 跳出沙盒拒绝原因细分与失败回执列出越界路径（2026-12-17）
+
+### 27.1 `EscapeOutcome` 细分授权结果
+
+`EscapeStation::authorize` / `authorize_with_timeout` 不再返回 `bool`，改为返回
+`EscapeOutcome`：`Approved`（用户批准）、`Denied`（用户拒绝）、`TimedOut`（等待超时）、
+`NoInterface`（当前无界面接管）、`Cancelled`（被 `cancel_all()` / `set_interactive(false)`
+撤销）。提供 `is_approved()` 与 `reason()` 中文原因描述；`denials()` 统计语义不变（非
+`Approved` 均计数）。`tools/command.rs` 的 `SANDBOX_ESCAPE_DENIED` 回执按具体原因生成文案，
+仍保留一次性授权与 `[sandbox.fs] readable`/`writable` 出路说明。TUI/API/桌面端交互协议
+（`pending`、`answer`、`cancel_all`、`set_interactive`）签名不变。
+
+### 27.2 沙盒内失败回执列出命令中的越界路径
+
+`Sandbox::blocked_paths_in_command(&self, command: &str) -> Vec<String>` 为无副作用查询
+（不写入 dry-run `decisions`）：命令路径抽取在原有普通路径 token 之外识别
+`NAME=路径`、PowerShell `$env:NAME = "路径"` / `$env:NAME="路径"`，并对 `$env:NAME` /
+`%NAME%` 引用读取宿主环境变量，绝对路径同样纳入；工作区、沙盒临时目录与
+`[sandbox.fs] readable`/`writable` 内的路径不列出，结果去重并保持出现顺序。
+`tools/command.rs` 的 `finish` 在沙盒内非零退出时，若检测到越界路径，除原有
+`sandbox_guidance()` 外追加路径清单与可直接参考的 `[sandbox.fs] writable = [...]` 配置片段；
+没有越界路径时保持原输出。

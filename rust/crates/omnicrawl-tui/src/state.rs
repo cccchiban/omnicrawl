@@ -48,7 +48,9 @@ pub use records::{
     is_monitor_tool, subagent_status_is_terminal, Record, StreamingTool, SubagentWindowNotice,
     ToolCard, ToolStatus, TurnOutcome, TurnState, UserRecord,
 };
-pub use selection::{NetApprovalPanel, ReasoningReveal, TextSelection};
+pub use selection::{
+    EscapeApprovalPanel, NetApprovalPanel, ReasoningReveal, TextSelection,
+};
 pub use telemetry::{estimated_tokens, RateEstimator, Telemetry};
 
 // 拆分前这些是同一文件内的私有辅助，兄弟子模块直接调得到；现在需要显式引入。
@@ -158,6 +160,8 @@ pub struct AppState {
     /// 与工具审批面板（`Waiting::Approval`）是两回事——那个随工具批次出现，
     /// 这个由沙盒内某条命令的一次连接产生，可能在批次之外单独发生。
     pub net_approval: Option<NetApprovalPanel>,
+    /// 跳出沙盒授权：模型请求以宿主身份执行命令，每次请求都需用户在这里点 Y 批准（仅本次有效）。
+    pub escape_approval: Option<EscapeApprovalPanel>,
     /// 鼠标拖选的文本区间（`None` = 没有选区）：渲染层按它加反显高亮，
     /// 松手时由宿主抽出文本写入剪切板。坐标是「`display_lines` 行下标 + 行内显示列」。
     selection: Option<TextSelection>,
@@ -234,6 +238,7 @@ impl AppState {
             mcp_servers: 0,
             turn_started: None,
             net_approval: None,
+            escape_approval: None,
             // 缺省显示思考（与 Python 的 `ui.show_thinking` 缺省一致），启动期由宿主按配置覆盖。
             show_thinking: true,
             // 缺省折叠（与 `ui.thinking_collapsed` 的缺省一致），启动期由宿主按配置覆盖。

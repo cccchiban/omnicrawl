@@ -29,9 +29,20 @@ pub fn todo_height(state: &AppState) -> u16 {
 }
 
 pub fn panel_height(state: &AppState, width: u16) -> u16 {
-    // 网络审批与工具审批是两件独立的事，可能同时存在（沙盒里的命令正在跑，
-    // 回合又推进到一个需确认的调用）：取较高者，渲染时两块都画。
-    tool_panel_height(state, width).max(net_panel_height(state))
+    // 网络审批、跳出沙盒授权与工具审批是三件独立的事，可能同时存在（沙盒里的命令正在跑，
+    // 回合又推进到一个需确认的调用）：取较高者，渲染时只画最急的那一块。
+    tool_panel_height(state, width)
+        .max(net_panel_height(state))
+        .max(escape_panel_height(state))
+}
+
+/// 跳出沙盒授权面板高度：标题 + 命令 + 倒计时 + 按键提示。
+fn escape_panel_height(state: &AppState) -> u16 {
+    if state.escape_approval.is_some() {
+        5
+    } else {
+        0
+    }
 }
 
 /// 网络审批面板高度：标题 + 目标 + 按键提示。
@@ -103,12 +114,47 @@ pub fn render_panel(frame: &mut Frame, area: Rect, state: &AppState, width: u16)
     if area.height == 0 {
         return;
     }
-    // 网络审批画在上面：它挡着一条正在连接的沙盒命令，比工具审批更急。
+    // 网络审批画在上面：它挡着一条正在连接的沙盒命令，比工具审批更急；
+    // 跳出沙盒授权同样卡着一条工具调用，排在网络审批之后、工具审批之前。
     if let Some(panel) = &state.net_approval {
         render_net_approval(frame, area, panel, width);
         return;
     }
+    if let Some(panel) = &state.escape_approval {
+        render_escape_approval(frame, area, panel, width);
+        return;
+    }
     render_tool_panel(frame, area, state, width);
+}
+
+fn render_escape_approval(
+    frame: &mut Frame,
+    area: Rect,
+    panel: &crate::state::EscapeApprovalPanel,
+    width: u16,
+) {
+    let inner = width.saturating_sub(4).max(1) as usize;
+    let lines = vec![
+        Line::from(vec![
+            Span::raw("模型请求跳出沙盒执行 "),
+            Span::styled(fit(&panel.command, inner), Style::new().fg(Color::Yellow)),
+        ]),
+        Line::raw(format!("{} 秒后按超时拒绝", panel.remaining_seconds)),
+        Line::styled(
+            "[Y] 批准（仅本次命令，下次需重新授权）    [N] 拒绝",
+            Style::new()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        ),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title("跳出沙盒授权")
+                .border_style(Style::new().fg(Color::Yellow)),
+        ),
+        area,
+    );
 }
 
 fn render_net_approval(

@@ -1172,6 +1172,8 @@ impl App {
     /// 会把 `monitor` 启动的后台进程从宿主的账上抹掉。
     pub(super) fn rebuild_registry(&mut self) -> Result<(), String> {
         self.sync_session_memory();
+        // 设置变更会重建工具表与新 Sandbox。跳出沙盒授权按次有效（一次性），
+        // 不存在需要跨重建保留的会话级授权，因此这里不再搬运任何授权状态。
         let mut options = self.registry_options.clone();
         options.monitors = Some(self.registry.monitors().clone());
         options.cancel = Some(self.registry.cancel_token());
