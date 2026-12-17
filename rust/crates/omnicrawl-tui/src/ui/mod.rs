@@ -5,9 +5,9 @@
 //!
 //! `fullscreen/` 是 Python `omnicrawl/ui/fullscreen/` 的逐层对映实现（按目录
 //! 对齐、行为与视觉对齐），上述模块是该对映层完成后要退役的早期简化页面。
-//! 本层已按 Python 当前版式对齐：底部单行 HUD、输入区整组共用一个圆角方框
-//! （对映 Python `#composer-wrap`：任务清单 / 排队预览 / 提示 / 命令菜单 / 输入本体都在框内）、
-//! `user：` 标签消息、无边框工具卡（`●` 状态点 + 缩进正文）。运行状态写在方框上边框上。
+//! 本层已按 Python 当前版式对齐：底部单行 HUD、输入区整组共用一个无边框细线组
+//! （上下两条细横线，对映 Python `#composer-wrap`：任务清单 / 排队预览 / 提示 / 命令菜单 / 输入本体都在组内）、
+//! `user：` 标签消息、无边框工具卡（`●` 状态点 + 缩进正文）。运行状态写在输入区上横线上。
 
 pub mod composer;
 pub mod conversation;
@@ -74,9 +74,9 @@ impl RefreshVersions {
 /// 一帧的各区几何：渲染与鼠标命中判定共用同一套布局计算，两者永远一致。
 ///
 /// 与 Python 的 `#shell` 一致，自上而下是：会话区（吃剩余高度）→ 待决面板 →
-/// **输入区方框**（框内自上而下：任务清单 → 排队预览 → 瞬时提示 → 命令菜单 → 输入本体）
-/// → 底部 HUD。运行状态不占条带：它写在输入区方框的上边框上
-/// （`-------⠋ 正在调用[ESC]-------`，对映 Python 把状态放在输入框区域）。
+/// **输入区组**（上下两条细横线之间：任务清单 → 排队预览 → 瞬时提示 → 命令菜单 → 输入本体）
+/// → 底部 HUD。运行状态不占条带：它写在输入区的上横线上
+/// （`─ ⠋ 正在调用 [ESC]────`，对映 Python 把状态放在输入框区域）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiAreas {
     pub hud: Rect,
@@ -88,9 +88,9 @@ pub struct UiAreas {
     pub notice: Rect,
     /// 输入区方框之内的命令菜单（对映 Python `#composer-wrap` 里的菜单行预算）。
     pub menu: Rect,
-    /// 输入区整组的方框（对映 Python `#composer-wrap` 的圆角边框）。
+    /// 输入区整组的上下细横线范围（对映 Python `#composer-wrap`）。
     pub composer_box: Rect,
-    /// 方框内部的输入本体区域（不含边框）。
+    /// 组内的输入本体区域（不含上下横线）。
     pub composer: Rect,
 }
 
@@ -106,7 +106,7 @@ pub fn layout(area: Rect, state: &AppState) -> UiAreas {
         Constraint::Length(HUD_HEIGHT),
     ])
     .areas(area);
-    // 组内各区排进方框内部（扣掉一圈边框）。排队预览按框内宽度折行，行数因此要带上宽度。
+    // 组内各区排进上下横线之间（只扣上下两行，左右没有竖线）。排队预览按组宽折行。
     let queue_width = composer::inner_width(width);
     let [todos, queue, notice, menu, composer] = Layout::vertical([
         Constraint::Length(panels::todo_height(state)),
@@ -167,7 +167,7 @@ pub fn render_in(
 }
 
 /// 输入块：待决面板 + 输入区整组（任务清单 → 排队预览 → 瞬时提示 → 命令菜单 → 输入本体，
-/// 外框上边框写运行状态）。
+/// 上横线写运行状态）。
 ///
 /// 组内顺序与 Python `#composer-wrap` 一致：先画方框（含状态），再往框内写各组内容。
 fn render_composer_block(frame: &mut Frame, regions: UiAreas, state: &AppState, width: u16) {

@@ -1,11 +1,12 @@
 //! 输入区：一整组（任务清单 / 排队预览 / 瞬时提示 / 命令菜单 / 输入本体）共用**一个**方框，
 //! 对映 Python `#composer-wrap`——它把 TodoPlan、pending-queue、command-menu 与 TextArea 全
-//! 装在同一个圆角边框里，而不是让这些区间裸在屏幕上（用户要求的「被方框线条包裹」）。
+//! 装在同一个方框里，而不是让这些区间裸在屏幕上。
 //!
-//! 版式：方框本体是「上边框 + 组内各行 + 输入行 + 下边框」。运行状态（`⠋ 正在调用 [ ESC ]`）
-//! 画在方框**上边框**上（`Block::title_top`，形如 `-------⠋ 正在调用[ESC]-------`），
-//! 不再作为会话流里的一行。**输入内容紧贴左右边框**（只留 1 格边框本身）。空输入时显示
-//! 占位文案 `› 输入消息或 / 命令`（Python 把 `› ` 写在占位符里，正文不再带提示符）。
+//! 版式：方框本体只画「上横线 + 组内各行 + 输入行 + 下横线」两条细灰横线（无左右竖线、
+//! 无四角圆角），对映截图的「无边框细线」样式。运行状态（`⠋ 正在调用 [ ESC ]`）画在
+//! 方框**上横线**上（左侧嵌入：`─ ⠋ 正在调用 [ ESC ]────`），不再作为会话流里的一行。
+//! **输入内容紧贴左边缘**（没有左右边框占位）。空输入时显示占位文案
+//! `› 输入消息或 / 命令`：`› ` 提示符单独用强调蓝色，其余文字保持灰色 DIM。
 //!
 //! 内容超过 5 行（[`COMPOSER_MAX_LINES`]）时框内随光标滚动，右侧画一条与消息区同款的
 //! 细线滚动条；鼠标滚轮落在正文上则按行翻看窗口（`Composer::scroll_rows`），此时插入点
@@ -17,16 +18,18 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use ratatui::Frame;
 
 use super::fullscreen::terminal::theme;
 use crate::state::{AppState, ComposerRow, COMPOSER_MAX_LINES};
 
-/// 占位文案：`› ` 属于占位符本身（对映 Python `placeholder="› 输入消息或 / 命令"`）。
-const PLACEHOLDER: &str = "› 输入消息或 / 命令";
-/// 圆角边框占的行/列数，也是正文左侧的总缩进（内容紧贴边框）。
+/// 占位符里的提示符：单独染成蓝色强调（对映截图里的蓝 `›`）。
+const PLACEHOLDER_PROMPT: &str = "› ";
+/// 占位正文：保持灰色 DIM。
+const PLACEHOLDER_TEXT: &str = "输入消息或 / 命令";
+/// 上下横线各占的行数（没有左右边框列，只扣上下两行）。
 const BORDER: u16 = 1;
 /// 右侧留给细线滚动条的列数。
 const SCROLLBAR_WIDTH: u16 = 1;
@@ -40,7 +43,7 @@ pub fn height(state: &AppState, inner_width: u16) -> u16 {
     (lines.len().max(1) as u16).min(COMPOSER_MAX_LINES as u16)
 }
 
-/// 输入区整组占用的行数：上下边框 + 任务清单 + 排队预览 + 瞬时提示 + 命令菜单 + 输入本体。
+/// 输入区整组占用的行数：上下横线 + 任务清单 + 排队预览 + 瞬时提示 + 命令菜单 + 输入本体。
 ///
 /// 组内各区间的行数沿用它们自己的计算（`panels::todo_height` / `queue::height` /
 /// `notice_line_height` / [`menu_height`]），所以布局与各自渲染永远一致。
@@ -54,31 +57,22 @@ pub fn group_height(state: &AppState, outer_width: u16) -> u16 {
         + height(state, inner)
 }
 
-/// 方框内侧宽度：整组宽度扣掉左右两条边框。
+/// 方框内侧宽度：没有左右竖线，整组宽度就是可用的内侧宽度。
 pub fn inner_width(outer_width: u16) -> u16 {
-    outer_width.saturating_sub(2 * BORDER)
+    outer_width
 }
 
-/// 方框内部区域（扣掉一圈边框）：组内各区间都排在这里面。
+/// 方框内部区域（只扣掉上下两条横线占用的两行）：组内各区间都排在这里面。
 pub fn box_inner(area: Rect) -> Rect {
-    box_block(None).inner(area)
-}
-
-/// 输入区方框（对映 Python `#composer-wrap` 的 `border: round $terminal-white`）。
-///
-/// `status` 是画在上边框上的运行状态（`None` = 上边框没有文字）。
-fn box_block(status: Option<Vec<Span<'static>>>) -> Block<'static> {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::rich_style(theme::ACCENT_WHITE));
-    match status {
-        Some(spans) if !spans.is_empty() => block.title_top(Line::from(spans)),
-        _ => block,
+    Rect {
+        x: area.x,
+        y: area.y.saturating_add(BORDER),
+        width: area.width,
+        height: area.height.saturating_sub(2 * BORDER),
     }
 }
 
-/// 正文可用列宽：框内宽度扣掉右侧滚动条列（边框已由方框占掉，不再重复扣）。
+/// 正文可用列宽：框内宽度扣掉右侧滚动条列（没有左右边框列，不再重复扣）。
 pub fn body_width(inner_width: u16) -> u16 {
     inner_width.saturating_sub(SCROLLBAR_WIDTH).max(1)
 }
@@ -128,34 +122,56 @@ pub fn render_menu(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// 画输入区方框：整组共用这一个圆角白框，运行状态写在上边框上。
+/// 画输入区方框：只画上下两条细灰横线（无左右竖线、无圆角），运行状态嵌在上横线上。
+///
+/// 状态行从最左一格 `─` 之后开始写（状态行自身还带一格右移，视觉上是
+/// `─ ⠋ 正在调用 [ ESC ]────`）；其余没被状态占用的格子保持横线。
 pub fn render_box(frame: &mut Frame, area: Rect, state: &AppState) {
-    if area.height < 2 * BORDER || area.width < 2 * BORDER {
+    if area.height < 2 * BORDER || area.width == 0 {
+        state.set_runtime_esc_area(None);
         return;
     }
-    // 状态行画在框内宽度上（左右各让出一格边框）。
-    let inner_width = usize::from(area.width.saturating_sub(2 * BORDER));
-    let status = super::conversation::runtime_status(state, inner_width);
-    let spans = status.as_ref().map(|status| status.spans.clone());
-    let has_status = spans.as_ref().is_some_and(|spans| !spans.is_empty());
-    frame.render_widget(
-        box_block(has_status.then_some(spans.unwrap_or_default())),
-        area,
-    );
-    // 记下 `[ ESC ]` 的屏幕矩形：鼠标悬停转淡黄、点击等价于按键盘 Esc。
-    // ratatui 的 `title_top` 从左角之后一格开始画，所以列偏移要再 +1。
-    let esc = status
-        .and_then(|status| status.esc)
-        .and_then(|(offset, width)| {
-            let x = area.x.saturating_add(BORDER).saturating_add(offset);
-            let right = area.right().saturating_sub(BORDER);
-            (width > 0 && x.saturating_add(width) <= right).then_some(Rect {
+    let border_style = theme::rich_style(theme::BORDER_MUTED);
+    let bottom_y = area.bottom().saturating_sub(1);
+    let buffer = frame.buffer_mut();
+    for x in area.left()..area.right() {
+        let top = &mut buffer[(x, area.y)];
+        top.set_symbol("─");
+        top.set_style(border_style);
+        let bottom = &mut buffer[(x, bottom_y)];
+        bottom.set_symbol("─");
+        bottom.set_style(border_style);
+    }
+    // 状态行从 `─` 后一格开始写，留最左一格横线作视觉起点。
+    let status_x = area.x.saturating_add(1);
+    let status =
+        super::conversation::runtime_status(state, usize::from(area.width.saturating_sub(1)));
+    let esc = if let Some(status) = &status {
+        let mut x = status_x;
+        let right = area.right();
+        for span in &status.spans {
+            if x >= right {
+                break;
+            }
+            let remaining = usize::from(right - x);
+            let (next_x, _) =
+                buffer.set_stringn(x, area.y, span.content.as_ref(), remaining, span.style);
+            x = next_x;
+        }
+        // 记下 `[ ESC ]` 的屏幕矩形：鼠标悬停转淡黄、点击等价于按键盘 Esc。
+        status.esc.and_then(|(offset, width)| {
+            let x = status_x.saturating_add(offset);
+            let width = width.min(area.right().saturating_sub(x));
+            (width > 0).then_some(Rect {
                 x,
                 y: area.y,
                 width,
                 height: 1,
             })
-        });
+        })
+    } else {
+        None
+    };
     state.set_runtime_esc_area(esc);
 }
 
@@ -168,7 +184,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
     // `area` 已经是方框**内部**的输入区（由 `ui::layout` 从方框里切出来），
-    // 所以这里不再画边框，正文紧贴方框左右边框。
+    // 没有左右边框列，正文紧贴左边缘。
     let body = body_width(area.width);
     let (rows, cursor_row, start, total) = state.composer.visible_rows(body);
     let text = text_rect(area);
@@ -179,15 +195,20 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     render_scrollbar(frame, area, total, text.height as usize, start);
 
     if state.composer.is_empty() {
-        // 占位文案：弱化色；**光标照样画**（用户要求空白时也看得到插入点，
-        // 与 TextArea 在 placeholder 上仍显示光标的行为一致）。
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                PLACEHOLDER,
+        // 占位文案：`› ` 提示符单独用蓝色强调，其余正文保持灰色 DIM；
+        // 两段拼起来与原来的占位字符串完全一致，不改变列数与命中几何。
+        // **光标照样画**（空白时也看得到插入点，与 TextArea 的占位行为一致）。
+        let placeholder = Line::from(vec![
+            Span::styled(
+                PLACEHOLDER_PROMPT,
+                theme::rich_style(theme::ACCENT_BLUE),
+            ),
+            Span::styled(
+                PLACEHOLDER_TEXT,
                 theme::rich_style(theme::TEXT_MUTED).add_modifier(Modifier::DIM),
-            )),
-            text,
-        );
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(placeholder), text);
         let line = rows.first().map(|row| row.text.clone()).unwrap_or_default();
         paint_block_cursor(frame.buffer_mut(), text, &line, 0, 0);
         state.set_composer_caret(caret_position(text, 0, 0));
@@ -356,12 +377,22 @@ mod tests {
     }
 
     #[test]
-    fn body_starts_right_after_the_border() {
-        // 内容紧贴方框左右边框：正文可用宽度 = 框内宽度 - 1 格滚动条。
+    fn body_uses_the_full_width_without_side_borders() {
+        // 无左右边框：框内宽度就是整组宽度，正文可用宽度 = 整组宽度 - 1 格滚动条。
+        assert_eq!(inner_width(80), 80);
         assert_eq!(body_width(40), 40 - SCROLLBAR_WIDTH);
-        // 整组高度 = 两条边框 + 组内各区间 + 输入本体。
+        // 整组高度 = 上下两条横线 + 组内各区间 + 输入本体。
         let state = state();
-        assert_eq!(group_height(&state, 80), 2 + height(&state, 78));
+        assert_eq!(group_height(&state, 80), 2 + height(&state, 80));
+    }
+
+    #[test]
+    fn box_inner_drops_only_the_top_and_bottom_line_rows() {
+        assert_eq!(
+            box_inner(Rect::new(3, 4, 20, 5)),
+            Rect::new(3, 5, 20, 3),
+            "只扣上下两行，左右宽度与起点保持整组几何"
+        );
     }
 
     #[test]

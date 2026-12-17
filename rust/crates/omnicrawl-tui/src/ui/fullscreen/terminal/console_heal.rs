@@ -119,13 +119,13 @@ mod platform {
         current | ENABLE_VIRTUAL_TERMINAL_PROCESSING
     }
 
-    /// 核对并恢复输出句柄的 VT 处理位；返回是否真的恢复过。
+    /// 给输出句柄补上 VT 处理位；返回本次调用是否真的改写了控制台模式。
     ///
-    /// 与输入模式**各自独立核对**：`cmd`、`python` 一类工具子进程会把共享控制台的
-    /// 输出模式连 VT 位一起改掉，此后 ratatui 发出的 ANSI 序列不再被解析，会以字面
-    /// 文本（画面上出现 `?[39m` 一类序列）打印出来并盖住内容；而输入模式此时通常
-    /// 还是健康的，挂在输入自愈里就永远轮不到它。
-    pub fn heal_output_mode() -> bool {
+    /// 除运行期自愈外，启动画面（splash）在写第一帧 ANSI 序列之前也要先调它：
+    /// splash 早于 crossterm 接管终端，也早于第一次周期自愈；经典 conhost（尤其是
+    /// UAC 提权后新开的控制台窗口）默认不带 VT 位，此时 splash 的转义序列会被当
+    /// 字面文本打印，整屏变成 `?[93m`、`?[23;46H` 一类乱码。
+    pub fn ensure_output_vt_mode() -> bool {
         // SAFETY: 同 `heal_console_input_mode`。
         let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
         let Some(mode) = console_mode(output) else {
@@ -137,6 +137,16 @@ mod platform {
         }
         set_console_mode(output, wanted)
     }
+
+    /// 核对并恢复输出句柄的 VT 处理位；返回是否真的恢复过。
+    ///
+    /// 与输入模式**各自独立核对**：`cmd`、`python` 一类工具子进程会把共享控制台的
+    /// 输出模式连 VT 位一起改掉，此后 ratatui 发出的 ANSI 序列不再被解析，会以字面
+    /// 文本（画面上出现 `?[39m` 一类序列）打印出来并盖住内容；而输入模式此时通常
+    /// 还是健康的，挂在输入自愈里就永远轮不到它。
+    pub fn heal_output_mode() -> bool {
+        ensure_output_vt_mode()
+    }
 }
 
 #[cfg(not(windows))]
@@ -146,6 +156,11 @@ mod platform {
     /// 非 Windows 平台永远不需要自愈（终端模式由 termios 与本进程共同维护）。
     pub fn heal_console_input_mode() -> HealOutcome {
         HealOutcome::NoChange
+    }
+
+    /// 非 Windows 平台没有 VT 处理位可补（终端模式由 termios 与本进程共同维护）。
+    pub fn ensure_output_vt_mode() -> bool {
+        false
     }
 
     /// 非 Windows 平台没有可恢复的输出模式位。
@@ -172,7 +187,7 @@ impl HealOutcome {
     }
 }
 
-pub use platform::{heal_console_input_mode, heal_output_mode};
+pub use platform::{ensure_output_vt_mode, heal_console_input_mode, heal_output_mode};
 #[cfg(windows)]
 pub use platform::{required_input_mode, required_output_mode};
 
@@ -242,5 +257,9 @@ mod tests {
         assert_eq!(heal_console_input_mode(), HealOutcome::NoChange);
         assert!(!heal_console_input_mode().is_restored());
         assert!(!heal_output_mode(), "非 Windows 平台没有输出 VT 位可恢复");
+        assert!(
+            !ensure_output_vt_mode(),
+            "非 Windows 平台没有启动期 VT 位可补"
+        );
     }
 }

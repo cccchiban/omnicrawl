@@ -27,6 +27,8 @@ use unicode_width::UnicodeWidthChar;
 
 use omnicrawl_core::diagnostics;
 
+use crate::ui::fullscreen::terminal::console_heal::ensure_output_vt_mode;
+
 // ANSI 转义序列
 const CLEAR: &str = "\x1b[2J";
 const HOME: &str = "\x1b[H";
@@ -239,6 +241,11 @@ where
         drop(bridge);
         return result;
     }
+
+    // 启动画面全程直接写原始 ANSI 转义序列，早于 crossterm 接管与第一次周期自愈：
+    // 经典 conhost（尤其 UAC 提权后新开的控制台窗口）默认关闭 VT 处理，不先补上
+    // 这个位，转义序列会被当成字面文本打印，整屏碎成 `?[93m`、`?[23;46H` 一类乱码。
+    ensure_output_vt_mode();
 
     let (sender, receiver) = mpsc::channel();
     let worker_sink = Arc::clone(&sink);

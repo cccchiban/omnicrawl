@@ -881,7 +881,7 @@ pub struct RuntimeStatus {
 
 /// 构造运行状态行（画在输入区方框上边框）；没有状态时返回 `None`。
 ///
-/// 按用户要求：整行右移一位（不贴着 `╭`）、状态文字白色加粗、只有 `[ ESC ]` 是灰色，
+/// 按用户要求：整行右移一位（不贴着输入区上横线左缘）、状态文字白色加粗、只有 `[ ESC ]` 是灰色，
 /// 鼠标悬停 `[ ESC ]` 时转成淡黄加粗。
 pub fn runtime_status(state: &AppState, width: usize) -> Option<RuntimeStatus> {
     let line = runtime_status_line(state, width)?;
@@ -908,7 +908,7 @@ fn runtime_status_line(state: &AppState, width: usize) -> Option<RuntimeStatusLi
     let hint = "[ ESC ]";
     let hint_width = display_width(hint);
     let mut spans: Vec<Span<'static>> = Vec::new();
-    // 右移一位：紧贴 `╭` 的状态看着像挤在角上（用户要求）。
+    // 右移一位：紧贴输入区上横线左缘的状态看着像挤在起点上（用户要求）。
     let mut used = 1usize;
     spans.push(Span::raw(" "));
     if running {

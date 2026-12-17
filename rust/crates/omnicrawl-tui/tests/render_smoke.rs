@@ -140,8 +140,11 @@ fn status_line_follows_retry_and_streaming() {
     let status_top = |lines: &[String]| {
         lines
             .iter()
-            .position(|line| line.starts_with('╭'))
-            .unwrap_or_else(|| panic!("应有一行方框上边框：{lines:?}"))
+            .position(|line| {
+                line.starts_with('─')
+                    && (line.contains("正在重试") || line.contains("正在调用"))
+            })
+            .unwrap_or_else(|| panic!("应有一行带上边框状态的横线：{lines:?}"))
     };
     state.apply(
         &HostEvent::RetryStatus(omnicrawl_ipc::bridge::MessagePayload {
@@ -173,18 +176,18 @@ fn status_line_follows_retry_and_streaming() {
 }
 
 #[test]
-fn input_group_is_boxed_and_the_status_sits_on_its_top_border() {
-    // 用户要求：任务清单 / 排队预览 / 提示 / 命令菜单 / 输入本体共用**一个方框**，
-    // 运行状态（`⠋ 正在调用 [ ESC ]`）写在方框上边框上，而不是留在会话流里。
+fn input_group_uses_thin_top_bottom_lines_and_the_status_sits_on_the_top_line() {
+    // 任务清单 / 排队预览 / 提示 / 命令菜单 / 输入本体共用**组上下两条细横线**，
+    // 无左右竖线、无圆角；运行状态（`⠋ 正在调用 [ ESC ]`）嵌在上横线上。
     let state = chatting_state();
     let lines = screen(&state, 80, 14);
     let top = lines
         .iter()
         .position(|line| line.contains("正在调用"))
-        .unwrap_or_else(|| panic!("状态应当出现在方框上边框上：{lines:?}"));
+        .unwrap_or_else(|| panic!("状态应当出现在上横线上：{lines:?}"));
     assert!(
-        lines[top].starts_with('╭') && lines[top].ends_with('╮'),
-        "状态行就是输入区方框的上边框：{:?}",
+        lines[top].starts_with('─') && lines[top].ends_with('─'),
+        "状态行就是输入区的上横线（细线，无圆角）：{:?}",
         lines[top]
     );
     assert!(
@@ -192,19 +195,21 @@ fn input_group_is_boxed_and_the_status_sits_on_its_top_border() {
         "运行中仍带 ESC 提示：{:?}",
         lines[top]
     );
-    // 会话流里不再有状态行：状态只出现这一次（方框边框上那次）。
+    // 会话流里不再有状态行：状态只出现这一次（上横线上那次）。
     assert_eq!(
         lines
             .iter()
             .filter(|line| line.contains("正在调用"))
             .count(),
         1,
-        "状态只应出现在方框边框上：{lines:?}"
+        "状态只应出现在上横线上：{lines:?}"
     );
-    // 输入本体与下边框都在，内容紧贴边框。
+    // 下横线是一条纯 `─` 横线，没有圆角或左右竖线。
     assert!(
-        lines.iter().any(|line| line.contains("╰")),
-        "应当有方框下边框：{lines:?}"
+        lines
+            .iter()
+            .any(|line| !line.is_empty() && line.chars().all(|ch| ch == '─')),
+        "应当有纯细线的下横线：{lines:?}"
     );
 }
 
@@ -313,9 +318,9 @@ fn block_cursor_sits_in_the_composer() {
         .draw(|frame| ui::render(frame, &state, None))
         .expect("渲染不应失败");
     // 光标是自绘的白色粗块（不再设终端光标）：
-    // 输入卡正文第一行 + 左缩进（只剩 1 格边框）+ 三个全角字的 6 列。
+    // 输入卡正文紧贴左边缘 + 三个全角字的 6 列。
     let buffer = terminal.backend().buffer();
-    let cell = &buffer[(1 + 6, 9)];
+    let cell = &buffer[(6, 9)];
     assert_eq!(
         cell.style().bg,
         Some(ratatui::style::Color::White),
@@ -346,7 +351,7 @@ fn terminal_cursor_follows_the_composer_caret() {
     let caret = state.composer_caret().expect("输入框在屏上时应有插入点");
     assert_eq!(
         caret,
-        ratatui::layout::Position::new(1 + 6, 9),
+        ratatui::layout::Position::new(6, 9),
         "插入点应是自绘粗块那一格"
     );
 
@@ -515,18 +520,18 @@ fn command_menu_renders_directly_above_the_composer() {
         .iter()
         .position(|line| line.contains("· 打开中文设置面板"))
         .unwrap_or_else(|| panic!("菜单项应当出现在屏幕上：{lines:?}"));
-    // 菜单行在方框之内，所以行首是边框 `│`，选中标记紧跟在它后面。
+    // 菜单行在输入区组内，没有左边框，选中标记紧贴左缘。
     assert!(
-        lines[menu_row].contains("│› /settings"),
+        lines[menu_row].starts_with("› /settings"),
         "唯一候选即选中项：{:?}",
         lines[menu_row]
     );
-    // 菜单**在输入区方框之内**（对映 Python `#composer-wrap`：菜单与输入共用一个框），
-    // 所以它下面一行直接就是框内的输入文本行，再下面一行才是方框下边框。
+    // 菜单**在输入区上下横线之间**（对映 Python `#composer-wrap`：菜单与输入共用一个组），
+    // 所以它下面一行直接就是框内的输入文本行，再下面一行才是下横线。
     let composer_row = menu_row + 1;
     assert!(
-        lines[composer_row + 1].contains('╰'),
-        "输入行下面应当是方框下边框：{:?}",
+        lines[composer_row + 1].starts_with('─'),
+        "输入行下面应当是细线下横线：{:?}",
         lines[composer_row + 1]
     );
 
@@ -699,10 +704,11 @@ fn subagent_window_page_matches_the_main_agent_layout() {
     assert!(text.contains("先看一眼仓库结构"), "{text}");
     assert!(text.contains("read src/lib.rs"), "{text}");
     assert!(text.contains("✓ 成功"), "{text}");
-    // 输入区方框：主代理的圆角框与占位文案。
-    assert!(text.contains('╭'), "缺少输入区方框：{text}");
+    // 输入区上下细横线：没有圆角，占位文案与状态行都在。
+    let thin_lines = lines.iter().filter(|line| line.starts_with('─')).count();
+    assert!(thin_lines >= 2, "缺少输入区上下横线：{text}");
     assert!(text.contains("输入消息或"), "缺少占位文案：{text}");
-    // 状态行写在方框上边框上。
+    // 状态行写在上横线上。
     assert!(text.contains("子代理 · batch-1"), "{text}");
 }
 
