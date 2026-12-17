@@ -147,7 +147,7 @@
     },
     {
       "input": "/absolute/x.jsonl",
-      "expected": "/absolute/x.jsonl"
+      "error": "会话路径必须是安全相对路径：/absolute/x.jsonl"
     },
     {
       "input": "sessions/notes.txt",

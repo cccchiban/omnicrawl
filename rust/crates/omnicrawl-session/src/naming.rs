@@ -107,6 +107,13 @@ pub fn path_from_json(value: &Value) -> Result<String, SessionStoreError> {
     normalize_relative_file_path(text)
 }
 
+/// Windows 盘符相对路径（`C:foo.jsonl`）不是绝对路径，但仍带驱动器前缀；
+/// 跨平台按字节识别，避免在非 Windows 上放行同类输入。
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// 校验并规范化转录文件路径：必须是不带 `..`、以 `.jsonl` 结尾的相对路径。
 pub fn normalize_relative_file_path(raw: &str) -> Result<String, SessionStoreError> {
     let trimmed = raw.trim();
@@ -116,9 +123,13 @@ pub fn normalize_relative_file_path(raw: &str) -> Result<String, SessionStoreErr
     let normalized = trimmed.replace('\\', "/");
     let path = Path::new(&normalized);
     let escapes_root = path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir));
+        || has_windows_drive_prefix(&normalized)
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        });
     if escapes_root {
         return Err(SessionStoreError::new(format!(
             "会话路径必须是安全相对路径：{raw}"
@@ -230,4 +241,24 @@ fn hex(bytes: &[u8]) -> String {
         text.push_str(&format!("{byte:02x}"));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_file_path_rejects_drive_and_root_prefixes() {
+        // Windows 盘符相对路径：不是绝对路径，但带驱动器前缀，必须拒绝。
+        assert!(normalize_relative_file_path("C:evil.jsonl").is_err());
+        assert!(normalize_relative_file_path("c:\\evil.jsonl").is_err());
+        assert!(normalize_relative_file_path("C:/evil.jsonl").is_err());
+        assert!(normalize_relative_file_path("/absolute/x.jsonl").is_err());
+        // 正常相对路径与反斜杠归一化保持不变。
+        assert_eq!(
+            normalize_relative_file_path("sessions\\20260918-030529-abcdef.jsonl")
+                .expect("安全相对路径应通过"),
+            "sessions/20260918-030529-abcdef.jsonl"
+        );
+    }
 }
