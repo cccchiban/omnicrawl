@@ -91,6 +91,15 @@ pub fn encode_request(
             "请求目标必须是 origin-form：{target}"
         )));
     }
+    // 请求行和自动补的 Host 头同样不能带换行，否则会被拼出额外的请求头。
+    if target.contains('\r') || target.contains('\n') {
+        return Err(Http1Error::Malformed(format!("请求目标包含换行：{target}")));
+    }
+    if authority.contains('\r') || authority.contains('\n') {
+        return Err(Http1Error::Malformed(format!(
+            "authority 包含换行：{authority}"
+        )));
+    }
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(method.as_bytes());
     out.push(b' ');
@@ -135,14 +144,24 @@ pub fn encode_request(
 ///
 /// 返回的 `usize` 是**头块消耗的字节数**（含结尾的空行），紧随其后的就是响应体。
 pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, Http1Error> {
-    let Some(end) = find_head_end(data) else {
-        // 头部上限防住「对端狂发头但没有空行」这种情况。
-        if data.len() > 64 * 1024 {
-            return Err(Http1Error::Malformed(
-                "响应头超过 64 KB 仍未结束".to_string(),
-            ));
+    const MAX_HEAD_BYTES: usize = 64 * 1024;
+    let end = match find_head_end(data) {
+        Some(end) => {
+            // 头部完整但超过了上限也要拒绝，不能只在“尚未读到空行”时才检查长度。
+            if end + 4 > MAX_HEAD_BYTES {
+                return Err(Http1Error::Malformed("响应头超过 64 KB".to_string()));
+            }
+            end
         }
-        return Ok(None);
+        None => {
+            // 头部上限防住「对端狂发头但没有空行」这种情况。
+            if data.len() > MAX_HEAD_BYTES {
+                return Err(Http1Error::Malformed(
+                    "响应头超过 64 KB 仍未结束".to_string(),
+                ));
+            }
+            return Ok(None);
+        }
     };
     let text = std::str::from_utf8(&data[..end])
         .map_err(|_| Http1Error::Malformed("响应头不是合法 UTF-8".to_string()))?;
@@ -268,7 +287,10 @@ pub fn decode_chunked(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, Http1Erro
                 }
             }
         }
-        let needed = offset + size + 2;
+        let needed = offset
+            .checked_add(size)
+            .and_then(|value| value.checked_add(2))
+            .ok_or_else(|| Http1Error::Malformed(format!("分块长度溢出：{line}")))?;
         if data.len() < needed {
             return Ok(None);
         }
@@ -331,6 +353,18 @@ mod tests {
         assert!(encode_request("GET", "/", "example.com", &injected, None).is_err());
         assert!(encode_request("", "/", "example.com", &headers(), None).is_err());
         assert!(encode_request("GE T", "/", "example.com", &headers(), None).is_err());
+        // 请求目标与自动补的 Host（authority）也不能借 CRLF 注入额外请求头。
+        assert!(encode_request(
+            "GET",
+            "/a\r\nX-Injected: 1",
+            "example.com",
+            &headers(),
+            None
+        )
+        .is_err());
+        assert!(
+            encode_request("GET", "/", "example.com\r\nX-Injected: 1", &headers(), None).is_err()
+        );
     }
 
     #[test]
@@ -461,5 +495,21 @@ mod tests {
         // 少了分块数据后的 CRLF。
         let error = decode_chunked(b"5\r\nhelloXX").expect_err("缺少 CRLF");
         assert!(matches!(error, Http1Error::Malformed(_)), "{error}");
+        // 超出 usize 的块长度必须报错，不能加法溢出 panic。
+        let error = decode_chunked(b"ffffffffffffffff\r\n").expect_err("长度溢出");
+        assert!(matches!(error, Http1Error::Malformed(_)), "{error}");
+    }
+
+    #[test]
+    fn an_oversized_complete_head_is_rejected() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+        raw.extend_from_slice(&vec![b'a'; 70 * 1024]);
+        raw.extend_from_slice(b"\r\n\r\n");
+        let error = parse_head(&raw).expect_err("超大头必须拒绝");
+        assert!(matches!(error, Http1Error::Malformed(_)), "{error}");
+        // 未超限但未结束仍返回 None。
+        let mut partial = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+        partial.extend_from_slice(&vec![b'a'; 10 * 1024]);
+        assert!(parse_head(&partial).expect("不算错误").is_none());
     }
 }

@@ -185,12 +185,12 @@ pub enum Frame {
         /// 头部块（HPACK 字节）。若 `end_headers` 为假，需继续收 CONTINUATION。
         fragment: Vec<u8>,
     },
-    /// PRIORITY：流依赖权重信息（本实现解析但不使用）。
+    /// PRIORITY：流依赖权重信息（本实现解析但不使用）。权重范围 1..=256，线上存 weight - 1。
     Priority {
         stream_id: u32,
         dependency: u32,
         exclusive: bool,
-        weight: u8,
+        weight: u16,
     },
     /// RST_STREAM：流号与错误码。
     RstStream { stream_id: u32, code: u32 },
@@ -317,7 +317,8 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>, FrameError> {
                 dependency |= 0x8000_0000;
             }
             payload.extend_from_slice(&dependency.to_be_bytes());
-            payload.push(weight.saturating_sub(1));
+            let wire_weight = weight.saturating_sub(1).min(255) as u8;
+            payload.push(wire_weight);
             (FrameType::Priority, *stream_id, 0)
         }
         Frame::RstStream { stream_id, code } => {
@@ -504,7 +505,7 @@ pub fn parse_frame(data: &[u8], max_frame_size: usize) -> Result<(Frame, usize),
                 stream_id,
                 dependency: dependency & 0x7fff_ffff,
                 exclusive: dependency & 0x8000_0000 != 0,
-                weight: payload[4].saturating_add(1),
+                weight: payload[4] as u16 + 1,
             }
         }
         Some(FrameType::RstStream) => {
@@ -656,8 +657,9 @@ pub fn parse_frame(data: &[u8], max_frame_size: usize) -> Result<(Frame, usize),
 fn strip_padding<'a>(body: &'a [u8], frame: &'static str) -> Result<&'a [u8], FrameError> {
     let (&pad, rest) = body.split_first().ok_or(FrameError::Truncated(frame))?;
     let pad = pad as usize;
-    // 填充长度必须严格小于剩余长度，否则连自己也装不下。
-    if pad >= rest.len() {
+    // RFC 9113 §6.1：只有填充长度 ≥ 整个帧载荷长度（1 + rest.len()）才非法；
+    // pad == rest.len()（整帧载荷全是填充、数据为空）是合法输入。
+    if pad > rest.len() {
         return Err(FrameError::BadLength {
             frame,
             len: rest.len(),
@@ -1035,6 +1037,68 @@ mod tests {
     }
 
     /// 实测响应里 pad length 大于剩余载荷长度时必须报错而不是切出空数据。
+    #[test]
+    fn padded_data_with_empty_data_is_accepted() {
+        // pad=0：载荷只有 Pad Length 一个字节，数据为空，RFC 合法。
+        let bytes = [
+            0,
+            0,
+            1,
+            0x0,
+            flags::PADDED | flags::END_STREAM,
+            0,
+            0,
+            0,
+            1,
+            0x00,
+        ];
+        let (frame, _) = parse_frame(&bytes, DEFAULT_MAX_FRAME_SIZE).expect("合法空数据帧");
+        match frame {
+            Frame::Data {
+                data,
+                end_stream,
+                wire_len,
+                ..
+            } => {
+                assert!(data.is_empty());
+                assert!(end_stream);
+                assert_eq!(wire_len, 1);
+            }
+            other => panic!("应为 DATA，得到 {other:?}"),
+        }
+        // pad == rest.len()：整帧载荷全是填充、数据为空，pad(1) < 载荷长度(2) 合法。
+        let bytes = [0, 0, 2, 0x0, flags::PADDED, 0, 0, 0, 1, 0x01, 0x00];
+        let (frame, _) = parse_frame(&bytes, DEFAULT_MAX_FRAME_SIZE).expect("全填充帧");
+        match frame {
+            Frame::Data { data, .. } => assert!(data.is_empty()),
+            other => panic!("应为 DATA，得到 {other:?}"),
+        }
+        // 真正超过载荷长度（pad=2, 载荷 2 字节）仍然拒绝。
+        let bytes = [0, 0, 2, 0x0, flags::PADDED, 0, 0, 0, 1, 0x02, 0x00];
+        assert!(matches!(
+            parse_frame(&bytes, DEFAULT_MAX_FRAME_SIZE),
+            Err(FrameError::BadLength { .. })
+        ));
+    }
+
+    #[test]
+    fn priority_weight_256_roundtrips() {
+        // 线上权重字节 0xff 表示权重 256（RFC 9113 §6.3）。
+        let bytes = [0, 0, 5, 0x2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xff];
+        let (frame, _) = parse_frame(&bytes, DEFAULT_MAX_FRAME_SIZE).expect("应当解析");
+        assert_eq!(
+            frame,
+            Frame::Priority {
+                stream_id: 1,
+                dependency: 0,
+                exclusive: false,
+                weight: 256,
+            }
+        );
+        let encoded = encode_frame(&frame).expect("应当编码");
+        assert_eq!(encoded[13], 0xff, "权重 256 应写回 0xff");
+    }
+
     #[test]
     fn data_padding_longer_than_the_payload_is_rejected() {
         let mut payload = vec![9u8, 0xab];
