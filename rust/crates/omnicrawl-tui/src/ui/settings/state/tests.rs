@@ -2374,9 +2374,68 @@ fn mcp_state() -> SettingsState {
                 enabled: true,
                 transport: "stdio".to_string(),
                 risk_level: "restricted".to_string(),
+                command: "npx".to_string(),
+                args: vec!["-y".to_string(), "fs-server".to_string()],
+                url: String::new(),
+                timeout_seconds: 30,
+                env: Vec::new(),
+                headers: Vec::new(),
             }],
         }),
     )
+}
+
+#[test]
+fn mcp_editor_shows_existing_server_configuration() {
+    let mut state = SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows()).with_mcp(McpSettingsValues {
+            enabled: true,
+            allow_external_network_tools: false,
+            require_confirmation_for_write: true,
+            require_confirmation_for_command: true,
+            audit_log_enabled: true,
+            timeout_seconds: 30,
+            servers: vec![McpServerRow {
+                name: "aoci".to_string(),
+                enabled: true,
+                transport: "stdio".to_string(),
+                risk_level: "restricted".to_string(),
+                command: r"D:\Tools\aoci\aoci-mcp.cmd".to_string(),
+                args: vec!["--mcp".to_string(), "two words".to_string()],
+                url: String::new(),
+                timeout_seconds: 360,
+                env: vec![("AOCI_FALLBACK_REPO".to_string(), r"D:\repo".to_string())],
+                headers: vec![("X-Token".to_string(), "abc".to_string())],
+            }],
+        }),
+    );
+    goto(&mut state, "mcp");
+    state.handle_key(KeyCode::Enter);
+    state.mcp.selected = MCP_ROW_SERVERS;
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Enter); // 打开已有条目的编辑器
+    let rows = state.mcp_editor_rows();
+    assert_eq!(rows[MCP_EDITOR_COMMAND].value, r"D:\Tools\aoci\aoci-mcp.cmd");
+    assert_eq!(rows[MCP_EDITOR_ARGS].value, r#"--mcp "two words""#);
+    assert_eq!(rows[MCP_EDITOR_TIMEOUT].value, "360");
+    assert_eq!(
+        rows[MCP_EDITOR_ENV].value,
+        r"AOCI_FALLBACK_REPO=D:\repo"
+    );
+    assert_eq!(rows[MCP_EDITOR_HEADERS].value, "X-Token=abc");
+}
+
+#[test]
+fn mcp_args_text_round_trips_through_shlex_split() {
+    let args = vec![
+        "--mcp".to_string(),
+        "two words".to_string(),
+        r"C:\Program Files\x".to_string(),
+        "a\"b".to_string(),
+    ];
+    let text = mcp_args_text(&args);
+    let parsed = omnicrawl_controllers::subagents::shlex_split(&text, true).unwrap();
+    assert_eq!(parsed, args);
 }
 
 #[test]

@@ -256,10 +256,19 @@ impl SettingsState {
             }
             McpChange::SaveServer(draft) => {
                 let row = McpServerRow {
-                    name: draft.name.clone(),
+                    name: draft.name.trim().to_string(),
                     enabled: draft.enabled,
                     transport: draft.transport.clone(),
                     risk_level: draft.risk_level.clone(),
+                    command: draft.command.clone(),
+                    args: omnicrawl_controllers::subagents::shlex_split(draft.args.trim(), true)
+                        .unwrap_or_else(|_| {
+                            draft.args.split_whitespace().map(str::to_string).collect()
+                        }),
+                    url: draft.url.clone(),
+                    timeout_seconds: draft.timeout_seconds,
+                    env: Vec::new(),
+                    headers: Vec::new(),
                 };
                 if let Some(original) = draft.original_name.as_deref() {
                     if let Some(slot) = self
@@ -305,6 +314,24 @@ impl SettingsState {
             }
         }
         self.mcp.status = message;
+    }
+
+    /// 宿主回填：按刚写盘的 MCP 配置重排设置页投影（写盘成功后调用）。
+    ///
+    /// 环境变量/请求头留空表示「保持磁盘原值」，草稿本身还原不出真值，因此统一回读一次；
+    /// 同时让编辑已有条目时看到的就是磁盘上的完整字段。
+    pub fn set_mcp(&mut self, values: McpSettingsValues) {
+        self.mcp.enabled = values.enabled;
+        self.mcp.network = values.allow_external_network_tools;
+        self.mcp.write = values.require_confirmation_for_write;
+        self.mcp.command = values.require_confirmation_for_command;
+        self.mcp.audit = values.audit_log_enabled;
+        self.mcp.timeout = values.timeout_seconds;
+        self.mcp.servers = values.servers;
+        self.mcp.server_selected = self
+            .mcp
+            .server_selected
+            .min(self.mcp.servers.len().saturating_sub(1));
     }
 
     /// 应用失败：值保持不变（界面回落到原值），只显示失败文本。

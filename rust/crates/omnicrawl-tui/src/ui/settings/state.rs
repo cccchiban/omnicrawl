@@ -323,12 +323,50 @@ pub enum SubagentChange {
 }
 
 /// MCP 设置页的一个 Server 行（对映 Python 的 `MCPServerListPane` 行）。
+///
+/// 列表只画前四项；`command` 起到 `headers` 的字段是编辑已有条目时的初值——
+/// 缺了它们，编辑器会把已配置的命令/参数/URL/超时/环境变量/请求头显示成空，
+/// 保存时还会把磁盘上的原配置一并覆盖。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerRow {
     pub name: String,
     pub enabled: bool,
     pub transport: String,
     pub risk_level: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: String,
+    pub timeout_seconds: i64,
+    pub env: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+}
+
+/// 参数列表 → 编辑器里的命令行：含空白/引号/反斜杠的项用双引号包起来，
+/// 与保存侧 `shlex_split(posix=true)` 的解析口径互逆。
+pub fn mcp_args_text(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            let needs_quote = arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\'));
+            if needs_quote {
+                format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 键值表 → 编辑器里的 `KEY=VALUE;KEY=VALUE` 文本（保存侧按同一格式解析）。
+pub fn mcp_pairs_text(pairs: &[(String, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// MCP 设置页的初始值（全局开关/策略 + Server 列表）。
@@ -377,15 +415,20 @@ pub struct McpServerDraft {
 }
 
 impl McpServerDraft {
-    /// 从已有行建草稿（`原值` 只能拿得到展示字段，其余保持空/默认，宿主保存时补全）。
+    /// 从已有行建草稿：列表行已带完整配置字段，编辑器打开就能看到磁盘上的原值。
     pub fn from_row(row: &McpServerRow) -> Self {
         Self {
             name: row.name.clone(),
             enabled: row.enabled,
             transport: row.transport.clone(),
+            command: row.command.clone(),
+            args: mcp_args_text(&row.args),
+            url: row.url.clone(),
+            timeout_seconds: row.timeout_seconds,
             risk_level: row.risk_level.clone(),
+            env: mcp_pairs_text(&row.env),
+            headers: mcp_pairs_text(&row.headers),
             original_name: Some(row.name.clone()),
-            ..Self::default()
         }
     }
 }

@@ -29,7 +29,7 @@ pub use state::{
     DecisionField, DecisionFormView, DecisionLocalChange, DecisionLocalRow, DecisionLocalValues,
     DecisionRow, DecisionSwitchRow, Dropdown, DropdownField, EmbeddingChannelKind,
     EmbeddingField, EmbeddingFormView, EmbeddingRow, FetcherRow, Focus, McpChange, McpEditorRowView,
-    McpRowView, McpServerDraft, McpServerRow,
+    mcp_args_text, mcp_pairs_text, McpRowView, McpServerDraft, McpServerRow,
     McpSettingsValues, WorklogRow, MemoryRow, ModelParamRow, OptionValue, Pane, SessionRow,
     SettingsChange,
     SettingsEvent,

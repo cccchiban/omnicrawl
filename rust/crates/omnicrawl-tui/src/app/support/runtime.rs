@@ -122,6 +122,20 @@ pub(crate) fn mcp_values_from_config(
                 enabled: server.enabled,
                 transport: server.transport.clone(),
                 risk_level: server.risk_level.clone(),
+                command: server.command.clone().unwrap_or_default(),
+                args: server.args.clone(),
+                url: server.url.clone().unwrap_or_default(),
+                timeout_seconds: server.timeout_seconds,
+                env: server
+                    .env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+                headers: server
+                    .headers
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
             })
             .collect(),
     }

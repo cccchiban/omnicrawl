@@ -351,10 +351,12 @@ impl App {
             Some(SettingsEvent::Close) => self.settings = None,
             Some(SettingsEvent::Apply(change)) => {
                 let outcome = self.apply_settings_change(&change);
+                let mut mcp_saved = false;
                 if let Some(settings) = self.settings.as_mut() {
                     match outcome {
                         Ok(message) => {
                             settings.apply_succeeded(&change, message);
+                            mcp_saved = matches!(change, SettingsChange::Mcp(_));
                             // 联网搜索的凭据只在磁盘上有明文：保存后用真实配置覆盖本页的投影，
                             // 顺带把草稿里刚录入的明文换成掩码。
                             if matches!(
@@ -389,6 +391,15 @@ impl App {
                             }
                         }
                         Err(message) => settings.apply_failed(message),
+                    }
+                }
+                // MCP 写盘成功后按磁盘真值回填一次：环境变量/请求头的「留空＝保持原值」
+                // 只有回读才能还原，否则界面会显示空白而磁盘仍有旧值。
+                // 保存失败时保留编辑草稿，不能被磁盘旧值覆盖掉。
+                if mcp_saved {
+                    let values = self.mcp_settings_values(&ConfigEnvironment::from_process());
+                    if let Some(settings) = self.settings.as_mut() {
+                        settings.set_mcp(values);
                     }
                 }
                 // 面板保存已经把新值应用到运行期，这里重取基线：否则下一帧的热应用会把它
