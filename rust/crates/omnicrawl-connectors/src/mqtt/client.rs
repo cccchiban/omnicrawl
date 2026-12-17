@@ -152,7 +152,8 @@ impl MqttClient {
             &password,
             config.keepalive_seconds.min(u16::MAX as u64) as u16,
             true,
-        );
+        )
+        .map_err(|error| format!("构造 CONNECT 报文失败：{error}"))?;
         client.write_all(&connect)?;
         match client.read_packet() {
             Ok(Packet::ConnAck { return_code, .. }) if return_code == 0 => Ok(client),
@@ -171,7 +172,8 @@ impl MqttClient {
             return Ok(());
         }
         let packet_id = self.take_packet_id();
-        let packet = codec::subscribe_packet(packet_id, topics, qos);
+        let packet = codec::subscribe_packet(packet_id, topics, qos)
+            .map_err(|error| format!("构造 SUBSCRIBE 报文失败：{error}"))?;
         self.write_all(&packet)?;
         match self.read_packet() {
             Ok(Packet::SubAck { codes, .. }) => {
@@ -187,13 +189,16 @@ impl MqttClient {
 
     /// 确认一条入站 QoS1 发布：不确认 broker 会按重传策略反复投递。
     pub fn ack_publish(&mut self, packet_id: u16) -> Result<(), String> {
-        self.write_all(&codec::puback_packet(packet_id))
+        let packet =
+            codec::puback_packet(packet_id).map_err(|error| format!("构造 PUBACK 报文失败：{error}"))?;
+        self.write_all(&packet)
     }
 
     /// 发布一条报文。QoS1 的 PUBACK 不在这里等：真正的执行结果以设备回执主题为准。
     pub fn publish(&mut self, topic: &str, payload: &[u8], qos: u8) -> Result<u16, String> {
         let packet_id = self.take_packet_id();
-        let packet = codec::publish_packet(topic, payload, qos, Some(packet_id), false);
+        let packet = codec::publish_packet(topic, payload, qos, Some(packet_id), false)
+            .map_err(|error| format!("构造 PUBLISH 报文失败：{error}"))?;
         self.write_all(&packet)?;
         Ok(packet_id)
     }
@@ -232,14 +237,18 @@ impl MqttClient {
             }
             return Ok(());
         }
-        self.write_all(&codec::pingreq_packet())?;
+        let packet = codec::pingreq_packet()
+            .map_err(|error| format!("构造 PINGREQ 报文失败：{error}"))?;
+        self.write_all(&packet)?;
         self.ping_sent_at = Some(Instant::now());
         Ok(())
     }
 
     /// 正常断开：发 DISCONNECT（发不出去也不影响退出）。
     pub fn disconnect(&mut self) {
-        let _ = self.write_all(&codec::disconnect_packet());
+        if let Ok(packet) = codec::disconnect_packet() {
+            let _ = self.write_all(&packet);
+        }
     }
 
     fn take_packet_id(&mut self) -> u16 {

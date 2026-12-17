@@ -64,7 +64,7 @@ fn spawn_broker(listener: TcpListener, received: Arc<Mutex<Vec<Value>>>) -> thre
             Packet::Other { packet_type } => assert_eq!(packet_type, codec::CONNECT),
             other => panic!("期望 CONNECT，收到 {other:?}"),
         }
-        write(&mut socket, &codec::connack_packet(false, 0));
+        write(&mut socket, &codec::connack_packet(false, 0).expect("connack"));
 
         let packet_id = match codec::read_packet(&mut reader).expect("subscribe") {
             Packet::Subscribe { packet_id, topics } => {
@@ -73,7 +73,7 @@ fn spawn_broker(listener: TcpListener, received: Arc<Mutex<Vec<Value>>>) -> thre
             }
             other => panic!("期望 SUBSCRIBE，收到 {other:?}"),
         };
-        write(&mut socket, &codec::suback_packet(packet_id, &[1]));
+        write(&mut socket, &codec::suback_packet(packet_id, &[1]).expect("suback"));
 
         write(
             &mut socket,
@@ -83,7 +83,8 @@ fn spawn_broker(listener: TcpListener, received: Arc<Mutex<Vec<Value>>>) -> thre
                 0,
                 None,
                 false,
-            ),
+            )
+            .expect("publish"),
         );
 
         let body = loop {
@@ -100,7 +101,7 @@ fn spawn_broker(listener: TcpListener, received: Arc<Mutex<Vec<Value>>>) -> thre
                     ..
                 } => {
                     if qos > 0 {
-                        write(&mut socket, &codec::puback_packet(packet_id.expect("packet id")));
+                        write(&mut socket, &codec::puback_packet(packet_id.expect("packet id")).expect("puback"));
                     }
                     if topic == "farm/3/command" {
                         break payload;
@@ -117,7 +118,7 @@ fn spawn_broker(listener: TcpListener, received: Arc<Mutex<Vec<Value>>>) -> thre
         let ack = format!("{{\"request_id\":\"{request_id}\",\"ok\":true}}");
         write(
             &mut socket,
-            &codec::publish_packet("farm/3/ack", ack.as_bytes(), 0, None, false),
+            &codec::publish_packet("farm/3/ack", ack.as_bytes(), 0, None, false).expect("publish"),
         );
         thread::sleep(Duration::from_millis(300));
     })

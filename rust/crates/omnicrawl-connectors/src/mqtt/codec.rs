@@ -23,6 +23,9 @@ pub const DISCONNECT: u8 = 14;
 /// 单个报文体的上限：遥测都是小 JSON，超过它一定是异常输入。
 pub const MAX_PACKET_BYTES: usize = 1024 * 1024;
 
+/// MQTT 剩余长度字段最多 4 字节可变长整数，最大值为 `0xFF 0xFF 0xFF 0x7F`。
+pub const MAX_REMAINING_LENGTH: usize = 268_435_455;
+
 /// 解析后的入站报文（只覆盖本 crate 关心的类型）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Packet {
@@ -70,7 +73,15 @@ pub fn connack_reason(code: u8) -> &'static str {
 }
 
 /// 变长剩余长度编码（每字节 7 位，最高位表示后续还有字节）。
-pub fn encode_remaining_length(mut length: usize) -> Vec<u8> {
+///
+/// 超过 4 字节可表示范围（[`MAX_REMAINING_LENGTH`]）时返回错误，避免输出非法报文。
+pub fn encode_remaining_length(mut length: usize) -> io::Result<Vec<u8>> {
+    if length > MAX_REMAINING_LENGTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("MQTT 剩余长度超出 4 字节上限：{length}"),
+        ));
+    }
     let mut out = Vec::with_capacity(4);
     loop {
         let mut byte = (length % 128) as u8;
@@ -83,23 +94,31 @@ pub fn encode_remaining_length(mut length: usize) -> Vec<u8> {
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 /// 拼一个完整报文：固定头 + 剩余长度 + 报文体。
-fn frame(packet_type: u8, flags: u8, body: Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(body.len() + 5);
+fn frame(packet_type: u8, flags: u8, body: Vec<u8>) -> io::Result<Vec<u8>> {
+    let remaining = encode_remaining_length(body.len())?;
+    let mut out = Vec::with_capacity(body.len() + 1 + remaining.len());
     out.push((packet_type << 4) | (flags & 0x0f));
-    out.extend_from_slice(&encode_remaining_length(body.len()));
+    out.extend_from_slice(&remaining);
     out.extend_from_slice(&body);
-    out
+    Ok(out)
 }
 
 /// MQTT UTF-8 字符串：两字节长度前缀 + 字节。
-fn push_string(out: &mut Vec<u8>, text: &str) {
+fn push_string(out: &mut Vec<u8>, text: &str) -> io::Result<()> {
     let bytes = text.as_bytes();
+    if bytes.len() > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("MQTT 字符串长度超出 2 字节上限：{} 字节", bytes.len()),
+        ));
+    }
     out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
     out.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// CONNECT：协议名/版本 + 连接标志 + keepalive + 载荷（client_id、用户名、密码）。
@@ -111,9 +130,9 @@ pub fn connect_packet(
     password: &str,
     keepalive_seconds: u16,
     clean_session: bool,
-) -> Vec<u8> {
+) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
-    push_string(&mut body, "MQTT");
+    push_string(&mut body, "MQTT")?;
     body.push(4); // 协议级别：3.1.1
     let mut flags = 0u8;
     if clean_session {
@@ -128,32 +147,38 @@ pub fn connect_packet(
     }
     body.push(flags);
     body.extend_from_slice(&keepalive_seconds.to_be_bytes());
-    push_string(&mut body, client_id);
+    push_string(&mut body, client_id)?;
     if !username.is_empty() {
-        push_string(&mut body, username);
+        push_string(&mut body, username)?;
     }
     if !password.is_empty() {
-        push_string(&mut body, password);
+        push_string(&mut body, password)?;
     }
     frame(CONNECT, 0, body)
 }
 
 /// SUBSCRIBE：固定头低 4 位必须是 0b0010。
-pub fn subscribe_packet(packet_id: u16, topics: &[String], qos: u8) -> Vec<u8> {
+pub fn subscribe_packet(packet_id: u16, topics: &[String], qos: u8) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     body.extend_from_slice(&packet_id.to_be_bytes());
     for topic in topics {
-        push_string(&mut body, topic);
+        push_string(&mut body, topic)?;
         body.push(qos.min(2));
     }
     frame(SUBSCRIBE, 0x02, body)
 }
 
 /// PUBLISH：QoS1 带 packet_id，QoS0 不带。
-pub fn publish_packet(topic: &str, payload: &[u8], qos: u8, packet_id: Option<u16>, retain: bool) -> Vec<u8> {
+pub fn publish_packet(
+    topic: &str,
+    payload: &[u8],
+    qos: u8,
+    packet_id: Option<u16>,
+    retain: bool,
+) -> io::Result<Vec<u8>> {
     let qos = qos.min(2);
     let mut body = Vec::new();
-    push_string(&mut body, topic);
+    push_string(&mut body, topic)?;
     if qos > 0 {
         body.extend_from_slice(&packet_id.unwrap_or(1).to_be_bytes());
     }
@@ -166,12 +191,12 @@ pub fn publish_packet(topic: &str, payload: &[u8], qos: u8, packet_id: Option<u1
 }
 
 /// PUBACK：QoS1 发布的确认。
-pub fn puback_packet(packet_id: u16) -> Vec<u8> {
+pub fn puback_packet(packet_id: u16) -> io::Result<Vec<u8>> {
     frame(PUBACK, 0, packet_id.to_be_bytes().to_vec())
 }
 
 /// CONNACK：broker 侧握手回应（测试与本地假 broker 用）。
-pub fn connack_packet(session_present: bool, return_code: u8) -> Vec<u8> {
+pub fn connack_packet(session_present: bool, return_code: u8) -> io::Result<Vec<u8>> {
     frame(
         CONNACK,
         0,
@@ -180,17 +205,17 @@ pub fn connack_packet(session_present: bool, return_code: u8) -> Vec<u8> {
 }
 
 /// SUBACK：按订阅顺序回每个主题的授予 QoS，0x80 表示拒绝。
-pub fn suback_packet(packet_id: u16, codes: &[u8]) -> Vec<u8> {
+pub fn suback_packet(packet_id: u16, codes: &[u8]) -> io::Result<Vec<u8>> {
     let mut body = packet_id.to_be_bytes().to_vec();
     body.extend_from_slice(codes);
     frame(SUBACK, 0, body)
 }
 
-pub fn pingreq_packet() -> Vec<u8> {
+pub fn pingreq_packet() -> io::Result<Vec<u8>> {
     frame(PINGREQ, 0, Vec::new())
 }
 
-pub fn disconnect_packet() -> Vec<u8> {
+pub fn disconnect_packet() -> io::Result<Vec<u8>> {
     frame(DISCONNECT, 0, Vec::new())
 }
 
@@ -341,20 +366,40 @@ mod tests {
 
     #[test]
     fn remaining_length_matches_the_spec_table() {
-        assert_eq!(encode_remaining_length(0), vec![0]);
-        assert_eq!(encode_remaining_length(127), vec![127]);
-        assert_eq!(encode_remaining_length(128), vec![0x80, 0x01]);
-        assert_eq!(encode_remaining_length(16383), vec![0xff, 0x7f]);
-        assert_eq!(encode_remaining_length(16384), vec![0x80, 0x80, 0x01]);
+        assert_eq!(encode_remaining_length(0).unwrap(), vec![0]);
+        assert_eq!(encode_remaining_length(127).unwrap(), vec![127]);
+        assert_eq!(encode_remaining_length(128).unwrap(), vec![0x80, 0x01]);
+        assert_eq!(encode_remaining_length(16383).unwrap(), vec![0xff, 0x7f]);
+        assert_eq!(encode_remaining_length(16384).unwrap(), vec![0x80, 0x80, 0x01]);
         assert_eq!(
-            encode_remaining_length(2_097_151),
+            encode_remaining_length(2_097_151).unwrap(),
             vec![0xff, 0xff, 0x7f]
+        );
+        assert_eq!(
+            encode_remaining_length(MAX_REMAINING_LENGTH).unwrap(),
+            vec![0xff, 0xff, 0xff, 0x7f]
         );
     }
 
     #[test]
+    fn remaining_length_over_four_bytes_is_rejected() {
+        let error = encode_remaining_length(MAX_REMAINING_LENGTH + 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn string_longer_than_u16_is_rejected() {
+        let huge_topic = "a".repeat(u16::MAX as usize + 1);
+        let error = publish_packet(&huge_topic, b"{}", 0, None, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let error = connect_packet(&huge_topic, "", "", 60, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn connect_carries_protocol_level_and_credentials() {
-        let bytes = connect_packet("oc-farm", "user", "pass", 120, true);
+        let bytes = connect_packet("oc-farm", "user", "pass", 120, true)
+            .expect("构造 CONNECT");
         assert_eq!(bytes[0], CONNECT << 4);
         // 协议名 "MQTT" 紧跟在剩余长度之后。
         assert_eq!(bytes[2], 0x00);
@@ -370,7 +415,7 @@ mod tests {
 
     #[test]
     fn connect_without_credentials_clears_both_flags() {
-        let bytes = connect_packet("oc-farm", "", "", 60, true);
+        let bytes = connect_packet("oc-farm", "", "", 60, true).expect("构造 CONNECT");
         assert_eq!(bytes[9] & 0b1100_0000, 0);
         assert_eq!(bytes[9] & 0b0000_0010, 0b10);
     }
@@ -378,7 +423,8 @@ mod tests {
     #[test]
     fn publish_round_trips_with_qos_one() {
         let payload = br#"{"temp":31.2}"#;
-        let bytes = publish_packet("farm/3/env", payload, 1, Some(7), false);
+        let bytes = publish_packet("farm/3/env", payload, 1, Some(7), false)
+            .expect("构造 PUBLISH");
         let mut reader = ByteCursor::new(bytes);
         match read_packet(&mut reader).expect("decode publish") {
             Packet::Publish {
@@ -402,7 +448,8 @@ mod tests {
 
     #[test]
     fn publish_qos_zero_has_no_packet_id() {
-        let bytes = publish_packet("farm/1/env", b"{}", 0, None, true);
+        let bytes = publish_packet("farm/1/env", b"{}", 0, None, true)
+            .expect("构造 PUBLISH");
         let mut reader = ByteCursor::new(bytes);
         match read_packet(&mut reader).expect("decode publish") {
             Packet::Publish {
@@ -417,7 +464,8 @@ mod tests {
 
     #[test]
     fn subscribe_has_reserved_flags_and_qos_byte() {
-        let bytes = subscribe_packet(3, &["farm/+/env".to_string()], 1);
+        let bytes = subscribe_packet(3, &["farm/+/env".to_string()], 1)
+            .expect("构造 SUBSCRIBE");
         assert_eq!(bytes[0] & 0x0f, 0x02);
         assert_eq!(bytes[1] as usize, 2 + 2 + "farm/+/env".len() + 1);
     }
