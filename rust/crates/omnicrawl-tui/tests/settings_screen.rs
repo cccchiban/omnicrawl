@@ -1296,7 +1296,7 @@ fn menu_rows_use_white_text() {
     assert_eq!(checked, 1, "应当找到一行「工具设置」");
 }
 
-/// 沙盒页要真的画出来：一级项在左栏、右侧是 12 行字段。
+/// 沙盒页要真的画出来：一级项在左栏、右侧是 13 行字段。
 ///
 /// 字段多于一屏能显示的宽度不测（纵向滚动是既有表单页的公共逻辑），
 /// 这里只保证「页能打开、行数对、标签对」，防止加了一级项却没接渲染。
@@ -1310,7 +1310,7 @@ fn sandbox_page_renders_its_fields() {
     assert!(left.contains("沙盒"), "左栏应有一级项「沙盒」");
     assert_eq!(state.pane(), Pane::Form(FormKind::Sandbox));
 
-    // 12 个字段要同时在右侧可见：字段表与渲染共用同一份 `specs()`，漏接会在这里暴露。
+    // 13 个字段要同时在右侧可见：字段表与渲染共用同一份 `specs()`，漏接会在这里暴露。
     let buffer = draw(&state, WIDTH, HEIGHT);
     let right = text_of(&buffer, LEFT_COLUMN_WIDTH, WIDTH);
     for label in [
@@ -1326,6 +1326,7 @@ fn sandbox_page_renders_its_fields() {
         "进程上限",
         "内存上限（MB）",
         "CPU 速率上限（%）",
+        "沙盒外自动审查",
     ] {
         assert!(
             right.contains(label),

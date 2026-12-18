@@ -33,6 +33,13 @@ GPT 系列的 `openai_responses` 渠道默认使用 `POST /responses/compact`，
 其余错误写 `session_interrupted`（`{user_text, pending_user_text, reason}`）。因此「报错 → ESC →
 再发一句」时，下一轮照样看得到上一轮的任务与已执行的工具，而不是把整轮丢在转录之外。
 
+**从中断处续跑（`turn.submit` 的 `resume`）**：宿主取消后的 `[ 继续 ]` 不再发一条合成提示词。
+内核照常按转录重建历史，摘掉末尾的取消/中断占位助手消息（未返回结果的悬空工具调用已由投影补成
+「已中断」工具结果），随后不追加 `user_message`、不读 `user_text`，直接用同一段历史重入模型循环：
+断在模型请求上时发出去的请求与原请求逐字相同，断在工具之后时就是接着那次循环继续。转录里记一条
+`turn_resumed`，投影据此永久摘掉上一轮取消留下的占位，续跑收尾的 `reload_history`、重启恢复与
+实际请求保持逐字一致；找不到可续的尾巴（没有中断回合）时以 `INVALID_PARAMS` 拒绝，不发任何请求。
+
 **自动重试（刻意偏离 Python）**：`omnicrawl-llm` 的 `is_retryable_model_request_error` 只重试
 408/409/429/5xx 与传输层文案（与 Python 同表），而内核这一层把**任何非取消的请求失败**都先按
 0.4s→0.8s→1.6s→封顶 2s 退避重试，最多 `initialize.model.request_retry_count`（缺省 5）次：
@@ -178,7 +185,7 @@ Python 侧目前是把原名直接发出去（`tool_specs_to_openai_functions` �
 ## 工具输出压缩旁路
 
 `[tool_output_compression]` 启用时，内核在拿到宿主回传的整批观察后会额外跑一次压缩请求：
-只有 `bash` / `powershell` / `git` / `grep` 且模型可见文本达到 `min_chars` 的结果才送压；
+只有 `bash` / `powershell` 且模型可见文本达到 `min_chars` 的结果才送压；
 模型请求带内置系统提示（`omnicrawl/templates/tool_output_compression_system.md`，编译期嵌入）与
 `<<<TOOL_OUTPUT_START>>>` 包裹，`thinking_enabled=false` 时显式下发 `reasoning_effort=none`。
 模型没把文本压小、返回工具调用或空文本、请求失败都保留原文；采纳时观察正文换成精简文本，

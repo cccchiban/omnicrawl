@@ -40,7 +40,9 @@ use crate::review::{needs_review, review_tool_call, ReviewContext, ReviewOptions
 use crate::tools::decision_choice::{chosen_option, CustodyContext, CustodyOptions};
 use crate::tools::decision_prune::{evicted_call_ids_for, PruneOptions};
 use crate::tools::suggestion::{insert_suggestions, suggestion_lines, SuggestOptions};
-use crate::tools::{RegistryOptions, ToolRegistry};
+use crate::tools::{
+    call_timeout_seconds, deadline_after_seconds, RegistryOptions, ToolRegistry,
+};
 
 /// 握手响应最多等这么久；内核启动即刻回帧，卡住说明进程有问题。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -654,6 +656,7 @@ impl TurnRunner {
             user_text: text.to_string(),
             images: images.to_vec(),
             retry: false,
+            resume: false,
             // 后台回合由 `turn_id` 前缀识别：审批面与工具闸都按同一前缀收紧，
             // 避免“自动唤醒”绕过用户对写操作的授权。
             background: crate::wake::is_background_turn(turn_id),
@@ -861,7 +864,11 @@ impl TurnRunner {
     ) -> Vec<AgentLoopObservation> {
         let original = Arc::clone(&self.registry);
         if let Some(root) = batch.workspace_root.as_deref().filter(|root| !root.trim().is_empty()) {
-            match ToolRegistry::new(root, &self.registry_options, self.options.command_timeout_seconds) {
+            // 隔离工作区的工具表必须继续挂在同一份取消令牌上，否则 Esc / 超时无法终止
+            // 子进程树；工作区隔离不改变取消语义。
+            let mut options = self.registry_options.clone();
+            options.cancel = Some(self.registry.cancel_token());
+            match ToolRegistry::new(root, &options, self.options.command_timeout_seconds) {
                 Ok(registry) => self.registry = Arc::new(registry),
                 Err(error) => return batch.calls.iter().map(|call| {
                     let message = format!("隔离工具表构建失败：{}", error.message);
@@ -897,6 +904,11 @@ impl TurnRunner {
         } else {
             self.options.approval
         };
+        // 沙盒外自动审查只用于正常用户回合：后台唤醒、子代理与 Computer Use 子回合
+        // （`is_subagent_turn` 含 Computer Use 前缀）一律不自动批准，保持原闸门行为。
+        let escape_auto_review_allowed = self.options.approval == ApprovalMode::Review
+            && !background
+            && !host::is_subagent_turn(&batch.turn_id);
         let mut todos: Vec<TodoItem> = Vec::new();
         let mut paused = false;
         let (sender, completions) = mpsc::channel::<JobDone>();
@@ -1016,7 +1028,17 @@ impl TurnRunner {
                     // 逐调用的闸只剩审查模型：判定为 Review 的调用（删除类、下载并执行类、
                     // 高风险 Git）被拒就不进执行层，直接按拒绝结果回填。
                     let mut blocked: Vec<usize> = Vec::new();
+                    let mut cancelled = false;
                     for (index, call) in jobs.iter_mut() {
+                        if control.is_cancelled() {
+                            cancelled = true;
+                            break;
+                        }
+                        // 正常用户回合里满足自动审查前提的沙盒外请求交给 run_jobs 的
+                        // 专用执行入口；这里不再走普通审查，避免同一调用被双审。
+                        if escape_auto_review_allowed && self.registry.auto_reviews_escape(call) {
+                            continue;
+                        }
                         if let Err(reason) = self.review_gate(call, facts) {
                             // 审查拒绝与人工拒绝同属「未批准」：同样落 MCP 审计。
                             host::record_mcp_denial(
@@ -1027,7 +1049,17 @@ impl TurnRunner {
                             );
                             pending.record_result(*index, host::denied_with_reason(&reason), None);
                             blocked.push(*index);
+                            continue;
                         }
+                        // 普通审查本身可能耗时：审查期间收到取消就不再排入执行。
+                        if control.is_cancelled() {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    if cancelled {
+                        pending.fill_cancelled();
+                        blocked.extend(jobs.iter().map(|(index, _)| *index));
                     }
                     if !blocked.is_empty() {
                         jobs.retain(|(index, _)| !blocked.contains(index));
@@ -1042,7 +1074,18 @@ impl TurnRunner {
                         }
                     }
                     if !jobs.is_empty() {
-                        self.run_jobs(jobs, &completions, &sender, &mut pending, control);
+                        self.run_jobs(
+                            jobs,
+                            &completions,
+                            &sender,
+                            &mut pending,
+                            control,
+                            batch.step,
+                            escape_auto_review_allowed,
+                            &mut started,
+                            &mut finished,
+                            on_event,
+                        );
                     }
                     flush_settled(&pending, batch.step, &mut started, &mut finished, on_event);
                     step = advance(
@@ -1067,7 +1110,8 @@ impl TurnRunner {
         pending.observations(self.options.attach_vision_images)
     }
 
-    /// 本批调用一个一线程并发执行，按批次绝对截止时间收口未完成的调用。
+    /// 本批调用一个一线程并发执行，按每个调用自己的超时独立收口。
+    #[allow(clippy::too_many_arguments)]
     fn run_jobs(
         &mut self,
         jobs: Vec<(usize, ToolCall)>,
@@ -1075,18 +1119,106 @@ impl TurnRunner {
         sender: &Sender<JobDone>,
         pending: &mut PendingBatch,
         control: &TurnControl,
+        batch_step: usize,
+        escape_auto_review_allowed: bool,
+        started: &mut [bool],
+        finished: &mut [bool],
+        on_event: &mut dyn FnMut(HostEvent),
     ) {
         if jobs.is_empty() {
             return;
         }
-        let deadline =
-            Instant::now() + Duration::from_secs(self.options.tool_timeout_seconds.max(1) as u64);
+        if control.is_cancelled() {
+            pending.fill_cancelled();
+            return;
+        }
+        let default_command_timeout = self.options.command_timeout_seconds;
+        let batch_timeout = self.options.tool_timeout_seconds;
+        let mut running: Vec<RunningJob> = Vec::with_capacity(jobs.len());
         for (index, call) in jobs {
-            run_job(Arc::clone(&self.registry), sender.clone(), index, call);
+            let timeout_seconds = call_timeout_seconds(
+                &call.name,
+                &call.arguments,
+                default_command_timeout,
+                batch_timeout,
+            );
+            let deadline = deadline_after_seconds(timeout_seconds);
+            let cancel = self.registry.cancel_token().fork();
+            running.push(RunningJob {
+                index,
+                timeout_seconds,
+                deadline,
+                cancel: cancel.clone(),
+                resolved: false,
+            });
+            let escape_review = (escape_auto_review_allowed
+                && self.registry.auto_reviews_escape(&call))
+                .then(|| (self.options.review.clone(), self.review_context.clone()));
+            run_job(
+                Arc::clone(&self.registry),
+                sender.clone(),
+                index,
+                call,
+                cancel,
+                escape_review,
+            );
         }
         loop {
+            if control.is_cancelled() {
+                for job in &mut running {
+                    if !job.resolved {
+                        job.cancel.cancel();
+                    }
+                }
+                pending.fill_cancelled();
+                return;
+            }
+            // 超时按调用分别判定：同一批里显式长时限的 shell 不被批次超时截断，
+            // 短时限与其它工具各自按自己的截止时间收口。
+            let now = Instant::now();
+            let mut timed_out = false;
+            for job in running.iter_mut() {
+                if job.resolved {
+                    continue;
+                }
+                if pending.has_result(job.index) {
+                    job.resolved = true;
+                    continue;
+                }
+                if job.deadline.is_some_and(|deadline| now >= deadline) {
+                    job.resolved = true;
+                    // 先取消对应调用令牌：shell 进程树会立即被回收，不等后台线程自然结束。
+                    job.cancel.cancel();
+                    if pending
+                        .fill_timeout_for(job.index, job.timeout_seconds)
+                        .is_some()
+                    {
+                        timed_out = true;
+                        diagnostics::warn(format!(
+                            "[host] 工具调用 #{} 执行超过 {} 秒仍未完成，已按超时回收等待。",
+                            job.index, job.timeout_seconds
+                        ));
+                    }
+                }
+            }
+            if timed_out {
+                flush_settled(pending, batch_step, started, finished, on_event);
+            }
+            if pending.is_ready() {
+                return;
+            }
             match completions.recv_timeout(POLL_INTERVAL) {
                 Ok(done) => {
+                    // 超时/中断先回填的槽位不允许被迟到回执覆盖。
+                    if pending.has_result(done.index) {
+                        continue;
+                    }
+                    if let Some(job) = running.iter_mut().find(|job| job.index == done.index) {
+                        if job.resolved {
+                            continue;
+                        }
+                        job.resolved = true;
+                    }
                     // 顾问答复是提问托管判断「该选哪一项」的上下文，整批回填前先记下来。
                     if done.tool == crate::tools::advisor::ADVISOR_TOOL_NAME && done.result.ok {
                         self.custody_context
@@ -1094,29 +1226,12 @@ impl TurnRunner {
                             .push(done.result.output.clone());
                     }
                     pending.record_result(done.index, done.result, done.vision);
+                    flush_settled(pending, batch_step, started, finished, on_event);
                     if pending.is_ready() {
                         return;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    // 取消必须在执行等待里也被看见：否则这一批要等到工具跑完（最长
-                    // `tool_timeout_seconds`）才收口，取消后的运行记录一直占着活动名额。
-                    if control.is_cancelled() {
-                        pending.fill_cancelled();
-                        return;
-                    }
-                    if Instant::now() < deadline {
-                        continue;
-                    }
-                    // 截止时间到了：未回填的调用写成超时结果，后台线程继续跑但结果被丢弃
-                    // （与 Python 的批次绝对截止时间语义一致）。
-                    pending.fill_timeout(self.options.tool_timeout_seconds);
-                    diagnostics::warn(format!(
-                        "[host] 工具执行超过 {} 秒仍未完成，已按超时回收等待。",
-                        self.options.tool_timeout_seconds
-                    ));
-                    return;
-                }
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
@@ -1180,7 +1295,6 @@ impl TurnRunner {
             },
         )
     }
-
 }
 
 /// 把「刚定调」的调用补成工具生命周期事件：清单工具、被拒的调用与已作答的提问
@@ -1248,17 +1362,44 @@ fn context<'a>(
     }
 }
 
+/// 一次并发执行中的单个调用：各自计时、各自持有取消令牌。
+struct RunningJob {
+    index: usize,
+    timeout_seconds: i64,
+    deadline: Option<Instant>,
+    cancel: crate::tools::command::CancelToken,
+    resolved: bool,
+}
+
 /// 一个调用一条线程：执行体的 panic 必须转成失败观察，否则整批永远凑不齐。
 fn run_job(
     registry: Arc<ToolRegistry>,
     sender: Sender<JobDone>,
     index: usize,
     call: ToolCall,
+    cancel: crate::tools::command::CancelToken,
+    escape_review: Option<(Option<ReviewOptions>, ReviewContext)>,
 ) {
     thread::spawn(move || {
         let tool_name = call.name.clone();
+        // 开始前已被取消（取消/超时抢先一步）：仍要回一条结果，否则批次永远等不齐
+        // 这个槽位。
+        if cancel.is_cancelled() {
+            let _ = sender.send(JobDone {
+                index,
+                tool: tool_name.clone(),
+                result: crate::tools::tool_interrupted_result(&tool_name),
+                vision: None,
+            });
+            return;
+        }
         let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            registry.execute_with_vision(&call)
+            match escape_review.as_ref() {
+                Some((review, context)) => {
+                    registry.execute_with_review(&call, &cancel, review.as_ref(), context)
+                }
+                None => registry.execute_with_vision_cancel(&call, &cancel),
+            }
         }));
         let (result, vision) = match executed {
             Ok(Some(execution)) => {

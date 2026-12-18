@@ -15,7 +15,7 @@ pub const MAX_PARALLEL_COMPRESSIONS: usize = 4;
 
 pub const COMPACTION_GRACE_SECONDS: f64 = 5.0;
 
-pub const COMPACTABLE_TOOLS: [&str; 4] = ["bash", "powershell", "git", "grep"];
+pub const COMPACTABLE_TOOLS: [&str; 2] = ["bash", "powershell"];
 
 /// 工具结果是否值得压缩：属于压缩作用域且模型可见文本够长。
 pub fn should_compact(tool_name: &str, output: &str, min_chars: usize) -> bool {

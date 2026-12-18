@@ -24,12 +24,9 @@ pub const VALID_APPROVAL_MODES: [&str; 3] = [
 
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: i64 = 128_000;
 
-pub const TOOL_SWITCH_KEYS: [&str; 31] = [
-    "list",
-    "find",
+pub const TOOL_SWITCH_KEYS: [&str; 28] = [
     "read",
     "read_image",
-    "grep",
     "web_search",
     "fetcher",
     "image_gen",

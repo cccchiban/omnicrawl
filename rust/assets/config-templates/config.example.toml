@@ -507,9 +507,9 @@ session_mode = "per_trigger"
 default_workspace = ""
 # 无人值守工具白名单（白名单语义：表外的工具既不声明给模型，宿主也不执行）。
 # 要放开 bash / write_file，前提是调用来源可信——报文、日志与网页内容会进模型上下文。
-tools = ["read", "read_image", "list", "find", "grep", "memory_search", "memory_read",
-         "memory_expand_related", "memory_write", "worklog_search", "worklog_read", "web_search",
-         "fetcher"]
+# worklog.search 和 worklog.read 只授权搜索和读取。整项 worklog 还允许写入和删除。
+tools = ["read", "read_image", "memory_search", "memory_read",
+         "memory_expand_related", "memory_write", "worklog.search", "worklog.read", "web_search", "fetcher"]
 # 追加到固定无人值守约束之后的部署专属提示（例如「回复用中文，不超过 300 字」）。
 system_prompt_append = ""
 # 触发记录在服务进程内的保留小时数（1–8760）；会话转录另行保留在会话目录里。
@@ -620,9 +620,10 @@ audit_log_enabled = true
 # planner = "agent"
 # turn_timeout_seconds = 120
 # 无人值守白名单：不在表里的工具既不声明给模型，宿主也不执行。
-# 默认只读 + 记忆/工作日志/联网检索；追加 bash / write_file 前先想清楚报文来源是否可信。
-# tools = ["read", "list", "find", "grep", "memory_search", "memory_read", "worklog_search",
-#          "web_search", "fetcher"]
+# 默认只开放工作日志搜索和读取。
+# 追加 bash / write_file / worklog 前先想清楚报文来源是否可信。
+# tools = ["read", "memory_search", "memory_read",
+#          "worklog.search", "worklog.read", "web_search", "fetcher"]
 #
 # [[mqtt.actions]]
 # id = "open_vent"

@@ -191,7 +191,7 @@ fn tool_catalog_registration_matches_python() {
 #[test]
 fn tool_catalog_mcp_samples_match_python() {
     let data = section();
-    let available = vec!["list", "read"];
+    let available = vec!["read_image", "read"];
     let tools = mcp_tools();
     let resources = mcp_resources();
     let prompts = mcp_prompts();

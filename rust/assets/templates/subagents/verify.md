@@ -2,11 +2,8 @@
 name: verify
 description: 运行受控的本地测试、编译与差异检查，并返回可复现的验证结论
 tools:
-  - list
-  - find
   - read
   - read_image
-  - grep
   - memory_search
   - memory_read
   - memory_expand_related

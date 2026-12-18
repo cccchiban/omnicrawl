@@ -946,7 +946,7 @@ fn body_rows(tool: &Tool, changes: Option<&ToolDiff>) -> Vec<Row> {
     if op == "fetcher" || op == "web_fetch" {
         return fetch_rows(&tool.output);
     }
-    if hidden_body(&op) {
+    if hidden_body(&op, &tool.arguments) {
         return Vec::new();
     }
     output_rows(&tool.output)
@@ -1228,8 +1228,8 @@ fn tool_icon(name: &str) -> IconName {
         "edit_file" | "edit" | "apply_patch" | "patch" | "replace" | "str_replace" => {
             IconName::Edit
         }
-        "glob" | "find" | "list_dir" | "ls" | "walk" | "list" => IconName::Folder,
-        "grep" | "rg" | "search_content" | "code_search" => IconName::Regex,
+        "glob" | "list_dir" | "ls" | "walk" => IconName::Folder,
+        "rg" | "search_content" | "code_search" => IconName::Regex,
         "todo" | "todo_write" | "todos" | "update_todos" | "task" | "tasks" => {
             IconName::ClipboardCheck
         }
@@ -1346,7 +1346,7 @@ fn title_context(tool: &Tool, changes: Option<&ToolDiff>) -> String {
                 target
             }
         }
-        "list" => {
+        "list" if tool.name.contains('.') => {
             let path = path_arg(args);
             let path = if path.is_empty() { "." } else { path.as_str() };
             match list_summary(&tool.output) {
@@ -1374,7 +1374,7 @@ fn title_context(tool: &Tool, changes: Option<&ToolDiff>) -> String {
                 format!("{path} · 图片")
             }
         }
-        "find" | "grep" => {
+        "find" | "grep" if tool.name.contains('.') => {
             let path = path_arg(args);
             let path = if path.is_empty() { "." } else { path.as_str() };
             let pattern = one_line(&arg_text(args, "pattern"));
@@ -1388,13 +1388,7 @@ fn title_context(tool: &Tool, changes: Option<&ToolDiff>) -> String {
         | "memory_read"
         | "memory_expand_related"
         | "memory_write"
-        | "memory_delete"
-        | "worklog_search"
-        | "worklog_read"
-        | "worklog_write"
-        | "worklog_append"
-        | "worklog_list"
-        | "worklog_delete" => {
+        | "memory_delete" => {
             let query = arg_text(args, "query").trim().to_string();
             if !query.is_empty() {
                 return query;
@@ -1408,6 +1402,27 @@ fn title_context(tool: &Tool, changes: Option<&ToolDiff>) -> String {
                 return format!("{ids} 条记忆");
             }
             arg_text(args, "id").trim().to_string()
+        }
+        "worklog" => {
+            let action = arg_text(args, "action").trim().to_ascii_lowercase();
+            let detail = if action == "search" {
+                arg_text(args, "query").trim().to_string()
+            } else {
+                let path = path_arg(args);
+                if path.is_empty() {
+                    arg_text(args, "query").trim().to_string()
+                } else {
+                    path
+                }
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if !action.is_empty() {
+                parts.push(action);
+            }
+            if !detail.is_empty() {
+                parts.push(detail);
+            }
+            parts.join(" ")
         }
         "todo" | "todo_write" | "todos" | "update_todos" => {
             let count = args.get("todos").and_then(Value::as_array).map(Vec::len);
@@ -1492,7 +1507,14 @@ fn read_range(output: &str) -> Option<(usize, usize)> {
 
 /// 正文没有展示价值的工具（对映 TUI 的 `HIDDEN_BODY_TOOLS`）：标题已经把「读了哪、
 /// 查了什么」说清楚了，正文再铺一遍源码 / 记忆原文只会淹掉主线。
-fn hidden_body(op: &str) -> bool {
+fn hidden_body(op: &str, args: &Value) -> bool {
+    if op == "worklog" {
+        let action = arg_text(args, "action").trim().to_ascii_lowercase();
+        return matches!(
+            action.as_str(),
+            "search" | "read" | "write" | "append" | "list" | "delete"
+        );
+    }
     matches!(
         op,
         "read"
@@ -1503,12 +1525,6 @@ fn hidden_body(op: &str) -> bool {
             | "memory_expand_related"
             | "memory_write"
             | "memory_delete"
-            | "worklog_search"
-            | "worklog_read"
-            | "worklog_write"
-            | "worklog_append"
-            | "worklog_list"
-            | "worklog_delete"
     )
 }
 
@@ -1716,10 +1732,10 @@ mod tests {
         assert_eq!(title_context(&read, None), "src/chat.rs · 第 10-12 行");
         assert_eq!(
             title_context(
-                &tool("grep", json!({ "pattern": "SwitchSession", "path": "src" })),
+                &tool("bash", json!({ "command": "rg -n SwitchSession src" })),
                 None
             ),
-            "src · 目标: SwitchSession"
+            "rg -n SwitchSession src"
         );
         // 认不出的工具退到第一个非空字符串，总比空着一行强。
         assert_eq!(

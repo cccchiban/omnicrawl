@@ -10,12 +10,9 @@ use crate::error::ConfigError;
 use crate::toml::Value;
 
 /// 可开关的内置工具（含条件注册工具；未注册条件下配置开关不会报错）。
-pub const TOOL_SWITCH_KEYS: [&str; 33] = [
-    "list",
-    "find",
+pub const TOOL_SWITCH_KEYS: [&str; 30] = [
     "read",
     "read_image",
-    "grep",
     "web_search",
     "fetcher",
     "image_gen",
@@ -100,10 +97,11 @@ const LEGACY_SUBAGENT_TOOLS: [&str; 5] = [
 /// 只剩一句「没有读到 [tools] 配置」，宿主侧 `unwrap_or_default()` 又悄悄退回全默认表
 /// （连用户写的 `powershell = true` 都跟着失效）。认下旧键，整段就还能读。
 ///
-/// 只收「一个键拆成多个工具」的；`project_memory_search` 那种一对一改名仍走
+/// 下架的键映射到空列表；`project_memory_search` 那种一对一改名仍走
 /// `legacy_tool_switch_alias`。
 pub fn legacy_tool_switch_targets(name: &str) -> Option<&'static [&'static str]> {
     match name.trim() {
+        "list" | "find" | "grep" => Some(&[]),
         "subagent" => Some(LEGACY_SUBAGENT_TOOLS.as_slice()),
         _ => None,
     }
@@ -175,7 +173,10 @@ pub fn save_tool_switches(
     let mut validated: Vec<(String, bool)> = Vec::new();
     let mut legacy: Vec<String> = Vec::new();
     for (raw_name, enabled) in switches {
-        if legacy_tool_switch_targets(raw_name).is_some() {
+        if let Some(targets) = legacy_tool_switch_targets(raw_name) {
+            if targets.is_empty() {
+                validate_tool_switch_name(raw_name)?;
+            }
             legacy.push(raw_name.trim().to_string());
         }
         for name in expand_tool_switch_name(raw_name)? {
@@ -184,6 +185,9 @@ pub fn save_tool_switches(
     }
     let mut data = load_config_data(env, config_path)?;
     let mut section = get_section(&data, "tools")?;
+    for name in ["list", "find", "grep"] {
+        section.remove(name);
+    }
     for name in legacy {
         section.remove(&name);
     }

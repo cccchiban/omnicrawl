@@ -8,6 +8,13 @@
 （lib 形态），桌面端用后者在本进程内起内核，交给它的是一对 `std::io::pipe()` 而不是子进程的
 stdin/stdout。所以发布物只有一个 `omnicrawl-desktop.exe`，不用再配一个内核 exe、也不用改 `PATH`。
 
+沙盒内的 `bash` 同样不依赖旁路文件：Windows AppContainer 下它必须由独立进程
+`omnicrawl-brush.exe` 解释，`desktop/build.rs` 会把 brush 产物编进 `omnicrawl-desktop.exe`
+（`OMNICRAWL_EMBEDDED_BRUSH`），启动时登记给宿主。查找仍先看磁盘上的 PATH 与同目录
+（npm 包、构建产物照旧可替换），只有桌面单文件安装这种磁盘上没有的形态才把内嵌副本释放到
+`%LOCALAPPDATA%\OmniCrawl\runtime\omnicrawl-brush-<摘要>.exe` 再交给沙盒授权与执行。
+`installer/build.ps1` 会先构建 `omnicrawl-brush` 再构建桌面端，安装包仍只装主程序。
+
 ## 为什么能少改东西
 
 桌面端不复用 TUI 的 `app/`、`state/`、`ui/`，而是直接接 `omnicrawl_api::AgentService`——

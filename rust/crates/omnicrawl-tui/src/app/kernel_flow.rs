@@ -301,11 +301,11 @@ impl App {
         // 路径保护与命令工作目录因此都落在隔离区里；没有根的批次照旧用共享表。
         self.batch_registry = match batch.workspace_root.as_deref() {
             Some(root) if !root.trim().is_empty() => {
-                match ToolRegistry::new(
-                    root,
-                    &self.registry_options,
-                    self.options.command_timeout_seconds,
-                ) {
+                // 隔离工作区的临时工具表也挂在共享取消令牌上：整回合 Esc/取消仍能
+                // 终止本批 shell 进程树（取消语义不因工作区隔离改变）。
+                let mut options = self.registry_options.clone();
+                options.cancel = Some(self.registry.cancel_token());
+                match ToolRegistry::new(root, &options, self.options.command_timeout_seconds) {
                     Ok(registry) => Some(Arc::new(registry)),
                     Err(error) => {
                         let _ = self.kernel.respond_error(
@@ -342,30 +342,60 @@ impl App {
                 }
             }
             BatchStep::Execute(jobs) => {
-                self.tool_deadline = Some(
-                    Instant::now()
-                        + Duration::from_secs(self.options.tool_timeout_seconds.max(1) as u64),
-                );
                 // 本批的工具属于当前回合：回合取消时只回收它自己的后台任务。
                 self.refresh_advisor_context();
                 self.batch().set_monitor_scope(self.state.turn.turn_id());
+                let batch_id = request_id.clone();
+                let default_command_timeout = self.options.command_timeout_seconds;
+                let batch_timeout = self.options.tool_timeout_seconds;
+                // 自动审查沙盒外请求只用于正常用户前台回合：后台唤醒与子代理 / Computer Use
+                // 静默批次一律不自动批准，保持原有闸门行为。
+                let escape_auto_review_allowed = self.options.approval == ApprovalMode::Review
+                    && !self.state.background_turn
+                    && !self
+                        .state
+                        .turn
+                        .turn_id()
+                        .is_some_and(omnicrawl_host::wake::is_background_turn)
+                    && !self.state.batch_is_quiet();
                 for (index, call) in jobs {
+                    let timeout_seconds = omnicrawl_host::tools::call_timeout_seconds(
+                        &call.name,
+                        &call.arguments,
+                        default_command_timeout,
+                        batch_timeout,
+                    );
+                    let deadline = omnicrawl_host::tools::deadline_after_seconds(timeout_seconds);
+                    let cancel = self.batch().cancel_token().fork();
+                    self.running_tools.push(RunningToolCall {
+                        batch_id: batch_id.clone(),
+                        index,
+                        call: call.clone(),
+                        cancel: cancel.clone(),
+                        timeout_seconds,
+                        deadline,
+                    });
+                    self.state.begin_tool_run(&call, Instant::now());
+                    if escape_auto_review_allowed && self.batch().auto_reviews_escape(&call) {
+                        // 沙盒外自动审查：审查与执行都在后台线程里由专用入口完成，
+                        // 不再走这里的普通审查（避免双审），也不在 UI 线程联网。
+                        self.spawn_escape_review_job(batch_id.clone(), index, call, cancel);
+                        continue;
+                    }
                     // 审查闸：`review` 模式下判定为 Review 的调用交给审查模型（与
                     // `omnicrawl-host::turn` 同序）。审查是一次网络请求，同步跑会卡界面，
                     // 因此这里只做判定：需要审查的调用单独起一个后台线程跑模型，
                     // 结果经 [`ToolCompletion`] 通道回填（拒绝时写拒绝结果）。
                     if self.needs_review_gate(&call) {
-                        self.state.begin_tool_run(&call, Instant::now());
-                        self.spawn_review_job(index, call);
+                        self.spawn_review_job(batch_id.clone(), index, call, cancel);
                         continue;
                     }
                     // 走到执行层的调用都已被放行（需人工审批的调用已在 `Awaiting` 分支消费）。
-                    self.state.begin_tool_run(&call, Instant::now());
-                    self.spawn_tool_job(index, call);
+                    self.spawn_tool_job(batch_id.clone(), index, call, cancel);
                 }
             }
             BatchStep::Complete => {
-                self.tool_deadline = None;
+                self.stop_running_tools_for(&request_id);
                 self.batch_registry = None;
                 let attach_images = self.attach_vision_images();
                 if let Some(observations) = self.state.take_observations(attach_images) {
@@ -433,21 +463,26 @@ impl App {
     ///
     /// 审查模型调用是网络请求（与主回合的模型请求同一档超时），不能放在 UI 线程上；
     /// 与 [`Self::spawn_tool_job`] 一样，一个调用一个线程。
-    pub(super) fn spawn_review_job(&self, index: usize, call: ToolCall) {
+    pub(super) fn spawn_review_job(
+        &self,
+        batch_id: Id,
+        index: usize,
+        call: ToolCall,
+        cancel: crate::tools::command::CancelToken,
+    ) {
         let review = self.review.clone();
         let context = self.review_context.clone();
         let registry = Arc::clone(self.batch());
         let sender = self.completion_sender.clone();
-        let Some(batch_id) = self.state.batch_request_id() else {
-            return;
-        };
         let workspace_root = self.workspace.to_string_lossy().to_string();
         thread::spawn(move || {
+            if cancel.is_cancelled() {
+                return;
+            }
             let verdict = match review.as_ref() {
                 Some(options) => {
-                    let (description, schema) =
+                    let (description, _) =
                         registry.approval_facts(&call.name).unwrap_or_default();
-                    let _ = schema;
                     omnicrawl_host::review::review_tool_call(
                         options,
                         &omnicrawl_host::review::ReviewRequest {
@@ -466,11 +501,19 @@ impl App {
                     ),
                 ),
             };
+            // 审查等待期间被用户中断/整回合取消：不得在审查通过后迟发执行，
+            // 对应结果槽位已由中断路径回填。
+            if cancel.is_cancelled() {
+                return;
+            }
             match verdict {
                 Ok(()) => {
-                    // 批准：接着走正常执行。
+                    // 批准：接着走正常执行（带按调用取消令牌）。
                     let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        registry.execute_with_vision(&call)
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        registry.execute_with_vision_cancel(&call, &cancel)
                     }));
                     let (result, vision) = match executed {
                         Ok(Some(execution)) => {
@@ -487,6 +530,9 @@ impl App {
                         Ok(None) => (host::unavailable_result(&call.name), None),
                         Err(_) => (host::panicked_result(&call.name), None),
                     };
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     let _ = sender.send(ToolCompletion {
                         batch_id,
                         index,
@@ -510,20 +556,26 @@ impl App {
         });
     }
 
-    /// 一个调用一个线程：同批工具并发执行（与 Python 宿主一致）。
-    ///
-    /// 执行体的 panic 必须转成一条失败观察：线程静默消失会让整批永远凑不齐，
-    /// 内核就会一直等这个 `tool.batch` 的响应。
-    pub(super) fn spawn_tool_job(&self, index: usize, call: ToolCall) {
+    /// 沙盒外自动审查：专用执行入口在 `run_shell` 内完成严格审查并执行，结果经
+    /// [`ToolCompletion`] 回填；审查与执行都不占 UI 线程。取消后不再迟发回执。
+    pub(super) fn spawn_escape_review_job(
+        &self,
+        batch_id: Id,
+        index: usize,
+        call: ToolCall,
+        cancel: crate::tools::command::CancelToken,
+    ) {
+        let review = self.review.clone();
+        let context = self.review_context.clone();
         let registry = Arc::clone(self.batch());
         let sender = self.completion_sender.clone();
-        let Some(batch_id) = self.state.batch_request_id() else {
-            return;
-        };
         thread::spawn(move || {
+            if cancel.is_cancelled() {
+                return;
+            }
             let tool_name = call.name.clone();
             let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                registry.execute_with_vision(&call)
+                registry.execute_with_review(&call, &cancel, review.as_ref(), &context)
             }));
             let (result, vision) = match executed {
                 Ok(Some(execution)) => {
@@ -540,6 +592,9 @@ impl App {
                 Ok(None) => (host::unavailable_result(&tool_name), None),
                 Err(_) => (host::panicked_result(&tool_name), None),
             };
+            if cancel.is_cancelled() {
+                return;
+            }
             let _ = sender.send(ToolCompletion {
                 batch_id,
                 index,
@@ -550,28 +605,187 @@ impl App {
         });
     }
 
-    /// 批次执行超过 `tool_timeout_seconds` 时按超时收口：未回填的调用写成超时结果，
-    /// 后台线程继续运行但结果被丢弃（与 Python 的批次截止时间语义一致）。
+    /// 一个调用一个线程：同批工具并发执行（与 Python 宿主一致）。
+    ///
+    /// 执行体的 panic 必须转成一条失败观察：线程静默消失会让整批永远凑不齐，
+    /// 内核就会一直等这个 `tool.batch` 的响应。
+    pub(super) fn spawn_tool_job(
+        &self,
+        batch_id: Id,
+        index: usize,
+        call: ToolCall,
+        cancel: crate::tools::command::CancelToken,
+    ) {
+        let registry = Arc::clone(self.batch());
+        let sender = self.completion_sender.clone();
+        thread::spawn(move || {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let tool_name = call.name.clone();
+            let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registry.execute_with_vision_cancel(&call, &cancel)
+            }));
+            let (result, vision) = match executed {
+                Ok(Some(execution)) => {
+                    let vision = if execution.images.is_empty() {
+                        None
+                    } else {
+                        Some(host::VisionPayload {
+                            prompt: execution.vision_prompt,
+                            images: execution.images,
+                        })
+                    };
+                    (execution.result, vision)
+                }
+                Ok(None) => (host::unavailable_result(&tool_name), None),
+                Err(_) => (host::panicked_result(&tool_name), None),
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = sender.send(ToolCompletion {
+                batch_id,
+                index,
+                call,
+                result,
+                vision,
+            });
+        });
+    }
+
+    /// 按调用分别检查超时：每个调用只看自己的截止时间，超时只收口自己并终止
+    /// 对应子进程树；其他并行调用继续运行。
     pub(super) fn enforce_tool_deadline(&mut self) {
-        let Some(deadline) = self.tool_deadline else {
+        let Some(batch_id) = self.state.batch_request_id() else {
+            self.stop_all_running_tools();
             return;
         };
-        if self.state.batch_request_id().is_none() {
-            self.tool_deadline = None;
+        let now = Instant::now();
+        let mut timed_out = Vec::new();
+        self.running_tools.retain(|entry| {
+            if entry.batch_id != batch_id {
+                // 不属于当前批次的残留追踪：一并回收其令牌，避免遗漏的子进程树。
+                entry.cancel.cancel();
+                return false;
+            }
+            if entry.deadline.is_some_and(|deadline| now >= deadline) {
+                // 先取消本调用的子令牌：shell 会立刻回收进程树。
+                entry.cancel.cancel();
+                timed_out.push((entry.index, entry.call.clone(), entry.timeout_seconds));
+                false
+            } else {
+                true
+            }
+        });
+        if timed_out.is_empty() {
             return;
         }
-        if Instant::now() < deadline {
-            return;
+        let quiet = self.state.batch_is_quiet();
+        let mut ready = false;
+        for (index, call, seconds) in timed_out {
+            let fresh = !self.state.batch_has_result(index);
+            let batch_ready = self.state.fill_tool_timeout_for(index, seconds);
+            if fresh && !quiet {
+                // 不再直接写终端（会盖住输入框）：作为会话区提示显示。
+                self.state.notice(format!(
+                    "工具 {} 执行超过 {} 秒仍未完成，已按超时回收等待（后台线程的结果会被丢弃）。",
+                    call.name, seconds
+                ));
+            }
+            ready |= batch_ready;
         }
-        let seconds = self.options.tool_timeout_seconds;
-        let ready = self.state.fill_tool_timeout(seconds);
-        // 不再直接写终端（会盖住输入框）：作为会话区提示显示。
-        self.state.notice(format!(
-            "工具执行超过 {seconds} 秒仍未完成，已按超时回收等待（后台线程的结果会被丢弃）。"
-        ));
-        self.tool_deadline = None;
         if ready {
             self.flush_ready_batch();
+        }
+    }
+
+    /// 当前仍在执行的工具调用数（供后续 UI 判断是否可显示/触发中断）。
+    pub fn running_tool_count(&self) -> usize {
+        let Some(batch_id) = self.state.batch_request_id() else {
+            return 0;
+        };
+        self.running_tools
+            .iter()
+            .filter(|entry| entry.batch_id == batch_id)
+            .count()
+    }
+
+    /// 当前是否有正在执行的工具调用（供后续 UI 绑定停止入口）。
+    pub fn has_running_tool(&self) -> bool {
+        self.running_tool_count() > 0
+    }
+
+    /// 中断正在执行的最早一个调用（F8 / 后续 UI 通用入口）。
+    ///
+    /// 只取消这一个调用的令牌并回填一条明确的用户中断结果（不可自动重试），
+    /// 让本轮模型继续；其他并行调用不受影响。
+    pub(super) fn interrupt_tool(&mut self) -> bool {
+        let Some(batch_id) = self.state.batch_request_id() else {
+            return false;
+        };
+        let Some(pos) = self.running_tools.iter().position(|entry| {
+            entry.batch_id == batch_id && self.state.is_tool_stoppable(&entry.call.id)
+        }) else {
+            return false;
+        };
+        let entry = self.running_tools.remove(pos);
+        self.finish_interrupted_call(entry)
+    }
+
+    /// 按 call_id 中断指定调用（工具卡 `[ 停止 ]` 按钮）；不属于当前批次或已结束返回 false。
+    pub(super) fn interrupt_tool_by_id(&mut self, call_id: &str) -> bool {
+        if call_id.is_empty() || !self.state.is_tool_stoppable(call_id) {
+            return false;
+        }
+        let Some(batch_id) = self.state.batch_request_id() else {
+            return false;
+        };
+        let Some(pos) = self
+            .running_tools
+            .iter()
+            .position(|entry| entry.batch_id == batch_id && entry.call.id == call_id)
+        else {
+            return false;
+        };
+        let entry = self.running_tools.remove(pos);
+        self.finish_interrupted_call(entry)
+    }
+
+    fn finish_interrupted_call(&mut self, entry: RunningToolCall) -> bool {
+        // 取消子令牌：可硬停的 shell 立即回收进程树；审查/执行线程看到后不再迟发
+        // 执行或回执，迟到回执也会被批次结果槽位拦下。
+        entry.cancel.cancel();
+        let result = omnicrawl_host::tools::tool_interrupted_result(&entry.call.name);
+        let now = Instant::now();
+        self.state.finish_tool_run(&entry.call, &result, now);
+        let ready = self.state.record_tool_result(entry.index, result, None);
+        if ready {
+            self.flush_ready_batch();
+        }
+        true
+    }
+
+    /// 取消并清空指定批次的运行中调用追踪（批次完成/取消）。
+    pub(super) fn stop_running_tools_for(&mut self, batch_id: &Id) {
+        let mut removed = Vec::new();
+        self.running_tools.retain(|entry| {
+            if &entry.batch_id == batch_id {
+                removed.push(entry.cancel.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for cancel in removed {
+            cancel.cancel();
+        }
+    }
+
+    /// 整回合取消/内核丢失：取消并清空所有运行中调用追踪。
+    pub(super) fn stop_all_running_tools(&mut self) {
+        for entry in self.running_tools.drain(..) {
+            entry.cancel.cancel();
         }
     }
 

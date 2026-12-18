@@ -233,6 +233,16 @@ pub(super) fn dedupe_vars(vars: Vec<(String, String)>) -> Vec<(String, String)> 
 /// 不在这三类里的一律剔除：宿主 PATH 里的 `.cargo/bin`、`WindowsApps`、各类 SDK 都对容器
 /// 不可访问，留着只会让程序查找在解析阶段失败（而且报错极具误导性）。
 pub(super) fn sandboxed_path(workspace: &str, runtimes: &[RuntimeRoot]) -> String {
+    let bundled_rg = crate::tools::bundled_rg::bundled_rg_dir();
+    sandboxed_path_with_bundled_rg(workspace, runtimes, bundled_rg.as_deref())
+}
+
+/// 同 [`sandboxed_path`]，但由调用方显式给出已校验的内置 `rg` 目录（便于单测）。
+pub(super) fn sandboxed_path_with_bundled_rg(
+    workspace: &str,
+    runtimes: &[RuntimeRoot],
+    bundled_rg: Option<&Path>,
+) -> String {
     let mut entries: Vec<String> = Vec::new();
     let mut push = |value: &str| {
         let value = value.trim().trim_end_matches('\\');
@@ -248,6 +258,9 @@ pub(super) fn sandboxed_path(workspace: &str, runtimes: &[RuntimeRoot]) -> Strin
         entries.push(value.to_string());
     };
 
+    if let Some(directory) = bundled_rg {
+        push(&directory.to_string_lossy());
+    }
     push(workspace);
     push(&format!("{workspace}\\.omnicrawl\\.agent_tmp\\npm"));
     // `npm i -g` 把可执行文件放进 prefix 目录（`build_environment` 指向这里），
@@ -354,4 +367,26 @@ pub(super) fn normalize_path(path: &str) -> String {
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandboxed_path_prepends_bundled_rg_dir() {
+        let bundled = Path::new(r"D:\OmniCrawl\rg");
+        let path = sandboxed_path_with_bundled_rg(r"C:\work", &[], Some(bundled));
+        assert_eq!(path.split(';').next(), Some(r"D:\OmniCrawl\rg"));
+        assert!(
+            path.contains(r"C:\work"),
+            "工作区仍须保留在 PATH 中：{path}"
+        );
+    }
+
+    #[test]
+    fn sandboxed_path_without_bundled_rg_starts_with_workspace() {
+        let path = sandboxed_path_with_bundled_rg(r"C:\work", &[], None);
+        assert_eq!(path.split(';').next(), Some(r"C:\work"));
+    }
 }

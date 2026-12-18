@@ -82,8 +82,9 @@ pub use projection::{
     active_session_events, active_session_events_owned, apply_run_guard_event, complete_tool_pairing,
     event_to_model_message,
     format_tool_result_content, function_tool_call, interrupted_tool_result_message,
-    recover_run_guard_state, session_title_from_events, tool_result_message,
-    tool_result_output_text, user_message_with_images, CANCELLED_TURN_DEFAULT_SUMMARY,
+    is_turn_abort_placeholder, recover_run_guard_state, session_title_from_events,
+    tool_result_message, tool_result_output_text, user_message_with_images,
+    CANCELLED_TURN_DEFAULT_SUMMARY, CANCELLED_TURN_SUMMARY_PREFIX,
     INTERRUPTED_TOOL_RESULT_TEXT, INTERRUPTED_TURN_DEFAULT_SUMMARY, RUN_GUARD_TODO_TOOL_NAME,
     TOOL_CALL_CONTEXT_PREFIX, TOOL_RESULT_CONTEXT_PREFIX, TURN_UNDONE_EVENT_TYPE,
 };

@@ -23,7 +23,7 @@ use crate::views::{self, SessionsAction, SettingsAction, SettingsTab, TasksActio
 const DEMO_SYSTEM_PROMPT: &str = "OmniCrawl 是一个能够长期处理本地项目任务的 Agent。
 
 工作守则：
-- 修改项目开始时，先检索工作日志（`worklog_search`）中关于该项目的相关记录；每完成项目的一个具体更改时，完善工作日志中关于该项目的相关记录（`worklog_write`/`worklog_append`）。
+- 修改项目开始时，先检索工作日志（`worklog(action=\"search\")`）中关于该项目的相关记录；每完成项目的一个具体更改时，完善工作日志中关于该项目的相关记录（`worklog(action=\"write\")`/`worklog(action=\"append\")`）。
 - 复杂工作开始时先进行 Todo 规划（`update_todos`）；执行过程中不偏离规划，不偏离任务目标。
 - 工作过程中在一阶段完成后请及时更新Todo。
 - 工作开始时，调用工具搜索并读取相关记忆：先用 scope=\"project\" 检索项目级记忆，再用 scope=\"user\" 检索用户级记忆；用户级记忆重要等级最高，项目级记忆最低。
@@ -560,7 +560,7 @@ impl Demo {
                 ("memory_search".to_string(), true),
                 ("powershell".to_string(), false),
                 ("web_search".to_string(), true),
-                ("worklog_write".to_string(), false),
+                ("worklog".to_string(), false),
             ],
             prompt_append: "回答一律用中文，先说结论；代码改动标出改了哪几行。".to_string(),
             prompt_history: vec![
@@ -642,8 +642,11 @@ impl Demo {
             "先看切换这一条：`select_tab` 只在会话 id 真的变了才请内核重起，\n同一格重复点不会白等一次回放。",
         );
         self.sub_chat.finish("");
-        self.sub_chat
-            .tool_started("call-1", "grep", json!({ "pattern": "SwitchSession" }));
+        self.sub_chat.tool_started(
+            "call-1",
+            "bash",
+            json!({ "command": "rg -n SwitchSession" }),
+        );
         self.sub_chat
             .tool_finished("call-1", true, "app.rs:1141  Command::SwitchSession(id)");
         self.sub_chat.push_notice("子代理完成。");
@@ -660,8 +663,8 @@ impl Demo {
         );
         chat.tool_started(
             "call-9",
-            "grep",
-            json!({ "pattern": "try_lock", "path": "rust/crates/omnicrawl-api" }),
+            "bash",
+            json!({ "command": "rg -n try_lock rust/crates/omnicrawl-api" }),
         );
         chat.tool_finished(
             "call-9",
@@ -1039,7 +1042,7 @@ fn demo_config() -> Vec<crate::configview::ConfigSection> {
                 row("write_file", "bool", "开"),
                 row("edit_file", "bool", "开"),
                 row("glob", "bool", "开"),
-                row("grep", "bool", "开"),
+                row("read_image", "bool", "开"),
                 row("web_search", "bool", "开"),
                 row("web_fetch", "bool", "开"),
             ],
@@ -1324,7 +1327,7 @@ fn demo_agents() -> crate::agentview::AgentCatalog {
                 "审查改动的正确性与回归风险，只读不改。",
                 "project",
                 "",
-                &["read", "grep", "git"],
+                &["read", "bash"],
                 "你是代码审查子代理。只读不改：先读改动，再按风险排序给出结论，每条都指到文件与行。",
             ),
             agent(

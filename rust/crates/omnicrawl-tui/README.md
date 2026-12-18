@@ -221,14 +221,10 @@ try_read_clipboard_image_png`：`CF_DIBV5` / `CF_DIB` → RGBA → PNG），本 
 | `image_gen` | 已实现 | OpenAI 兼容 Image API：`/images/generations` 与 `/images/edits`（multipart 参考图），`b64_json` 落盘或按 URL 下载，保存位置支持目录 / 文件名 / 多张编号；未启用时调用给出明确错误（配置来自开关与环境变量，见已知差异） |
 | `write_file` | 已实现 | overwrite / append，父目录自动创建 |
 | `Edit_file` | 已实现 | count 语义、行尾风格恢复、版本指纹校验、文件锁 + 原子写、错误码 |
-| `bash` / `powershell` | 已实现 | 显式解释器（Windows 上 Bash 优先 Git Bash）、超时回收进程树、输出头尾采样与完整日志落盘 |
-| `list` | 已实现 | 目录（可递归）清单、受保护路径过滤、500 项截断提示 |
-| `find` | 已实现 | 参数面对齐 fd：匹配（`glob`/`regex`/`fixed_strings`/`exact`/`ignore_case`/`case_sensitive`/`smart_case`/`full_path`）、类型与扩展名（`type`/`type_not`/`extension`）、过滤（`exclude`/`hidden`/`no_ignore`/`no_ignore_vcs`/`follow_links`）、深度（`max_depth`/`min_depth`/`exact_depth`）、元数据（`size`/`changed_within`/`changed_before`/`empty`）、输出（`absolute_path`/`show_details`/`max_results`）；旧参数 `kind`/`pattern` 语义与输出不变 |
-| `grep` | 已实现 | 参数面对齐 ripgrep：匹配（`-w`/`-x`/`-v`/`-i`/`-S`/`-F`/`-U`/`-m`）、上下文（`-A`/`-B`/`-C`/分隔行）、输出模式（`-c`/`--count-matches`/`-l`/`--files-without-match`/`-o`/`-r`）、展示（`-n`/`--column`/`-b`/`-M`/`--trim`/`--stats`）、文件筛选（`-g`/`--iglob`/`-t`/`-T`/`--hidden`/`--no-ignore`/`--max-depth`/`--max-filesize`/`-L`/`-a`），旧参数 `include`/`exclude`/`context_lines`/`count`/`files_with_matches`/`use_regex` 语义与输出不变；超限落盘 |
+| `bash` / `powershell` | 已实现 | 显式解释器（Windows 上 Bash 优先 Git Bash）；默认 120 秒超时，正整数 `timeout_seconds`（示例 1800）可覆盖默认与统一工具超时，按调用独立计时，长服务用 `monitor`；超时或停止终止进程树并回收结果，调用后核查副作用、不自动重试；每条输出流最多暂存 8 MiB（超长留首尾），超长采样落盘 |
 | `skill_search` | 已实现 | 按作用域（`all`/`project`/`user`/`enterprise`/`path`）与关键词检索 Skill 索引，只回元数据（`name`、`description`、`scope`、`location`、`score`、`reason`），正文仍用 `read` 打开 `location`；每次调用重扫索引；可选走决策模型重排（`skill_search_rerank`，只对带关键词的检索送审） |
-| `git` | 已实现 | argv 直调不经 shell、逃逸参数拒绝、输出首尾有界化；风险分级复用 `controllers::approval` |
 | `monitor` | 已实现 | `start` / `poll` / `stop` / `list`（含 `status`/`log`/`logs`/`read` 别名）后台命令：内存环形缓冲（1000 条、单条 4000 字符切块）、游标增量轮询、最多 20 个并发任务、进程树回收；任务随宿主关闭与回合取消终止 |
-| `worklog_search` / `worklog_read` / `worklog_write` / `worklog_append` / `worklog_list` / `worklog_delete` | 已实现 | Markdown + frontmatter 工作日志：路径安全（拒绝 `..` 与越界）、读写/覆盖/追加、删除并重建索引（`INDEX.md` 与 `README.md` 拒绝删除）、关键词与字段检索、`INDEX.md` 自动维护；默认根 `~/.OmniCrawl/worklog` |
+| `worklog` | 已实现 | 单一入口 `worklog(action=search/read/write/append/list/delete)`，扁平参数按动作校验：Markdown + frontmatter 工作日志：路径安全（拒绝 `..` 与越界）、读写/覆盖/追加、删除并重建索引（`INDEX.md` 与 `README.md` 拒绝删除）、关键词与字段检索、`INDEX.md` 自动维护；`delete` 进入删除行为审查；默认根 `~/.OmniCrawl/worklog` |
 | `memory_search` / `memory_read` / `memory_expand_related` / `memory_write` / `memory_delete` | 已实现（按配置进出表） | 按 `scope` 路由到三处记忆目录，读写与删除交给 `omnicrawl-session` 的 `MemoryStore`（`memory_delete` 删文件并摘除索引条目，未知 id 静默跳过）；`memory_enabled` 缺省开启（与 Python `entry.py` 的 `default=True` 一致），未启用的作用域回「X 级记忆系统未启用。」 |
 | `web_search` | 已实现 | 十二引擎：DuckDuckGo / GitHub / arXiv / Hugging Face（抓各自站点的公开搜索页，统一走与 `fetcher` 同款的有头浏览器环境——`omnicrawl-tls` 自研栈的 TLS/HTTP2 指纹与 UA、Client Hints 同源；端点与查询参数逐字对齐、正则解析结果页含 DDG `uddg=` 跳转还原、验证码与 JS 挑战如实报错、网络错误重试）、Tavily / Exa / Firecrawl / AnySearch / TinyFish / DeepSeek / Grok / Keenable（检索接口，Bearer、`x-api-key`、`X-API-Key` 鉴权、缺凭据/鉴权失败如实报错；AnySearch 的 Key 可选，留空按 IP 走匿名额度且请求不带 `Authorization`；TinyFish 走 `GET` 检索接口、Key 必填；Keenable 填不填 Key 都能搜索——填了走 `/v1/search` 按组织限速（10 次/秒、无小时上限），留空走 `/v1/search/public` 并按 IP 限流（1000 次/小时、10 次/秒，与同出口 IP 共享公共池），匿名时请求带 `X-Keenable-Title`）与 `mixed`（混合搜索：并发查询全部可用渠道并按 URL 去重合并，接口型渠道只在配了凭据时参与、AnySearch 始终参与，单路失败如实回报但不影响其余渠道）。引擎与各把 API Key 取 `[web_search]` 段；工具参数里的 `engine` 不生效，改引擎只能改设置 |
 | `fetcher` | 已实现 | 多 URL 并行抓取、手动跟随 301/302/307/308 与 `<meta refresh>`、内网/本机目标直连、`insecure=true` 跳过证书校验、正文提取（`main` → `article` → `body`，剔除脚本样式）且 HTML5 容错解析 |
@@ -245,13 +241,11 @@ try_read_clipboard_image_png`：`CF_DIBV5` / `CF_DIB` → RGBA → PNG），本 
 搜索类工具用 `ignore` crate 遍历：读 `.gitignore` / `.ignore` / `.rgignore`（非 git 目录也读）、
 保留隐藏文件、剪枝受保护路径——与随包 Go 扩展（`native/ocsearch`）声明的语义一致，纯 Rust、无外部二进制。
 
-审批语义与 Python `_approve_tool_call` 对齐：`manual` 模式**只对 shell 命令（`bash` / `powershell`）与
-非只读 git 操作弹确认**，文件、搜索与后台监控类工具直接放行（`auto` 全部放行）。同一批审批完成后工具并发执行，
-最后按模型调用顺序回观察（顺序与数量都不能变）。`Esc` 取消会先回收正在跑的进程树。
+审批语义与 Python `_approve_tool_call` 对齐：`manual` 模式**只对 shell 命令（`bash` / `powershell`）与非只读 git 操作弹确认**，文件、搜索与后台监控类工具直接放行（`auto` 全部放行）。`auto` 不等于自动同意沙盒外执行。同一批审批完成后工具并发执行，最后按模型调用顺序回观察（顺序与数量都不能变）。`F8` 中断最早一个可停工具，工具卡 `[ 停止 ]` 停止指定调用：`bash`/`powershell` 终止进程树，其他工具仅能停止等待并提示后台可能继续；调用超时或停止后先核查副作用、不自动重试。`Esc` 整轮中断，`F6` 或点 `[ 继续 ]` 让内核从会话进度续跑（`turn.submit` 带 `resume`：按转录重建上下文、摘掉取消占位并重入模型循环，不追加提示词也不新增用户消息；断在模型请求上即原样重发，悬空的工具调用补「已中断」结果），不恢复已终止的进程。
 
-取消只针对当回合：工具表的取消令牌跨回合沿用（重建工具表、切换工作区都不换），所以新回合提交前
-（`dispatch_submission` 发 `turn.submit` 之前）会调用 `CancelToken::reset` 清掉上一回合的取消标记。
-不复位时 `Esc` 之后继续对话，每个 `bash` / `powershell` 都会在子进程刚起来时被判成「命令已取消」。
+真隔离下 `unsandboxed: true` 仅本次调用有效，默认由用户人工批准；在「设置 → 沙盒」开启「沙盒外自动审查」（`[sandbox] escape_auto_review = true`）且 `approval.mode = review` 时，主命令与诊断命令一并逐次送审，拒绝、不可用或响应异常不执行。
+
+取消只针对当回合：工具表的取消令牌跨回合沿用（重建工具表、切换工作区都不换），按调用派生的子令牌用于 `F8` / 卡片停止，`Esc` 整轮中断会级联取消全部子令牌；新回合提交前（`dispatch_submission` 发 `turn.submit` 之前）会调用 `CancelToken::reset` 清掉上一回合的取消标记（旧子令牌不恢复）。不复位时中断之后继续对话，每个 `bash` / `powershell` 都会在子进程刚起来时被判成「命令已取消」。
 
 内核进程意外退出（崩溃、被外部 `taskkill`、僵死后被杀）时不再「静默自杀」：宿主收尾当前回合、
 把原因写进消息流（`Record::Notice`）与运行状态行，并**停在原处**保留现场等一次按键——`Enter` /
@@ -285,16 +279,12 @@ cargo run -p omnicrawl-tui -- --model deepseek-v4-flash --session-root ../.agent
 | `--base-url <地址>` | config.toml 的基地址 | 模型接口基地址 |
 | `--api-key-env <变量名>` | `OPENAI_API_KEY` | 凭据只给环境变量名，不进帧 |
 | `--session-root <目录>` | 空 | 给了就让内核自己持有会话（转录与压缩） |
-| `--context-window <N>` | 空 | HUD 上下文占用条的分母 |
+| `--context-window <N>` | 空 | 底栏上下文用量上限。[海浪进度条](fonts/README.md)默认使用连续方块，可配置平滑波纹字体 |
 | `--approval <manual\|review\|auto>` | config.toml 的 `[approval] mode`（没配时为 `review`） | 命令行给的模式优先；不给时读配置（对齐 Python `load_approval_mode`，含别名与默认值），配置读不出来或取值非法直接报错而不静默降级；`manual` 下非自持工具先弹确认 |
-| `--command-timeout <秒>` | `360` | 命令类工具默认超时（只接受正整数，无上限；单次调用可用 `timeout_seconds` 覆盖） |
-| `--tool-timeout <秒>` | `600` | 单批工具执行的最长等待（上限 3600）：超时把未完成的调用写成超时观察、回合继续推进，后台结果被丢弃 |
+| `--command-timeout <秒>` | `120` | 命令类工具默认超时（只接受正整数，无上限）：单次调用传正整数 `timeout_seconds`（示例 1800）可覆盖默认与统一工具超时，且不受统一工具超时截断 |
+| `--tool-timeout <秒>` | `600` | 统一工具超时（上限 3600）：非 shell 工具与未显式指定时限的 shell 按调用独立计时，超时只收口该调用并写成超时观察、回合继续推进，后台结果被丢弃；shell 显式 `timeout_seconds` 可覆盖它 |
 
-按键：`Enter` 提交、`Ctrl+J` 换行、`Esc` 取消当前回合（空闲时清空输入）、`↑`/`↓`/`PageUp`/`PageDown`
-滚动消息区、`Ctrl+L` 清屏、`Ctrl+C` 清空输入、`Ctrl+Q` 退出、`Ctrl+Z` 撤回输入编辑、
-`Ctrl+Y`（或 `Ctrl+Shift+Z`）复原；审批面板用 `Y`/`N`，
-提问面板用 `↑`/`↓` 选项 + `Enter` 确认（没有选项时在输入框写答案）。
-鼠标右键点输入框即把剪贴板内容贴到插入点。
+按键：`Enter` 提交、`Ctrl+J` 换行、`Esc` 整轮中断（空闲时清空输入）、`F8` 中断最早一个可停工具、`F6` 从会话进度继续、`↑`/`↓`/`PageUp`/`PageDown` 滚动消息区、`Ctrl+L` 清屏、`Ctrl+C` 清空输入、`Ctrl+Q` 退出、`Ctrl+Z` 撤回输入编辑、`Ctrl+Y`（或 `Ctrl+Shift+Z`）复原；审批面板用 `Y`/`N`，提问面板用 `↑`/`↓` 选项 + `Enter` 确认（没有选项时在输入框写答案）。工具卡 `[ 停止 ]` 停止指定调用：`bash`/`powershell` 终止进程树，其他工具仅停止等待并提示；`F6` 或点 `[ 继续 ]` 从会话进度继续，不恢复已终止的进程。鼠标右键点输入框即把剪贴板内容贴到插入点。
 
 ## 界面层对映移植（进行中）
 
@@ -664,7 +654,7 @@ assistant 消息。决策模型可用时由它裁决淘汰，不可用时自动�
 **明确不在本阶段范围**（写在这里避免误读）：
 
 - **工具未搬完**：已实现 read / read_image / image_gen / tts_synthesize / write_file / Edit_file / bash /
-  powershell / list / find / grep / git / monitor / worklog_* / memory_* / web_search / fetcher / windows_* /
+  powershell / monitor / worklog / memory_* / web_search / fetcher / windows_* /
   advisor 与三个自持工具；语音合成的执行体走 `omnicrawl-tts`（云服务通道、长文本切块、音频播放），
   配置在启动期读 config.toml 的 `[tts]` / `[tts_cloud]` 段，未启用时工具不进表（与 Python 一致）；
   `subagent` 由内核侧改造覆盖；
@@ -874,14 +864,12 @@ Provider、协议、基地址、凭据变量名、生成选项（推理强度/�
    不是预期；提问建议页的 Skill 详情仍然直接滚正文（那段描述比窗口长）。
 
 **工具执行**：已接入三十个真实执行体（`read` / `read_image` / `image_gen` / `tts_synthesize` /
-`write_file` / `Edit_file` / `bash` / `powershell` / `monitor` / `list` / `find` / `grep` / `git` / `worklog_*` /
+`write_file` / `Edit_file` / `bash` / `powershell` / `monitor` / `worklog` /
 `memory_*` / `web_search` / `fetcher` / `windows_*` / `advisor`）与内核自持的
 三个工具（`update_todos` / `ask_user` / `pause_work`）；`manual` 模式下逐个确认，**审批完成后同批并发执行**，
 结果按模型调用顺序回填。批准后真的会读写文件、真的会起进程、真的会发包。执行层的两条兜底：
 
-- **批次截止时间**：整批共用一个绝对截止时间（`--tool-timeout`，默认 600 秒，与 Python
-  `AGENT_TOOL_TIMEOUT_SECONDS` 同义），到点把仍未完成的调用写成超时观察、收口运行中的工具卡并提示用户，
-  后台线程继续跑但结果被丢弃——单个卡死的工具不会把回合一挂不起；
+- **按调用超时**：`bash` / `powershell` 默认 120 秒，正整数 `timeout_seconds` 覆盖默认与统一工具超时；非 shell 工具与未显式指定时限的 shell 按 `--tool-timeout`（默认 600 秒，上限 3600）独立计时；到点只收口该调用（`bash`/`powershell` 终止进程树）并写成超时观察、收口工具卡、提示用户，无法硬停的工具后台线程继续跑但结果被丢弃——单个卡死的工具不会把回合一挂不起；超时或停止后先核查副作用，不自动重试；
 - **panic 兜底**：执行线程里的 panic 会转成一条 `tool_panicked` 失败观察，避免线程静默消失让内核
   永远等一个不会来的 `tool.batch` 响应。
 
@@ -1005,8 +993,6 @@ debug 27 s，实测很像是卡死）。
   钉住三块刷新互不牵连、只读刷新不置脏；
 - `tests/workspace_tools_parity.rs`：与 Python 真实现的对照（声明逐字、read/write/edit 用例、采样、
   已记录的定位缺口）；
-- `tests/search_tools_parity.rs`：list / find / grep / git 的对照（mtime 钉死、落盘随机文件名归一、
-  目录排序只比集合）；
 - `tests/latex_parity.rs`：LaTeX 转换层与 Python 真实现的逐字对照（107 例转换 + 9 例块级分段 +
   26 例块级公式快判，含 `$$`/`$$$`、未闭合块级、末尾反斜杠、超长公式一类边界）；
 - `tests/tool_diff_parity.rs`：工具卡渲染层与 Python 真实现的对照（14 例标题 + 11 例正文 +
@@ -1019,5 +1005,5 @@ debug 27 s，实测很像是卡死）。
 - `tests/settings_screen.rs`：设置面板的 `TestBackend` 回归——两栏与准星边框随焦点转移、上下文候选
   下拉（含高亮底色）、工具开关行状态文本、状态行回填与内核拒绝提示、窄屏左栏收缩、极窄极矮不 panic；
 - `tests/kernel_e2e.rs`：真内核 + 本机回环模型服务端。六个用例让模型**真的请求**工具：
-  `read` / `Edit_file` / `grep` / `git status` 直接执行并断言磁盘与搜索结果回填，`bash` 走人工批准，
+  `read` 和 `Edit_file` 直接执行，`bash` 运行 `rg` 与 `git status` 时走人工确认，
   另有纯文本回合；请求体里核对工具输出与已声明工具名。

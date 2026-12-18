@@ -183,15 +183,16 @@ omnicrawl-host connector mqtt     # 或 omnicrawl connector mqtt
 - **回合超时**（`turn_timeout_seconds`，默认 120 秒）会取消并要求内核收口，避免占用
   单活动运行名额——否则下一次触发会直接撞上 `RUN_ACTIVE`。
 
-默认白名单（只读 + 记忆/工作日志 + 联网检索）：
+默认白名单（只读 + 记忆 + 联网检索）：
 
 ```
-read, read_image, list, find, grep,
+read, read_image,
 memory_search, memory_read, memory_expand_related, memory_write,
-worklog_search, worklog_read, web_search, fetcher
+worklog.search, worklog.read, web_search, fetcher
 ```
 
 **没有** shell、文件写入、桌面控制、子代理与配置改写：这些在无人值守下没有安全的失败模式。
+`worklog.search` 与 `worklog.read` 只提供工作日志搜索和读取。显式配置 `worklog` 会同时开放写入和删除。
 
 要放开就显式写 `[mqtt] tools`。注意风险面：MQTT 报文来自现场设备，报文内容会进模型上下文；
 把 `bash` 放进白名单等于把「谁能发报文」变成「谁能执行命令」。启动日志会打印生效的白名单。

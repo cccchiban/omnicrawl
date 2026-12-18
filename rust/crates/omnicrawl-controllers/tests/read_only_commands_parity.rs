@@ -9,7 +9,7 @@ use omnicrawl_controllers::subagents::read_only::{
     browser_cli_denial_reason, curl_denial_reason, normalized_executable,
     read_only_command_denial_reason, segment_denial_reason, split_shell_segments,
 };
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 fn fixture_text() -> String {
     std::fs::read_to_string(concat!(
@@ -144,4 +144,27 @@ fn read_only_entry_matches_python() {
             "只读策略入口（{label}）"
         );
     }
+}
+
+#[test]
+fn readonly_bash_allows_git_status_and_rg_but_denies_git_push() {
+    let check = |command: &str| {
+        let arguments = json!({"command": command});
+        let arguments = arguments.as_object().expect("arguments");
+        read_only_command_denial_reason("bash", arguments, |segment| {
+            segment_denial_reason(segment, "bash")
+        })
+    };
+    assert!(segment_denial_reason("rg -n worklog .", "powershell").is_none());
+    assert!(!check("rg --pre helper pattern").is_empty());
+    assert_eq!(check("git status --short"), "");
+    assert_eq!(check("rg -n worklog rust/crates"), "");
+    assert_eq!(
+        check("git push origin main"),
+        "Git 子命令会修改工作树、索引、引用、配置或远端。"
+    );
+    assert_eq!(
+        check("git status && git push origin main"),
+        "Git 子命令会修改工作树、索引、引用、配置或远端。"
+    );
 }

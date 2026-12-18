@@ -28,6 +28,8 @@ use omnicrawl_tui::ui::settings::ROW_ORDER;
 
 #[path = "host_flow/session_cancel.rs"]
 mod session_cancel;
+#[path = "host_flow/interrupt.rs"]
+mod interrupt;
 
 /// 一个最小 PNG：签名对了就够 `read_image` 认格式。
 const PNG_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 0];
@@ -293,7 +295,12 @@ impl Harness {
 
     /// 等到宿主回了指定 id 的响应。
     fn expect_response(&mut self, id: i64) -> Frame {
-        let deadline = Instant::now() + WAIT;
+        self.expect_response_within(id, WAIT)
+    }
+
+    /// 带自定义等待窗口的响应等待：真命令跑几秒的用例需要比默认 5 秒更宽的余量。
+    fn expect_response_within(&mut self, id: i64, timeout: Duration) -> Frame {
+        let deadline = Instant::now() + timeout;
         loop {
             self.app.drain_frames();
             if let Some(frame) = self.recorder.response(id) {
@@ -786,6 +793,216 @@ fn slow_tool_is_reaped_by_the_batch_deadline() {
     assert_eq!(observations[0]["result"]["ok"], false);
 }
 
+/// 同一批里按各调用的超时预算收口：没写 timeout_seconds 的调用仍受 tool_timeout_seconds
+/// 约束，显式写更长预算的调用不能被批次默认超时误杀。
+#[test]
+fn explicit_tool_timeout_survives_the_batch_deadline() {
+    if omnicrawl_tui::tools::command::invocation("true", omnicrawl_tui::tools::command::Shell::Bash)
+        .is_err()
+    {
+        eprintln!("跳过：本机没有可用的 Git Bash");
+        return;
+    }
+
+    let mut harness = Harness::start_with_timeout(HANDSHAKE, ApprovalMode::Auto, 1);
+    harness.app.handshake().expect("握手应当成功");
+    harness.send(&tool_batch(
+        70,
+        r#"{"turn_id":"t1","step":1,"calls":[{"name":"bash","arguments":{"command":"sleep 5"},"id":"c1","function_name":"bash"},{"name":"bash","arguments":{"command":"sleep 2 && echo per-call-ok","timeout_seconds":10},"id":"c2","function_name":"bash"}]}"#,
+    ));
+
+    let response = harness.expect_response_within(70, Duration::from_secs(15));
+    let observations = response.result.expect("响应应带 result")["observations"]
+        .as_array()
+        .expect("observations 应当是数组")
+        .clone();
+    assert_eq!(observations.len(), 2, "{observations:?}");
+
+    let timed_out = &observations[0]["result"];
+    assert_eq!(
+        timed_out["ok"], false,
+        "普通调用应在默认 1 秒超时后失败：{timed_out}"
+    );
+    let output = timed_out["output"].as_str().unwrap_or_default();
+    assert!(output.contains("超时"), "超时观察应说明原因：{output}");
+
+    let explicit = &observations[1]["result"];
+    assert_eq!(
+        explicit["ok"], true,
+        "显式 timeout_seconds=10 的调用应正常完成：{explicit}"
+    );
+    let output = explicit["output"].as_str().unwrap_or_default();
+    assert!(output.contains("per-call-ok"), "应返回命令输出：{output}");
+}
+
+/// F8 只中断正在跑的工具：及时返回带用户中断含义、不可自动重试的失败观察，
+/// 原回合保持运行，后续工具仍能继续执行。
+#[test]
+fn f8_interrupts_only_the_running_tool() {
+    if omnicrawl_tui::tools::command::invocation("true", omnicrawl_tui::tools::command::Shell::Bash)
+        .is_err()
+    {
+        eprintln!("跳过：本机没有可用的 Git Bash");
+        return;
+    }
+
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Auto);
+    harness.app.handshake().expect("握手应当成功");
+    disable_suggestions(&mut harness);
+    harness.app.state.composer.insert("跑一个长命令");
+    harness.press(KeyCode::Enter);
+    harness.expect_ready(|app| app.state.turn.is_running(), "提交后应进入运行态");
+    harness.send(&tool_batch(
+        20,
+        r#"{"turn_id":"turn-1","step":1,"calls":[{"name":"bash","arguments":{"command":"sleep 30"},"id":"long","function_name":"bash"}]}"#,
+    ));
+    harness.expect_ready(
+        |app| app.state.records.iter().any(|record| matches!(record, Record::Tool(_))),
+        "应出现运行中的工具卡",
+    );
+    thread::sleep(Duration::from_millis(150));
+
+    let started = Instant::now();
+    harness.press(KeyCode::F(8));
+    let response = harness.expect_response(20);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "F8 后应立刻收口工具观察，实际等了 {:?}",
+        started.elapsed()
+    );
+    let observations = &response.result.expect("响应应带 result")["observations"];
+    let result = &observations[0]["result"];
+    assert_eq!(result["ok"], false, "中断应返回失败观察：{result}");
+    assert_eq!(
+        result["retryable"], false,
+        "用户中断不可自动重试：{result}"
+    );
+    let output = result["output"].as_str().unwrap_or_default();
+    assert!(
+        ["中断", "取消", "中止"]
+            .iter()
+            .any(|word| output.contains(word)),
+        "观察应带用户中断含义：{output}"
+    );
+    assert!(
+        harness.app.state.turn.is_running(),
+        "F8 只中断工具，原回合不应结束"
+    );
+    assert!(
+        harness
+            .frames()
+            .iter()
+            .all(|frame| frame.method() != Some("turn.cancel")),
+        "F8 不应取消整个回合"
+    );
+
+    harness.send(&tool_batch(
+        21,
+        r#"{"turn_id":"turn-1","step":2,"calls":[{"name":"bash","arguments":{"command":"echo still-running"},"id":"after","function_name":"bash"}]}"#,
+    ));
+    let response = harness.expect_response(21);
+    let observations = &response.result.expect("响应应带 result")["observations"];
+    assert_eq!(
+        observations[0]["result"]["ok"], true,
+        "中断工具后原回合仍应能执行后续工具：{observations}"
+    );
+    let output = observations[0]["result"]["output"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(output.contains("still-running"), "{output}");
+    assert!(harness.app.state.turn.is_running(), "原回合仍应继续运行");
+}
+
+/// 前台取消后、内核取消错误回来前连按 F6：只排一次「继续」，内核 ack 后只发一条
+/// 新的含继续含义的 turn.submit，既不重发原消息，也不发送输入框里的草稿。
+#[test]
+fn f6_after_esc_queues_a_single_continue_turn() {
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().expect("握手应当成功");
+    disable_suggestions(&mut harness);
+    harness.app.state.composer.insert("原始任务内容");
+    harness.press(KeyCode::Enter);
+    harness.expect_ready(|app| app.state.turn.is_running(), "提交后应进入运行态");
+    let submit = harness
+        .frames()
+        .into_iter()
+        .find(|frame| frame.method() == Some("turn.submit"))
+        .expect("应发出 turn.submit");
+    let submit_id = submit.id().cloned().expect("turn.submit 应带 id");
+
+    harness.press(KeyCode::Esc);
+    assert!(
+        harness
+            .frames()
+            .iter()
+            .any(|frame| frame.method() == Some("turn.cancel")),
+        "Esc 应请求内核取消前台回合"
+    );
+    harness.app.state.composer.set_text("草稿文字");
+    for _ in 0..3 {
+        harness.press(KeyCode::F(6));
+    }
+    harness.app.drain_frames();
+    assert_eq!(
+        harness
+            .frames()
+            .iter()
+            .filter(|frame| frame.method() == Some("turn.submit"))
+            .count(),
+        1,
+        "内核尚未收口原回合时不能发新的 turn.submit"
+    );
+
+    // 内核以取消错误收口原回合（ack）。
+    harness.send(&format!(
+        "{}\n",
+        Frame::error_response(
+            submit_id,
+            omnicrawl_ipc::ErrorObject::new(
+                omnicrawl_ipc::error_code::TURN_CANCELLED,
+                "回合已取消。"
+            )
+        )
+        .to_line()
+    ));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        harness.app.drain_frames();
+        if harness
+            .frames()
+            .iter()
+            .filter(|frame| frame.method() == Some("turn.submit"))
+            .count()
+            >= 2
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "内核 ack 后应发出继续回合");
+        thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..10 {
+        harness.app.drain_frames();
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let submissions: Vec<Frame> = harness
+        .frames()
+        .into_iter()
+        .filter(|frame| frame.method() == Some("turn.submit"))
+        .collect();
+    assert_eq!(
+        submissions.len(),
+        2,
+        "连按 F6 只能产生一条新的 turn.submit：{submissions:?}"
+    );
+    let params = submissions[1].params.as_ref().expect("继续回合带参数");
+    assert_eq!(params["resume"], json!(true), "新回合应是内核侧续跑：{params}");
+    let text = params.get("user_text").and_then(Value::as_str).unwrap_or_default();
+    assert!(text.is_empty(), "续跑不发任何合成提示词：{text}");
+    assert!(!text.contains("原始任务内容"), "不能重发原消息：{text}");
+    assert!(!text.contains("草稿文字"), "不能把草稿发出去：{text}");
+}
+
 #[test]
 fn unsupported_model_reply_is_refused() {
     let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Auto);
@@ -816,7 +1033,7 @@ fn context_prune_is_answered_instead_of_refused() {
     harness.send(&context_prune(
         11,
         "整理仓库",
-        &[("c1", "bash"), ("c2", "grep")],
+        &[("c1", "bash"), ("c2", "read_image")],
     ));
 
     let response = harness.expect_response(11);
@@ -1072,7 +1289,7 @@ fn context_prune_does_not_block_the_ui_thread() {
     harness.send(&context_prune(
         21,
         "整理仓库",
-        &[("c1", "bash"), ("c2", "grep")],
+        &[("c1", "bash"), ("c2", "read_image")],
     ));
 
     // 关键断言：裁决还在睡的时候，UI 线程必须已经返回（不再等网络）。

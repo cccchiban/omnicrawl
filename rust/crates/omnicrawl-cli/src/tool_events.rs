@@ -290,7 +290,7 @@ mod tests {
         assert_eq!(
             record_results(
                 &[observation(
-                    call("grep", "call-2"),
+                    call("bash", "call-2"),
                     true,
                     &long_output,
                     &long_output

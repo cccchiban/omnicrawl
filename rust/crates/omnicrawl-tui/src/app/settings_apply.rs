@@ -932,6 +932,8 @@ impl App {
         configuration.limits.max_memory_mb = positive_int(values, 10, "内存上限")? as u64;
         configuration.limits.cpu_rate_percent =
             non_negative_int(values, 11, "CPU 速率上限")? as u32;
+        // 新增字段追加在末尾（下标 12），不挪动前面的字段。
+        configuration.escape_auto_review = field_flag(values, 12);
         let path = save_sandbox_config(&environment, &configuration, None)
             .map_err(|error| format!("设置未完成：{}", error.message()))?;
         // 配置已落盘，但生效要换掉运行期的沙盒：重建失败时磁盘与运行期不一致，

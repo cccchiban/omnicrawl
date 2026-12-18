@@ -23,7 +23,7 @@ use ratatui::Frame;
 use ratatui_image::sliced::{SignedPosition, SlicedImage};
 
 use super::{display_width, fit, truncate_styled, wrap_display};
-use crate::state::{AppState, Record, ToolCard, ToolStatus, UserRecord};
+use crate::state::{AppState, ContinueTurnState, Record, ToolCard, ToolStatus, UserRecord};
 use crate::ui::fullscreen::rendering::welcome_logo::{self, BADGE_SEGMENT_COUNT};
 use crate::ui::fullscreen::rendering::widgets;
 use crate::ui::fullscreen::rendering::{latex, markdown, tool_diff};
@@ -69,6 +69,8 @@ pub enum LineHit {
     ToolStop { call_id: String },
     /// 失败提示行上的「重试」按钮：用原样的用户消息再提交一次（`index` 是失败记录下标）。
     RetryTurn { index: usize },
+    /// 前台取消提示下的「继续」按钮：提交一条简洁的继续提示（`index` 是取消记录下标）。
+    ContinueTurn { index: usize },
     /// 思考段：点击在折叠与展开之间切换（`index` 是该记录在消息流里的下标）。
     Reasoning { index: usize },
     /// 图片块的某一行：点击用系统默认应用打开这张图的原图。
@@ -89,10 +91,29 @@ const STOP_BUTTON: &str = "[立即结束]";
 ///
 /// 与「立即结束」同一位置规则（贴右缘、窄了就不画），两种按钮不会同时出现在一张卡上。
 const VIEW_SESSION_BUTTON: &str = "[查看会话]";
+/// 运行中工具卡标题行右侧的「停止」按钮：点击只打断这张卡对应的工具调用。
+const STOP_TOOL_BUTTON: &str = "[ 停止 ]";
 /// 按钮与其左侧内容之间至少留一格。
 const STOP_BUTTON_GAP: usize = 1;
 /// 失败提示上的重试按钮文案。
 const RETRY_BUTTON: &str = "[ 重试 ]";
+/// 前台取消提示下的继续按钮文案。
+const CONTINUE_BUTTON: &str = "[ 继续 ]";
+/// 继续按钮旁的快捷键提示（窄窗口放不下时省略，按钮本身仍可用）。
+const CONTINUE_SHORTCUT_HINT: &str = " F6";
+/// 已排入待执行时按钮旁的状态提示。
+const CONTINUE_QUEUED_HINT: &str = " 已排入";
+
+/// 卡片行内按钮的种类：点击命中后据此决定走哪条动作，避免同卡多个按钮误触。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardButtonKind {
+    /// 后台任务卡（monitor）的「立即结束」：沿用既有 stop_monitor_poll。
+    MonitorStop,
+    /// 运行中工具卡的「[ 停止 ]」：按 call_id 调用 interrupt_tool_by_id。
+    ToolStop,
+    /// 子代理调用卡的「查看会话」：打开该批次的上下文窗口。
+    ViewSession,
+}
 /// 回合失败提示的正文色（暗红）：与「成功」区分，但不像纯红那样刺眼。
 const FAILURE_COLOR: Color = Color::Rgb(200, 90, 90);
 
@@ -114,9 +135,11 @@ pub struct DisplayLine {
     pub hit: Option<LineHit>,
     /// 图片块的占位行；`None` 表示普通文本行。
     pub image: Option<ImageRow>,
-    /// 本行上「立即结束」按钮占的列区间（显示列，相对行首）。悬停判定用它，
+    /// 本行上卡片行内按钮占的列区间（显示列，相对行首）。悬停判定用它，
     /// 不必再按文本反推按钮在哪一格。`None` 表示本行没有按钮。
     pub button: Option<(u16, u16)>,
+    /// 该按钮的种类（仅 `button` 为 `Some` 时有意义）。
+    pub button_kind: Option<CardButtonKind>,
 }
 
 impl DisplayLine {
@@ -126,6 +149,7 @@ impl DisplayLine {
             hit: None,
             image: None,
             button: None,
+            button_kind: None,
         }
     }
 
@@ -135,19 +159,26 @@ impl DisplayLine {
             hit: Some(hit),
             image: None,
             button: None,
+            button_kind: None,
         }
     }
 
-    /// 工具卡标题行 + 它右侧的「立即结束」按钮。
+    /// 工具卡标题行 + 它右侧的行内按钮。
     ///
-    /// 整行仍是 `ToolCard`（点标题照旧收起卡片），按钮那几格单独登记列区间：
-    /// 悬停按它提亮，点击由 [`LineHit::ToolStop`] 分派。
-    fn with_button(line: Line<'static>, hit: LineHit, button: (u16, u16)) -> Self {
+    /// 整行仍是 `ToolCard`（点标题照旧收起卡片），按钮那几格单独登记列区间与种类：
+    /// 悬停按它提亮，点击由 [`card_button_kind`] 分派到对应动作。
+    fn with_button(
+        line: Line<'static>,
+        hit: LineHit,
+        button: (u16, u16),
+        kind: CardButtonKind,
+    ) -> Self {
         Self {
             line,
             hit: Some(hit),
             image: None,
             button: Some(button),
+            button_kind: Some(kind),
         }
     }
 
@@ -166,6 +197,7 @@ impl DisplayLine {
                 offset,
             }),
             button: None,
+            button_kind: None,
         }
     }
 
@@ -183,6 +215,7 @@ impl DisplayLine {
                 offset,
             }),
             button: None,
+            button_kind: None,
         }
     }
 }
@@ -907,6 +940,11 @@ fn runtime_status_line(state: &AppState, width: usize) -> Option<RuntimeStatusLi
     let running = state.turn.is_running();
     let hint = "[ ESC ]";
     let hint_width = display_width(hint);
+    let f8_hint = "[ F8 停止工具 ]";
+    let f8_width = display_width(f8_hint);
+    let muted = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::BOLD);
     let mut spans: Vec<Span<'static>> = Vec::new();
     // 右移一位：紧贴输入区上横线左缘的状态看着像挤在起点上（用户要求）。
     let mut used = 1usize;
@@ -920,26 +958,40 @@ fn runtime_status_line(state: &AppState, width: usize) -> Option<RuntimeStatusLi
         used += display_width(&spinner);
         spans.push(Span::styled(spinner, style));
     }
-    // 预留「空格 + `[ ESC ]`」两段宽度，状态文本超出就收尾。
-    let reserve = if running { 1 + hint_width } else { 0 };
+    // F8 提示只在有可停止工具且宽度足够时出现：窄窗口优先保住状态文本与 ESC，
+    // 至少给状态留几列，不能把状态挤没。
+    let show_f8 = running
+        && state.has_stoppable_tools()
+        && width >= used + f8_width + 1 + 1 + hint_width + 4;
+    // 预留提示段宽度，状态文本超出就收尾。
+    let reserve = if running {
+        1 + hint_width + if show_f8 { f8_width + 1 } else { 0 }
+    } else {
+        0
+    };
     let room = width.saturating_sub(used + reserve).max(1);
     let status_text = fit(&text, room);
     used += display_width(&status_text);
     spans.push(Span::styled(status_text, style));
     let mut esc = None;
     if running {
+        if show_f8 {
+            spans.push(Span::raw(" "));
+            used += 1;
+            spans.push(Span::styled(f8_hint.to_string(), muted));
+            used += f8_width;
+        }
         spans.push(Span::raw(" "));
+        used += 1;
         // 悬停才提亮成黄色（用户要求：只有 ESC 是灰的，鼠标放上去显示黄色）。
         let hint_style = if state.runtime_esc_hover {
             theme::rich_style(theme::ACCENT_AMBER).add_modifier(Modifier::BOLD)
         } else {
             // 显式灰色：主题表里只有 `bright_black` 是显式灰（那是边框 token），
             // 这里直接写颜色，避免为了文案去动「与 Python 同名同值」的主题表。
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD)
+            muted
         };
-        esc = Some(((used + 1) as u16, hint_width as u16));
+        esc = Some((used as u16, hint_width as u16));
         spans.push(Span::styled(hint.to_string(), hint_style));
     }
     Some(RuntimeStatusLine { spans, esc })
@@ -1189,6 +1241,63 @@ pub fn card_button_columns(
         return None;
     }
     cache.visible_slice(index, index + 1).first()?.button
+}
+
+/// 会话区第 `row` 行（区内相对行号）上卡片行内按钮的种类；那行没有按钮时 `None`。
+///
+/// 与 [`card_button_columns`] 走同一套缓存与窗口换算，悬停/点击据此区分同一张卡上的
+/// 「[ 停止 ]」与「查看会话」，不会把查看会话的点击误判成停止工具。
+pub fn card_button_kind(
+    state: &AppState,
+    area: Rect,
+    scroll_from_bottom: usize,
+    row: usize,
+) -> Option<CardButtonKind> {
+    let text = text_area(area);
+    let cache = cache_of(state, text.width);
+    let (start, end) = window_range(
+        cache.visible_len(),
+        text.height as usize,
+        scroll_from_bottom,
+    );
+    let index = start.checked_add(row)?;
+    if index >= end {
+        return None;
+    }
+    cache.visible_slice(index, index + 1).first()?.button_kind
+}
+
+/// 会话区第 `row` 行上 `[ 继续 ]` 按钮实际占的列区间（相对文本区左缘）；不是继续按钮行时 `None`。
+/// 悬停与点击都按它判定，只认按钮字符本身，不把缩进、F6 提示或行尾空白算进去。
+pub fn continue_button_columns(
+    state: &AppState,
+    area: Rect,
+    scroll_from_bottom: usize,
+    row: usize,
+) -> Option<(u16, u16)> {
+    let text = text_area(area);
+    let cache = cache_of(state, text.width);
+    let (start, end) = window_range(
+        cache.visible_len(),
+        text.height as usize,
+        scroll_from_bottom,
+    );
+    let index = start.checked_add(row)?;
+    if index >= end {
+        return None;
+    }
+    let line = cache.visible_slice(index, index + 1).into_iter().next()?;
+    if !matches!(&line.hit, Some(LineHit::ContinueTurn { .. })) {
+        return None;
+    }
+    let mut column = 0u16;
+    for span in &line.line.spans {
+        if span.content.as_ref() == CONTINUE_BUTTON {
+            return Some((column, display_width(span.content.as_ref()) as u16));
+        }
+        column = column.saturating_add(display_width(span.content.as_ref()) as u16);
+    }
+    None
 }
 
 /// 会话区第 `row` 行（区内相对行号）对应的显示行下标；越界返回 `None`。
@@ -1476,26 +1585,82 @@ fn push_failure(
     state: &AppState,
 ) {
     push_prefixed(lines, "· ", message, width, FAILURE_COLOR);
-    if !retryable {
+    if retryable {
+        let hovered = state.retry_button_hover() == Some(index);
+        let style = if hovered {
+            theme::rich_style(theme::ACCENT_AMBER).add_modifier(Modifier::BOLD)
+        } else {
+            theme::rich_style(theme::ACCENT_BLUE).add_modifier(Modifier::BOLD)
+        };
+        let indent = MESSAGE_PAD.to_string();
+        // 整行就是按钮（缩进 + 文案），因此用 `with_hit` 登记命中，**不**占用 `button` 列区间：
+        // 那个字段表示「工具卡标题行右缘的行内按钮」，`on_card_button` 一旦命中就会跳过
+        // 重试按钮的悬停与点击分派——重试按钮画出来却点不动、也不变淡黄。
+        lines.push(DisplayLine::with_hit(
+            Line::from(vec![
+                Span::raw(indent),
+                Span::styled(RETRY_BUTTON.to_string(), style),
+            ]),
+            LineHit::RetryTurn { index },
+        ));
         return;
     }
-    let hovered = state.retry_button_hover() == Some(index);
-    let style = if hovered {
+    push_continue_button(lines, index, width, state);
+}
+
+/// 前台取消提示下的「[ 继续 ]」按钮行（与失败重试同一版式：单独一行，仅按钮字符可点）。
+///
+/// 窄窗口放不下按钮时整行省略（F6 与状态行提示仍可用）；放得下按钮但放不下 F6/状态
+/// 提示时只省略尾巴文案，不挤压按钮本身。已排入待执行时不登记命中，防止连击。
+fn push_continue_button(
+    lines: &mut Vec<DisplayLine>,
+    index: usize,
+    width: usize,
+    state: &AppState,
+) {
+    let continue_state = state.continue_button_state(index);
+    if continue_state == ContinueTurnState::Unavailable {
+        return;
+    }
+    let indent = MESSAGE_PAD.to_string();
+    let indent_width = display_width(&indent);
+    let button_width = display_width(CONTINUE_BUTTON);
+    if width < indent_width + button_width {
+        return;
+    }
+    let ready = continue_state == ContinueTurnState::Ready;
+    let style = if !ready {
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD)
+    } else if state.continue_button_hover() {
         theme::rich_style(theme::ACCENT_AMBER).add_modifier(Modifier::BOLD)
     } else {
         theme::rich_style(theme::ACCENT_BLUE).add_modifier(Modifier::BOLD)
     };
-    let indent = MESSAGE_PAD.to_string();
-    // 整行就是按钮（缩进 + 文案），因此用 `with_hit` 登记命中，**不**占用 `button` 列区间：
-    // 那个字段表示「工具卡标题行右缘的行内按钮」，`on_card_button` 一旦命中就会跳过
-    // 重试按钮的悬停与点击分派——重试按钮画出来却点不动、也不变淡黄。
-    lines.push(DisplayLine::with_hit(
-        Line::from(vec![
-            Span::raw(indent),
-            Span::styled(RETRY_BUTTON.to_string(), style),
-        ]),
-        LineHit::RetryTurn { index },
-    ));
+    let mut spans: Vec<Span<'static>> = vec![
+        Span::raw(indent),
+        Span::styled(CONTINUE_BUTTON.to_string(), style),
+    ];
+    let hint = if ready {
+        CONTINUE_SHORTCUT_HINT
+    } else {
+        CONTINUE_QUEUED_HINT
+    };
+    if width >= indent_width + button_width + display_width(hint) {
+        spans.push(Span::styled(
+            hint.to_string(),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let line = Line::from(spans);
+    lines.push(if ready {
+        DisplayLine::with_hit(line, LineHit::ContinueTurn { index })
+    } else {
+        DisplayLine::plain(line)
+    });
 }
 
 /// 思考段：暗背景 + 灰前景 + 斜体（对映 CSS `.reasoning-message`），折叠态只显示最新
@@ -1618,22 +1783,30 @@ fn push_tool(lines: &mut Vec<DisplayLine>, card: &ToolCard, width: usize, state:
     // 标题超宽时**换行**（不再用省略号截断），续行缩进到参数起始列——也就是
     // `● bash ls -la` 里 `ls` 所在的那一列，参数列表能对齐着读。
     let rows = tool_title_rows(&title, width);
-    // 运行中的后台任务卡在标题行右侧挂一个「立即结束」按钮：判据与悬停/点击完全同一套
-    // （`ToolCard::monitor_task_id`），否则会出现「按钮画得出来却既不亮也点不动」。
-    let button_row = match card.monitor_task_id(streaming) {
-        Some(_) if running => card_button_slot(&rows, width, STOP_BUTTON),
-        _ => None,
+    // 标题行右侧的行内按钮：后台任务卡沿用「立即结束」，其余正在执行且可停止的工具卡
+    // 挂「[ 停止 ]」；流式参数卡、审批等待中的调用以及子代理静默批次都不在可停止名单里。
+    let monitor = card.monitor_task_id(streaming);
+    let stop_button: Option<(&'static str, CardButtonKind)> = if running && monitor.is_some() {
+        Some((STOP_BUTTON, CardButtonKind::MonitorStop))
+    } else if running && monitor.is_none() && state.is_tool_stoppable(&card.call_id) {
+        Some((STOP_TOOL_BUTTON, CardButtonKind::ToolStop))
+    } else {
+        None
     };
+    let button_row = stop_button.and_then(|(label, kind)| {
+        card_button_slot(&rows, width, label).map(|(slot, button)| (slot, button, label, kind))
+    });
     let hovered = state.stop_button_hover() == Some(card.call_id.as_str());
     for (index, row) in rows.into_iter().enumerate() {
         let hit = LineHit::ToolCard {
             call_id: card.call_id.clone(),
         };
-        lines.push(match button_row.filter(|(slot, _)| *slot == index) {
-            Some((_, button)) => DisplayLine::with_button(
-                attach_card_button(row, button, STOP_BUTTON, hovered),
+        lines.push(match button_row.filter(|(slot, ..)| *slot == index) {
+            Some((_, button, label, kind)) => DisplayLine::with_button(
+                attach_card_button(row, button, label, hovered),
                 hit,
                 button,
+                kind,
             ),
             None => DisplayLine::with_hit(row, hit),
         });
@@ -1740,6 +1913,7 @@ fn push_subagent_view_button(lines: &mut Vec<DisplayLine>, card: &ToolCard, stat
             call_id: card.call_id.clone(),
         },
         (column, display_width(VIEW_SESSION_BUTTON) as u16),
+        CardButtonKind::ViewSession,
     ));
 }
 
@@ -2687,6 +2861,258 @@ mod tests {
                 .all(|line| !matches!(line.hit, Some(LineHit::RetryTurn { .. }))),
             "取消这类失败不该给重试按钮"
         );
+    }
+
+    #[test]
+    fn foreground_interrupt_shows_a_continue_button_with_f6_and_hover_highlight() {
+        let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
+        state.begin_turn("t1".to_string(), "旧任务".to_string(), Vec::new(), Vec::new());
+        state.interrupt_turn();
+
+        let display = display_lines(&state, 60);
+        let row = display
+            .iter()
+            .find(|line| matches!(line.hit, Some(LineHit::ContinueTurn { .. })))
+            .expect("前台取消后要有可点击的 [ 继续 ] 按钮");
+        let text = text_of(&row.line);
+        assert!(text.contains("[ 继续 ]"), "{text:?}");
+        assert!(text.contains("F6"), "按钮旁要提示 F6 快捷键：{text:?}");
+        assert!(
+            row.button.is_none(),
+            "继续按钮不能占卡片按钮区间，否则会被 on_card_button 抢先吞掉"
+        );
+        let button_span = row
+            .line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "[ 继续 ]")
+            .expect("继续按钮 span");
+        assert_eq!(
+            button_span.style.fg,
+            Some(Color::Blue),
+            "未悬停时继续按钮是蓝色"
+        );
+        let index = match &row.hit {
+            Some(LineHit::ContinueTurn { index }) => *index,
+            other => panic!("命中应是继续按钮：{other:?}"),
+        };
+        assert_eq!(
+            state.continue_button_state(index),
+            ContinueTurnState::Ready
+        );
+
+        // 悬停转淡黄；失败「重试」不出现在取消提示上。
+        state.set_continue_button_hover(true);
+        let hovered = display_lines(&state, 60);
+        let row = hovered
+            .iter()
+            .find(|line| matches!(line.hit, Some(LineHit::ContinueTurn { .. })))
+            .expect("按钮还在");
+        let button_span = row
+            .line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "[ 继续 ]")
+            .expect("继续按钮 span");
+        assert_eq!(button_span.style.fg, Some(Color::Yellow));
+        assert!(
+            hovered
+                .iter()
+                .all(|line| !matches!(line.hit, Some(LineHit::RetryTurn { .. }))),
+            "前台取消不是失败重试，不能同时出现重试按钮"
+        );
+
+        // 状态行明确标注前台取消并提示继续键位。
+        let status = runtime_status(&state, 80).expect("前台取消后应有状态提示");
+        let joined: String = status
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(joined.contains("前台回合已取消"), "{joined:?}");
+        assert!(joined.contains("F6"), "{joined:?}");
+    }
+
+    #[test]
+    fn queued_continue_is_muted_and_not_clickable_and_narrow_windows_drop_it_cleanly() {
+        let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
+        state.begin_turn("t1".to_string(), "旧任务".to_string(), Vec::new(), Vec::new());
+        state.interrupt_turn();
+        assert!(state.queue_continue_turn());
+
+        let display = display_lines(&state, 60);
+        assert!(
+            display
+                .iter()
+                .all(|line| !matches!(line.hit, Some(LineHit::ContinueTurn { .. }))),
+            "已排入待执行的继续按钮不能再点（防连击）"
+        );
+        let row = display
+            .iter()
+            .find(|line| text_of(&line.line).contains("[ 继续 ]"))
+            .expect("排队状态仍要显示继续按钮的等待状态");
+        let text = text_of(&row.line);
+        assert!(text.contains("已排入"), "{text:?}");
+        let button_span = row
+            .line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "[ 继续 ]")
+            .expect("继续按钮 span");
+        assert_eq!(button_span.style.fg, Some(Color::DarkGray));
+
+        // 窄窗口：按钮本身需要 1 格缩进 + 8 列，宽度 8 时整行省略；宽度 9 只画按钮、不带 F6。
+        let mut narrow = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
+        narrow.begin_turn("t1".to_string(), "旧任务".to_string(), Vec::new(), Vec::new());
+        narrow.interrupt_turn();
+        assert!(
+            display_lines(&narrow, 8)
+                .iter()
+                .all(|line| !text_of(&line.line).contains("[ 继续 ]")),
+            "太窄放不下按钮时不画半个按钮，F6 仍可用"
+        );
+        let fits = display_lines(&narrow, 9);
+        let row = fits
+            .iter()
+            .find(|line| matches!(line.hit, Some(LineHit::ContinueTurn { .. })))
+            .expect("宽度 9 正好放下按钮");
+        assert_eq!(text_of(&row.line), " [ 继续 ]");
+        assert!(
+            display_lines(&narrow, 11)
+                .iter()
+                .all(|line| !text_of(&line.line).contains("F6")),
+            "放得下按钮但放不下快捷键提示时不能越界"
+        );
+    }
+
+    fn started_card_state(name: &str, id: &str, arguments: serde_json::Value) -> (AppState, omnicrawl_core::ToolCall) {
+        let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
+        state.begin_turn("t1".to_string(), "跑工具".to_string(), Vec::new(), Vec::new());
+        let call = omnicrawl_core::ToolCall {
+            name: name.to_string(),
+            arguments: arguments.as_object().cloned().unwrap_or_default(),
+            id: id.to_string(),
+            function_name: name.to_string(),
+        };
+        state.apply(
+            &omnicrawl_ipc::bridge::HostEvent::ToolStarted(
+                omnicrawl_ipc::bridge::ToolStartedPayload {
+                    step: 1,
+                    call: call.clone(),
+                },
+            ),
+            Instant::now(),
+        );
+        (state, call)
+    }
+
+    #[test]
+    fn running_tool_card_shows_stop_button_only_when_executing_and_stoppable() {
+        let (mut state, call) = started_card_state("bash", "c1", json!({"command": "sleep 9"}));
+        // 只有流式/开工卡、还没进入执行层：不能停止，也不该画按钮，避免误触。
+        assert!(
+            display_lines(&state, 80)
+                .iter()
+                .all(|line| line.button.is_none()),
+            "未真正执行的卡不该有 [ 停止 ]"
+        );
+
+        state.begin_tool_run(&call, Instant::now());
+        let display = display_lines(&state, 80);
+        let row = display
+            .iter()
+            .find(|line| line.button.is_some())
+            .expect("正在执行且可停止的工具卡要有 [ 停止 ] 按钮");
+        assert!(text_of(&row.line).ends_with("[ 停止 ]"), "{:?}", text_of(&row.line));
+        assert_eq!(row.button_kind, Some(CardButtonKind::ToolStop));
+        let area = Rect::new(0, 0, 80, 20);
+        let row_index = display
+            .iter()
+            .position(|line| line.button.is_some())
+            .unwrap();
+        let columns = card_button_columns(&state, area, 0, row_index).expect("按钮列区间");
+        assert_eq!(columns.1, display_width("[ 停止 ]") as u16);
+        assert_eq!(card_button_kind(&state, area, 0, row_index), Some(CardButtonKind::ToolStop));
+
+        // 悬停提亮，但只属于这张卡的按钮。
+        state.set_stop_button_hover(Some("c1".to_string()));
+        let hovered = display_lines(&state, 80);
+        let row = hovered.iter().find(|line| line.button.is_some()).unwrap();
+        let span = row.line.spans.last().unwrap();
+        assert_eq!(span.content.as_ref(), "[ 停止 ]");
+        assert_eq!(span.style.fg, Some(Color::Yellow));
+
+        // 结果回来后按钮与可停止标志一起消失。
+        let result = omnicrawl_core::ToolResult {
+            ok: true,
+            output: "done".to_string(),
+            full_output: String::new(),
+            error_code: None,
+            retryable: false,
+        };
+        state.finish_tool_run(&call, &result, Instant::now());
+        assert!(!state.is_tool_stoppable("c1"));
+        assert!(
+            display_lines(&state, 80)
+                .iter()
+                .all(|line| line.button.is_none()),
+            "结束后不留停止按钮"
+        );
+    }
+
+    #[test]
+    fn monitor_card_keeps_its_own_stop_button_even_when_the_call_is_stoppable() {
+        let (mut state, call) = started_card_state(
+            "monitor",
+            "call_9",
+            json!({"action": "poll", "monitor_id": "monitor-abc", "wait_seconds": 60}),
+        );
+        state.begin_tool_run(&call, Instant::now());
+        assert!(state.is_tool_stoppable("call_9"));
+        let display = display_lines(&state, 100);
+        let row = display
+            .iter()
+            .find(|line| line.button.is_some())
+            .expect("monitor 卡要有「立即结束」");
+        let text = text_of(&row.line);
+        assert!(text.ends_with("[立即结束]"), "{text:?}");
+        assert!(!text.contains("[ 停止 ]"), "沿用 monitor 卡自己的停止按钮：{text:?}");
+        assert_eq!(row.button_kind, Some(CardButtonKind::MonitorStop));
+    }
+
+    #[test]
+    fn runtime_status_shows_f8_hint_only_with_stoppable_tools_and_keeps_esc_offset() {
+        let (mut state, call) = started_card_state("bash", "c1", json!({"command": "sleep 9"}));
+        let joined = |state: &AppState, width: usize| {
+            let status = runtime_status(state, width).expect("运行中应有状态行");
+            let text: String = status
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            let esc = status.esc.expect("运行中应有 ESC 提示");
+            // 偏移量必须正好指向 `[ ESC ]` 在整行里的显示列。
+            let prefix: String = status
+                .spans
+                .iter()
+                .take_while(|span| span.content.as_ref() != "[ ESC ]")
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(esc.0 as usize, display_width(&prefix));
+            text
+        };
+        let without = joined(&state, 80);
+        assert!(!without.contains("F8"), "没有可停止工具时不显示 F8：{without:?}");
+
+        state.begin_tool_run(&call, Instant::now());
+        let with = joined(&state, 80);
+        assert!(with.contains("[ F8 停止工具 ]"), "{with:?}");
+        assert!(with.ends_with("[ ESC ]"), "{with:?}");
+
+        // 窄窗口优先保住状态与 ESC，放弃 F8 提示。
+        let narrow = joined(&state, 24);
+        assert!(!narrow.contains("F8"), "{narrow:?}");
+        assert!(narrow.ends_with("[ ESC ]"), "{narrow:?}");
     }
 
     #[test]

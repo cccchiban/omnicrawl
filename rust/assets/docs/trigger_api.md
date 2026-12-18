@@ -53,8 +53,8 @@ queue_limit = 32
 default_timeout_seconds = 900
 session_mode = "per_trigger"
 default_workspace = ""
-tools = ["read", "list", "find", "grep", "memory_search", "memory_read",
-         "worklog_search", "worklog_read", "web_search", "fetcher"]
+tools = ["read", "read_image", "memory_search", "memory_read",
+         "memory_expand_related", "memory_write", "worklog.search", "worklog.read", "web_search", "fetcher"]
 system_prompt_append = ""
 retention_hours = 168
 ```
@@ -139,7 +139,7 @@ if moisture < 25 and last_alarm_hours_ago() > 6:
     "running": 0,
     "queued": 2,
     "session_mode": "per_trigger",
-    "tools": ["read", "list", "find", "grep", "web_search", "fetcher"],
+    "tools": ["read", "web_search", "fetcher"],
     "unavailable_reason": null
   }
 }

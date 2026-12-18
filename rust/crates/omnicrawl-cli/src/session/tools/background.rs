@@ -29,6 +29,7 @@ pub(crate) fn run_background_task(
         overflow_relieved: false,
     };
     let mut tools = BackgroundTools {
+        read_only: task.definition.permission_mode == "delegated-read-only",
         conn: Rc::clone(conn),
         turn_id: task.task_id.clone(),
         workspace_root: workspace_root.map(str::to_string),
@@ -77,6 +78,7 @@ pub(crate) fn run_background_task(
 /// 批次不再经通道递回主循环——子回合与主回合同在一条线程，端口自己就能构造
 /// `RemoteTools` 执行，不必等自己。
 pub(crate) struct BackgroundTools {
+    pub(super) read_only: bool,
     /// 就地执行用的连接：子回合与主回合同在一条线程，直接借它。
     pub(super) conn: Rc<RefCell<Conn>>,
     pub(super) turn_id: String,
@@ -142,6 +144,7 @@ impl ToolBatchHost for BackgroundTools {
         // 子任务的工具调用不落父会话、不参与淘汰、不记 undo，与后台批次同一口径。
         let observations = {
             let mut tools = RemoteTools {
+                read_only: self.read_only,
                 conn: Rc::clone(&self.conn),
                 turn_id: self.turn_id.clone(),
                 workspace_root: self.workspace_root.clone(),

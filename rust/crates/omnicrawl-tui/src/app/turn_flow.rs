@@ -5,6 +5,15 @@
 
 use super::*;
 
+/// 一次 `turn.submit` 的调用来源：决定审查上下文是否刷新，不靠文本内容反推。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnSubmitSource {
+    User,
+    Retry,
+    Continue,
+    Background,
+}
+
 impl App {
     /// 提交输入框：生成期间排队等待，空闲时直接发给内核。
     ///
@@ -16,6 +25,9 @@ impl App {
         let Some(submission) = self.state.submit() else {
             return;
         };
+        // 用户又提交了一条（不管是开新回合、排进队列还是斜杠命令）：上一轮前台取消
+        // 留下的「继续」入口立即作废，不能等这条消息跑完后还能点「继续」串台。
+        self.state.clear_interrupt_continuation();
         let text = submission.text;
         // `/sessions` 特殊处理（对映 Python `_handle_command`）：不把列表追加进对话区，
         // 而是在输入框上方弹可导航的会话菜单。放在这里而不是命令派发层，是为了让它
@@ -164,12 +176,12 @@ impl App {
         images: Vec<PendingImage>,
         documents: Vec<PendingDocument>,
     ) {
-        self.submit_turn(text, images, documents, false, false)
+        self.submit_turn(text, images, documents, TurnSubmitSource::User)
     }
 
     /// 重试上一回合：原样重发那条用户消息，但**不再**新增一条用户记录与转录事件。
     pub(super) fn retry_to_kernel(&mut self, text: String) {
-        self.submit_turn(text, Vec::new(), Vec::new(), true, false)
+        self.submit_turn(text, Vec::new(), Vec::new(), TurnSubmitSource::Retry)
     }
 
     /// 后台任务完成后唤醒主代理：提交一个隐藏触发消息，UI 只等 `notify_user`。
@@ -177,7 +189,69 @@ impl App {
         if self.kernel_lost {
             return;
         }
-        self.submit_turn(prompt, Vec::new(), Vec::new(), false, true)
+        self.submit_turn(prompt, Vec::new(), Vec::new(), TurnSubmitSource::Background)
+    }
+
+    /// 前台取消后的「继续」（F6 或点击失败提示下的 `[ 继续 ]`）。
+    ///
+    /// 与失败「重试」不同：不发任何提示词，只让内核从上一轮中断处续跑（`resume`），
+    /// 不重发原消息与附件，也不动输入框里的草稿。只在最近一次有效前台取消后可用；
+    /// 请求发出后入口立即撤掉（防连击）；上轮 `turn.submit` 还在收尾时先排入待执行，
+    /// 由接线方在响应到达后调用 [`Self::consume_pending_continue`]，这里不自动继续。
+    pub(super) fn continue_interrupted_turn(&mut self) {
+        if self.kernel_lost || self.settings.is_some() {
+            return;
+        }
+        if self.state.turn.is_running() {
+            return;
+        }
+        if !self.state.can_continue_turn() {
+            return;
+        }
+        if self.pending_turn_submit.is_some() || self.suggest_in_flight > 0 {
+            if self.state.queue_continue_turn() {
+                self.state.show_notice_line(
+                    "已排入继续：等上一轮收尾后再生效。",
+                    Instant::now(),
+                );
+            }
+            return;
+        }
+        if !self.state.begin_continue_turn() {
+            return;
+        }
+        self.submit_continue_prompt();
+    }
+
+    /// 接线方在 `pending_turn_submit` 清空后调用：只有确实排入过继续、且当前全部安全条件
+    /// 仍满足（无活动回合、无在途提交、未丢内核、未开设置、无在途建议）时才提交。
+    /// 返回是否真的提交了一次继续提示。刻意不自动调用——由接线方决定时机与顺序。
+    pub(super) fn consume_pending_continue(&mut self) -> bool {
+        if self.kernel_lost || self.settings.is_some() {
+            return false;
+        }
+        if self.state.turn.is_running()
+            || self.pending_turn_submit.is_some()
+            || self.suggest_in_flight > 0
+        {
+            return false;
+        }
+        if !self.state.take_queued_continue() {
+            return false;
+        }
+        self.submit_continue_prompt();
+        true
+    }
+
+    /// 只提交一条续跑请求：不经过 `state.submit()`，输入框草稿与附件原样保留；
+    /// 文本留空、不带图片/文档，内核按转录重建的上下文接着跑。
+    fn submit_continue_prompt(&mut self) {
+        self.submit_turn(
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            TurnSubmitSource::Continue,
+        );
     }
 
     fn submit_turn(
@@ -185,14 +259,16 @@ impl App {
         text: String,
         images: Vec<PendingImage>,
         documents: Vec<PendingDocument>,
-        retry: bool,
-        background: bool,
+        source: TurnSubmitSource,
     ) {
         if self.kernel_lost {
             // 内核对不上就不发；顺手丢掉本轮的活动 Skill 上下文，免得落到下一轮。
             self.pending_skill_context = None;
             return;
         }
+        let retry = source == TurnSubmitSource::Retry;
+        let resume = source == TurnSubmitSource::Continue;
+        let background = source == TurnSubmitSource::Background;
         let turn_id = if background {
             format!("background-{}", self.next_turn)
         } else {
@@ -221,6 +297,10 @@ impl App {
             // 失败那轮的用户记录还在消息流里，重试只把状态切回运行态。
             self.state.begin_retry_turn(turn_id.clone());
             self.background_wake_streak = 0;
+        } else if resume {
+            // 续跑同理：不推用户记录，内核不追加提示词，上下文直接接着上一轮中断处。
+            self.state.begin_resumed_turn(turn_id.clone());
+            self.background_wake_streak = 0;
         } else if background {
             // 后台唤醒：不新增用户消息，也不改会话标题；界面只在状态行提示处理中。
             self.state.begin_background_turn(turn_id.clone());
@@ -236,13 +316,16 @@ impl App {
         }
         // 终端标签页的会话标题按内核同一规则本地跟进（首条用户消息即命名）：
         // 若等内核回执再查索引，标签页会在整轮请求期间一直停在产品名。
-        if !background && !self.session_has_messages && !retry {
+        if !background && !self.session_has_messages && !retry && !resume {
             self.session_title = omnicrawl_session::clean_title(&text);
             self.session_has_messages = true;
         }
         // 用户提交的文本是审查模型判断授权边界的最新事实（与 host 侧 `record_user_text` 同位）。
-        // 后台唤醒不是用户授权，不能把自动生成的协调文本混进审查上下文。
-        if !background {
+        // 后台唤醒与「继续」的固定提示都不是新的用户授权：不能覆盖原审查意图与问答。
+        if !matches!(
+            source,
+            TurnSubmitSource::Background | TurnSubmitSource::Continue
+        ) {
             self.review_context.record_user_text(&text);
         }
         // 新回合开始：清掉上一回合 Esc 留下的取消标记。工具表的取消令牌跨回合沿用
@@ -265,6 +348,7 @@ impl App {
             user_text: text,
             images,
             retry,
+            resume,
             background,
         }));
         self.pending_turn_submit = Some(id);

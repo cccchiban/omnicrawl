@@ -108,8 +108,9 @@ omnicrawl 或 PATH。
   --context-window <N>     HUD 上下文占用条的分母（token）
   --approval <manual|review|auto>
                            工具审批模式（默认读 config.toml 的 [approval] mode，没配时为 review）
-  --command-timeout <秒>   命令类工具默认超时（默认 360）
-  --tool-timeout <秒>      单个工具执行的最长等待（默认 600）
+  --command-timeout <秒>   命令类工具默认超时（默认 120）
+  --tool-timeout <秒>      单个工具执行的最长等待（默认 600）；shell 显式给出
+                           timeout_seconds 时以该值为准，不受此项截断
   --native-vision          模型原生支持视觉：把 read_image 的图片注入请求
                            （未给时按配置里当前模型的 native_vision）
   --image-gen              启用图像生成（未给时读 config.toml 的 [image_gen]）
@@ -283,7 +284,7 @@ fn parse_with(
             })?,
         },
         approval_from_cli: approval.is_some(),
-        command_timeout_seconds: command_timeout.unwrap_or(360),
+        command_timeout_seconds: command_timeout.unwrap_or(120),
         tool_timeout_seconds: tool_timeout.unwrap_or(600),
         native_vision,
         image_gen: ImageGenArgs {
@@ -362,7 +363,7 @@ mod tests {
         assert_eq!(parsed.api_key, "");
         // 没给 `--approval` 时取配置兜底（上文的注入值），不再是硬编码的 manual。
         assert_eq!(parsed.approval, ApprovalMode::Review);
-        assert_eq!(parsed.command_timeout_seconds, 360);
+        assert_eq!(parsed.command_timeout_seconds, 120);
         assert_eq!(parsed.tool_timeout_seconds, 600);
         assert!(parsed.session_root.is_none());
     }

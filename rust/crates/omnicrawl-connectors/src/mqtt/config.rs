@@ -22,22 +22,16 @@ pub const DEFAULT_RECENT_ACTIONS: usize = 5;
 /// 回合循环的超时：现场决策不能无限等，超时就取消并回落规则兜底。
 pub const DEFAULT_TURN_TIMEOUT_SECONDS: u64 = 120;
 
-/// 无人值守默认白名单：只读 + 记忆/工作日志 + 联网检索 + 待办维护。
-///
-/// 不含 shell、文件写入、桌面控制、子代理与配置改写——这些在无人值守下没有安全的失败模式。
-/// 要放开就显式写 `[mqtt] tools`，那是用户的决定，不是默认值。
-pub const DEFAULT_AGENT_TOOLS: [&str; 13] = [
+/// 无人值守默认只开放工作日志搜索和读取，整项 worklog 会授权全部动作。
+pub const DEFAULT_AGENT_TOOLS: [&str; 10] = [
     "read",
     "read_image",
-    "list",
-    "find",
-    "grep",
     "memory_search",
     "memory_read",
     "memory_expand_related",
     "memory_write",
-    "worklog_search",
-    "worklog_read",
+    "worklog.search",
+    "worklog.read",
     "web_search",
     "fetcher",
 ];

@@ -1,0 +1,15 @@
+{
+  "name": "ripgrep",
+  "version": "14.1.1",
+  "target": "x86_64-pc-windows-msvc",
+  "archive": "ripgrep-14.1.1-x86_64-pc-windows-msvc.zip",
+  "archive_sha256": "d0f534024c42afd6cb4d38907c25cd2b249b79bbe6cc1dbee8e3e37c2b6e25a1",
+  "download_url": "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip",
+  "nested_exe": "ripgrep-14.1.1-x86_64-pc-windows-msvc/rg.exe",
+  "nested_licenses": [
+    "ripgrep-14.1.1-x86_64-pc-windows-msvc/LICENSE-MIT",
+    "ripgrep-14.1.1-x86_64-pc-windows-msvc/UNLICENSE"
+  ],
+  "archive_sha256_source": "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip.sha256",
+  "exe_sha256": "f162b54de2adfc72d78adb1dbada2dedda111ae0a5e2f6e9500f4f909664c5d2"
+}

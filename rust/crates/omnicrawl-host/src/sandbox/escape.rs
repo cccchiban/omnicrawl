@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 界面上展示的命令摘要上限（字符数）。
 pub const COMMAND_PREVIEW_CHARS: usize = 160;
+/// 带取消检查的等待按这个间隔醒来复查一次，保证取消能及时返回。
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// 一次跳出沙盒授权请求的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +171,32 @@ impl EscapeStation {
     }
 
     pub fn authorize_with_timeout(&self, command: &str, timeout: Duration) -> EscapeOutcome {
+        self.authorize_inner(command, timeout, None)
+    }
+
+    /// 请求以宿主身份执行一条命令；`cancelled` 一旦为真就立即放弃等待。
+    ///
+    /// 取消优先于界面回答，只清掉这一条请求及其回答，不影响并发中的其它审批。
+    pub fn authorize_cancellable(
+        &self,
+        command: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> EscapeOutcome {
+        let cancelled: &dyn Fn() -> bool = &cancelled;
+        self.authorize_inner(command, DEFAULT_TIMEOUT, Some(cancelled))
+    }
+
+    fn authorize_inner(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> EscapeOutcome {
+        let is_cancelled = || cancelled.map_or(false, |check| check());
+        if is_cancelled() {
+            self.denials.fetch_add(1, Ordering::Relaxed);
+            return EscapeOutcome::Cancelled;
+        }
         if !self.is_interactive() {
             self.denials.fetch_add(1, Ordering::Relaxed);
             return EscapeOutcome::NoInterface;
@@ -189,6 +217,9 @@ impl EscapeStation {
         let outcome = {
             let mut state = self.lock();
             let outcome = loop {
+                if is_cancelled() {
+                    break EscapeOutcome::Cancelled;
+                }
                 if let Some(answer) = state.answers.remove(&id) {
                     break if answer {
                         EscapeOutcome::Approved
@@ -204,9 +235,14 @@ impl EscapeStation {
                 if now >= deadline {
                     break EscapeOutcome::TimedOut;
                 }
+                let remaining = deadline.saturating_duration_since(now);
+                let wait = match cancelled {
+                    Some(_) => remaining.min(CANCEL_POLL_INTERVAL),
+                    None => remaining,
+                };
                 let waited = self
                     .signal
-                    .wait_timeout(state, deadline.saturating_duration_since(now))
+                    .wait_timeout(state, wait)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 state = waited.0;
             };
@@ -424,6 +460,86 @@ mod tests {
         let _pending = wait_pending(&station);
         station.cancel_all();
         assert_eq!(worker.join().unwrap(), EscapeOutcome::Cancelled);
+        assert!(!station.has_pending());
+        assert_eq!(station.denials(), 1);
+    }
+
+    /// 取消要及时返回 Cancelled，且优先于已经写入的回答，并清掉自己的请求与回答。
+    #[test]
+    fn cancellable_request_returns_cancelled_before_approval() {
+        let station = Arc::new(EscapeStation::new());
+        station.set_interactive(true);
+        assert_eq!(
+            station.authorize_cancellable("whoami", || true),
+            EscapeOutcome::Cancelled
+        );
+        assert!(!station.has_pending());
+        assert_eq!(station.denials(), 1);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let station = Arc::clone(&station);
+            let cancelled = Arc::clone(&cancelled);
+            thread::spawn(move || {
+                let started = Instant::now();
+                let outcome =
+                    station.authorize_cancellable("whoami", || cancelled.load(Ordering::Relaxed));
+                (outcome, started.elapsed())
+            })
+        };
+        let pending = wait_pending(&station);
+        {
+            let mut state = station.lock();
+            state.answers.insert(pending.id, true);
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        station.signal.notify_all();
+        let (outcome, elapsed) = worker.join().unwrap();
+        assert_eq!(outcome, EscapeOutcome::Cancelled);
+        assert!(elapsed < Duration::from_secs(1), "取消应及时返回：{elapsed:?}");
+        assert!(!station.has_pending());
+        let state = station.lock();
+        assert!(state.answers.get(&pending.id).is_none());
+        drop(state);
+        assert_eq!(station.denials(), 2);
+    }
+
+    /// 取消一条请求不影响并发中的另一条审批。
+    #[test]
+    fn cancelling_one_request_leaves_another_pending() {
+        let station = Arc::new(EscapeStation::new());
+        station.set_interactive(true);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellable = {
+            let station = Arc::clone(&station);
+            let cancelled = Arc::clone(&cancelled);
+            thread::spawn(move || {
+                station.authorize_cancellable("whoami", || cancelled.load(Ordering::Relaxed))
+            })
+        };
+        let first = wait_pending(&station);
+        let other = {
+            let station = Arc::clone(&station);
+            thread::spawn(move || station.authorize_with_timeout("sc query", Duration::from_secs(5)))
+        };
+        let second_id = first.id.wrapping_add(1);
+        for _ in 0..200 {
+            if station.lock().queue.iter().any(|pending| pending.id == second_id) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(cancellable.join().unwrap(), EscapeOutcome::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1), "取消应及时返回");
+        assert_eq!(station.denials(), 1);
+
+        let pending = wait_pending(&station);
+        assert_eq!(pending.id, second_id);
+        assert_eq!(pending.command, "sc query");
+        assert!(station.answer(pending.id, true));
+        assert_eq!(other.join().unwrap(), EscapeOutcome::Approved);
         assert!(!station.has_pending());
         assert_eq!(station.denials(), 1);
     }

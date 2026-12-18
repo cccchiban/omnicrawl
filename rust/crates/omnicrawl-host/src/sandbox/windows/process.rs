@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
+use std::sync::{Arc, Weak};
 use std::thread;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, SetHandleInformation,
@@ -14,16 +15,17 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, FILE_ATTRIBUTE_NORMAL,
     FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, LPPROC_THREAD_ATTRIBUTE_LIST,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
 };
 
 use super::base::*;
+use crate::process_control::CommandOutputBuffer;
 
 /// 独占一个 Win32 句柄，离开作用域即关闭。
 ///
@@ -33,11 +35,24 @@ use super::base::*;
 /// `CreatePipe` 失败）太远，必须在源头就拦下。
 pub(super) struct OwnedHandle(HANDLE);
 
+/// 先终止整个 Job，失败再回退到只终止主进程。
+fn terminate_job_or_process(job: HANDLE, process: HANDLE) {
+    let terminated = unsafe { TerminateJobObject(job, 1) };
+    if terminated == 0 {
+        // SAFETY: 句柄由调用方持有且有效；Job 终止失败时进程仍可能活着。
+        unsafe { TerminateProcess(process, 1) };
+    }
+}
+
 /// 独立于 [`SandboxChild`] 的终止句柄。
 ///
 /// `monitor` 把子进程交给等待线程，而停止路径在别的线程上——两者都要能终止它。
-/// 因此这里复制一份进程句柄：各自关闭，互不影响。
-pub struct Terminator(OwnedHandle);
+/// 进程句柄独立复制；Job 只保留弱引用，避免 `Terminator` 延长 Job 寿命导致
+/// kill-on-close 迟迟不触发。
+pub struct Terminator {
+    process: OwnedHandle,
+    job: Weak<OwnedHandle>,
+}
 
 /// 按 MS CRT 的规则给一个参数加引号。
 ///
@@ -112,7 +127,7 @@ impl Drop for OwnedHandle {
 /// 的完整接口。
 pub struct SandboxChild {
     pub(super) process: OwnedHandle,
-    pub(super) job: Option<OwnedHandle>,
+    pub(super) job: Arc<OwnedHandle>,
     pub(super) pid: u32,
     pub(super) exited: Option<u32>,
 }
@@ -120,11 +135,6 @@ pub struct SandboxChild {
 impl SandboxChild {
     pub fn id(&self) -> u32 {
         self.pid
-    }
-
-    /// 进程句柄（只读借用）：供 [`Terminator`] 复制一份独立可终止引用。
-    pub(super) fn process_handle(&self) -> HANDLE {
-        self.process.get()
     }
 
     /// 已退出时返回退出码。
@@ -152,23 +162,48 @@ impl SandboxChild {
         Some(code)
     }
 
-    /// 终止整棵进程树：Job 句柄存在时一次回收全部后代。
+    /// 终止整棵进程树：优先一次回收整个 Job，失败再回退到终止主进程。
     pub fn kill(&mut self) {
-        if let Some(job) = self.job.as_ref() {
-            // SAFETY: 句柄有效；`1` 是给整棵树的退出码。
-            unsafe { TerminateJobObject(job.get(), 1) };
-            return;
-        }
-        // SAFETY: 句柄有效；进程已退出时调用失败，忽略即可。
-        unsafe { TerminateProcess(self.process.get(), 1) };
+        terminate_job_or_process(self.job.get(), self.process.get());
     }
 }
 
-impl Drop for SandboxChild {
-    fn drop(&mut self) {
-        // `OwnedHandle` 的析构顺序是字段顺序：process 先于 job 关闭。
-        // Job 的 kill-on-close 只依赖 job 自己的句柄，与进程句柄无关，因此顺序无碍。
+pub(super) fn attach_and_resume(
+    process: OwnedHandle,
+    thread: OwnedHandle,
+    job: Arc<OwnedHandle>,
+    pid: u32,
+) -> io::Result<SandboxChild> {
+    // SAFETY: 两个句柄都有效，进程由 CREATE_SUSPENDED 创建，尚未执行任何指令。
+    let assigned = unsafe { AssignProcessToJobObject(job.get(), process.get()) };
+    if assigned == 0 {
+        let code = last_error();
+        // SAFETY: 进程未纳入 Job，必须直接终止；等待其真正退出后再释放句柄。
+        unsafe {
+            TerminateProcess(process.get(), 1);
+            WaitForSingleObject(process.get(), 1000);
+        }
+        return Err(other(io_error("把沙盒进程纳入 Job", code)));
     }
+    // SAFETY: 进程已成功纳入 Job，此时恢复主线程不会出现脱离 Job 的窗口。
+    let resumed = unsafe { ResumeThread(thread.get()) };
+    if resumed != 1 {
+        let error = if resumed == u32::MAX {
+            other(io_error("恢复沙盒主线程", last_error()))
+        } else {
+            io::Error::other(format!("沙盒主线程挂起计数异常：{resumed}"))
+        };
+        terminate_job_or_process(job.get(), process.get());
+        // SAFETY: 等待进程退出，避免失败路径留下仍在运行的进程树。
+        unsafe { WaitForSingleObject(process.get(), 1000) };
+        return Err(error);
+    }
+    Ok(SandboxChild {
+        process,
+        job,
+        pid,
+        exited: None,
+    })
 }
 
 /// 一对匿名管道：(读端, 写端)。读端不继承，写端交给子进程。
@@ -227,7 +262,7 @@ pub(super) fn spawn_pipe_reader(handle: HANDLE) -> thread::JoinHandle<Vec<u8>> {
         let Some(handle) = handle else {
             return Vec::new();
         };
-        let mut collected: Vec<u8> = Vec::new();
+        let mut collected = CommandOutputBuffer::default();
         let mut buffer = vec![0u8; 16 * 1024];
         loop {
             let mut read: u32 = 0;
@@ -244,9 +279,9 @@ pub(super) fn spawn_pipe_reader(handle: HANDLE) -> thread::JoinHandle<Vec<u8>> {
             if ok == 0 || read == 0 {
                 break;
             }
-            collected.extend_from_slice(&buffer[..read as usize]);
+            collected.push(&buffer[..read as usize]);
         }
-        collected
+        collected.finish()
     })
 }
 
@@ -266,13 +301,13 @@ pub struct Streamed {
 }
 
 impl Terminator {
-    pub(super) fn duplicate(process: HANDLE) -> io::Result<Self> {
+    pub(super) fn duplicate(child: &SandboxChild) -> io::Result<Self> {
         let mut duplicate: HANDLE = 0;
         // SAFETY: `process` 有效；`duplicate` 是本地输出；伪句柄 -1 表示当前进程。
         let ok = unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
-                process,
+                child.process.get(),
                 GetCurrentProcess(),
                 &mut duplicate,
                 0,
@@ -283,15 +318,19 @@ impl Terminator {
         if ok == 0 {
             return Err(other(io_error("复制进程句柄", last_error())));
         }
-        OwnedHandle::new(duplicate)
-            .map(Self)
-            .ok_or_else(|| other("复制进程句柄失败：句柄无效".to_string()))
+        let process = OwnedHandle::new(duplicate)
+            .ok_or_else(|| other("复制进程句柄失败：句柄无效".to_string()))?;
+        Ok(Self { process, job: Arc::downgrade(&child.job) })
     }
 
-    /// 终止进程（不等待退出）。
+    /// 终止整棵进程树：优先经仍存活的 Job 递归终止，Job 已释放或终止失败时回退进程。
     pub fn kill(&self) {
-        // SAFETY: 句柄由本类型独占持有；进程已退出时调用失败，忽略即可。
-        unsafe { TerminateProcess(self.0.get(), 1) };
+        if let Some(job) = self.job.upgrade() {
+            terminate_job_or_process(job.get(), self.process.get());
+            return;
+        }
+        // SAFETY: 进程句柄由本类型独占持有；进程已退出时调用失败，忽略即可。
+        unsafe { TerminateProcess(self.process.get(), 1) };
     }
 }
 
@@ -383,5 +422,127 @@ impl Drop for AttributeList {
             // SAFETY: 只对初始化成功的列表调用一次。
             unsafe { DeleteProcThreadAttributeList(self.pointer()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::Isolation;
+    use omnicrawl_config::features::sandbox::SandboxLimits;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::JobObjects::{
+        JobObjectBasicAccountingInformation, QueryInformationJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    const HELPER: &str = "sandbox::windows::process::tests::job_helper_process";
+
+    #[test]
+    fn job_helper_process() {
+        let Ok(role) = std::env::var("OMNICRAWL_JOB_TEST_ROLE") else {
+            return;
+        };
+        if role == "parent" {
+            let mut leaf = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", HELPER])
+                .env("OMNICRAWL_JOB_TEST_ROLE", "leaf")
+                .spawn()
+                .unwrap();
+            leaf.wait().unwrap();
+        } else {
+            thread::sleep(Duration::from_secs(25));
+        }
+    }
+
+    fn suspended_helper() -> (OwnedHandle, OwnedHandle, u32) {
+        let exe = std::env::current_exe().unwrap();
+        let mut line = build_command_line(&[
+            exe.to_str().unwrap().into(), "--exact".into(), HELPER.into(),
+        ]);
+        let env = format!("OMNICRAWL_JOB_TEST_ROLE=parent\0SystemRoot={}\0\0", std::env::var("SystemRoot").unwrap());
+        let mut env: Vec<u16> = env.encode_utf16().collect();
+        let mut info: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        info.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                env.as_mut_ptr().cast(), std::ptr::null(), &info, &mut pi,
+            )
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        (OwnedHandle::new(pi.hProcess).unwrap(), OwnedHandle::new(pi.hThread).unwrap(), pi.dwProcessId)
+    }
+
+    fn wait_for_count(job: &OwnedHandle, expected: u32) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    job.get(), JobObjectBasicAccountingInformation,
+                    std::ptr::addr_of_mut!(info).cast(), size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+            if info.ActiveProcesses == expected {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Job 进程数 {}，预期 {expected}", info.ActiveProcesses);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn running_tree() -> SandboxChild {
+        let job = Isolation::create_job(&SandboxLimits::default()).unwrap();
+        let (process, thread, pid) = suspended_helper();
+        let child = attach_and_resume(process, thread, job, pid).unwrap();
+        wait_for_count(&child.job, 2);
+        child
+    }
+
+    #[test]
+    fn sandbox_child_kills_entire_job() {
+        let mut child = running_tree();
+        child.kill();
+        wait_for_count(&child.job, 0);
+    }
+
+    #[test]
+    fn streamed_stop_kills_entire_job_before_child_drop() {
+        let child = running_tree();
+        Terminator::duplicate(&child).unwrap().kill();
+        wait_for_count(&child.job, 0);
+    }
+
+    #[test]
+    fn terminator_does_not_delay_kill_on_close() {
+        let child = running_tree();
+        let stop = Terminator::duplicate(&child).unwrap();
+        drop(child);
+        assert!(stop.job.upgrade().is_none());
+        assert_eq!(unsafe { WaitForSingleObject(stop.process.get(), 5000) }, WAIT_OBJECT_0);
+    }
+
+    #[test]
+    fn assign_failure_terminates_suspended_process() {
+        let (read, _write) = pipe().unwrap();
+        let (process, thread, pid) = suspended_helper();
+        let mut copy = 0;
+        let ok = unsafe {
+            DuplicateHandle(GetCurrentProcess(), process.get(), GetCurrentProcess(), &mut copy, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        assert_ne!(ok, 0);
+        let copy = OwnedHandle::new(copy).unwrap();
+        let result = attach_and_resume(process, thread, Arc::new(read), pid);
+        assert!(result.err().unwrap().to_string().contains("纳入 Job"));
+        assert_eq!(unsafe { WaitForSingleObject(copy.get(), 5000) }, WAIT_OBJECT_0);
     }
 }

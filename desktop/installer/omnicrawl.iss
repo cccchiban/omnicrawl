@@ -52,7 +52,7 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; .stage 里是 exe + fonts\*.ttf + LICENSE：字体必须跟着走，程序优先读自己旁边的 fonts\。
+; .stage 里是 exe + fonts\*.ttf + rg\（内置 rg.exe、摘要与许可）+ LICENSE：字体和 rg 都必须跟着走。
 Source: ".stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

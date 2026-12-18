@@ -95,8 +95,7 @@ CreateProcessW(…, EXTENDED_STARTUPINFO_PRESENT, &si_ex, …)   ← 普通 Crea
 ```
 
 代价是 `std::process::Command` 不支持自定义 `STARTUPINFOEX`，所以沙盒路径要**自己调
-`CreateProcessW`**（再包成 `Child` 需要的句柄，或用 `PROC_THREAD_ATTRIBUTE_JOB_LIST`
-把 Job 一并挂上，省掉单独 `AssignProcessToJobObject`）。这是 P1 的主要工作量。
+`CreateProcessW`**。主线程以 `CREATE_SUSPENDED` 启动，进程成功加入 Job 后才允许执行。
 
 ### 4.3 进程与限额
 
@@ -403,7 +402,7 @@ cpu_rate_percent = 0
 ```
 
 因此 `[approval] mode = "auto"` + `[sandbox] enabled = true` 是**推荐组合**：
-审批全放行（不烦人），但爆炸半径被沙盒兜住。这比今天"要么全问、要么全放"好得多。
+审批全放行（不烦人），但爆炸半径被沙盒兜住（注意 `auto` 模式不等于自动同意沙盒外执行：`unsandboxed: true` 默认仍须用户人工批准）。这比今天"要么全问、要么全放"好得多。
 
 ## 10. 关键流程：一次 `bash` 调用在沙盒内的完整路径
 
@@ -416,13 +415,12 @@ cpu_rate_percent = 0
    c. 建 Job：KILL_ON_JOB_CLOSE + 进程数/内存上限
    d. 组 STARTUPINFOEX：
         SECURITY_CAPABILITIES = { AppContainerSid, CapabilityCount = 0 }   ← 无网络能力
-        PROC_THREAD_ATTRIBUTE_JOB_LIST = [job]                             ← 一并挂 Job
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST = [stdin, stdout, stderr]
         (回环豁免在首次拉起时用 CheckNetIsolation 配好，见 §7.6)
    e. 环境变量重建：PATH/TEMP/TMP/HOME/USERPROFILE/SYSTEMROOT/COMSPEC +
         HTTP_PROXY/HTTPS_PROXY=http://127.0.0.1:<proxy_port> + 沙盒标记
-4. **普通 `CreateProcessW`**（`EXTENDED_STARTUPINFO_PRESENT`）拉起 cmd/powershell
-   —— 不是 `CreateProcessAsUserW`：零特权下它会以 1314 失败（§4.2.1）
-5. Job 已由 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 在创建时挂上，无需再 Assign
+4. CreateProcessW 使用 EXTENDED_STARTUPINFO_PRESENT 和 CREATE_SUSPENDED
+5. AssignProcessToJobObject 成功后调用 ResumeThread，任一步失败均终止新进程并返回错误
 6. 子进程任何出网 → 打到宿主代理 → §7.3 决策 → 放行/审批/拒
 7. 命令结束或超时 → Job 回收整棵树（已有逻辑）
 8. 返回 stdout/stderr，附「沙盒执行」标记
@@ -590,8 +588,10 @@ cpu_rate_percent = 0
    `CreateProcessW` 从调用方环境解析它；缺了就报 `ERROR_ENVVAR_NOT_FOUND`(203)。
    这个错误码完全不指向真实原因，社区里有多个项目为此误判成"环境块构造错误"。
 3. **`PROC_THREAD_ATTRIBUTE_JOB_LIST` 在本机不可用**：`UpdateProcThreadAttribute` 返回成功，
-   但随后的 `CreateProcessW` 报 `ERROR_INVALID_HANDLE`(6)。改为创建后 `AssignProcessToJobObject`，
-   风险窗口是创建到 Assign 之间的几微秒（此时进程已受容器约束，只是还没受 Job 限额）。
+   但随后的 `CreateProcessW` 报 `ERROR_INVALID_HANDLE`(6)。当前实现挂起创建，纳入 Job 后恢复。
+   普通命令取消和后台停止均优先调用 `TerminateJobObject`，失败再尝试 `TerminateProcess`。
+   后台停止句柄只持有 Job 的弱引用，释放 `SandboxChild` 时仍能触发 `KILL_ON_JOB_CLOSE`。
+   参考 [Codex 的 Job 绑定](https://github.com/openai/codex/blob/907d4898685f403ba78714ebbb82626a968c9a0f/codex-rs/windows-sandbox-rs/src/process.rs#L116-L130) 和 [取消处理](https://github.com/openai/codex/blob/907d4898685f403ba78714ebbb82626a968c9a0f/codex-rs/windows-sandbox-rs/src/unified_exec/backends/legacy.rs#L215-L237)。
 4. **ACL 授予必须先查再写**。给 `D:\` 这类卷根写一条可继承 ACE 会触发全卷继承传播，
    实测一次 **108 秒**。加上 `GetEffectiveRightsFromAclW` 预检后，`prepare` 从 108 秒降到 **27 毫秒**。
    判据只用 `FILE_TRAVERSE`(0x20) 与 `FILE_READ_ATTRIBUTES`(0x80)，`SYNCHRONIZE`(0x100000)
@@ -1272,7 +1272,7 @@ shell 错误，模型无从判断是沙盒拦的，只能反复重试或瞎猜�
   沙盒临时目录以及 `[sandbox.fs] readable`/`writable` 显式配置的目录，且不继承宿主环境变量
   （如 `CARGO_TARGET_DIR`、`RUSTUP_HOME`、`CARGO_HOME`、`LIBCLANG_PATH`、`CMAKE_TOOLCHAIN_FILE`）；
   给出两条出路——把必需的具体目录加入 `[sandbox.fs] readable`/`writable`（不鼓励放开整个用户
-  目录或含凭据的 `~/.cargo` 根），或在本次调用传 `unsandboxed: true`（仅本次有效、需用户批准）。
+  目录或含凭据的 `~/.cargo` 根），或在本次调用传 `unsandboxed: true`（仅本次有效，默认需用户人工批准；开启「沙盒外自动审查」且 `approval.mode = review` 时逐次送审）。
 - 沙盒准备失败（`SANDBOX_UNAVAILABLE`）、沙盒内解释器不可用、启动失败（`SANDBOX_SPAWN_FAILED`）
   的错误回执同样附上这段说明，并明确「不会自动回退到宿主身份」；失败方向仍是关闭。
 
@@ -1287,10 +1287,12 @@ shell 错误，模型无从判断是沙盒拦的，只能反复重试或瞎猜�
 ### 26.3 `unsandboxed` 改为一次性授权
 
 `EscapeStation` 去掉会话级 `granted` 布尔与 `is_granted`/`grant`/`revoke`：每次
-`unsandboxed: true` 请求都必须由用户在界面上重新批准，批准只放行当次调用；
-同一次 `bash`/`powershell` 调用内（主命令与 `diagnostic_command`）共用这一次批准，只询问一次。
+`unsandboxed: true` 请求默认都须由用户在界面上人工批准，批准只放行当次调用，仅本次有效。
+在「设置 → 沙盒」开启「沙盒外自动审查」（`[sandbox] escape_auto_review = true`）且使用
+`approval.mode = review` 时，主命令与诊断命令（`diagnostic_command`）一并逐次送审，
+拒绝、不可用或响应异常均不执行；`auto` 模式不等于自动同意沙盒外执行。
 TUI 面板、桌面端对话框与提示、工具描述（`agent_tools.json`）以及 `config.example.toml` 已同步
-更新为「仅本次有效，后续需重新批准」。换会话时撤销未决请求（`cancel_all`）。
+更新为「仅本次有效」。换会话时撤销未决请求（`cancel_all`）。
 
 ## 27. 跳出沙盒拒绝原因细分与失败回执列出越界路径（2026-12-17）
 
@@ -1314,3 +1316,40 @@ TUI 面板、桌面端对话框与提示、工具描述（`agent_tools.json`）�
 `tools/command.rs` 的 `finish` 在沙盒内非零退出时，若检测到越界路径，除原有
 `sandbox_guidance()` 外追加路径清单与可直接参考的 `[sandbox.fs] writable = [...]` 配置片段；
 没有越界路径时保持原输出。
+
+## 28. 桌面端单文件分发内嵌 `omnicrawl-brush`（2026-12-17）
+
+### 28.1 问题
+
+桌面版是单文件安装：`%LOCALAPPDATA%\Programs\OmniCrawl` 里只有 `omnicrawl-desktop.exe`、
+`fonts\` 与 `LICENSE.txt`，不会分发 `omnicrawl-brush.exe`，用户 PATH 上通常也没有它。
+而 Windows 真隔离（AppContainer）下 `bash` 必须由独立进程 `omnicrawl-brush.exe` 解释
+（§24/§25），`find_sandboxed_bash` 只查 PATH、`current_exe` 同目录及其上一级，于是桌面端
+所有走沙盒的 `bash` 调用都以 `SANDBOX_UNAVAILABLE ... 沙盒内未找到 bash 执行体（omnicrawl-brush）` 失败。
+
+### 28.2 实现
+
+- `desktop/build.rs`：编译桌面端时把已构建的 `omnicrawl-brush[.exe]` 复制进 `OUT_DIR` 并写入
+  `cargo:rustc-env=OMNICRAWL_EMBEDDED_BRUSH`，`desktop/src/main.rs` 用 `include_bytes!` 编进
+  `omnicrawl-desktop.exe` 并在启动时调用 `install_embedded_sandbox_bash` 登记给宿主。
+  查找现成产物的顺序：`OMNICRAWL_BRUSH_BIN`（显式覆盖）→ `CARGO_TARGET_DIR` 以及
+  `desktop/target`、仓库 `target`、`rust/target` 下当前 profile / `release` 目录；都没有时由
+  `build.rs` 用独立 `--target-dir`（`<target>/omnicrawl-brush-embed`）调一次
+  `cargo build --release -p omnicrawl-brush`，避免与外层 cargo 争用目标目录锁。
+- `desktop/installer/build.ps1`：正式打包前先 `cargo build --release -p omnicrawl-brush`，
+  让 `build.rs` 直接取用产物；安装包仍只需分发 `omnicrawl-desktop.exe`（无需旁加载 brush）。
+- `omnicrawl-host/src/tools/command.rs`：
+  - `find_sandboxed_bash` 的磁盘查找顺序保持不变（PATH → 同目录 → 上一级），npm 包
+    （`host/omnicrawl-brush.exe`）与 cargo 产物（`target/debug/deps` 往上找）行为不变，仍可替换。
+  - 仅在磁盘上全部找不到且宿主登记过内嵌副本时，才退回到内嵌副本：按内容 SHA-256 前 8 字节
+    命名，释放到 `%LOCALAPPDATA%\OmniCrawl\runtime\omnicrawl-brush-<摘要>.exe`（没有
+    `LOCALAPPDATA` 时退回系统临时目录）；同内容已存在且大小一致直接复用，损坏则重建，
+    写入先落临时文件再改名，不覆盖正在被容器执行的旧文件（Windows 上覆盖运行中 exe 会失败）。
+  - 未登记内嵌副本的 TUI / 测试进程不改变原有查找行为。
+  - `omnicrawl-brush` 仍是独立可执行文件，由 `Isolation::spawn` 以 AppContainer 身份拉起
+    （§25.3 的要求不变）。
+- `omnicrawl-host/src/sandbox/windows/isolation.rs`：`prepare_sandbox_bash` 仍通过同一个
+  `find_sandboxed_bash` 取得最终执行体（此时会触发内嵌副本释放），给释放出来的文件授
+  `READ_EXECUTE`（不可继承 ACE）并给 `%LOCALAPPDATA%\OmniCrawl\runtime` 及祖先目录补只遍历权。
+- 测试：`command.rs` 新增「磁盘候选优先、缺失才退回内嵌」与「内嵌副本释放/复用/损坏修复」用例；
+  真机 AppContainer 下的 `bash` 通路仍由 `registry.rs` 的 `appcontainer_runs_bash_through_brush` 覆盖。

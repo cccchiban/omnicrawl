@@ -463,8 +463,9 @@ const SANDBOX_NET_POLICY_OPTIONS: [(&str, &str); 4] = [
 /// 沙盒页的字段；顺序与 `app.rs` 读值时的下标一一对应。
 ///
 /// 页内分区按 `[sandbox]` 的实际结构排：开关与模式 → `[sandbox.fs]` → `[sandbox.net]` →
-/// `[sandbox.limits]`。两个列表字段用逗号分隔，与其余表单页的多值字段同口径。
-const SANDBOX_FIELDS: [FieldSpec; 12] = [
+/// `[sandbox.limits]` → 末尾的沙盒外自动审查开关。两个列表字段用逗号分隔，与其余表单页的
+/// 多值字段同口径。
+const SANDBOX_FIELDS: [FieldSpec; 13] = [
     FieldSpec::enabled("启用"),
     FieldSpec::enumerated("隔离模式", &SANDBOX_MODE_OPTIONS),
     FieldSpec::text("额外可写路径"),
@@ -477,6 +478,7 @@ const SANDBOX_FIELDS: [FieldSpec; 12] = [
     FieldSpec::int("进程上限"),
     FieldSpec::int("内存上限（MB）"),
     FieldSpec::int("CPU 速率上限（%）"),
+    FieldSpec::on_off("沙盒外自动审查"),
 ];
 
 /// 表单类设置页。

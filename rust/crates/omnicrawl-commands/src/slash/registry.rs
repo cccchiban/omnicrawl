@@ -134,7 +134,7 @@ pub fn build_registry() -> Result<CommandRegistry, CommandParseError> {
     registry.register(
         Command::new("review", handle_review_command)
             .description(
-                "派生评审子 Agent（完整 git 权限 + 自动批准）收集 diff 并按结构化 JSON \
+                "派生评审子 Agent 通过 shell 运行只读 Git 命令收集 diff 并按结构化 JSON \
                  输出审查结果；可选 git 范围参数（如 /review HEAD~3）。",
             )
             .usage("/review [git 范围]")

@@ -10,27 +10,35 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-use super::arguments::limited_int;
 use super::error::{ToolError, ToolOutcome};
 use super::sample::{command_output_path, sample_command_output};
-use crate::process_control::{
-    configure_process_group, kill_process_tree_by_pid, terminate_process_tree, KillOnCloseJob,
+use super::timing::{
+    deadline_after_seconds, explicit_timeout_seconds, DEFAULT_SHELL_TIMEOUT_SECONDS,
 };
+use crate::process_control::{
+    configure_process_group, kill_process_tree_by_pid, terminate_process_tree, CommandOutputBuffer,
+    KillOnCloseJob,
+};
+use crate::review::{ReviewContext, ReviewOptions, ReviewRequest};
 use crate::sandbox::gate::{IsolationGate, Plan};
 use crate::sandbox::Sandbox;
+use omnicrawl_controllers::shared::TIMEOUT_ADVICE;
 
-pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: i64 = 360;
+pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: i64 = DEFAULT_SHELL_TIMEOUT_SECONDS;
 /// 与 Python `workspace/temp.py` 的默认 Agent 临时目录一致。
 pub const AGENT_TEMP_DIRECTORY: &str = ".omnicrawl/.agent_tmp";
 /// 未识别参数时的提示前缀（与 Python 同文案）。
 const UNSUPPORTED_KEYS_PREFIX: &str = "显式命令工具不支持参数：";
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// 读线程收尾上限：主进程退出并释放 Job 后通常立刻 EOF，拿不到 Job 时也不能永久卡住。
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+const READER_JOIN_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
@@ -45,6 +53,34 @@ impl Shell {
             Self::PowerShell => "PowerShell",
         }
     }
+
+    fn tool_name(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::PowerShell => "powershell",
+        }
+    }
+}
+
+/// 本次以宿主身份执行是经人工批准还是自动审查批准（只用于回执区分）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeAuthorization {
+    Manual,
+    AutoReview,
+}
+
+/// 本次调用的沙盒外授权入口类型。
+///
+/// `Manual` 是 `run_shell` 的无上下文默认人工路径；`Explicit` 来自
+/// `run_shell_with_review`，开启 `escape_auto_review` 时只走自动审查，缺审查模型
+/// 直接拒绝，不回退人工，也不弹审批框。
+#[derive(Clone, Copy)]
+enum ReviewMode<'a> {
+    Manual,
+    Explicit {
+        review: Option<&'a ReviewOptions>,
+        context: &'a ReviewContext,
+    },
 }
 
 /// 已解析的命令执行方式：可执行文件与参数，外加展示用标签。
@@ -70,6 +106,8 @@ pub struct CancelToken {
 struct CancelState {
     cancelled: AtomicBool,
     children: Mutex<Vec<u32>>,
+    /// 按调用派生的子令牌：整回合取消时递归置位并回收各自登记的子进程树。
+    forks: Mutex<Vec<Weak<CancelState>>>,
 }
 
 impl CancelToken {
@@ -81,7 +119,25 @@ impl CancelToken {
         self.inner.cancelled.load(Ordering::SeqCst)
     }
 
-    /// 置位并立即回收正在运行的子进程树。
+    /// 派生一个按调用使用的子令牌；父令牌取消会级联取消所有存活的子令牌。
+    pub fn fork(&self) -> Self {
+        let child = Self::new();
+        {
+            let mut forks = self
+                .inner
+                .forks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            forks.retain(|weak| weak.strong_count() > 0);
+            if self.is_cancelled() {
+                child.inner.cancelled.store(true, Ordering::SeqCst);
+            }
+            forks.push(Arc::downgrade(&child.inner));
+        }
+        child
+    }
+
+    /// 置位并立即回收正在运行的子进程树（包括按调用派生的子令牌）。
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
         let children: Vec<u32> = self
@@ -92,6 +148,20 @@ impl CancelToken {
             .clone();
         for pid in children {
             kill_process_tree_by_pid(pid);
+        }
+        let forks: Vec<Weak<CancelState>> = {
+            let mut forks = self
+                .inner
+                .forks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            forks.retain(|weak| weak.strong_count() > 0);
+            forks.clone()
+        };
+        for weak in forks {
+            if let Some(state) = weak.upgrade() {
+                Self { inner: state }.cancel();
+            }
         }
     }
 
@@ -165,6 +235,37 @@ impl CommandRunner {
         shell: Shell,
         cancel: &CancelToken,
     ) -> Result<CommandOutcome, ToolError> {
+        self.run_shell_inner(arguments, shell, cancel, ReviewMode::Manual)
+    }
+
+    /// 与 [`Self::run_shell`] 相同，但可带入本次调用的审查配置与上下文。
+    ///
+    /// 这是显式审查入口：真实隔离且配置开启 `escape_auto_review` 时，`unsandboxed: true`
+    /// 只走自动审查；缺审查配置/模型时直接 fail-closed（`approval_denied`），不回退人工，
+    /// 也不会弹审批框。其余情况仍走人工批准（不改变默认行为）。
+    pub fn run_shell_with_review(
+        &self,
+        arguments: &Map<String, Value>,
+        shell: Shell,
+        cancel: &CancelToken,
+        review: Option<&ReviewOptions>,
+        context: &ReviewContext,
+    ) -> Result<CommandOutcome, ToolError> {
+        self.run_shell_inner(
+            arguments,
+            shell,
+            cancel,
+            ReviewMode::Explicit { review, context },
+        )
+    }
+
+    fn run_shell_inner(
+        &self,
+        arguments: &Map<String, Value>,
+        shell: Shell,
+        cancel: &CancelToken,
+        mode: ReviewMode<'_>,
+    ) -> Result<CommandOutcome, ToolError> {
         let unsupported: Vec<String> = arguments
             .keys()
             .filter(|key| {
@@ -198,44 +299,94 @@ impl CommandRunner {
                 return Err(ToolError::new("diagnostic_command 必须是字符串。"));
             }
         };
-        let timeout = limited_int(arguments, "timeout_seconds", self.timeout_seconds, 1, i64::MAX);
-        // `unsandboxed: true` 请求以宿主身份执行（跳出沙盒），每次调用都要用户授权（一次性）。
+        // 正整数显式时限原样生效；缺失/非法时用命令默认值（内置 120 秒，可被用户配置覆盖）。
+        let timeout = explicit_timeout_seconds(arguments).unwrap_or(self.timeout_seconds.max(1));
+        // `unsandboxed: true` 请求以宿主身份执行（跳出沙盒），每次调用都要授权（一次性）。
         let unsandboxed = match arguments.get("unsandboxed") {
             None => false,
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err(ToolError::new("unsandboxed 必须是布尔值。")),
         };
 
-        // 授权在一次工具调用开始前完成：主命令与 diagnostic_command 共用这一次批准，
-        // 整次调用只向用户询问一次；批准只对本次调用有效（一次性授权），下次重新询问。
+        // 授权在一次工具调用开始前完成：主命令与 diagnostic_command 共用这一次授权，
+        // 整次调用只授权/询问一次（自动审查时只送审一次）；授权只对本次调用有效（一次性），
+        // 下次调用需重新授权/询问。
         let escaped = unsandboxed && self.gate.isolates();
+        let mut escape_authorization = None;
         if escaped {
             let preview = if diagnostic_command.is_empty() {
                 command.clone()
             } else {
                 format!("{command}；诊断命令：{diagnostic_command}")
             };
-            let outcome = self.gate.sandbox().escape().authorize(&preview);
-            if !outcome.is_approved() {
-                return Err(ToolError::coded(
-                    format!(
-                        "未获授权跳出沙盒（{}）：命令未执行。\
-                         审批仅对本次调用有效，下次请重新请求批准；若只需访问少量工作区外目录，\
-                         可把具体目录加入配置 `[sandbox.fs] readable`（只读）或 `[sandbox.fs] writable`（可写）后重试。",
-                        outcome.reason()
-                    ),
-                    "SANDBOX_ESCAPE_DENIED",
-                    false,
-                ));
+            // 默认人工路径（`run_shell`）不受 `escape_auto_review` 影响；只有显式审查入口
+            // 才在该开关开启时强制走自动审查，避免缺模型时误落回人工弹审批框。
+            let auto_review = matches!(mode, ReviewMode::Explicit { .. })
+                && self.gate.sandbox().config().escape_auto_review;
+            if auto_review {
+                let ReviewMode::Explicit { review, context } = mode else {
+                    unreachable!("已由 matches! 判定为显式审查入口");
+                };
+                if cancel.is_cancelled() {
+                    return Ok(cancelled_outcome());
+                }
+                let Some(review) = review else {
+                    return Err(escape_review_missing_model_error());
+                };
+                let root = self.root.to_string_lossy().to_string();
+                let request = ReviewRequest {
+                    tool_name: shell.tool_name(),
+                    description: "执行显式 Shell 命令并请求跳出沙盒（以宿主身份执行）",
+                    arguments,
+                    workspace_root: &root,
+                    context,
+                };
+                if let Err(reason) = crate::review::review_sandbox_escape(review, &request) {
+                    return Err(escape_review_denied(reason));
+                }
+                if cancel.is_cancelled() {
+                    return Ok(cancelled_outcome());
+                }
+                escape_authorization = Some(EscapeAuthorization::AutoReview);
+            } else {
+                let outcome = self
+                    .gate
+                    .sandbox()
+                    .escape()
+                    .authorize_cancellable(&preview, || cancel.is_cancelled());
+                if !outcome.is_approved() {
+                    return Err(ToolError::coded(
+                        format!(
+                            "未获授权跳出沙盒（{}）：命令未执行。\
+                             审批仅对本次调用有效，下次请重新请求批准；若只需访问少量工作区外目录，\
+                             可把具体目录加入配置 `[sandbox.fs] readable`（只读）或 `[sandbox.fs] writable`（可写）后重试。",
+                            outcome.reason()
+                        ),
+                        "SANDBOX_ESCAPE_DENIED",
+                        false,
+                    ));
+                }
+                if cancel.is_cancelled() {
+                    return Ok(cancelled_outcome());
+                }
+                escape_authorization = Some(EscapeAuthorization::Manual);
             }
         }
 
-        let primary = self.run_invocation(&command, shell, timeout, cancel, escaped)?;
+        let primary = self.run_invocation(&command, shell, timeout, cancel, escape_authorization)?;
         if diagnostic_command.is_empty() {
             return Ok(primary);
         }
-        let diagnostic =
-            self.run_invocation(&diagnostic_command, shell, timeout, cancel, escaped)?;
+        if cancel.is_cancelled() {
+            return Ok(cancelled_outcome());
+        }
+        let diagnostic = self.run_invocation(
+            &diagnostic_command,
+            shell,
+            timeout,
+            cancel,
+            escape_authorization,
+        )?;
         Ok(CommandOutcome {
             ok: primary.ok && diagnostic.ok,
             output: format!(
@@ -251,9 +402,14 @@ impl CommandRunner {
         shell: Shell,
         timeout_seconds: i64,
         cancel: &CancelToken,
-        escaped: bool,
+        escape_authorization: Option<EscapeAuthorization>,
     ) -> Result<CommandOutcome, ToolError> {
+        if cancel.is_cancelled() {
+            // 审查通过前或进入执行前已被中断/取消：不再 spawn 进程，避免迟发执行。
+            return Ok(cancelled_outcome());
+        }
         // `escaped` 已由调用方完成一次性授权；这里只决定走宿主还是沙盒路径。
+        let escaped = escape_authorization.is_some();
         let plan = if escaped {
             Plan::Host
         } else {
@@ -315,21 +471,33 @@ impl CommandRunner {
         command
             .args(&args[1..])
             .current_dir(&self.root)
-            .env("LANG", "C.UTF-8")
-            .env("LC_ALL", "C.UTF-8")
-            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Linux 沙盒：清掉宿主代理变量、注入宿主回环代理。不做这一步，
-        // `ask`/`allowlist` 的域名判定会被宿主的 `HTTP_PROXY` 整段跳过。
+        // Linux 沙盒：先清空宿主环境并按白名单继承，再注入宿主回环代理。
+        // 必须在下方固定 UTF-8 变量之前调用，避免 `env_clear` 把它们一并清掉。
         #[cfg(target_os = "linux")]
         if let Plan::Landlock(isolation) = &plan {
             isolation.apply_environment(&mut command);
         }
+        #[cfg(windows)]
+        {
+            let existing_path = std::env::var("PATH").ok();
+            let bundled_rg = super::bundled_rg::bundled_rg_dir();
+            if let Some(path) = host_shell_path(existing_path.as_deref(), bundled_rg.as_deref()) {
+                command.env(BUNDLED_RG_PATH_KEY, path);
+            }
+        }
+        command
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("PYTHONIOENCODING", "utf-8");
         // Unix 下让命令自成进程组：取消 / 超时按组回收时，`bash -c '… & …'`
         // 拉起的后代也一起被终止，不止直接子进程。
         configure_process_group(&mut command);
+        if cancel.is_cancelled() {
+            return Ok(cancelled_outcome());
+        }
         let mut child = command
             .spawn()
             .map_err(|error| ToolError::new(format!("命令执行失败：{error}")))?;
@@ -366,20 +534,23 @@ impl CommandRunner {
                 kill_process_tree(&mut child, job.take());
                 cancel.unregister(pid);
                 return Err(ToolError::new(format!(
-                    "命令执行超过 {timeout_seconds} 秒，已终止。"
+                    "命令执行超过 {timeout_seconds} 秒，已终止。{}",
+                    TIMEOUT_ADVICE
                 )));
             }
             thread::sleep(POLL_INTERVAL);
         };
         cancel.unregister(pid);
-
-        let stdout_text = stdout.map(join_reader).unwrap_or_default();
-        let stderr_text = stderr.map(join_reader).unwrap_or_default();
+        // 主进程已结束（或已按取消终止）：先关闭 kill-on-close Job，
+        // 终止继承了 stdout/stderr 写端的后代，读线程才能看到 EOF 收尾。
+        if let Some(job) = job.take() {
+            job.close();
+        }
+        let _ = child.wait();
+        let stdout_bytes = join_bytes_reader(stdout, cancel);
+        let stderr_bytes = join_bytes_reader(stderr, cancel);
         if cancelled {
-            return Ok(CommandOutcome {
-                ok: false,
-                output: "命令已取消。".to_string(),
-            });
+            return Ok(cancelled_outcome());
         }
         let return_code = status
             .and_then(|status| status.code())
@@ -389,10 +560,10 @@ impl CommandRunner {
             &invocation,
             text,
             return_code,
-            stdout_text,
-            stderr_text,
+            String::from_utf8_lossy(&stdout_bytes).to_string(),
+            String::from_utf8_lossy(&stderr_bytes).to_string(),
             plan.is_isolated(),
-            escaped,
+            escape_authorization,
         ))
     }
 
@@ -409,6 +580,9 @@ impl CommandRunner {
         cancel: &CancelToken,
         isolation: &crate::sandbox::Isolation,
     ) -> Result<CommandOutcome, ToolError> {
+        if cancel.is_cancelled() {
+            return Ok(cancelled_outcome());
+        }
         let mut spawned = isolation.spawn(&invocation.args).map_err(|error| {
             sandbox_error(
                 format!("沙盒内命令启动失败，命令未执行（不会自动回退到宿主身份）：{error}"),
@@ -433,20 +607,25 @@ impl CommandRunner {
                 spawned.child.kill();
                 cancel.unregister(pid);
                 return Err(ToolError::new(format!(
-                    "命令执行超过 {timeout_seconds} 秒，已终止。"
+                    "命令执行超过 {timeout_seconds} 秒，已终止。{}",
+                    TIMEOUT_ADVICE
                 )));
             }
             thread::sleep(POLL_INTERVAL);
         };
         cancel.unregister(pid);
-
-        let stdout_bytes = join_bytes_reader(spawned.stdout);
-        let stderr_bytes = join_bytes_reader(spawned.stderr);
+        // 释放 Windows 隔离子进程持有的 Job/进程句柄：Job 为 kill-on-close，
+        // 关闭后残留后代（可能继承了 stdout/stderr）一起终止，读线程才能收尾。
+        let crate::sandbox::Spawned {
+            child,
+            stdout,
+            stderr,
+        } = spawned;
+        drop(child);
+        let stdout_bytes = join_bytes_reader(Some(stdout), cancel);
+        let stderr_bytes = join_bytes_reader(Some(stderr), cancel);
         if cancelled {
-            return Ok(CommandOutcome {
-                ok: false,
-                output: "命令已取消。".to_string(),
-            });
+            return Ok(cancelled_outcome());
         }
         let return_code = exit_code.map(i64::from).unwrap_or(-1);
         Ok(self.finish(
@@ -456,7 +635,7 @@ impl CommandRunner {
             decode_console_bytes(&stdout_bytes),
             decode_console_bytes(&stderr_bytes),
             true,
-            false,
+            None,
         ))
     }
 
@@ -469,7 +648,7 @@ impl CommandRunner {
         stdout_text: String,
         stderr_text: String,
         isolated: bool,
-        escaped: bool,
+        escape_authorization: Option<EscapeAuthorization>,
     ) -> CommandOutcome {
         let mut parts = vec![format!("退出码：{return_code}")];
         if isolated {
@@ -480,9 +659,17 @@ impl CommandRunner {
                 self.gate.label()
             ));
         }
-        if escaped {
+        if let Some(authorization) = escape_authorization {
             parts.push(
-                "已获用户授权跳出沙盒（仅本次调用），本命令以宿主身份执行".to_string(),
+                match authorization {
+                    EscapeAuthorization::Manual => {
+                        "已获用户授权跳出沙盒（仅本次调用），本命令以宿主身份执行"
+                    }
+                    EscapeAuthorization::AutoReview => {
+                        "已获自动审查批准跳出沙盒（仅本次调用），本命令以宿主身份执行"
+                    }
+                }
+                .to_string(),
             );
         }
         parts.push(format!("Shell：{}", invocation.label));
@@ -565,13 +752,40 @@ fn sandbox_guidance() -> &'static str {
      可任选一条出路：\n\
      1) 把必需的具体目录（不要整个用户目录，也不要含凭据的 ~/.cargo 根）加入配置 \
      `[sandbox.fs] readable`（只读）或 `[sandbox.fs] writable`（可写）后重试；\n\
-     2) 在本工具调用中传 `unsandboxed: true` 申请以宿主身份执行（仅本次调用有效，需用户批准；\
-     被拒绝、等待超时或当前无界面时不执行）。"
+     2) 在本工具调用中传 `unsandboxed: true` 申请以宿主身份执行（仅本次调用有效：\
+     默认需用户人工批准，开启 `[sandbox] escape_auto_review` 时逐次交由审查模型自动审查；\
+     被拒绝、不可用、等待超时或当前无界面时不执行）。"
 }
 
 /// 沙盒准备/启动类错误：保留原错误码与原因，并附上 [`sandbox_guidance`]。
 fn sandbox_error(message: String, code: &'static str) -> ToolError {
     ToolError::coded(format!("{message}\n{}", sandbox_guidance()), code, false)
+}
+
+fn cancelled_outcome() -> CommandOutcome {
+    CommandOutcome {
+        ok: false,
+        output: "命令已取消。".to_string(),
+    }
+}
+
+/// 自动审查未通过：明确原因、失败关闭、不回退人工，也不执行命令。
+fn escape_review_denied(reason: String) -> ToolError {
+    ToolError::coded(
+        format!(
+            "自动审查未批准跳出沙盒：{reason}；命令未执行，不会回退到人工审批，也不以宿主身份执行；若只需访问少量工作区外目录，\
+             可把具体目录加入配置 `[sandbox.fs] readable`（只读）或 `[sandbox.fs] writable`（可写）后重试。"
+        ),
+        "approval_denied",
+        false,
+    )
+}
+
+/// 显式自动审查入口缺少可用审查模型时的 fail-closed 拒绝。
+pub(crate) fn escape_review_missing_model_error() -> ToolError {
+    escape_review_denied(omnicrawl_controllers::approval::review_request_failed_reason(
+        "审查模型不可用：未配置审查模型（approval.review_model 或主模型为空）。",
+    ))
 }
 
 /// 解沙盒子进程的输出字节。
@@ -594,24 +808,44 @@ fn decode_console_bytes(bytes: &[u8]) -> String {
 /// 上限已取消，模型可以直接给一个天文数字；`Instant + Duration` 溢出会 panic，
 /// 在这里换成 `None` 后循环里永不判超时，取消与 kill-on-close 仍然生效。
 fn deadline_after(timeout_seconds: i64) -> Option<Instant> {
-    let seconds = u64::try_from(timeout_seconds.max(1)).ok()?;
-    Instant::now().checked_add(Duration::from_secs(seconds))
+    deadline_after_seconds(timeout_seconds)
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut stream: R) -> thread::JoinHandle<String> {
+fn spawn_reader<R: Read + Send + 'static>(mut stream: R) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stream.read_to_end(&mut buffer);
-        String::from_utf8_lossy(&buffer).to_string()
+        let mut collected = CommandOutputBuffer::default();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => collected.push(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        collected.finish()
     })
 }
 
-fn join_bytes_reader(handle: thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    handle.join().unwrap_or_default()
-}
-
-fn join_reader(handle: thread::JoinHandle<String>) -> String {
-    handle.join().unwrap_or_default()
+/// 读线程收尾：有界等待且响应取消，避免继承管道的长驻子进程把调用永久卡在 join 上。
+fn join_bytes_reader(
+    handle: Option<thread::JoinHandle<Vec<u8>>>,
+    cancel: &CancelToken,
+) -> Vec<u8> {
+    let Some(handle) = handle else {
+        return Vec::new();
+    };
+    let deadline = Instant::now() + READER_JOIN_TIMEOUT;
+    loop {
+        if handle.is_finished() {
+            return handle.join().unwrap_or_default();
+        }
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            drop(handle);
+            return Vec::new();
+        }
+        thread::sleep(READER_JOIN_POLL);
+    }
 }
 
 /// 把工具要求的 Shell 转成可执行调用（与 Python `command_invocation` 同形）。
@@ -688,7 +922,7 @@ pub fn invocation_for_isolation(
 ) -> Result<Invocation, ToolError> {
     match shell {
         Shell::Bash => {
-            // 真隔离：Git Bash 起不来，改由自带的 brush 执行体解释同一份脚本。
+            // 不加载登录脚本，防止它以 POSIX 分隔符改写 Windows PATH。
             let executable = find_sandboxed_bash(env).ok_or_else(|| {
                 ToolError::new(
                     "沙盒内未找到 bash 执行体（omnicrawl-brush）。请确认它与主程序安装在同一目录。",
@@ -697,6 +931,7 @@ pub fn invocation_for_isolation(
             Ok(Invocation {
                 args: vec![
                     executable.to_string_lossy().to_string(),
+                    "--noprofile".to_string(),
                     "-o".to_string(),
                     "pipefail".to_string(),
                     "-lc".to_string(),
@@ -806,6 +1041,22 @@ pub fn find_powershell_executable(env: &dyn Fn(&str) -> Option<String>) -> Optio
         .find_map(|name| which(name, env))
 }
 
+/// 单文件分发时内嵌在宿主可执行文件里的 `omnicrawl-brush` 字节。
+///
+/// 目前只有桌面端登记（见 [`install_embedded_sandbox_bash`]）；TUI、npm 包与测试不登记，
+/// 查找行为与原来完全一致。
+static EMBEDDED_SANDBOX_BASH: OnceLock<&'static [u8]> = OnceLock::new();
+
+/// 登记编译期内嵌的 `omnicrawl-brush` 执行体字节。
+///
+/// 桌面端是单文件分发：安装目录里只有 `omnicrawl-desktop.exe`、`fonts\` 与 `LICENSE.txt`，
+/// 没有 `omnicrawl-brush.exe` 可就近查找。调用后再走 `find_sandboxed_bash`：磁盘上的
+/// PATH、同目录、上一级仍优先（npm 包与构建产物保持可替换），只有在全部找不到时才把内嵌
+/// 副本释放到本地缓存目录并使用。只登记一次，重复调用忽略。
+pub fn install_embedded_sandbox_bash(bytes: &'static [u8]) {
+    let _ = EMBEDDED_SANDBOX_BASH.set(bytes);
+}
+
 /// 沙盒内的 bash 执行体：自带的 `omnicrawl-brush`。
 ///
 /// 顺序刻意是「PATH 优先，其次可执行文件同目录与它的上一级」：容器里的 PATH 只含
@@ -813,18 +1064,47 @@ pub fn find_powershell_executable(env: &dyn Fn(&str) -> Option<String>) -> Optio
 /// （cargo 的 `target/` 落在授权范围外时就是这样），直接优先它会把一个读不到的路径
 /// 交给容器，报出来的却是「拒绝访问」。同目录仍作为兜底，照顾安装目录未进 PATH 的分发形态。
 ///
+/// 磁盘上都找不到时才退回宿主内嵌的副本（仅桌面端单文件分发会登记）：释放到
+/// `%LOCALAPPDATA%\OmniCrawl\runtime\` 后返回该路径；随后 `prepare_sandbox_bash` 会给
+/// 这个释放出来的文件授 `READ_EXECUTE` 与祖先遍历权。
+///
 /// 不按名字 `bash` 去 PATH 上撞：那是 Git Bash（容器里起不来）或 WSL 启动器。
 pub fn find_sandboxed_bash(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let file_name = if cfg!(windows) {
-        "omnicrawl-brush.exe"
-    } else {
-        "omnicrawl-brush"
-    };
+    let current = std::env::current_exe().ok();
+    resolve_sandboxed_bash(env, current.as_deref(), embedded_sandbox_bash)
+}
+
+/// 宿主 shell 的 `PATH`：把已校验的内置 `rg` 目录前置；没有内置副本时不改动宿主 `PATH`。
+#[cfg(windows)]
+fn host_shell_path(existing: Option<&str>, bundled_rg: Option<&Path>) -> Option<String> {
+    bundled_rg.map(|dir| super::bundled_rg::prepend_path_entry(existing, dir))
+}
+
+/// 被内置 ripgrep 覆盖的宿主 `PATH` 变量名（供环境构造与测试核对）。
+#[cfg(windows)]
+const BUNDLED_RG_PATH_KEY: &str = "PATH";
+
+/// 查找顺序的纯函数版本：磁盘候选（PATH → 同目录 → 上一级）优先，全部缺失才调用
+/// `embedded` 取内嵌副本的释放路径。拆出来便于单测覆盖「磁盘优先、缺失退回内嵌」。
+fn resolve_sandboxed_bash(
+    env: &dyn Fn(&str) -> Option<String>,
+    current_exe: Option<&Path>,
+    embedded: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    disk_sandboxed_bash(env, current_exe).or_else(embedded)
+}
+
+/// 磁盘上的 `omnicrawl-brush` 候选：PATH → 可执行文件同目录 → 它的上一级。
+fn disk_sandboxed_bash(
+    env: &dyn Fn(&str) -> Option<String>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let file_name = sandboxed_bash_file_name();
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(found) = which("omnicrawl-brush", env) {
         candidates.push(found);
     }
-    if let Ok(current) = std::env::current_exe() {
+    if let Some(current) = current_exe {
         if let Some(directory) = current.parent() {
             candidates.push(directory.join(file_name));
             // cargo 测试/调试布局：可执行文件在 `<profile>/deps/`，产物在 `<profile>/`。
@@ -834,6 +1114,99 @@ pub fn find_sandboxed_bash(env: &dyn Fn(&str) -> Option<String>) -> Option<PathB
         }
     }
     candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn sandboxed_bash_file_name() -> &'static str {
+    if cfg!(windows) {
+        "omnicrawl-brush.exe"
+    } else {
+        "omnicrawl-brush"
+    }
+}
+
+/// 内嵌副本的释放路径；没有登记过内嵌字节时返回 `None`。
+fn embedded_sandbox_bash() -> Option<PathBuf> {
+    let bytes = *EMBEDDED_SANDBOX_BASH.get()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let cache = embedded_bash_cache_dir();
+    extract_embedded_bash(bytes, &cache)
+}
+
+/// 内嵌 `omnicrawl-brush` 的释放目录：与桌面端用户数据同根（`%LOCALAPPDATA%\OmniCrawl\runtime`），
+/// 没有 `LOCALAPPDATA` 时退回系统临时目录。
+fn embedded_bash_cache_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        Some(root) => PathBuf::from(root).join("OmniCrawl").join("runtime"),
+        None => std::env::temp_dir().join("omnicrawl-runtime"),
+    }
+}
+
+/// 把内嵌字节释放到 `cache_dir` 并返回可执行文件路径。
+///
+/// 文件名带内容摘要：同一份字节永远落在同一个文件上，可重复使用，也不会覆盖正在被容器进程
+/// 执行的旧版本（Windows 上覆盖运行中的 exe 会失败）。已存在且大小一致时直接复用；写入先落
+/// 临时文件再原子改名，多个进程同时释放同一份内容也不会读到半截文件。
+fn extract_embedded_bash(bytes: &[u8], cache_dir: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut tag = String::with_capacity(16);
+    for byte in &digest[..8] {
+        tag.push_str(&format!("{byte:02x}"));
+    }
+    let file_name = format!(
+        "omnicrawl-brush-{tag}{}",
+        if cfg!(windows) { ".exe" } else { "" }
+    );
+    let destination = cache_dir.join(&file_name);
+    let matches = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|meta| meta.len() as usize == bytes.len())
+            .unwrap_or(false)
+    };
+    if matches(&destination) {
+        return Some(destination);
+    }
+    if let Err(error) = std::fs::create_dir_all(cache_dir) {
+        eprintln!(
+            "[sandbox] 无法创建内嵌 bash 执行体目录 {}：{error}",
+            cache_dir.display()
+        );
+        return None;
+    }
+    let temp = cache_dir.join(format!("{file_name}.{}.tmp", std::process::id()));
+    if let Err(error) = std::fs::write(&temp, bytes) {
+        let _ = std::fs::remove_file(&temp);
+        eprintln!(
+            "[sandbox] 无法释放内嵌 bash 执行体到 {}：{error}",
+            temp.display()
+        );
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755));
+    }
+    if let Err(error) = std::fs::rename(&temp, &destination) {
+        // 并发释放同一内容时目标可能已被另一个进程先落盘；目标已完整就直接复用。
+        // 目标损坏（大小不符）且删不掉时同样按失败处理，不拿半截文件去 spawn。
+        if !matches(&destination) {
+            let _ = std::fs::remove_file(&destination);
+            if let Err(retry) = std::fs::rename(&temp, &destination) {
+                let _ = std::fs::remove_file(&temp);
+                eprintln!(
+                    "[sandbox] 无法落盘内嵌 bash 执行体 {}：{error}；重试：{retry}",
+                    destination.display()
+                );
+                return None;
+            }
+        } else {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+    Some(destination)
 }
 
 /// 沙盒内的 PowerShell（无法在容器内实测时的回退口径）：安装目录里最新的 `pwsh`，
@@ -876,6 +1249,42 @@ fn which(program: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf>
 /// 也会随本次调用结束时被清掉——与 Python `tool_process` 的 `finally` 语义一致。
 fn kill_process_tree(child: &mut Child, job: Option<KillOnCloseJob>) {
     terminate_process_tree(child, job, true);
+}
+
+/// 测试用唯一临时目录：按进程号 + 原子序号命名，Drop 时只清理自己创建的目录。
+#[cfg(test)]
+pub(crate) struct TestDir {
+    path: PathBuf,
+}
+
+#[cfg(test)]
+impl TestDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("创建测试临时目录");
+        Self { path }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 impl From<CommandOutcome> for ToolOutcome {
@@ -1015,12 +1424,19 @@ mod tests {
         // 上限取消后，模型给的秒数原样生效；只有下限 1 秒与「装不下即不设超时」两条兜底。
         let args_with = |seconds: i64| args(json!({"command": "echo hi", "timeout_seconds": seconds}));
         assert_eq!(
-            limited_int(&args_with(9999), "timeout_seconds", 360, 1, i64::MAX),
-            9999
+            explicit_timeout_seconds(&args_with(9999)),
+            Some(9999),
+            "正整数显式时限原样保留，不受批次截断"
         );
         assert_eq!(
-            limited_int(&args_with(0), "timeout_seconds", 360, 1, i64::MAX),
-            1
+            explicit_timeout_seconds(&args_with(1)),
+            Some(1),
+            "短超时也要生效"
+        );
+        assert_eq!(
+            explicit_timeout_seconds(&args_with(0)),
+            None,
+            "非正数视为未显式指定"
         );
         // `i64::MAX` 超过 `Instant` 能表示的范围时应当装不下（`None`），但不同平台的
         // 时钟原点不同（Windows 能表示得比 Linux 更远），因此只断言「不 panic 且不会
@@ -1037,6 +1453,28 @@ mod tests {
         cancel.cancel();
         assert!(cancel.is_cancelled());
         cancel.unregister(999_999);
+    }
+
+    #[test]
+    fn forked_cancel_tokens_stop_independently_and_propagate_from_parent() {
+        let parent = CancelToken::new();
+        let first = parent.fork();
+        let second = parent.fork();
+        first.cancel();
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled(), "只中断最早一个调用，其他并行调用不受影响");
+        assert!(!parent.is_cancelled());
+
+        parent.cancel();
+        assert!(second.is_cancelled(), "整回合取消级联到按调用子令牌");
+        parent.reset();
+        assert!(!parent.is_cancelled());
+        assert!(
+            second.is_cancelled(),
+            "父令牌 reset 后旧调用的子令牌不能恢复，避免旧进程重新执行"
+        );
+        let fresh = parent.fork();
+        assert!(!fresh.is_cancelled());
     }
 
     #[test]
@@ -1067,7 +1505,7 @@ mod tests {
             String::new(),
             "Access is denied".to_string(),
             true,
-            false,
+            None,
         );
         assert!(!failed.ok);
         assert!(failed.output.contains("沙盒"), "{}", failed.output);
@@ -1095,7 +1533,7 @@ mod tests {
             String::new(),
             String::new(),
             true,
-            false,
+            None,
         );
         assert!(succeeded.ok);
         assert!(!succeeded.output.contains("unsandboxed"), "{}", succeeded.output);
@@ -1106,7 +1544,7 @@ mod tests {
             String::new(),
             "Access is denied".to_string(),
             false,
-            false,
+            None,
         );
         assert!(!hosted.output.contains("unsandboxed"), "{}", hosted.output);
         assert!(
@@ -1141,7 +1579,7 @@ mod tests {
             String::new(),
             "Access is denied".to_string(),
             true,
-            false,
+            None,
         );
         assert!(failed.output.contains("[sandbox] 本命令涉及以下沙盒外路径"), "{}", failed.output);
         assert!(failed.output.contains(r"  - G:\compile\cargo-target"), "{}", failed.output);
@@ -1183,7 +1621,7 @@ mod tests {
             String::new(),
             "Access is denied".to_string(),
             true,
-            false,
+            None,
         );
         assert!(failed.output.contains(r"  - G:\compile\cargo-target"), "{}", failed.output);
         assert!(failed.output.contains(r"  - C:\outside\a.txt"), "{}", failed.output);
@@ -1286,6 +1724,116 @@ mod tests {
         assert!(error.message.contains("[sandbox.fs] writable"), "{}", error.message);
     }
 
+    /// 自动审查缺模型必须 fail-closed：拒绝、不执行、不回退人工。
+    #[cfg(windows)]
+    #[test]
+    fn escape_auto_review_missing_model_denies_without_running() {
+        let mut config = omnicrawl_config::features::sandbox::SandboxConfig::default();
+        config.enabled = true;
+        config.mode = omnicrawl_config::features::sandbox::SandboxMode::AppContainer;
+        config.escape_auto_review = true;
+        let dir = TestDir::new("omnicrawl-tui-command-auto-review-model");
+        let root = dir.path().to_path_buf();
+        let sandbox = Arc::new(Sandbox::new(
+            config,
+            root.clone(),
+            root.join(AGENT_TEMP_DIRECTORY),
+        ));
+        let runner =
+            CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
+        let cancel = CancelToken::new();
+        let review = ReviewOptions::default();
+        let context = ReviewContext::default();
+        let marker = dir.join("should-not-exist.txt");
+        let error = runner
+            .run_shell_with_review(
+                &args(json!({
+                    "command": format!("Set-Content -Path '{}' -Value ran", marker.display()),
+                    "unsandboxed": true,
+                })),
+                Shell::PowerShell,
+                &cancel,
+                Some(&review),
+                &context,
+            )
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("approval_denied"));
+        assert!(!error.retryable);
+        assert!(error.message.contains("自动审查"), "{}", error.message);
+        assert!(error.message.contains("审查模型不可用"), "{}", error.message);
+        assert!(!marker.exists(), "缺模型时命令不得执行");
+    }
+
+    /// 自动审查前已取消：直接返回取消结果，不进入审查也不执行命令。
+    #[cfg(windows)]
+    #[test]
+    fn escape_auto_review_cancel_before_review_does_not_run() {
+        let mut config = omnicrawl_config::features::sandbox::SandboxConfig::default();
+        config.enabled = true;
+        config.mode = omnicrawl_config::features::sandbox::SandboxMode::AppContainer;
+        config.escape_auto_review = true;
+        let dir = TestDir::new("omnicrawl-tui-command-auto-review-cancel");
+        let root = dir.path().to_path_buf();
+        let sandbox = Arc::new(Sandbox::new(
+            config,
+            root.clone(),
+            root.join(AGENT_TEMP_DIRECTORY),
+        ));
+        let runner =
+            CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let review = ReviewOptions {
+            model: "review-model".to_string(),
+            ..ReviewOptions::default()
+        };
+        let context = ReviewContext::default();
+        let marker = dir.join("cancelled-should-not-exist.txt");
+        let outcome = runner
+            .run_shell_with_review(
+                &args(json!({
+                    "command": format!("Set-Content -Path '{}' -Value ran", marker.display()),
+                    "unsandboxed": true,
+                })),
+                Shell::PowerShell,
+                &cancel,
+                Some(&review),
+                &context,
+            )
+            .expect("取消必须回结果而不是错误，也不能进入审查或执行");
+        assert!(!outcome.ok);
+        assert_eq!(outcome.output, "命令已取消。");
+        assert!(!marker.exists(), "取消后命令不得执行");
+    }
+
+    #[test]
+    fn reader_join_is_bounded_and_cancellable() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let stuck = thread::spawn(|| {
+            thread::sleep(Duration::from_secs(5));
+            Vec::new()
+        });
+        let started = Instant::now();
+        assert!(join_bytes_reader(Some(stuck), &cancel).is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "取消后读线程收尾必须立刻返回"
+        );
+    }
+
+    #[test]
+    fn reader_keeps_bounded_head_and_tail() {
+        let data = vec![b'x'; 9 * 1024 * 1024];
+        let handle = spawn_reader(std::io::Cursor::new(data));
+        let bytes = join_bytes_reader(Some(handle), &CancelToken::new());
+        assert!(bytes.len() <= 8 * 1024 * 1024, "读线程必须按 8MiB 截断");
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("[... output truncated ...]"),
+            "超限输出必须保留截断标记"
+        );
+    }
+
     #[test]
     fn a_turn_after_a_cancelled_one_really_runs() {
         // 端到端最小回归：取消 → 复位 → 同一条命令必须真的跑起来并拿到正常退出码。
@@ -1311,5 +1859,96 @@ mod tests {
             .expect("复位后必须能执行");
         assert!(resumed.ok, "{}", resumed.output);
         assert!(resumed.output.contains("退出码：0"), "{}", resumed.output);
+    }
+
+    /// 沙盒 bash 执行体：磁盘候选（PATH → 同目录 → 上一级）仍优先，全部缺失才退回内嵌副本。
+    #[test]
+    fn sandboxed_bash_prefers_disk_candidates_then_embedded_fallback() {
+        let root = TestDir::new("omnicrawl-brush-resolution");
+        let name = sandboxed_bash_file_name();
+        let path_dir = root.join("path");
+        let app_dir = root.join("app");
+        let profile_dir = root.join("profile");
+        let deps_dir = profile_dir.join("deps");
+        for directory in [&path_dir, &app_dir, &profile_dir, &deps_dir] {
+            std::fs::create_dir_all(directory).expect("建测试目录");
+        }
+        let path_brush = path_dir.join(name);
+        let app_brush = app_dir.join(name);
+        let profile_brush = profile_dir.join(name);
+        std::fs::write(&path_brush, b"path").unwrap();
+        std::fs::write(&app_brush, b"app").unwrap();
+        std::fs::write(&profile_brush, b"profile").unwrap();
+
+        let path_value = std::env::join_paths([&path_dir])
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let env_with_path = |key: &str| (key == "PATH").then(|| path_value.clone());
+        let env_without_path = |_: &str| None;
+        let exe = app_dir.join("omnicrawl-desktop.exe");
+
+        // 1) PATH 优先于可执行文件同目录。
+        let picked = resolve_sandboxed_bash(&env_with_path, Some(&exe), || None).unwrap();
+        assert_eq!(picked, path_brush, "PATH 命中时不应改用同目录文件");
+
+        // 2) PATH 没有时用可执行文件同目录（桌面安装目录未进 PATH 的形态）。
+        let picked = resolve_sandboxed_bash(&env_without_path, Some(&exe), || None).unwrap();
+        assert_eq!(picked, app_brush);
+
+        // 3) 同目录没有时往上找一级（cargo 的 <profile>/deps 布局）。
+        let deps_exe = deps_dir.join("omnicrawl_host_test.exe");
+        let picked = resolve_sandboxed_bash(&env_without_path, Some(&deps_exe), || None).unwrap();
+        assert_eq!(picked, profile_brush);
+
+        // 4) 磁盘都没有时才调用内嵌回退；内嵌也没登记就返回 None。
+        let isolated_dir = root.join("isolated");
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+        let isolated_exe = isolated_dir.join("omnicrawl-desktop.exe");
+        let embedded = root.join("embedded-brush");
+        let picked = resolve_sandboxed_bash(&env_without_path, Some(&isolated_exe), || {
+            Some(embedded.clone())
+        });
+        assert_eq!(picked, Some(embedded));
+        assert_eq!(
+            resolve_sandboxed_bash(&env_without_path, Some(&isolated_exe), || None),
+            None
+        );
+    }
+
+    /// 内嵌副本释放：同一份字节复用同一路径、不同字节互不覆盖、损坏文件会被重新写完整。
+    #[test]
+    fn embedded_bash_is_extracted_once_and_repaired_when_corrupted() {
+        let root = TestDir::new("omnicrawl-embedded-bash");
+        let cache = root.join("runtime");
+        let bytes: &[u8] = b"MZ-fake-brush-binary";
+        let first = extract_embedded_bash(bytes, &cache).expect("应能释放内嵌副本");
+        assert!(
+            first.is_file(),
+            "释放后的路径必须已落盘：{}",
+            first.display()
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        let second = extract_embedded_bash(bytes, &cache).expect("再次释放应复用已有文件");
+        assert_eq!(second, first, "同一份字节应落到同一个文件");
+
+        let other = extract_embedded_bash(b"another-brush", &cache).expect("不同字节应另落一份");
+        assert_ne!(other, first, "内容不同的副本不能互相覆盖");
+
+        // 目标被截断（例如落盘中途崩溃）时必须重写完整，不能拿半截文件交给容器。
+        std::fs::write(&first, b"short").unwrap();
+        let repaired = extract_embedded_bash(bytes, &cache).expect("应修复损坏的副本");
+        assert_eq!(repaired, first);
+        assert_eq!(std::fs::read(&repaired).unwrap(), bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_shell_path_prepends_bundled_rg_dir() {
+        let bundled = Path::new(r"C:\OmniCrawl\rg");
+        let path = host_shell_path(Some(r"C:\Windows;C:\Tools"), Some(bundled))
+            .expect("有内置 rg 时应构造 PATH");
+        assert_eq!(path.split(';').next(), Some(r"C:\OmniCrawl\rg"));
+        assert_eq!(host_shell_path(Some(r"C:\Windows"), None), None);
     }
 }

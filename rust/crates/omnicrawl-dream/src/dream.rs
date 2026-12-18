@@ -50,22 +50,10 @@ pub const DREAM_TOOLS: [&str; 6] = [
 
 /// 工作日志整理回合允许的工具（白名单，不是黑名单）。
 ///
-/// 比记忆那组多一组 `worklog_*` 与 `read`：整理要读笔记正文，正文往往引用工作区里的文件。
-/// 仍然没有 `bash`／`write_file`／`Edit_file`／联网——工作日志的增删改只能经 `worklog_*`，
+/// 比记忆那组多一个 `worklog` 与 `read`：整理要读笔记正文，正文往往引用工作区里的文件。
+/// 仍然没有 `bash`／`write_file`／`Edit_file`／联网——工作日志的增删改只能经 `worklog` 的 `action`，
 /// 因此这个回合改不到工作区，也改不到工作日志之外的任何文件。
-pub const WORKLOG_TOOLS: [&str; 11] = [
-    "worklog_search",
-    "worklog_read",
-    "worklog_write",
-    "worklog_append",
-    "worklog_list",
-    "worklog_delete",
-    "read",
-    "list",
-    "find",
-    "grep",
-    "update_todos",
-];
+pub const WORKLOG_TOOLS: [&str; 3] = ["worklog", "read", "update_todos"];
 
 /// 一次整理的结局。
 #[derive(Debug, Clone, PartialEq, Eq)]

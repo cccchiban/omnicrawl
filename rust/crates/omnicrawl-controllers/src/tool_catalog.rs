@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 const AGENT_TOOLS_DATA: &str = include_str!("../data/agent_tools.json");
 
-const WORKLOG_RUNNERS: [&str; 5] = ["worklog_search", "worklog_read", "worklog_write", "worklog_append", "worklog_list"];
+const WORKLOG_RUNNERS: [&str; 1] = ["worklog"];
 
 /// Windows 桌面工具：只由专职 Computer Use 子代理的子回合声明（`windows_tools` 为真时），
 /// 主代理的工具表里没有它们。

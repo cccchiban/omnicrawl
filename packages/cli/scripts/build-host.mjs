@@ -15,6 +15,7 @@
 //   payload/omnicrawl-brush[.exe]    沙盒内的 bash 执行体（纯 Rust 的 bash 兼容 shell；
 //                                    沙盒里的 `bash` 工具按「主程序同目录」找它）
 //   payload/omnicrawl-tray[.exe]     常驻后台的托盘进程（任务栏图标 + 开机自启动登记）
+//   payload/rg/                      固定版本 rg.exe、rg.sha256 与上游许可（Windows 目标；启动 shell 时 PATH 置前）
 //   payload/rust/assets/templates/          提示词与模式模板（源在 rust/assets/templates；缺失时用内嵌副本）
 //   payload/rust/assets/config-templates/   首次配置的三份 TOML 模板（源在 rust/assets/config-templates）
 //
@@ -55,6 +56,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
@@ -101,6 +103,42 @@ function directorySize(path) {
   return total
 }
 
+/** Windows 目标必须携带 origin 校验过的固定版本 rg.exe、摘要文件与上游许可。 */
+function validateBundledRipgrep() {
+  const source = join(repoRoot, 'rust', 'assets', 'rg')
+  const lockPath = join(source, 'ripgrep.lock.json')
+  if (!existsSync(lockPath)) {
+    throw new Error(`[host] 缺少内置 ripgrep 锁文件：${lockPath}`)
+  }
+  const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
+  if (!lock.version || !/^[0-9a-f]{64}$/.test(String(lock.archive_sha256 || '').toLowerCase())) {
+    throw new Error('[host] ripgrep.lock.json 缺少合法的 version/archive_sha256')
+  }
+  const lockedExe = String(lock.exe_sha256 || '').toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(lockedExe)) {
+    throw new Error('[host] ripgrep.lock.json 缺少合法的 exe_sha256（先运行 rust/scripts/vendor-ripgrep.ps1）')
+  }
+  const required = ['rg.exe', 'rg.sha256', 'LICENSE-MIT', 'UNLICENSE']
+  for (const name of required) {
+    const file = join(source, name)
+    if (!existsSync(file) || statSync(file).size === 0) {
+      throw new Error(`[host] 内置 ripgrep 缺少 ${name}：${file}（先运行 rust/scripts/vendor-ripgrep.ps1）`)
+    }
+  }
+  const expected = readFileSync(join(source, 'rg.sha256'), 'utf8').trim().split(/\s+/)[0].toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(expected)) {
+    throw new Error('[host] rg.sha256 格式不合法')
+  }
+  const actual = createHash('sha256').update(readFileSync(join(source, 'rg.exe'))).digest('hex')
+  if (actual !== expected) {
+    throw new Error(`[host] rg.exe 与 rg.sha256 不匹配：期望 ${expected}，实际 ${actual}`)
+  }
+  if (actual !== lockedExe) {
+    throw new Error(`[host] rg.exe 与 ripgrep.lock.json 的 exe_sha256 不匹配：期望 ${lockedExe}，实际 ${actual}`)
+  }
+  return { source, version: String(lock.version) }
+}
+
 function writeMeta(meta) {
   writeFileSync(join(outRoot, 'host-meta.json'), `${JSON.stringify(meta, null, 2)}\n`)
   const megabytes = (directorySize(payloadDir) / 1024 / 1024).toFixed(1)
@@ -115,6 +153,11 @@ function executableSuffix() {
 
 /** Rust 宿主载荷：cargo release 产物 + 模板资源。 */
 function buildRust() {
+  const windowsTarget = platformKey.startsWith('win32') || Boolean(rustTarget?.includes('windows'))
+  const ripgrep = windowsTarget ? validateBundledRipgrep() : null
+  if (ripgrep) {
+    console.log(`[host] 内置 ripgrep v${ripgrep.version} 校验通过：${ripgrep.source}`)
+  }
   const packages = [
     'omnicrawl-entry',
     'omnicrawl-cli',
@@ -178,6 +221,13 @@ function buildRust() {
     join(repoRoot, 'rust', 'assets', 'config-templates'),
     join(payloadDir, 'rust', 'assets', 'config-templates'),
   )
+  if (ripgrep) {
+    const destination = join(payloadDir, 'rg')
+    mkdirSync(destination, { recursive: true })
+    for (const name of ['rg.exe', 'rg.sha256', 'LICENSE-MIT', 'UNLICENSE', 'ripgrep.lock.json']) {
+      copyFileSync(join(ripgrep.source, name), join(destination, name))
+    }
+  }
   // 旧布局 `omnicrawl/<资源>`：只在可执行文件名带后缀（Windows）时补一份——不带后缀的目标
   // 内核文件就叫 `omnicrawl`，再建 `omnicrawl/` 目录会直接撞名。
   if (suffix) {

@@ -388,7 +388,7 @@ fn draw_form(ui: &mut Ui<'_>, data: &AgentCatalog, draft: &mut Draft, busy: bool
                 let _ = ui
                     .text_input(&mut draft.tools)
                     .small()
-                    .placeholder("read, grep, bash");
+                    .placeholder("read, bash, powershell");
             });
         ui.field("权限")
             .description("delegated-read-only 只读委派 / explicit-command-allowlist 白名单命令 / standard 常规。")

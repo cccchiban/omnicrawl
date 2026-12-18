@@ -3,24 +3,6 @@
   "groups": {
     "core": [
       {
-        "name": "list",
-        "description": "是什么：列出指定路径下的文件和目录（工作区相对路径或本机绝对路径）。怎么做：需要了解目录结构时使用；只需文件内容时不用，单文件路径会直接返回路径。怎样做：成功按行返回相对路径，目录末尾带 /；空目录返回‘目录为空’，超限追加截断提示；失败返回文本错误。建议：先非递归定位，再按需递归；结果超限时缩小范围。",
-        "argument_schema": "{\"path\": \".\", \"recursive\": false}",
-        "requires_confirmation": true,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": null
-      },
-      {
-        "name": "find",
-        "description": "是什么：按名称、glob 或正则查找文件与目录（参数对齐 fd），可按类型、扩展名、大小、修改时间收窄。怎么做：需要按名字定位条目时使用；要在文件内容里找用 grep。怎样做：默认按子串匹配文件名或相对路径，目录以 / 结尾；type 支持 file/directory/symlink/empty/executable，extension 与 exclude 可多值，max_depth/min_depth/exact_depth 控层数，size 与 changed_within 控元数据，show_details 给大小与修改时间。建议：先用 extension 或 type 收窄；pattern 留空要同时给 match_all_when_empty=true；默认含隐藏文件，要 fd 默认语义设 hidden=false。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"匹配模式，缺省按子串；regex=true 时按正则；含 * ? [ 时按 glob。\"}, \"path\": {\"type\": \"string\", \"description\": \"起始目录或单个文件；缺省为工作区根，可用绝对路径指向本机任意位置。\"}, \"match_all_when_empty\": {\"type\": \"boolean\", \"description\": \"允许 pattern 为空（列出全部条目），等价 fd 直接给 '.'。\"}, \"glob\": {\"type\": \"boolean\", \"description\": \"fd 的 -g：把 pattern 当 glob。\"}, \"regex\": {\"type\": \"boolean\", \"description\": \"fd 的 --regex：把 pattern 当正则。\"}, \"fixed_strings\": {\"type\": \"boolean\", \"description\": \"fd 的 -F：把 pattern 当普通子串，不解释元字符。\"}, \"exact\": {\"type\": \"boolean\", \"description\": \"fd 的 --exact：整个文件名（或整条路径）必须完全相等。\"}, \"ignore_case\": {\"type\": \"boolean\", \"description\": \"fd 的 -i：强制忽略大小写。\"}, \"case_sensitive\": {\"type\": \"boolean\", \"description\": \"fd 的 -s：强制区分大小写。\"}, \"smart_case\": {\"type\": \"boolean\", \"description\": \"fd 的 -S：模式含大写才区分大小写。\"}, \"full_path\": {\"type\": \"boolean\", \"description\": \"fd 的 -p：按完整相对路径匹配，而不是只比文件名。\"}, \"kind\": {\"type\": \"string\", \"description\": \"旧参数：all/file/directory，与 type 同权。\"}, \"type\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"fd 的 -t：file(f)/directory(d)/symlink(l)/empty(e)/executable(x)，可多选。\"}, \"type_not\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"fd 的 -T：排除指定类型。\"}, \"extension\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"fd 的 -e：按扩展名筛选，可多个，忽略前导点与大小写。\"}, \"exclude\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"fd 的 -E：排除匹配该 glob 的条目，可多个。\"}, \"hidden\": {\"type\": \"boolean\", \"description\": \"默认 true（含隐藏文件）；false 等价 fd 的默认行为。\"}, \"no_ignore\": {\"type\": \"boolean\", \"description\": \"fd 的 -I：不读 .gitignore/.ignore/全局忽略。\"}, \"no_ignore_vcs\": {\"type\": \"boolean\", \"description\": \"fd 的 --no-ignore-vcs：只忽略 .gitignore 与 git 全局忽略，仍读 .ignore。\"}, \"follow_links\": {\"type\": \"boolean\", \"description\": \"fd 的 -L：跟随符号链接目录。\"}, \"max_depth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"fd 的 -d：从 path 算起的最大层数，0 表示不限。\"}, \"min_depth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"fd 的 --min-depth：只报层数达到该值的条目。\"}, \"exact_depth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"fd 的 --exact-depth：只报恰好在该层数的条目。\"}, \"size\": {\"type\": \"string\", \"description\": \"fd 的 -S：<+->NUM[UNIT]，UNIT 支持 b/k/m/g/t 与 ki/mi/gi/ti。\"}, \"changed_within\": {\"type\": \"string\", \"description\": \"fd 的 --changed-within：只报在此时长内修改过的条目，如 10h、2weeks。\"}, \"changed_before\": {\"type\": \"string\", \"description\": \"fd 的 --changed-before：只报修改时间早于该时长的条目。\"}, \"empty\": {\"type\": \"boolean\", \"description\": \"fd 的 -t e：只报空文件与空目录。\"}, \"absolute_path\": {\"type\": \"boolean\", \"description\": \"fd 的 -a：输出绝对路径。\"}, \"show_details\": {\"type\": \"boolean\", \"description\": \"fd 的 -l：输出类型、大小、路径与修改时间。\"}, \"max_results\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 200, \"description\": \"返回条数上限，超限时完整结果落盘并给路径。\"}}, \"required\": [\"pattern\"], \"additionalProperties\": false}",
-        "requires_confirmation": true,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "find"
-      },
-      {
         "name": "read",
         "description": "是什么：读取本机文本文件或内置文档（工作区相对路径或本机绝对路径），并支持按行、函数或片段定位。怎么做：需要查看内容、实现或上下文时使用；只想按名称定位时不用；function_name 与 text 不可同时传。怎样做：普通读取返回‘行号: 内容’及 End of file 或 Showing lines X-Y of Z footer；函数/片段定位返回定位标题和带行号内容，超限追加续读提示；超长行标记截断，失败返回文本错误。建议：先读小范围，按普通读取的 footer 用 start_line 续读；用 function_name/text 缩小上下文，降低无关输出。",
         "argument_schema": "{\"path\":\"main.py\",\"start_line\":1,\"max_lines\":200,\"function_name\":\"Class.method\",\"text\":\"目标片段\",\"context_lines\":20}",
@@ -37,15 +19,6 @@
         "model_output_is_bounded": false,
         "run_in_subprocess": true,
         "runner": "read_image"
-      },
-      {
-        "name": "grep",
-        "description": "是什么：在工作区或本机文本（含内置文档 `omnicrawl://docs/<文件名>`）中按正则或精确子串搜索内容，参数对齐 ripgrep。怎么做：需要查找代码、配置或引用位置时使用；只按文件名查找时用 find；path 尽量限定范围，指向文件系统根会明显变慢。怎样做：普通模式返回 path:line: text，上下文行是 path-line- text；count/count_matches 给文件计数，files_with_matches/files_without_match 只给路径，only_matching 每条匹配一行，replace 改写展示；输出前缀按 line_number/column/byte_offset 组合；长行按 max_columns 省略或预览。建议：先用 include、glob 或 type 缩小范围；word_regexp、line_regexp、invert_match、multiline 比在正则里塞锚点更稳；caret 默认不敏感并含隐藏文件，要严格区分大小写设 case_sensitive=true，要 rg 默认语义设 hidden=false。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"正则（默认）或精确子串（use_regex=false / fixed_strings=true）。\"}, \"path\": {\"type\": \"string\", \"description\": \"文件、目录、本机绝对路径、glob 或 omnicrawl://docs/<文件名>；缺省为工作区根。\"}, \"use_regex\": {\"type\": \"boolean\", \"description\": \"默认 true；false 等价 rg 的 -F（与 fixed_strings 同义）。\"}, \"fixed_strings\": {\"type\": \"boolean\", \"description\": \"rg 的 -F：按字面串匹配。\"}, \"case_sensitive\": {\"type\": \"boolean\", \"description\": \"默认 false（不敏感）；true 等价 rg 的 -s。\"}, \"ignore_case\": {\"type\": \"boolean\", \"description\": \"rg 的 -i，优先级高于 case_sensitive。\"}, \"smart_case\": {\"type\": \"boolean\", \"description\": \"rg 的 -S：模式含大写字母时按敏感，否则不敏感。\"}, \"word_regexp\": {\"type\": \"boolean\", \"description\": \"rg 的 -w：只匹配整词。\"}, \"line_regexp\": {\"type\": \"boolean\", \"description\": \"rg 的 -x：整行必须完全匹配。\"}, \"invert_match\": {\"type\": \"boolean\", \"description\": \"rg 的 -v：输出不匹配的行。\"}, \"multiline\": {\"type\": \"boolean\", \"description\": \"rg 的 -U：允许匹配跨越换行。\"}, \"multiline_dotall\": {\"type\": \"boolean\", \"description\": \"让 . 也匹配换行，隐含 multiline。\"}, \"crlf\": {\"type\": \"boolean\", \"description\": \"默认 true：把 CRLF 当单一行尾；false 保留 \\\\r。\"}, \"max_count\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"rg 的 -m：每个文件最多报多少条匹配，0 表示不限。\"}, \"context_lines\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 50, \"description\": \"rg 的 -C：命中行前后各给 N 行。\"}, \"before_context\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 50, \"description\": \"rg 的 -B：只给命中行前的 N 行，覆盖 context_lines。\"}, \"after_context\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 50, \"description\": \"rg 的 -A：只给命中行后的 N 行，覆盖 context_lines。\"}, \"context_separator\": {\"type\": \"string\", \"description\": \"上下文分块之间的分隔行，默认 --；传空串省略分隔行。\"}, \"count\": {\"type\": \"boolean\", \"description\": \"rg 的 -c：每个文件的命中行数。\"}, \"count_matches\": {\"type\": \"boolean\", \"description\": \"rg 的 --count-matches：每个文件的匹配条数（一行可多条）。\"}, \"files_with_matches\": {\"type\": \"boolean\", \"description\": \"rg 的 -l：只列命中的文件路径。\"}, \"files_without_match\": {\"type\": \"boolean\", \"description\": \"rg 的 --files-without-match：只列没有命中的文件路径。\"}, \"only_matching\": {\"type\": \"boolean\", \"description\": \"rg 的 -o：只输出匹配片段，每条一行。\"}, \"replace\": {\"type\": \"string\", \"description\": \"rg 的 -r：把匹配替换成该文本后再展示，可引用 $1 捕获组；不改磁盘。\"}, \"line_number\": {\"type\": \"boolean\", \"description\": \"默认 true；false 等价 rg 的 -N。\"}, \"column\": {\"type\": \"boolean\", \"description\": \"rg 的 --column：追加首个匹配的列号（1 基字节列）。\"}, \"byte_offset\": {\"type\": \"boolean\", \"description\": \"rg 的 -b：追加行首字节偏移，配合 only_matching 时给片段偏移。\"}, \"max_columns\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"rg 的 -M：超过该字节数的行不整行展示，0 表示不限。\"}, \"max_columns_preview\": {\"type\": \"boolean\", \"description\": \"配合 max_columns：截断并标记，而不是整行省略。\"}, \"trim\": {\"type\": \"boolean\", \"description\": \"rg 的 --trim：去掉行首缩进。\"}, \"include_zero\": {\"type\": \"boolean\", \"description\": \"rg 的 --include-zero：count 模式下把 0 命中的文件也列出来。\"}, \"stats\": {\"type\": \"boolean\", \"description\": \"rg 的 --stats：结果末尾追加扫描/命中统计。\"}, \"text\": {\"type\": \"boolean\", \"description\": \"rg 的 -a：把二进制文件也当文本搜。\"}, \"include\": {\"type\": \"string\", \"description\": \"按文件名 glob 只搜匹配的文件，大小写不敏感。\"}, \"exclude\": {\"type\": \"string\", \"description\": \"按文件名 glob 排除文件，大小写不敏感。\"}, \"glob\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"rg 的 -g：gitignore 风格路径 glob，多个取或；前缀 ! 表示排除。\"}, \"iglob\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"rg 的 --iglob：同 glob，但大小写不敏感。\"}, \"type\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"rg 的 -t：只搜指定文件类型（如 py、rust、md）。\"}, \"type_not\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"rg 的 -T：排除指定文件类型。\"}, \"hidden\": {\"type\": \"boolean\", \"description\": \"默认 true（包含隐藏文件）；false 等价 rg 的默认行为。\"}, \"no_ignore\": {\"type\": \"boolean\", \"description\": \"rg 的 --no-ignore：不读 .gitignore/.ignore/全局忽略。\"}, \"no_ignore_vcs\": {\"type\": \"boolean\", \"description\": \"rg 的 --no-ignore-vcs：只忽略 .gitignore 与 git 全局忽略，仍读 .ignore。\"}, \"follow_links\": {\"type\": \"boolean\", \"description\": \"rg 的 -L：跟随符号链接。\"}, \"max_depth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"rg 的 --max-depth：从 path 算起的最大目录层数，0 表示不限。\"}, \"max_filesize\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"rg 的 --max-filesize：超过该字节数的文件跳过，0 表示不限。\"}, \"max_results\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 200, \"description\": \"输出条数上限，超限时完整结果落盘并给路径。\"}}, \"required\": [\"pattern\"], \"additionalProperties\": false}",
-        "requires_confirmation": true,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": null
       },
       {
         "name": "skill_search",
@@ -112,8 +85,8 @@
       },
       {
         "name": "bash",
-        "description": "是什么：在工作区用 Git Bash 执行 POSIX Shell 命令。怎么做：需要运行测试、构建或 Unix 命令时使用；PowerShell 语法用 powershell，结构化 Git 操作用 git；主命令可自行裁剪输出。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；超长输出保留首尾并给出日志路径，失败或超时返回错误。建议：裁剪输出便于快速定位，需要完整验证过程时可保留全量输出或读取日志；pipefail 保证管道上游失败不被掩盖。沙盒真隔离时若命令确需访问沙盒外资源或执行系统管理操作，可传 unsandboxed=true 请求用户授权后以宿主身份执行；每次调用都需用户批准，授权仅对当次调用有效。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"minLength\": 1}, \"diagnostic_command\": {\"type\": \"string\", \"minLength\": 0}, \"timeout_seconds\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 360}, \"unsandboxed\": {\"type\": \"boolean\", \"default\": false, \"description\": \"为 true 时请求跳出沙盒以宿主身份执行；仅在沙盒真隔离时有意义，每次调用都需用户批准，授权仅对当次调用有效。\"}}, \"required\": [\"command\"], \"additionalProperties\": false}",
+        "description": "是什么：在工作区用 Git Bash 执行 POSIX Shell 命令。怎么做：需要运行测试、构建、Unix 命令，或列目录、按名找文件、搜内容与 Git 操作时使用；PowerShell 语法用 powershell；优先写法：rg --files 列文件、rg -n 搜内容、git status/diff/log/commit；主命令可自行裁剪输出；长服务用 monitor。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；默认超时 120 秒，可传正整数 timeout_seconds（示例 1800）覆盖默认和统一工具超时，按调用独立计时；每条输出流最多暂存 8 MiB，超长保留首尾并给出日志路径，失败或超时返回错误。建议：裁剪输出便于快速定位，需要完整验证过程时可保留全量输出或读取日志；pipefail 保证管道上游失败不被掩盖；调用超时或停止后先核查副作用，不要自动重试。沙盒真隔离时若命令确需访问沙盒外资源或执行系统管理操作，可传 unsandboxed=true 请求以宿主身份执行；仅本次调用有效，默认由用户人工批准；在设置→沙盒开启“沙盒外自动审查”（[sandbox] escape_auto_review=true）并使用 approval.mode=review 时，主命令与诊断命令一并逐次送审，拒绝、不可用或响应异常不执行；auto 模式不等于自动同意沙盒外执行。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
+        "argument_schema": "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"minLength\": 1}, \"diagnostic_command\": {\"type\": \"string\", \"minLength\": 0}, \"timeout_seconds\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 120, \"description\": \"超时秒数（正整数），默认 120 秒；传正整数（示例 1800）可覆盖默认与统一工具超时，按调用独立计时；长服务用 monitor。\"}, \"unsandboxed\": {\"type\": \"boolean\", \"default\": false, \"description\": \"为 true 时请求跳出沙盒以宿主身份执行；仅在沙盒真隔离时有意义，仅本次调用有效，默认需用户人工批准；设置→沙盒开启“沙盒外自动审查”（[sandbox] escape_auto_review=true）并使用 approval.mode=review 时，主命令与诊断命令逐次送审，拒绝、不可用或响应异常不执行；auto 模式不等于自动同意沙盒外执行。\"}}, \"required\": [\"command\"], \"additionalProperties\": false}",
         "requires_confirmation": true,
         "model_output_is_bounded": false,
         "run_in_subprocess": true,
@@ -121,8 +94,8 @@
       },
       {
         "name": "powershell",
-        "description": "是什么：在工作区用 PowerShell 执行命令。怎么做：需要 Windows 命令、测试或构建时使用；POSIX Shell 用 bash，结构化 Git 操作用 git；主命令可自行裁剪输出。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；超长输出保留首尾并给出日志路径，失败或超时返回错误。建议：只传 PowerShell 语法并保留真实退出码；可自行裁剪输出快速定位，诊断筛选也可放独立 diagnostic_command。沙盒真隔离时若命令确需访问沙盒外资源或执行系统管理操作，可传 unsandboxed=true 请求用户授权后以宿主身份执行；每次调用都需用户批准，授权仅对当次调用有效。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"minLength\": 1}, \"diagnostic_command\": {\"type\": \"string\", \"minLength\": 0}, \"timeout_seconds\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 360}, \"unsandboxed\": {\"type\": \"boolean\", \"default\": false, \"description\": \"为 true 时请求跳出沙盒以宿主身份执行；仅在沙盒真隔离时有意义，每次调用都需用户批准，授权仅对当次调用有效。\"}}, \"required\": [\"command\"], \"additionalProperties\": false}",
+        "description": "是什么：在工作区用 PowerShell 执行命令。怎么做：需要 Windows 命令、测试或构建，或列目录、按名找文件、搜内容与 Git 操作时使用；POSIX Shell 用 bash；等价写法：Get-ChildItem -Recurse -File、Select-String -Pattern、git；主命令可自行裁剪输出；长服务用 monitor。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；默认超时 120 秒，可传正整数 timeout_seconds（示例 1800）覆盖默认和统一工具超时，按调用独立计时；每条输出流最多暂存 8 MiB，超长保留首尾并给出日志路径，失败或超时返回错误。建议：只传 PowerShell 语法并保留真实退出码；可自行裁剪输出快速定位，诊断筛选也可放独立 diagnostic_command；调用超时或停止后先核查副作用，不要自动重试。沙盒真隔离时若命令确需访问沙盒外资源或执行系统管理操作，可传 unsandboxed=true 请求以宿主身份执行；仅本次调用有效，默认由用户人工批准；在设置→沙盒开启“沙盒外自动审查”（[sandbox] escape_auto_review=true）并使用 approval.mode=review 时，主命令与诊断命令一并逐次送审，拒绝、不可用或响应异常不执行；auto 模式不等于自动同意沙盒外执行。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
+        "argument_schema": "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"minLength\": 1}, \"diagnostic_command\": {\"type\": \"string\", \"minLength\": 0}, \"timeout_seconds\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 120, \"description\": \"超时秒数（正整数），默认 120 秒；传正整数（示例 1800）可覆盖默认与统一工具超时，按调用独立计时；长服务用 monitor。\"}, \"unsandboxed\": {\"type\": \"boolean\", \"default\": false, \"description\": \"为 true 时请求跳出沙盒以宿主身份执行；仅在沙盒真隔离时有意义，仅本次调用有效，默认需用户人工批准；设置→沙盒开启“沙盒外自动审查”（[sandbox] escape_auto_review=true）并使用 approval.mode=review 时，主命令与诊断命令逐次送审，拒绝、不可用或响应异常不执行；auto 模式不等于自动同意沙盒外执行。\"}}, \"required\": [\"command\"], \"additionalProperties\": false}",
         "requires_confirmation": true,
         "model_output_is_bounded": false,
         "run_in_subprocess": true,
@@ -138,15 +111,6 @@
         "runner": null
       },
       {
-        "name": "git",
-        "description": "是什么：在当前工作区直接执行受约束的结构化 Git 子命令。怎么做：需要查看状态、差异、日志或提交变更时使用；不要用 bash 拼 Git；push、merge、reset --hard、clean 等高危动作需额外审查。怎样做：成功返回有界的 Git stdout 文本；失败返回错误文本和退出原因；不返回固定 JSON；paths 必须在工作区内。建议：优先 status/diff 确认范围，再执行变更；commit 提供 message；禁止 --git-dir、--work-tree、--no-verify 及全局/系统配置参数。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"action\": {\"type\": \"string\", \"enum\": [\"add\", \"archive\", \"blame\", \"branch\", \"cat-file\", \"check-attr\", \"check-ignore\", \"checkout\", \"cherry-pick\", \"clean\", \"clone\", \"commit\", \"config\", \"describe\", \"diff\", \"fetch\", \"for-each-ref\", \"fsck\", \"grep\", \"help\", \"init\", \"log\", \"ls-files\", \"ls-remote\", \"ls-tree\", \"merge\", \"mv\", \"name-rev\", \"pull\", \"push\", \"rebase\", \"remote\", \"reset\", \"restore\", \"revert\", \"rev-list\", \"rev-parse\", \"rm\", \"show\", \"show-ref\", \"shortlog\", \"status\", \"stash\", \"submodule\", \"switch\", \"symbolic-ref\", \"tag\", \"var\", \"verify-commit\", \"verify-tag\", \"whatchanged\", \"worktree\"], \"description\": \"git 子命令（见描述）。\"}, \"args\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"子命令参数：标志（--short/--oneline/-n 20）与位置参数（分支名、引用名等）；stash 的list/push/pop/drop 等子动词也放在这里。\"}, \"message\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"commit（或 annotated tag）提交信息。\"}, \"paths\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"minLength\": 1}, \"description\": \"工作区内相对路径，追加在命令末尾。\"}}, \"required\": [\"action\"], \"additionalProperties\": false}",
-        "requires_confirmation": true,
-        "model_output_is_bounded": true,
-        "run_in_subprocess": true,
-        "runner": "git"
-      },
-      {
         "name": "config_edit",
         "description": "是什么：读取或修改 OmniCrawl 配置目录（~/.OmniCrawl）下的 TOML 配置。怎么做：需要确认某项配置的当前值，或需要落盘修改配置时使用；改的是设置面板同一批文件，改完即时生效、无需重启。怎样做：file 可选 config/models/subagents/decision_models；action=read 省略 file 时逐份读出全部配置，给了 file 只读该份（凭据值打码为 <已隐藏>，键名与结构保留）；action=set 省略 file 时写主配置 config.toml，需同时给点分 path 与 value，path 指向的中间层不存在会自动补齐，value 为 null 或路径穿过标量时报错且不写入。建议：先 read 确认现有值与路径写法，再 set；一次只改一个键。",
         "argument_schema": "{\"type\": \"object\", \"properties\": {\"action\": {\"type\": \"string\", \"enum\": [\"read\", \"set\"]}, \"file\": {\"type\": \"string\", \"enum\": [\"config\", \"models\", \"subagents\", \"decision_models\"]}, \"path\": {\"type\": \"string\", \"minLength\": 1}, \"value\": {\"type\": [\"boolean\", \"integer\", \"number\", \"string\", \"array\", \"object\"]}}, \"required\": [\"action\"], \"additionalProperties\": false}",
@@ -158,58 +122,13 @@
     ],
     "worklog": [
       {
-        "name": "worklog_search",
-        "description": "是什么：搜索独立于当前项目的工作日志笔记摘要。怎么做：需要跨项目查找工作记录、决策或研究线索时使用；只查当前项目代码或完整笔记时不用，先搜摘要再 worklog_read。怎样做：成功返回 JSON 数组，每项含 path、title、project、type、status、tags、snippet、score；空结果为 []，失败返回文本错误。建议：用 project/tags/type/status 缩小范围；摘要只用于筛选，命中后用 worklog_read 读取全文，避免无关内容污染上下文。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"minLength\": 1}, \"project\": {\"type\": \"string\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"type\": {\"type\": \"string\", \"enum\": [\"note\", \"meeting\", \"decision\", \"log\", \"research\", \"reference\"]}, \"status\": {\"type\": \"string\", \"enum\": [\"draft\", \"done\", \"archived\"]}, \"max_results\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 50, \"default\": 10}}, \"required\": [\"query\"], \"additionalProperties\": false}",
+        "name": "worklog",
+        "description": "是什么：管理独立于当前项目的工作日志笔记，按 action 选择 search、read、write、append、list、delete。怎么做：需要跨项目保存工作记录、项目材料、决策或研究线索时使用；先 search 看摘要再 read 读全文；写入前先 search；只查当前项目代码或完整笔记时不用。怎样做：search 搜索笔记摘要（必填 query，可传 project/tags/type/status/max_results，max_results 范围 1-50，默认 10）；read 读取指定 path 全文（可传 max_chars，范围 1-200000，默认 50000）；write 新建或更新 path 并维护 frontmatter 与索引（必填 path、content，可传 mode/title/project/tags/type/status，mode 默认 overwrite，create 仅新建）；append 追加正文（必填 path、content，只更新 updated）；list 列出或按元数据筛选笔记（可传 path/project/tags/type/status/max_results，max_results 范围 1-200，默认 100，不返回正文）；delete 删除指定 path 并重建索引；path 均为相对工作日志根的路径，可省略 .md；传了不属于该动作的字段返回参数错误。建议：用 project/tags/type/status 缩小范围，摘要只用于筛选；正文短而可独立理解，绝不写入凭据或敏感信息；不要手动编辑 INDEX.md；删除前确认无需保留，只想改内容用 write 的 overwrite 或 append。",
+        "argument_schema": "{\"type\": \"object\", \"properties\": {\"action\": {\"type\": \"string\", \"enum\": [\"search\", \"read\", \"write\", \"append\", \"list\", \"delete\"]}, \"query\": {\"type\": \"string\"}, \"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"mode\": {\"type\": \"string\", \"enum\": [\"create\", \"overwrite\", \"append\"]}, \"title\": {\"type\": \"string\"}, \"project\": {\"type\": \"string\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"type\": {\"type\": \"string\", \"enum\": [\"note\", \"meeting\", \"decision\", \"log\", \"research\", \"reference\"]}, \"status\": {\"type\": \"string\", \"enum\": [\"draft\", \"done\", \"archived\"]}, \"max_results\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 200}, \"max_chars\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 200000}}, \"required\": [\"action\"], \"additionalProperties\": false}",
         "requires_confirmation": false,
         "model_output_is_bounded": false,
         "run_in_subprocess": true,
-        "runner": "worklog_search"
-      },
-      {
-        "name": "worklog_read",
-        "description": "是什么：读取工作日志中的一篇 Markdown 笔记全文。怎么做：worklog_search 命中后需要完整正文时使用；只需定位笔记时不用；path 必须是工作日志内相对路径，可省略 .md。怎样做：成功返回原始 Markdown 文本；超过 max_chars 时追加‘已截断’提示；不存在、越界或非 UTF-8 时返回文本错误。建议：先 worklog_search 再 worklog_read，并按需要设置 max_chars；不要把工作日志路径当作工作区路径使用。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"minLength\": 1}, \"max_chars\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 200000, \"default\": 50000}}, \"required\": [\"path\"], \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "worklog_search"
-      },
-      {
-        "name": "worklog_write",
-        "description": "是什么：新建或更新工作日志 Markdown 笔记，并维护 frontmatter 与索引。怎么做：需要长期保存已确认的工作记录时使用；临时内容或项目代码不要写入工作日志；create 仅新建，overwrite 覆盖正文，append 追加正文。怎样做：成功返回 JSON：note（path、title、created、updated、project、type、status、tags）和 mode；失败返回文本错误。建议：正文短而可独立理解，补充 project/tags/type/status 便于检索；overwrite 前先 worklog_read，避免覆盖有价值内容。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"minLength\": 1}, \"content\": {\"type\": \"string\"}, \"mode\": {\"type\": \"string\", \"enum\": [\"create\", \"overwrite\", \"append\"], \"default\": \"overwrite\"}, \"title\": {\"type\": \"string\"}, \"project\": {\"type\": \"string\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"type\": {\"type\": \"string\", \"enum\": [\"note\", \"meeting\", \"decision\", \"log\", \"research\", \"reference\"]}, \"status\": {\"type\": \"string\", \"enum\": [\"draft\", \"done\", \"archived\"]}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "worklog_search"
-      },
-      {
-        "name": "worklog_append",
-        "description": "是什么：向已有工作日志笔记追加正文。怎么做：需要补充同一笔记的新信息时使用；新建笔记用 worklog_write；不需要修改 frontmatter 时使用。怎样做：成功返回 JSON：note 元数据和 mode=append；失败返回文本错误；只更新 updated，不改其他 frontmatter 字段。建议：追加独立、简短且已确认的内容；追加前先 worklog_read 确认目标，避免把不同主题混入同一笔记。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"minLength\": 1}, \"content\": {\"type\": \"string\"}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "worklog_search"
-      },
-      {
-        "name": "worklog_list",
-        "description": "是什么：列出工作日志笔记或按元数据筛选笔记。怎么做：需要浏览目录、核对元数据或批量定位笔记时使用；只需按关键词搜索时用 worklog_search；不返回正文。怎样做：成功返回 JSON 数组，每项含 path、title、created、updated、project、type、status、tags；无结果为 []，失败返回文本错误。建议：优先用 project/tags/type/status/path 过滤并控制 max_results；找到目标后用 worklog_read 获取正文。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"project\": {\"type\": \"string\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"type\": {\"type\": \"string\", \"enum\": [\"note\", \"meeting\", \"decision\", \"log\", \"research\", \"reference\"]}, \"status\": {\"type\": \"string\", \"enum\": [\"draft\", \"done\", \"archived\"]}, \"max_results\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 200, \"default\": 100}}, \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "worklog_search"
-      },
-      {
-        "name": "worklog_delete",
-        "description": "是什么：删除一篇工作日志笔记并重建索引。怎么做：笔记已过时、写错或与另一篇重复且确认无需保留时使用；只想改内容就用 worklog_write 的 overwrite 或 worklog_append，不必删了重写。怎样做：path 是相对工作日志根的路径，可省略 .md；INDEX.md 与 README.md 由工作日志自动维护，删除会被拒绝；成功返回 JSON：deleted 含被删笔记的 path、title、created、updated、project、type、status、tags；笔记不存在或越界返回文本错误。建议：删除不可撤销，删前先 worklog_read 确认内容确属该篇。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"minLength\": 1}}, \"required\": [\"path\"], \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "worklog_search"
+        "runner": "worklog"
       }
     ],
     "meta": [

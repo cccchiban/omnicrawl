@@ -29,14 +29,13 @@ pub const COMPUTER_USE_TOOL_NAME: &str = "computer_use";
 /// 专职子代理的角色名（定义文件 `assets/templates/subagents/computer-use.md`）。
 pub const COMPUTER_USE_ROLE: &str = "computer-use";
 /// 子代理允许使用的工具：桌面四件套加看图与只读排错。
-const CHILD_TOOLS: [&str; 8] = [
+const CHILD_TOOLS: [&str; 7] = [
     "windows_window",
     "windows_screenshot",
     "windows_input",
     "windows_control",
     "windows_batch",
     "read_image",
-    "list",
     "read",
 ];
 
@@ -172,7 +171,7 @@ pub fn child_tool_names() -> Vec<String> {
 /// 那样从父工具表取交集——主代理不声明 `windows_*`，那样过滤出来是空表，模型连桌面工具
 /// 叫什么都不知道，Computer Use 等于没有能力。
 ///
-/// 父表里恰好也有的（`read` / `list` / `read_image`）沿用父表那份：宿主已经把它收敛成
+/// 父表里恰好也有的（`read` / `read_image`）沿用父表那份：宿主已经把它收敛成
 /// 各网关都认的形状，重建一遍只会引入差异。缺的按内置目录现造，用的是与宿主同一个
 /// [`tool_declarations::declaration`]——示例式契约怎么推断成 Schema 只该有一处说法。
 pub fn child_tool_declarations(parent: &[Value], tool_names: &[String]) -> Vec<Value> {
@@ -637,7 +636,6 @@ mod tests {
             "windows_control",
             "windows_batch",
             "read_image",
-            "list",
             "read",
         ] {
             assert!(names.contains(&expected.to_string()), "缺少 {expected}：{names:?}");
@@ -655,7 +653,6 @@ mod tests {
         // 父表只给白名单里的非桌面项：这正是主代理真实的声明形状。
         let parent = vec![
             json!({"type": "function", "function": {"name": "read"}}),
-            json!({"type": "function", "function": {"name": "list"}}),
             json!({"type": "function", "function": {"name": "read_image"}}),
             // 父表里的其它工具不该混进子代理。
             json!({"type": "function", "function": {"name": "powershell"}}),
@@ -672,7 +669,6 @@ mod tests {
             "windows_control",
             "windows_batch",
             "read_image",
-            "list",
             "read",
         ] {
             assert!(names.contains(&expected), "子代理缺少 {expected}：{names:?}");

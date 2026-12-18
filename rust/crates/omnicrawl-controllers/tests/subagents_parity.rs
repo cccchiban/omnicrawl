@@ -1096,9 +1096,6 @@ fn coordinator_tool_selection_matches_python() {
             assert_eq!(Value::Bool(actual), *expected, "{label} {name} 审批");
         }
         let mut wrapped = selection.wrap_read_only_command.clone();
-        if selection.wrap_read_only_git {
-            wrapped.push("git".to_string());
-        }
         wrapped.sort();
         assert_eq!(wrapped, strings(&case["wrapped"]), "{label} 包装");
     }

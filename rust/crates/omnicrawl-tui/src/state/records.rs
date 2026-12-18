@@ -20,6 +20,22 @@ impl AppState {
             self.conversation_cache
                 .get_mut()
                 .rebase_after_records_pruned(keep_from);
+            // 「继续」入口以失败记录下标为锚点：被裁到前缀外就作废，否则跟着左移。
+            let mut lost_interrupt = false;
+            if let Some(entry) = self.interrupted_turn.as_mut() {
+                match entry.slot.checked_sub(keep_from) {
+                    Some(slot) => entry.slot = slot,
+                    None => lost_interrupt = true,
+                }
+            }
+            if lost_interrupt {
+                self.interrupted_turn = None;
+                self.continue_button_hover = false;
+                if self.status.as_deref() == Some(TURN_INTERRUPTED_STATUS) {
+                    self.status = None;
+                    self.touch_composer();
+                }
+            }
             // 展开态按记录下标索引：能保留的条目左移，落在被裁前缀里的直接丢弃。
             self.expanded_reasoning = self
                 .expanded_reasoning

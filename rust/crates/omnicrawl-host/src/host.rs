@@ -6,7 +6,7 @@
 
 use omnicrawl_controllers::approval::{decide, user_cancelled_reason, ApprovalDecision};
 use omnicrawl_controllers::output::vision_observation_messages;
-use omnicrawl_controllers::shared::tool_timeout_result;
+use omnicrawl_controllers::shared::{tool_timeout_result, TIMEOUT_ADVICE};
 use omnicrawl_controllers::types::ToolImageAttachment;
 use omnicrawl_core::{AgentLoopObservation, ToolCall, ToolResult};
 use omnicrawl_ipc::Id;
@@ -348,6 +348,8 @@ impl PendingBatch {
     }
 
     /// 执行层回填一个调用的结果；返回是否整批就绪。
+    ///
+    /// 已有结果的槽位不再覆盖：超时或用户中断先回填后，执行线程的迟到回执会被丢弃。
     pub fn record_result(
         &mut self,
         index: usize,
@@ -355,12 +357,19 @@ impl PendingBatch {
         vision: Option<VisionPayload>,
     ) -> bool {
         if let Some(slot) = self.results.get_mut(index) {
-            *slot = Some(result);
+            if slot.is_none() {
+                *slot = Some(result);
+                if let Some(vision_slot) = self.vision.get_mut(index) {
+                    *vision_slot = vision;
+                }
+            }
         }
-        if let Some(slot) = self.vision.get_mut(index) {
-            *slot = vision;
-        }
-        self.results.iter().all(Option::is_some)
+        self.is_ready()
+    }
+
+    /// 指定下标是否已有结果（含超时/中断回填）。
+    pub fn has_result(&self, index: usize) -> bool {
+        self.results.get(index).is_some_and(Option::is_some)
     }
 
     /// 仍未回填结果的调用（执行层正在跑，或因超时被丢弃）。
@@ -373,12 +382,29 @@ impl PendingBatch {
             .collect()
     }
 
-    /// 执行超时：把仍未回填的调用写成超时结果（与 Python 的批次绝对截止时间语义一致，
-    /// 后台线程继续运行但结果被丢弃）；返回被写成超时的调用下标。
+    /// 给指定调用写入超时结果（已结果则忽略）；返回被写入的调用。
+    pub fn fill_timeout_for(&mut self, index: usize, timeout_seconds: i64) -> Option<ToolCall> {
+        if self.has_result(index) {
+            return None;
+        }
+        let call = self.calls.get(index)?.clone();
+        let result = tool_timeout_result(timeout_seconds, TIMEOUT_ADVICE);
+        self.results[index] = Some(ToolResult {
+            ok: result.ok,
+            output: result.output,
+            full_output: result.full_output,
+            error_code: result.error_code,
+            retryable: result.retryable,
+        });
+        Some(call)
+    }
+
+    /// 执行超时：把仍未回填的调用写成超时结果（后台线程继续运行但结果被丢弃）；
+    /// 返回被写成超时的调用下标。
     pub fn fill_timeout(&mut self, timeout_seconds: i64) -> Vec<(usize, ToolCall)> {
         let pending = self.pending_jobs();
         for (index, _) in &pending {
-            let result = tool_timeout_result(timeout_seconds, "");
+            let result = tool_timeout_result(timeout_seconds, TIMEOUT_ADVICE);
             self.results[*index] = Some(ToolResult {
                 ok: result.ok,
                 output: result.output,
@@ -861,18 +887,15 @@ mod tests {
     }
 
     #[test]
-    fn manual_mode_only_confirms_shell_and_git_writes() {
+    fn manual_mode_confirms_shell_including_git() {
         let mut todos = Vec::new();
         let mut paused = false;
         let mut ctx = context(ApprovalMode::Manual, &mut todos, &mut paused);
 
-        // 文件与搜索类工具在 manual 下直接放行（与 Python 一致）。
+        // 文件工具在 manual 下直接放行（与 Python 一致）。
         for quiet in [
             call("read", json!({"path": "a.py"})),
             call("write_file", json!({"path": "a.py", "content": "x"})),
-            call("list", json!({"path": "."})),
-            call("grep", json!({"pattern": "x"})),
-            call("git", json!({"action": "status"})),
         ] {
             let mut batch = PendingBatch::new(Id::Number(20), vec![quiet.clone()]);
             assert_eq!(
@@ -883,10 +906,10 @@ mod tests {
             );
         }
 
-        // 非只读 git 操作要确认。
+        // Shell 中的 Git 操作要确认。
         let mut batch = PendingBatch::new(
             Id::Number(21),
-            vec![call("git", json!({"action": "commit", "message": "x"}))],
+            vec![call("bash", json!({"command": "git commit -m x"}))],
         );
         assert_eq!(batch.advance(&mut ctx), BatchStep::Awaiting);
     }

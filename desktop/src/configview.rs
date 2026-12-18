@@ -403,7 +403,6 @@ pub const SECTIONS: &[SectionSpec] = &[
             toggle("write_file", "写入文件", ""),
             toggle("edit_file", "编辑文件", "按片段替换文件内容。"),
             toggle("glob", "文件匹配", "按通配符找文件。"),
-            toggle("grep", "内容搜索", "按正则搜文件内容。"),
             toggle("web_search", "联网搜索", "还需在「联网搜索」段选引擎。"),
             toggle("web_fetch", "抓取网页", "把网页正文抓下来读。"),
             toggle("subagent_run", "启动子代理", ""),

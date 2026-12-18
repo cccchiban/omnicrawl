@@ -40,7 +40,7 @@ pub const BASH_COMMANDS: [&str; 30] = [
     "whoami",
 ];
 
-pub const POWERSHELL_COMMANDS: [&str; 23] = [
+pub const POWERSHELL_COMMANDS: [&str; 24] = [
     "agent-browser-cli",
     "curl",
     "curl.exe",
@@ -59,6 +59,7 @@ pub const POWERSHELL_COMMANDS: [&str; 23] = [
     "invoke-webrequest",
     "measure-object",
     "resolve-path",
+    "rg",
     "select-object",
     "select-string",
     "sort-object",
@@ -485,6 +486,13 @@ pub fn segment_denial_reason(segment: &str, shell: &str) -> Option<String> {
         .iter()
         .map(|token| token.to_lowercase())
         .collect();
+    if executable == "rg"
+        && lowered
+            .iter()
+            .any(|arg| arg == "--pre" || arg.starts_with("--pre="))
+    {
+        return Some("只读检索不允许执行外部预处理命令。".to_string());
+    }
     if executable == "git" && crate::approval::command_has_git_mutation_intent(segment) {
         return Some("Git 子命令会修改工作树、索引、引用、配置或远端。".to_string());
     }

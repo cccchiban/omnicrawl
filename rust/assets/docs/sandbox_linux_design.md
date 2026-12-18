@@ -228,17 +228,16 @@ Landlock 是**拒绝优先**的：`handled_access_fs` 里列出的权限，在�
 
 ### 6.2 环境变量重定向（Linux 侧的坑与 Windows 同源）
 
-沙盒进程的 `TMPDIR`/`TMP`/`HOME`/`XDG_*` 必须改指向沙盒内可写目录，否则：
+沙盒进程的 `TMPDIR`、`HOME` 和 `XDG_CACHE_HOME` 指向沙盒内可写目录，避免以下问题。
 
 - 往 `$TMPDIR` 写临时文件被拒 → 各种工具以离奇方式失败（`gcc`、`npm`、`pip` 全都用临时目录）；
 - `HOME` 指向真实家目录 → 读不到也写不进，报错信息误导模型。
 
-做法与 Windows 侧 `windows.rs::debug_environment` 同构：**`env_clear()` 后显式重建最小环境**
-（`PATH`、`TMPDIR`、`HOME`、`LANG`、`LC_ALL`、`TERM`、`SSL_CERT_FILE`、代理变量…），
-`HOME` 指向 `<沙盒 TMPDIR>/home`，否则等于把 `~/.gitconfig`、`~/.npmrc` 一并关在门外
-（多数时候这正是想要的；需要时通过 `[sandbox.fs] readable` 显式放开）。
+参考 Codex 的 [Core 环境策略](https://github.com/openai/codex/blob/907d4898685f403ba78714ebbb82626a968c9a0f/codex-rs/protocol/src/shell_environment.rs#L112-L183) 和 [启动顺序](https://github.com/openai/codex/blob/907d4898685f403ba78714ebbb82626a968c9a0f/codex-rs/core/src/spawn.rs#L95-L102)，`Isolation::apply_environment` 先执行 `env_clear()`，再按 `sandbox/linux/mod.rs` 中的 `INHERITED_ENV_VARS` 逐项读取宿主变量，保留非 UTF-8 路径。名单包括 `PATH`、语言及终端设置和 `RUSTUP_HOME` 等工具链路径。
 
-同时这不泄漏宿主令牌类环境变量（`OMNICRAWL_*`、`OPENAI_API_KEY` 等）给沙盒子进程。
+`HOME` 指向 `<sandbox_temp>/home`，Cargo、npm、pip 和 XDG 缓存都指向 `<sandbox_temp>/cache`。沙盒按网络策略注入回环代理，然后由命令和后台任务设置 UTF-8，由 Git 设置非交互参数。直接构造 launcher 也会重建环境。
+
+`OMNICRAWL_*`、`SSH_AUTH_SOCK`、自定义令牌和 `SSL_CERT_FILE` 等未列入名单的变量不自动继承。依赖自定义变量的命令需要显式设置所需值，文件访问仍受 Landlock 策略限制。
 
 ### 6.3 施加规则的顺序（每一步都有理由，不可调换）
 
@@ -323,7 +322,7 @@ socket 都建不起来），目标端口一个不放。ABI < 10 时如实标注"
 沙盒进程的环境必须**清掉宿主代理变量再注入本机代理**：
 
 ```text
-env_remove: HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY (及小写形式)
+env_clear → 继承核心变量和工具链路径 → 仅在代理可用时注入以下代理变量及其小写形式
 env:        HTTP_PROXY=HTTPS_PROXY=ALL_PROXY=http://127.0.0.1:<proxy>
             NO_PROXY=127.0.0.1,localhost,::1
             HOME=<sandbox_temp>/home   TMPDIR=<sandbox_temp>

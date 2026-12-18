@@ -1315,6 +1315,162 @@ pub fn worklog_list(base: &WorklogBase, arguments: &Map<String, Value>) -> ToolO
     ))
 }
 
+/// 合并后的 `worklog` 工具入口：解析 `action`，按动作校验参数后分派到原有六个函数。
+///
+/// 字段约束与 `agent_tools.json` 的扁平 schema 对齐；未知动作、缺必填、越界数值和该动作
+/// 不支持的字段都在这里以文本错误拒绝，不静默忽略。
+pub fn worklog_dispatch(
+    base: &WorklogBase,
+    rerank: &RerankOptions,
+    embedding: &EmbeddingOptions,
+    arguments: &Map<String, Value>,
+) -> ToolOutcome {
+    const ACTIONS: [&str; 6] = ["search", "read", "write", "append", "list", "delete"];
+    let action = match arguments.get("action") {
+        Some(Value::String(text)) => text.trim().to_lowercase(),
+        Some(Value::Null) | None => {
+            return Err(ToolError::new(format!(
+                "缺少 action。合法动作：{}。",
+                ACTIONS.join("、")
+            )))
+        }
+        Some(_) => {
+            return Err(ToolError::new(format!(
+                "action 必须是字符串。合法动作：{}。",
+                ACTIONS.join("、")
+            )))
+        }
+    };
+    if !ACTIONS.contains(&action.as_str()) {
+        return Err(ToolError::new(format!(
+            "未知 action：{action}。合法动作：{}。",
+            ACTIONS.join("、")
+        )));
+    }
+
+    let fields: &[&str] = match action.as_str() {
+        "search" => &["query", "project", "tags", "type", "status", "max_results"],
+        "read" => &["path", "max_chars"],
+        "write" => &[
+            "path", "content", "mode", "title", "project", "tags", "type", "status",
+        ],
+        "append" => &["path", "content"],
+        "list" => &["path", "project", "tags", "type", "status", "max_results"],
+        _ => &["path"],
+    };
+    let mut extras: Vec<&str> = arguments
+        .keys()
+        .map(String::as_str)
+        .filter(|key| *key != "action" && !fields.contains(key))
+        .collect();
+    extras.sort_unstable();
+    if !extras.is_empty() {
+        let mut available = vec!["action"];
+        available.extend_from_slice(fields);
+        return Err(ToolError::new(format!(
+            "{action} 不支持参数 {}。{action} 可用字段：{}。",
+            extras.join("、"),
+            available.join("、")
+        )));
+    }
+
+    for key in [
+        "query", "path", "content", "mode", "title", "project", "type", "status",
+    ] {
+        if let Some(value) = arguments.get(key) {
+            if !matches!(value, Value::String(_) | Value::Null) {
+                return Err(ToolError::new(format!("{key} 必须是字符串。")));
+            }
+        }
+    }
+    if let Some(value) = arguments.get("tags") {
+        let valid = match value {
+            Value::Null => true,
+            Value::Array(items) => items.iter().all(Value::is_string),
+            _ => false,
+        };
+        if !valid {
+            return Err(ToolError::new("tags 必须是字符串数组。"));
+        }
+    }
+
+    let non_empty = |key: &str| -> bool {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|text| !text.trim().is_empty())
+            .unwrap_or(false)
+    };
+    match action.as_str() {
+        "search" => {
+            if !non_empty("query") {
+                return Err(ToolError::new("query 不能为空。"));
+            }
+            validate_bounded_integer(arguments, "max_results", 1, MAX_SEARCH_RESULTS)?;
+        }
+        "read" => {
+            if !non_empty("path") {
+                return Err(ToolError::new("path 不能为空。"));
+            }
+            validate_bounded_integer(arguments, "max_chars", 1, READ_CHARS_MAXIMUM)?;
+        }
+        "write" | "append" => {
+            if !non_empty("path") {
+                return Err(ToolError::new("path 不能为空。"));
+            }
+            if !matches!(arguments.get("content"), Some(Value::String(_))) {
+                return Err(ToolError::new("content 必须是字符串。"));
+            }
+        }
+        "list" => {
+            validate_bounded_integer(arguments, "max_results", 1, MAX_LIST_RESULTS)?;
+        }
+        "delete" => {
+            if !non_empty("path") {
+                return Err(ToolError::new("path 不能为空。"));
+            }
+        }
+        _ => {}
+    }
+
+    match action.as_str() {
+        "search" => worklog_search(base, rerank, embedding, arguments),
+        "read" => worklog_read(base, arguments),
+        "write" => worklog_write(base, arguments),
+        "append" => worklog_append(base, arguments),
+        "list" => worklog_list(base, arguments),
+        "delete" => worklog_delete(base, arguments),
+        _ => Err(ToolError::new("未知工作日志操作。")),
+    }
+}
+
+/// 有界整数参数校验：接受 JSON 整数或可解析的整数字符串（沿用旧函数的宽松输入），
+/// 但不再静默夹断；缺失/null 使用原函数默认值。
+fn validate_bounded_integer(
+    arguments: &Map<String, Value>,
+    key: &str,
+    minimum: i64,
+    maximum: i64,
+) -> Result<(), ToolError> {
+    let Some(value) = arguments.get(key) else {
+        return Ok(());
+    };
+    if matches!(value, Value::Null) {
+        return Ok(());
+    }
+    let parsed = match value {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(number) if (minimum..=maximum).contains(&number) => Ok(()),
+        _ => Err(ToolError::new(format!(
+            "{key} 必须是 {minimum} 到 {maximum} 之间的整数。"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1714,5 +1870,202 @@ mod tests {
         let error = worklog_delete(&base, &arguments(json!({"path": "../secret"})))
             .expect_err("越界路径应当被拒绝");
         assert_eq!(error.message, "工作日志路径不允许包含 ..。");
+    }
+
+    fn dispatch(base: &WorklogBase, value: Value) -> ToolOutcome {
+        worklog_dispatch(
+            base,
+            &RerankOptions::default(),
+            &EmbeddingOptions::default(),
+            &arguments(value),
+        )
+    }
+
+    fn direct_arguments(value: Value) -> Map<String, Value> {
+        let mut map = arguments(value);
+        map.remove("action");
+        map
+    }
+
+    #[test]
+    fn worklog_dispatch_validates_action_and_per_action_fields() {
+        let root = temp_root("dispatch-validation");
+        let base = WorklogBase::new(&root);
+
+        let missing = dispatch(&base, json!({"query": "x"})).expect_err("缺 action 应报错");
+        assert_eq!(
+            missing.message,
+            "缺少 action。合法动作：search、read、write、append、list、delete。"
+        );
+        let unknown = dispatch(&base, json!({"action": "find"})).expect_err("未知 action 应报错");
+        assert_eq!(
+            unknown.message,
+            "未知 action：find。合法动作：search、read、write、append、list、delete。"
+        );
+        assert_eq!(
+            dispatch(&base, json!({"action": "search"}))
+                .unwrap_err()
+                .message,
+            "query 不能为空。"
+        );
+        assert_eq!(
+            dispatch(&base, json!({"action": "read"}))
+                .unwrap_err()
+                .message,
+            "path 不能为空。"
+        );
+        assert_eq!(
+            dispatch(&base, json!({"action": "search", "query": "x", "content": "y"}))
+                .unwrap_err()
+                .message,
+            "search 不支持参数 content。search 可用字段：action、query、project、tags、type、status、max_results。"
+        );
+        assert_eq!(
+            dispatch(
+                &base,
+                json!({"action": "delete", "path": "notes/a.md", "query": "x"})
+            )
+            .unwrap_err()
+            .message,
+            "delete 不支持参数 query。delete 可用字段：action、path。"
+        );
+        assert_eq!(
+            dispatch(
+                &base,
+                json!({"action": "search", "query": "x", "max_results": 51})
+            )
+            .unwrap_err()
+            .message,
+            "max_results 必须是 1 到 50 之间的整数。"
+        );
+        // list 上限 200：到边界放行，超过报错。
+        assert!(dispatch(&base, json!({"action": "list", "max_results": 200})).is_ok());
+        assert_eq!(
+            dispatch(&base, json!({"action": "list", "max_results": 201}))
+                .unwrap_err()
+                .message,
+            "max_results 必须是 1 到 200 之间的整数。"
+        );
+        assert_eq!(
+            dispatch(
+                &base,
+                json!({"action": "read", "path": "notes/a", "max_chars": 200001})
+            )
+            .unwrap_err()
+            .message,
+            "max_chars 必须是 1 到 200000 之间的整数。"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worklog_dispatch_matches_direct_functions_for_six_actions() {
+        let dispatch_root = temp_root("dispatch-six-a");
+        let direct_root = temp_root("dispatch-six-b");
+        let dispatch_base = WorklogBase::new(&dispatch_root);
+        let direct_base = WorklogBase::new(&direct_root);
+        let rerank = RerankOptions::default();
+        let embedding = EmbeddingOptions::default();
+
+        // write
+        let write_args = json!({
+            "action": "write",
+            "path": "notes/dispatch.md",
+            "content": "dispatch 正文",
+            "title": "分发测试",
+            "tags": ["rust"]
+        });
+        let written = worklog_dispatch(
+            &dispatch_base,
+            &rerank,
+            &embedding,
+            &arguments(write_args.clone()),
+        )
+        .expect("write 成功");
+        assert_eq!(
+            written,
+            worklog_write(&direct_base, &direct_arguments(write_args)).expect("direct write 成功")
+        );
+        assert!(written.contains("notes/dispatch.md"), "{written}");
+
+        // read
+        let read_args = json!({"action": "read", "path": "notes/dispatch.md"});
+        assert_eq!(
+            worklog_dispatch(
+                &dispatch_base,
+                &rerank,
+                &embedding,
+                &arguments(read_args.clone())
+            )
+            .expect("read 成功"),
+            worklog_read(&direct_base, &direct_arguments(read_args)).expect("direct read 成功")
+        );
+
+        // append
+        let append_args = json!({
+            "action": "append",
+            "path": "notes/dispatch.md",
+            "content": "追加一段"
+        });
+        assert_eq!(
+            worklog_dispatch(
+                &dispatch_base,
+                &rerank,
+                &embedding,
+                &arguments(append_args.clone())
+            )
+            .expect("append 成功"),
+            worklog_append(&direct_base, &direct_arguments(append_args))
+                .expect("direct append 成功")
+        );
+
+        // list
+        let list_args = json!({"action": "list", "path": "notes"});
+        assert_eq!(
+            worklog_dispatch(
+                &dispatch_base,
+                &rerank,
+                &embedding,
+                &arguments(list_args.clone())
+            )
+            .expect("list 成功"),
+            worklog_list(&direct_base, &direct_arguments(list_args)).expect("direct list 成功")
+        );
+
+        // search
+        let search_args = json!({"action": "search", "query": "dispatch"});
+        assert_eq!(
+            worklog_dispatch(
+                &dispatch_base,
+                &rerank,
+                &embedding,
+                &arguments(search_args.clone())
+            )
+            .expect("search 成功"),
+            worklog_search(
+                &direct_base,
+                &rerank,
+                &embedding,
+                &direct_arguments(search_args)
+            )
+            .expect("direct search 成功")
+        );
+
+        // delete
+        let delete_args = json!({"action": "delete", "path": "notes/dispatch.md"});
+        assert_eq!(
+            worklog_dispatch(
+                &dispatch_base,
+                &rerank,
+                &embedding,
+                &arguments(delete_args.clone())
+            )
+            .expect("delete 成功"),
+            worklog_delete(&direct_base, &direct_arguments(delete_args))
+                .expect("direct delete 成功")
+        );
+        assert!(!dispatch_root.join("notes/dispatch.md").exists());
+        let _ = std::fs::remove_dir_all(&dispatch_root);
+        let _ = std::fs::remove_dir_all(&direct_root);
     }
 }

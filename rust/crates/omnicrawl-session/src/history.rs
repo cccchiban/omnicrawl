@@ -19,7 +19,8 @@ use crate::event::SessionEvent;
 use crate::naming::read_payload_non_negative_int;
 use crate::projection::{
     event_to_model_message, function_tool_call, interrupted_tool_result_message,
-    tool_result_message, tool_result_output_text, INTERRUPTED_TURN_DEFAULT_SUMMARY,
+    is_turn_abort_placeholder, tool_result_message, tool_result_output_text,
+    INTERRUPTED_TURN_DEFAULT_SUMMARY,
 };
 
 /// 只参与投影、不落盘的临时事件 id 前缀（与 Python 同形）。
@@ -270,6 +271,21 @@ impl TurnHistoryProjector {
                     event.event_id.clone(),
                     json!({"role": "assistant", "content": INTERRUPTED_TURN_DEFAULT_SUMMARY}),
                 ));
+                return;
+            }
+            // 从中断处续跑：取消/异常收尾留下的占位助手消息就此作废。半截回合由同一次
+            // 循环接着跑完，模型上下文里不该留着「上一回合被取消」这种占位正文。
+            // 未返回结果的工具调用此时已在上一条事件（`turn_cancelled`）时补成中断占位，
+            // 这里只摘助手消息，工具结果原样保留。
+            "turn_resumed" => {
+                self.flush_tool_group();
+                while self
+                    .entries
+                    .last()
+                    .is_some_and(|(_, message)| is_turn_abort_placeholder(message))
+                {
+                    self.entries.pop();
+                }
                 return;
             }
             "compact_summary" => {

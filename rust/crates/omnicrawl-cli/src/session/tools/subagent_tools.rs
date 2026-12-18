@@ -184,6 +184,7 @@ pub(crate) fn run_computer_use_loop(
         overflow_relieved: false,
     };
     let mut tools = BackgroundTools {
+        read_only: false,
         conn: Rc::clone(&conn),
         turn_id: task_id.to_string(),
         workspace_root: None,

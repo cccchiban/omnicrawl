@@ -15,7 +15,7 @@ pub const REVIEW_DEFAULT_SCOPE: &str = "工作区未提交改动（git diff）";
 /// 评审前置检查：返回错误消息（应阻止评审），可评审时返回 `None`。
 ///
 /// 覆盖两类「无意义评审」：工作区不是 git 仓库、工作区没有可评审的改动（无提交 +
-/// 无未提交改动）。不做精确范围校验——非法范围由子 Agent 的 git 工具在收集 diff 时
+/// 无未提交改动）。不做精确范围校验——非法范围由子 Agent 在 shell 中运行 git 收集 diff 时
 /// 给出明确错误。
 pub fn check_review_preconditions(
     agent: &dyn CommandAgent,
@@ -68,14 +68,14 @@ pub fn build_review_task_prompt(scope: &str) -> String {
     } else {
         format!(
             "评审范围由 /review 参数指定：`{scope}`。\
-             请先使用 git 工具确认当前分支与提交历史，再用 `git diff <范围>` 收集改动。"
+             请先在 shell 中运行 git 确认当前分支与提交历史，再用 `git diff <范围>` 收集改动。"
         )
     };
     format!(
         "请评审当前工作区的代码变更。\n{scope_text}\n\n\
          执行步骤：\n\
-         1. 用 git 工具收集 diff（status/diff/log/show 等只读子命令）；\n\
-         2. 必要时用 read / grep 阅读受影响的文件与上下文；\n\
+         1. 在 shell 中运行 git 收集 diff（status/diff/log/show 等只读子命令）；\n\
+         2. 必要时用 read 或在 shell 中运行 rg 阅读受影响的文件与上下文；\n\
          3. 严格按系统提示中的评审标准独立评审。\n\n\
          输出要求：只输出系统提示中 OUTPUT FORMAT 规定的 JSON 审查结果本身，\
          不要输出 Markdown 代码块、XML 或任何额外解释。"

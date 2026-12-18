@@ -61,6 +61,30 @@ fn drop_trailing_interrupted_placeholder(messages: &mut Vec<Value>) {
     }
 }
 
+/// 续跑（`turn.submit` 的 `resume`）时摘掉历史末尾的占位助手消息。
+///
+/// 取消收尾写的是 `turn_cancelled`（摘要随执行过的工具变化），异常中断写的是
+/// `session_interrupted`；投影都把终态还原成一条普通 assistant 文本。续跑是让同一次
+/// 循环接着跑完，模型上下文里不该出现「上一回合被取消」这种占位正文，因此一并摘掉。
+///
+/// 返回摘完之后是否还有可续跑的落点：最后一条必须仍是用户提问（断在模型请求上，重发
+/// 原请求）或工具结果（断在工具之后，接着让模型看结果）——不是就说明没有中断的回合。
+fn drop_trailing_abort_placeholders(messages: &mut Vec<Value>) -> bool {
+    while messages
+        .last()
+        .is_some_and(omnicrawl_session::is_turn_abort_placeholder)
+    {
+        messages.pop();
+    }
+    matches!(
+        messages
+            .last()
+            .and_then(|message| message.get("role"))
+            .and_then(Value::as_str),
+        Some("user") | Some("tool")
+    )
+}
+
 /// 历史末尾那条用户消息是否就是这次重试要续跑的提问。
 ///
 /// 对不上（会话里没有它、或用户改过措辞）就当作普通提交，照常插入，免得请求丢了输入。
@@ -114,10 +138,14 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
     let turn_id = params.turn_id.clone();
     conn.borrow().cancel.store(false, Ordering::SeqCst);
 
-    let user_text = params.user_text.clone();
+    let mut user_text = params.user_text.clone();
+    // 续跑上一回合（`resume`）：宿主点「继续」时不再塞一条提示词，内核按转录重建上下文，
+    // 摘掉上一轮取消留下的占位消息，用同一段历史直接再进模型循环——断在模型请求上就
+    // 等价于原样重发同一个请求，已经跑过工具就等价于接着那次循环往下走。
+    let resuming = params.resume;
     // 重试上一回合：失败那轮早已把同一条用户消息落盘并放进了历史，这一轮只是接着跑。
-    // 再追加一次会让同一句话在转录、上下文与界面上各出现两遍。
-    let retrying = params.retry;
+    // 再追加一次会让同一句话在转录、上下文与界面上各出现两遍。两者互斥，续跑优先。
+    let retrying = params.retry && !resuming;
     // 宿主自动提交的后台回合：模型照常看到触发文本，但转录里给它打上
     // `visibility=background`，界面回放时不会把它伪装成用户真说过的话。
     let background = params.background;
@@ -131,8 +159,9 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
     // 短「继续/重试」要还原成上一轮未完成的真实任务：待续文本与清单从会话推测（只有真是
     // 「继续」才读一次转录），之后的持久化与模型上下文都用还原后的文本——与 Python 的
     // `_resolve_continue_request` 同一时机（早于 user_message 落盘与请求组装）。
-    let continue_requested = is_continue_last_task_request(&user_text);
-    let (recovered_pending, recovered_todos) = if continue_requested {
+    // 续跑同样要读：原提问与执行清单都在上一轮留下的待续状态里。
+    let continue_requested = !resuming && is_continue_last_task_request(&user_text);
+    let (recovered_pending, recovered_todos) = if continue_requested || resuming {
         conn.borrow()
             .session
             .as_ref()
@@ -141,7 +170,19 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
     } else {
         (String::new(), Vec::new())
     };
-    let model_text = resolve_continue_request(&user_text, Some(&recovered_pending));
+    if resuming && user_text.trim().is_empty() {
+        // 续跑不带新文本：任务文本取上一轮落下的待续文本（也是 run_guard 的 user_text）。
+        user_text = recovered_pending.clone();
+    }
+    let model_text = if resuming {
+        if recovered_pending.trim().is_empty() {
+            user_text.clone()
+        } else {
+            recovered_pending.clone()
+        }
+    } else {
+        resolve_continue_request(&user_text, Some(&recovered_pending))
+    };
     let model_config = conn.borrow().model.clone();
     // system 之外的上下文消息（项目规范、Skill、工具能力说明、运行环境）由宿主整段给来，
     // 每轮插在历史之前：这些是「本轮读到的真实环境」，不能随会话落盘（Python 侧同语义）。
@@ -167,7 +208,6 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
         ));
         return;
     }
-    conn.borrow_mut().active_turn_id = Some(turn_id.clone());
     let mut messages = conn
         .borrow()
         .session
@@ -179,9 +219,32 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
         // 摘掉占位让请求停在用户那句话上，而不是再插一遍同样的提问。
         drop_trailing_interrupted_placeholder(&mut messages);
     }
-    // 重试的那条消息已经在历史里就不再插入；对不上（或被还原过的短「继续」）照常插入，
-    // 否则请求就丢掉了这一轮的输入。
-    if !retrying || !ends_with_user_message(&messages, [&user_text, &model_text]) {
+    if resuming {
+        // 续跑判定在 set active_turn_id 之前：没有可续的尾巴就原样拒绝，不留运行态。
+        if !drop_trailing_abort_placeholders(&mut messages) {
+            conn.borrow_mut().respond_error(
+                request_id,
+                ErrorObject::new(
+                    error_code::INVALID_PARAMS,
+                    "没有可继续的中断回合。".to_string(),
+                ),
+            );
+            return;
+        }
+        // 转录里记一条 `turn_resumed`：投影据此摘掉上一轮取消/中断留下的占位助手消息，
+        // 并顺手把运行期历史换成摘掉占位后的同一份——收尾的 reload_history、重启恢复
+        // 与这一轮实际发出的请求三者才逐字一致。
+        let mut connection = conn.borrow_mut();
+        if let Some(session) = connection.session.as_mut() {
+            if let Err(detail) = session.append("turn_resumed", json!({"turn_id": turn_id})) {
+                eprintln!("[kernel] 会话写入续跑标记失败：{detail}");
+            }
+            session.history = messages.clone();
+        }
+    }
+    conn.borrow_mut().active_turn_id = Some(turn_id.clone());
+    // 重试的那条消息已经在历史里就不再插入；续跑本身没有新输入，也不允许追加提示词。
+    if !resuming && (!retrying || !ends_with_user_message(&messages, [&user_text, &model_text])) {
         messages.push(user_message_value(&model_text, &user_images));
     }
     // 宿主给了模型配置就由内核自己发请求；没给则维持 model.reply 代答的兼容路径。
@@ -224,12 +287,13 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
     // 事件载荷读同一份——对应 Python 的 `_active_todo_items`。用户发「继续」时，先把
     // 会话投影里的清单当起点（Python 的 `source_todos = session_todos or previous_todo_items`）。
     let active_todos: Rc<RefCell<Vec<TodoItem>>> = Rc::new(RefCell::new(Vec::new()));
-    if continue_requested {
+    if continue_requested || resuming {
         active_todos
             .borrow_mut()
             .extend(recovered_todos.iter().filter_map(todo_item_from_value));
     }
     let mut tools = RemoteTools {
+        read_only: false,
         conn: Rc::clone(conn),
         turn_id: turn_id.clone(),
         workspace_root: None,
@@ -262,9 +326,9 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
     // 用户消息**先落盘**再发请求（与 Python `loop.py` 同序）：回合中途失败或被取消时，
     // 下一轮与恢复投影仍然看得到这次提问，而不是把整轮丢在转录之外。
     //
-    // 重试例外：那条消息在失败那轮就已经落过盘，再写一次就是同一句话在转录里出现两遍。
+    // 重试与续跑例外：那条消息在上一轮就已经落过盘，再写一次就是同一句话在转录里出现两遍。
     run_guard.todos = active_todos.borrow().clone();
-    if !retrying {
+    if !retrying && !resuming {
         if let Some(session) = conn.borrow_mut().session.as_mut() {
             let mut payload = run_guard.user_message_payload(&user_images);
             if background {

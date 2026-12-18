@@ -10,11 +10,8 @@ use super::*;
 /// 工具的人类可读名（对映 `_TOOL_HUMAN_DESCRIPTIONS`）。
 fn tool_human_description(tool_name: &str) -> Option<&'static str> {
     let description = match tool_name {
-        "list" => "列出目录内容",
-        "find" => "按名称或路径查找文件",
         "read" => "读取文件内容",
         "read_image" => "读取图片",
-        "grep" => "在文件中搜索文本",
         "Edit_file" => "替换文件中的文本",
         "write_file" => "写入文件",
         "bash" => "执行 Bash 命令",

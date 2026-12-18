@@ -221,7 +221,8 @@ impl App {
             self.kernel_lost = true;
             // 先关卡：内核没了，工具批次与排队中的提交都不可能再落地，留着只会产生
             // 「回工具批次失败」「工具超时」这类二次噪音。
-            self.tool_deadline = None;
+            self.stop_all_running_tools();
+            self.batch_registry = None;
             self.state.cancel_batch();
             // 模态页先收起来：设置页要靠内核落地，留着只会盖住报错。
             self.settings = None;
@@ -229,6 +230,20 @@ impl App {
             // 现场仍在（消息流、工具卡、报错都在原位），再补一条「怎么退出、怎么恢复」。
             self.state.notice(self.kernel_lost_hint());
             self.state.set_status(Some(KERNEL_LOST_STATUS.to_string()));
+        }
+        // 上一轮前台取消时排入的「继续」：等 `turn.submit` 回执与旧技能上下文收尾都完成、
+        // 且没有更靠前的排队消息时才消费一次；用户没点过继续不会自动提交。
+        if !self.kernel_lost {
+            // 先按 FIFO 派发排队消息：有排队消息时它优先，不会让继续插队。
+            self.drain_pending_inputs();
+            if self.state.pending_len() == 0
+                && !self
+                    .pending_commands
+                    .values()
+                    .any(|command| matches!(command, KernelCommand::New { .. }))
+            {
+                self.consume_pending_continue();
+            }
         }
     }
 
@@ -335,6 +350,17 @@ impl App {
             if self.state.batch_request_id().as_ref() != Some(&completion.batch_id) {
                 continue;
             }
+            // 超时/用户中断已回填的槽位忽略迟到回执，避免覆盖已给模型的结果。
+            if self.state.batch_has_result(completion.index) {
+                continue;
+            }
+            if let Some(pos) = self
+                .running_tools
+                .iter()
+                .position(|entry| entry.batch_id == completion.batch_id && entry.index == completion.index)
+            {
+                self.running_tools.remove(pos);
+            }
             let now = Instant::now();
             self.state
                 .finish_tool_run(&completion.call, &completion.result, now);
@@ -351,6 +377,8 @@ impl App {
         };
         let attach_images = self.attach_vision_images();
         if let Some(observations) = self.state.take_observations(attach_images) {
+            self.stop_running_tools_for(&request_id);
+            self.batch_registry = None;
             self.respond_batch(&request_id, observations);
         }
     }
@@ -364,19 +392,22 @@ impl App {
         }));
         // 先回收正在跑的进程树与这个回合的后台任务，再卸下批次：迟到的结果会被忽略。
         self.registry.cancel_token().cancel();
+        self.stop_all_running_tools();
+        self.batch_registry = None;
         self.registry
             .stop_monitors_in_scope(&turn_id, crate::tools::monitor::CANCEL_REASON);
-        self.tool_deadline = None;
         self.state.cancel_batch();
-        // 后台回合被取消：先清掉后台标记再收拾视图。否则 `fail_turn` 把回合置空，
+        // 后台回合被取消：先清掉后台标记再收拾视图。否则收尾把回合置空后，
         // 残留的 `background_turn` 会让**下一个用户回合**的输出被整段吞掉。
+        // 前台取消挂出「继续」入口；后台取消保持旧行为，不提供继续。
         let was_background = std::mem::take(&mut self.state.background_turn);
-        self.state.fail_turn("已取消当前回合。".to_string());
-        // 取消也是回合结束：排队消息接着按 FIFO 提交。后台取消先走后台收尾
-        // （它会在回合真正停下后继续排队的后台唤醒），避免与这里的 drain 抢同一步。
         if was_background {
+            self.state.fail_turn("已取消当前回合。".to_string());
+            // 取消也是回合结束：后台取消先走后台收尾（它会在回合真正停下后继续排队的
+            // 后台唤醒），避免与这里的 drain 抢同一步。
             self.settle_background_turn();
         } else {
+            self.state.interrupt_turn();
             self.drain_pending_inputs();
         }
     }

@@ -334,20 +334,6 @@
   "tools": {
     "summaries": [
       {
-        "name": "list",
-        "arguments": {
-          "path": "src"
-        },
-        "result": "a.py\nb.py\nc.py\n...（已截断）\n",
-        "expected": "list src · 3+ 项"
-      },
-      {
-        "name": "list",
-        "arguments": {},
-        "result": "目录为空。\n",
-        "expected": "list . · 0 项"
-      },
-      {
         "name": "read",
         "arguments": {
           "path": "a/b.py",
@@ -369,21 +355,6 @@
         },
         "result": "已读取图片",
         "expected": "read_image img.png · 图片"
-      },
-      {
-        "name": "grep",
-        "arguments": {
-          "path": "src",
-          "pattern": "totototototototototototototototototototototototototototototo"
-        },
-        "result": "a.py:1: hit\n",
-        "expected": "grep src · 目标: tototototototototototototototototot…"
-      },
-      {
-        "name": "find",
-        "arguments": {},
-        "result": "",
-        "expected": "find . · 目标: (未指定)"
       },
       {
         "name": "bash",
@@ -472,12 +443,13 @@
         "expected": "memory_read 2 条记忆"
       },
       {
-        "name": "worklog_read",
+        "name": "worklog",
         "arguments": {
+          "action": "read",
           "path": "projects/x.md"
         },
         "result": "",
-        "expected": "worklog_read projects/x.md"
+        "expected": "worklog read projects/x.md"
       },
       {
         "name": "mcp__x__custom",
@@ -635,8 +607,9 @@
         "expected": ""
       },
       {
-        "name": "worklog_read",
+        "name": "worklog",
         "arguments": {
+          "action": "read",
           "path": "projects/x.md"
         },
         "result": "",

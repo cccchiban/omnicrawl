@@ -453,6 +453,19 @@ struct PendingBackgroundWake {
     prompt: String,
 }
 
+/// 当前批次中仍在执行（含等待审查）的工具调用。
+///
+/// 每个调用单独持有按调用取消令牌与截止时间：超时/中断只收口自己，其他并行调用
+/// 继续运行；迟到回执由批次结果槽位拦截。
+struct RunningToolCall {
+    batch_id: Id,
+    index: usize,
+    call: ToolCall,
+    cancel: crate::tools::command::CancelToken,
+    timeout_seconds: i64,
+    deadline: Option<Instant>,
+}
+
 pub struct App {
     pub state: AppState,
     pub options: Options,
@@ -475,9 +488,8 @@ pub struct App {
     batch_registry: Option<Arc<ToolRegistry>>,
     completions: Receiver<ToolCompletion>,
     completion_sender: Sender<ToolCompletion>,
-    /// 当前批次的执行截止时间：与 Python 一致，按批次绝对时刻算，
-    /// 单个慢工具不会因为「每个工具各给一次超时」而把等待累加。
-    tool_deadline: Option<Instant>,
+    /// 当前批次按调用追踪的执行中工具（各自计时、各自取消令牌）。
+    running_tools: Vec<RunningToolCall>,
     /// 待响应的宿主命令（`turn.undo`、`session.compact`）：响应到达时据此回填结果。
     pending_commands: HashMap<Id, KernelCommand>,
     /// 在途 `turn.submit` 的请求 id：它的响应帧带回合失败原因，必须接住。
@@ -1016,7 +1028,7 @@ impl App {
             batch_registry: None,
             completions,
             completion_sender,
-            tool_deadline: None,
+            running_tools: Vec::new(),
             pending_commands: HashMap::new(),
             pending_turn_submit: None,
             pending_background_wakes: VecDeque::new(),

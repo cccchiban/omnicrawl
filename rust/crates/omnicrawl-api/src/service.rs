@@ -206,7 +206,7 @@ impl ServiceOptions {
             model,
             approval: ApprovalMode::Manual,
             confirmation_timeout_seconds: DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
-            command_timeout_seconds: 600,
+            command_timeout_seconds: 120,
             tool_timeout_seconds: 300,
             native_vision: false,
             registry_options: RegistryOptions::default(),

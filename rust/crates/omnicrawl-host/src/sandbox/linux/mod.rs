@@ -9,6 +9,7 @@
 //! 探测全部是只读系统调用：`landlock_create_ruleset(NULL, 0, VERSION)` 只返回版本号，
 //! 不建规则集、不改本进程权限。因此在宿主里探测是安全的，不会把宿主自己关进沙盒。
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -258,7 +259,7 @@ impl Isolation {
 
     /// 拉起 launcher，并把策略经 stdin 交过去。
     ///
-    /// 返回已搭好的 [`Command`]（stdin 已接管），由调用方决定 stdout/stderr 与环境。
+    /// 返回已搭好的 [`Command`]（stdin 已接管），由调用方决定 stdout/stderr。
     /// 这样两条宿主路径（`command.rs` 同步等待、`monitor.rs` 后台流式）能共用同一份
     /// 包装逻辑，只有 IO 组织不同。
     pub fn command(&self, argv: &[String]) -> Result<Command, String> {
@@ -269,6 +270,7 @@ impl Isolation {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        self.apply_environment(&mut command);
         Ok(command)
     }
 
@@ -277,20 +279,17 @@ impl Isolation {
         &self.encoded
     }
 
-    /// 把沙盒环境装到 launcher 进程上。
-    ///
-    /// 两件事，缺一不可（设计文档 §7.4）：
-    ///
-    /// 1. **清空宿主代理变量**。宿主若自身配了 `HTTP_PROXY`，不清理就会被继承，
-    ///    于是沙盒内客户端直奔用户代理，我们的域名判定被整段跳过——`offline`
-    ///    看起来"断网"实则畅通。
-    /// 2. **注入宿主回环代理**。这是 `ask`/`allowlist` 的唯一通路；不注入就等于断网。
-    ///
-    /// 同时改写 `HOME`/`TMPDIR`：真实家目录按策略不可读，留着只会让程序拿到
-    /// 一个打不开的位置后行为诡异（Windows 侧 `whoami` 因此崩溃过）。
+    /// 先重建沙盒环境，再由调用方设置固定的编码和非交互选项。
     pub fn apply_environment(&self, command: &mut Command) {
-        for name in PROXY_VARS {
-            command.env_remove(name);
+        self.apply_environment_with(command, |name| std::env::var_os(name));
+    }
+
+    fn apply_environment_with(&self, command: &mut Command, lookup: impl Fn(&str) -> Option<OsString>) {
+        command.env_clear();
+        for &name in INHERITED_ENV_VARS {
+            if let Some(value) = lookup(name) {
+                command.env(name, value);
+            }
         }
         // 注入必须连大小写一起给：`curl`/`git`/`pip` 只认小写形式。
         if let Some(url) = &self.proxy_url {
@@ -323,18 +322,32 @@ impl Isolation {
     }
 }
 
-/// 必须在沙盒进程里清掉的代理变量。
-///
-/// 大小写都列：环境变量在 Unix 上区分大小写，而不同工具认不同形式。
-const PROXY_VARS: [&str; 8] = [
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
+const INHERITED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "JAVA_HOME",
+    "GOROOT",
+    "GOPATH",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "NVM_DIR",
+    "PYENV_ROOT",
+    "MAVEN_HOME",
+    "GRADLE_HOME",
+    "DOTNET_ROOT",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "FLUTTER_ROOT",
+    "GEM_HOME",
 ];
 
 /// 一次落地的 `sandbox-exec` 调用：把策略写进 stdin 后返回。
@@ -569,8 +582,8 @@ mod tests {
         config.mode = omnicrawl_config::features::sandbox::SandboxMode::Landlock;
         config.net_policy = omnicrawl_config::features::sandbox::NetPolicy::Ask;
 
-        // `env_remove` 会留下显式的"已移除"记录（`get_envs` 里值位为 `None`），
-        // 因此不必真去改宿主的进程环境——测试并行时改全局环境是数据竞争。
+        // `apply_environment` 先 `env_clear` 再写白名单，因此 `get_envs` 只包含显式
+        // 写入的变量；测试无需修改宿主全局环境，避免并行测试数据竞争。
         let env_of = |isolation: &Isolation| -> Vec<(String, Option<String>)> {
             let mut command = std::process::Command::new("/bin/true");
             isolation.apply_environment(&mut command);
@@ -613,12 +626,16 @@ mod tests {
                 "{name} 必须指向沙盒内缓存，实际：{value}"
             );
         }
-        // `RUSTUP_HOME` 不能重定向：cargo 是 rustup shim，指到空目录就报 no toolchain。
-        assert_eq!(
-            find(&env, "RUSTUP_HOME"),
-            None,
-            "RUSTUP_HOME 不该被改写"
-        );
+        // `RUSTUP_HOME` 不能重定向：cargo 是 rustup shim，指到空目录就报 no toolchain；
+        // 它属于白名单，宿主有就原样保留、没有就保持缺失。
+        match std::env::var_os("RUSTUP_HOME") {
+            Some(expected) => assert_eq!(
+                find(&env, "RUSTUP_HOME"),
+                Some(Some(expected.to_string_lossy().to_string())),
+                "RUSTUP_HOME 应按宿主原值继承，不能被改写"
+            ),
+            None => assert_eq!(find(&env, "RUSTUP_HOME"), None, "宿主无 RUSTUP_HOME 时不应凭空注入"),
+        }
 
         // `offline` 不注入代理：端口层不放行任何端口，注入只会让客户端白等。
         let mut offline = config.clone();
@@ -627,11 +644,61 @@ mod tests {
         let env = env_of(&forced);
         assert_eq!(
             find(&env, "HTTP_PROXY"),
-            Some(None),
-            "offline 必须显式清掉 HTTP_PROXY"
+            None,
+            "offline 清空后不应保留/注入 HTTP_PROXY"
         );
-        assert_eq!(find(&env, "https_proxy"), Some(None), "小写形式同样要清");
+        assert_eq!(find(&env, "https_proxy"), None, "小写形式同样不应存在");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn environment_fixture() -> Isolation {
+        Isolation {
+            abi: 4,
+            encoded: String::new(),
+            summary: String::new(),
+            exe: "/bin/true".into(),
+            proxy_url: None,
+            home: "/sandbox/home".into(),
+            temp: "/sandbox/tmp".into(),
+            cache: "/sandbox/cache".into(),
+        }
+    }
+
+    #[test]
+    fn environment_only_inherits_core_and_toolchain_variables() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut command = Command::new("/bin/true");
+        command.env("UNLISTED", "old").env("HTTP_PROXY", "old");
+        let path = OsString::from_vec(b"/opt/\xff/bin".to_vec());
+        environment_fixture().apply_environment_with(&mut command, |key| match key {
+            "PATH" => Some(path.clone()),
+            "RUSTUP_HOME" => Some("/opt/rustup".into()),
+            _ => Some("host".into()),
+        });
+        let env = command.get_envs().collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(env[OsStr::new("PATH")], Some(path.as_os_str()));
+        assert_eq!(env[OsStr::new("RUSTUP_HOME")], Some(OsStr::new("/opt/rustup")));
+        for key in ["UNLISTED", "OMNICRAWL_TOKEN", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY",
+                    "GITHUB_TOKEN", "HTTP_PROXY", "https_proxy", "ALL_PROXY", "no_proxy"] {
+            assert!(!env.contains_key(OsStr::new(key)), "{key}");
+        }
+    }
+
+    #[test]
+    fn launcher_command_applies_sandbox_environment() {
+        use std::ffi::OsStr;
+        let mut isolation = environment_fixture();
+        isolation.proxy_url = Some("http://127.0.0.1:43210".into());
+        let command = isolation.command(&["true".into()]).unwrap();
+        let env = command.get_envs().collect::<std::collections::HashMap<_, _>>();
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            assert_eq!(env[OsStr::new(key)], Some(OsStr::new("http://127.0.0.1:43210")));
+        }
+        assert_eq!(env[OsStr::new("HOME")], Some(isolation.home.as_os_str()));
+        assert_eq!(env[OsStr::new("TMPDIR")], Some(isolation.temp.as_os_str()));
+        assert_eq!(env[OsStr::new("CARGO_HOME")], Some(isolation.cache.as_os_str()));
     }
 }

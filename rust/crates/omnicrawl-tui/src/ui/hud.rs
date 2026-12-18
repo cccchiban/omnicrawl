@@ -13,6 +13,9 @@
 //!
 //! [`AppState::hud_text`]: crate::state::AppState::hud_text
 
+#[path = "../../fonts/wave_bitmap.rs"]
+mod wave_bitmap;
+
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
@@ -28,17 +31,74 @@ use crate::ui::fullscreen::text::StyledText;
 /// 底部 HUD 的左内边距：内容与输入框卡片内的文字同列（对映 CSS `padding: 0 1 0 0`
 /// 与 `#composer-wrap` 的左边框/内边距）。
 const LEFT_PAD: usize = 1;
+const WAVE_TRACK: Color = Color::Rgb(69, 91, 116);
+const WAVE_EDGE: Color = Color::Rgb(131, 228, 224);
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     if area.height == 0 || area.width == 0 {
         return;
     }
     let hovered = state.hud_workspace_hover();
-    let line = tint_workspace(line_of(&state.hud_text, area.width as usize), hovered);
+    let line = tint_workspace(context_line(state, usize::from(area.width)), hovered);
     // 记下工作区名的屏幕矩形：鼠标据此悬停变淡黄、点击打开仓库文件夹。
     // 与 `[ ESC ]` 同一思路——渲染只拿得到 `&AppState`，位置由渲染路径回填。
     state.set_hud_workspace_area(workspace_area(&line, area, hovered));
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn context_line(state: &AppState, width: usize) -> Line<'static> {
+    let mut line = line_of(&state.hud_text, width);
+    let Some(limit) = state.telemetry.context_window.filter(|&limit| limit > 0) else {
+        return line;
+    };
+    let cells = match width.saturating_sub(line.width()) {
+        13.. => 12,
+        7.. => 6,
+        _ => return line,
+    };
+    let phase = state
+        .turn_started
+        .filter(|_| state.turn.is_running() && !state.paused)
+        .map_or(0, |start| (start.elapsed().as_millis() / 240 % 12) as usize);
+    let used = state.telemetry.input_tokens;
+    let filled = if used == 0 {
+        0
+    } else if used >= limit {
+        cells
+    } else {
+        ((used as u128 * cells as u128 + u128::from(limit / 2)) / u128::from(limit))
+            .clamp(1, cells as u128 - 1) as usize
+    };
+    static VECTOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let vector = *VECTOR
+        .get_or_init(|| std::env::var("OMNICRAWL_WAVE_FONT").as_deref() == Ok("OmniCrawl Wave"));
+    let wave = wave_spans(cells, filled, phase, vector);
+    line.spans.splice(1..1, wave);
+    line
+}
+
+fn wave_spans(cells: usize, filled: usize, phase: usize, vector: bool) -> Vec<Span<'static>> {
+    let mut spans = Vec::with_capacity(cells + 1);
+    for column in 0..cells {
+        let p = (column * 2 + 12 - phase) % 12;
+        let active = column < filled;
+        let glyph = if vector {
+            char::from_u32(0xECA0 + p as u32 + if active { 0 } else { 12 }).unwrap()
+        } else {
+            wave_bitmap::WAVE[p]
+        };
+        let color = if !active {
+            WAVE_TRACK
+        } else if column + 1 == filled {
+            WAVE_EDGE
+        } else {
+            let t = (column * 76 / (cells - 1)) as u8;
+            Color::Rgb(78, 145 + t, 224 - t / 6)
+        };
+        spans.push(Span::styled(glyph.to_string(), color));
+    }
+    spans.push(Span::raw(" "));
+    spans
 }
 
 /// 工作区名的样式：常色纯白，悬停淡黄色。渲染层靠它认出这一段。
@@ -151,6 +211,68 @@ mod tests {
             .iter()
             .map(|span| span.content.to_string())
             .collect()
+    }
+
+    #[test]
+    fn wave_phases_keep_both_fonts_single_width_and_aligned() {
+        for vector in [false, true] {
+            for phase in 0..12 {
+                let line = Line::from(wave_spans(12, 6, phase, vector));
+                assert_eq!(line.width(), 13);
+                assert_eq!(line.spans[5].style.fg, Some(WAVE_EDGE));
+                assert_eq!(line.spans[6].style.fg, Some(WAVE_TRACK));
+                let chars: Vec<_> = line_text(&line).chars().collect();
+                let next = wave_spans(12, 6, (phase + 2) % 12, vector);
+                for col in 0..6 {
+                    if vector {
+                        assert_eq!(chars[col + 6] as u32, chars[col] as u32 + 12);
+                    } else {
+                        assert_eq!(chars[col], chars[col + 6]);
+                        assert!(matches!(chars[col], '▂'..='▆'));
+                    }
+                    assert_eq!(next[(col + 1) % 6].content, line.spans[col].content);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn context_wave_keeps_usage_and_workspace_at_every_width() {
+        let mut state = AppState::new(
+            "工作区".into(),
+            "m".into(),
+            crate::args::ApprovalMode::Manual,
+        );
+        for limit in [None, Some(0), Some(100)] {
+            state.telemetry.context_window = limit;
+            for (used, filled) in [(0, 0), (1, 1), (50, 6), (99, 11), (100, 12), (150, 12)] {
+                state.telemetry.input_tokens = used;
+                state.refresh_hud();
+                let base = line_of(&state.hud_text, 200).width();
+                for (extra, added) in [(0, 0), (6, 0), (7, 7), (12, 7), (13, 13)] {
+                    let width = base + extra;
+                    let line = context_line(&state, width);
+                    let added = if limit == Some(100) { added } else { 0 };
+                    assert_eq!(line.width(), base + added);
+                    assert!(line_text(&line).ends_with(&state.hud_text.plain()));
+                    if added == 13 {
+                        let track = Some(WAVE_TRACK);
+                        assert_eq!(
+                            line.spans.iter().filter(|s| s.style.fg == track).count(),
+                            12 - filled
+                        );
+                    }
+                    let area = Rect::new(0, 2, width as u16, 1);
+                    let region = workspace_area(&line, area, false).unwrap();
+                    let text = line_text(&line);
+                    assert_eq!(
+                        display_width(text.split_once("工作区").unwrap().0),
+                        region.x as usize
+                    );
+                    assert_eq!(region.width, 6);
+                }
+            }
+        }
     }
 
     #[test]

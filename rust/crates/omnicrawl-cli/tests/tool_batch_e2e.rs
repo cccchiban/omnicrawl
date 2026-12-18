@@ -799,6 +799,25 @@ fn run_turn_expecting_error(kernel: &mut Kernel, user_text: &str) -> Vec<Value> 
 }
 
 /// 再跑一轮（换一个 turn_id），只要 `turn.finished`，用于验证「下一轮看得见上一轮」。
+/// 宿主点 `[ 继续 ]`：提交一条 `resume` 回合（不带文本、不带提示词），跑到 `turn.finished`。
+fn run_resume_turn(kernel: &mut Kernel, turn_id: &str) -> Vec<Value> {
+    kernel.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "turn.submit",
+        "params": {"turn_id": turn_id, "user_text": "", "resume": true},
+    }));
+    let mut collected = Vec::new();
+    loop {
+        let frame = kernel.next_frame();
+        let finished = frame["method"] == json!("turn.finished");
+        collected.push(frame);
+        if finished {
+            return collected;
+        }
+    }
+}
+
 fn run_followup_turn(kernel: &mut Kernel, turn_id: &str, user_text: &str) -> Vec<Value> {
     kernel.send(json!({
         "jsonrpc": "2.0",
@@ -1087,6 +1106,313 @@ fn cancelled_turn_is_recorded_and_the_next_turn_keeps_the_context() {
         messages.contains("本轮会被取消"),
         "取消也不能丢上下文：{messages}"
     );
+}
+
+#[test]
+fn resume_after_cancel_before_output_resends_the_identical_request() {
+    // 流还开着就取消：这一轮只有用户消息落盘，模型没产出任何可用的东西。
+    let stream = slow_text_stream(24);
+    let (release, paused) = mpsc::channel();
+    let server = StubServer::spawn(vec![
+        Reply::PausedRaw(stream, paused),
+        Reply::Text(FINAL_TEXT.to_string()),
+    ]);
+    let root = temp_root("resume-before-output");
+    let mut kernel = Kernel::spawn();
+    let mut config = model_config(&server);
+    config["request_retry_count"] = json!(3);
+    kernel.initialize(config, json!({"root": root_param(&root)}));
+
+    kernel.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "turn.submit",
+        "params": {"turn_id": "turn-1", "user_text": "原任务"},
+    }));
+    loop {
+        let frame = kernel.next_frame();
+        if frame["method"] == json!("turn.delta") {
+            break;
+        }
+    }
+    kernel.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "turn.cancel",
+        "params": {"turn_id": "turn-1"},
+    }));
+    loop {
+        let frame = kernel.next_frame();
+        if frame["id"] == json!(2) {
+            assert_eq!(frame["error"]["code"], json!(-32003));
+            break;
+        }
+    }
+    release.send(()).unwrap();
+    assert_eq!(transcript_count(&root, "turn_cancelled"), 1);
+
+    let frames = run_resume_turn(&mut kernel, "turn-2");
+    let finished = frames
+        .iter()
+        .find(|frame| frame["method"] == json!("turn.finished"))
+        .unwrap_or_else(|| panic!("续跑成功应当收到 turn.finished：{frames:?}"));
+    assert_eq!(finished["params"]["final_text"], json!(FINAL_TEXT));
+
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 2, "取消后应只重发一次请求，实收请求数：{}", bodies.len());
+    assert_eq!(
+        bodies[1], bodies[0],
+        "断在模型请求上：续跑请求应与原请求逐字相同——不追加消息、不改前缀、不塞提示词"
+    );
+    assert_eq!(
+        transcript_count(&root, "user_message"),
+        1,
+        "续跑不能再落一条用户消息"
+    );
+    assert_eq!(transcript_count(&root, "turn_resumed"), 1, "转录应记下续跑标记");
+    assert_eq!(transcript_count(&root, "assistant_message"), 1);
+    assert!(!session_transcript(&root).contains("请从刚才中断的位置继续"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resume_after_tool_result_continues_from_the_interrupted_request() {
+    // 断在工具执行之后的模型请求上：第二次请求的流中途取消。
+    let stream = slow_text_stream(24);
+    let (release, paused) = mpsc::channel();
+    let server = StubServer::spawn(vec![
+        Reply::Raw(tool_call_stream("read_file", r#"{"path":"a.txt"}"#)),
+        Reply::PausedRaw(stream, paused),
+        Reply::Text(FINAL_TEXT.to_string()),
+    ]);
+    let root = temp_root("resume-after-tool");
+    let mut kernel = Kernel::spawn();
+    let mut config = model_config(&server);
+    config["request_retry_count"] = json!(3);
+    kernel.initialize(config, json!({"root": root_param(&root)}));
+
+    kernel.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "turn.submit",
+        "params": {"turn_id": "turn-1", "user_text": "读一下 a.txt"},
+    }));
+    loop {
+        let frame = kernel.next_frame();
+        match frame["method"].as_str() {
+            Some("tool.batch") => {
+                kernel.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {"observations": [observation_for(&frame["params"], TOOL_OUTPUT)]},
+                }));
+            }
+            // 工具批次之后的模型流第一个增量：说明第二次请求已带着工具结果发出去。
+            Some("turn.delta") => break,
+            _ => {}
+        }
+    }
+    kernel.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "turn.cancel",
+        "params": {"turn_id": "turn-1"},
+    }));
+    loop {
+        let frame = kernel.next_frame();
+        if frame["id"] == json!(2) {
+            assert_eq!(frame["error"]["code"], json!(-32003));
+            break;
+        }
+    }
+    release.send(()).unwrap();
+
+    let frames = run_resume_turn(&mut kernel, "turn-2");
+    let finished = frames
+        .iter()
+        .find(|frame| frame["method"] == json!("turn.finished"))
+        .unwrap_or_else(|| panic!("续跑成功应当收到 turn.finished：{frames:?}"));
+    assert_eq!(finished["params"]["final_text"], json!(FINAL_TEXT));
+
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 3, "一次工具调用 + 一次被取消的请求 + 一次续跑请求");
+    let interrupted = bodies[1]["messages"].as_array().expect("打断前的请求体");
+    let resumed = bodies[2]["messages"].as_array().expect("续跑请求体");
+    assert_eq!(
+        resumed.len(),
+        interrupted.len(),
+        "续跑不追加任何提示词或用户消息：{resumed:?}"
+    );
+    assert_eq!(
+        resumed[..resumed.len() - 1],
+        interrupted[..interrupted.len() - 1],
+        "系统提示、用户消息与工具调用逐字保留"
+    );
+    // 末条工具结果走的是转录投影（带「状态：成功」抬头），这是重启恢复的同一条路径；
+    // 不管哪套形状，配对与内容必须是同一次调用的结果。
+    assert_eq!(resumed.last().unwrap()["role"], json!("tool"));
+    assert_eq!(resumed.last().unwrap()["tool_call_id"], json!("call-1"));
+    assert!(resumed.last().unwrap()["content"]
+        .as_str()
+        .unwrap_or_default()
+        .contains(TOOL_OUTPUT));
+    let roles: Vec<&str> = resumed
+        .iter()
+        .map(|message| message["role"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["system", "user", "assistant", "tool"],
+        "续跑上下文应止于工具结果：{resumed:?}"
+    );
+    assert_eq!(
+        resumed.iter().filter(|message| message["role"] == json!("user")).count(),
+        1,
+        "原用户消息只能出现一次"
+    );
+    assert_eq!(transcript_count(&root, "user_message"), 1);
+    assert_eq!(transcript_count(&root, "turn_resumed"), 1);
+    assert_eq!(transcript_count(&root, "tool_result"), 1);
+    assert_eq!(transcript_count(&root, "assistant_message"), 1);
+
+    // 重启恢复走同一份投影：取消留下的占位助手消息不再出现在后续上下文里。
+    let session = session_id(&root);
+    drop(kernel);
+    let next_server = StubServer::spawn(vec![Reply::Text("接着聊。".to_string())]);
+    let mut next = Kernel::spawn();
+    next.initialize(
+        model_config(&next_server),
+        json!({"root": root_param(&root), "session_id": session}),
+    );
+    next.run_turn("下一句", "unused");
+    let next_bodies = next_server.bodies();
+    let messages = next_bodies[0]["messages"].as_array().expect("请求体里有消息数组");
+    assert!(
+        messages.iter().all(|message| !message["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("上一回合被取消")),
+        "续跑成功后不应再有取消占位：{messages:?}"
+    );
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["system", "user", "assistant", "tool", "assistant", "user"],
+        "重启后的历史应是原提问 → 工具 → 续跑回复 → 新提问：{messages:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resume_after_cancel_during_tool_batch_repairs_the_dangling_call() {
+    // 工具批次已经发到宿主、观察还没回来就取消：悬空的 tool_call 没有任何 tool_result。
+    let server = StubServer::spawn(vec![
+        Reply::Raw(tool_call_stream("read_file", r#"{"path":"a.txt"}"#)),
+        Reply::Text(FINAL_TEXT.to_string()),
+    ]);
+    let root = temp_root("resume-dangling-tool");
+    let mut kernel = Kernel::spawn();
+    kernel.initialize(model_config(&server), json!({"root": root_param(&root)}));
+
+    kernel.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "turn.submit",
+        "params": {"turn_id": "turn-1", "user_text": "读一下 a.txt"},
+    }));
+    loop {
+        let frame = kernel.next_frame();
+        if frame["method"] == json!("tool.batch") {
+            // 不回答这批观察，直接取消（用户按 Esc）。
+            kernel.send(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "turn.cancel",
+                "params": {"turn_id": "turn-1"},
+            }));
+            break;
+        }
+    }
+    loop {
+        let frame = kernel.next_frame();
+        if frame["id"] == json!(2) {
+            assert_eq!(frame["error"]["code"], json!(-32003));
+            break;
+        }
+    }
+    assert_eq!(transcript_count(&root, "tool_call_requested"), 1);
+    assert_eq!(transcript_count(&root, "tool_result"), 0, "取消时观察还没回来");
+
+    let frames = run_resume_turn(&mut kernel, "turn-2");
+    let finished = frames
+        .iter()
+        .find(|frame| frame["method"] == json!("turn.finished"))
+        .unwrap_or_else(|| panic!("续跑成功应当收到 turn.finished：{frames:?}"));
+    assert_eq!(finished["params"]["final_text"], json!(FINAL_TEXT));
+
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 2);
+    let messages = bodies[1]["messages"].as_array().expect("请求体里有消息数组");
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["system", "user", "assistant", "tool"],
+        "悬空的工具调用应补成「已中断」工具结果再进模型：{messages:?}"
+    );
+    let call = &messages[2]["tool_calls"][0];
+    assert_eq!(call["id"], json!("call-1"));
+    let tool_message = &messages[3];
+    assert_eq!(tool_message["tool_call_id"], json!("call-1"));
+    let content = tool_message["content"].as_str().unwrap_or_default();
+    assert!(
+        content.contains("回合结束前未返回结果"),
+        "占位应如实说明执行状态未知，不能伪装成功或失败：{content}"
+    );
+    assert_eq!(transcript_count(&root, "user_message"), 1);
+    assert_eq!(transcript_count(&root, "turn_resumed"), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resume_without_an_interrupted_turn_is_rejected() {
+    let server = StubServer::spawn(vec![]);
+    let root = temp_root("resume-nothing");
+    let mut kernel = Kernel::spawn();
+    kernel.initialize(model_config(&server), json!({"root": root_param(&root)}));
+
+    kernel.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "turn.submit",
+        "params": {"turn_id": "turn-1", "user_text": "", "resume": true},
+    }));
+    let frame = loop {
+        let frame = kernel.next_frame();
+        if frame["id"] == json!(2) {
+            break frame;
+        }
+    };
+    assert_eq!(
+        frame["error"]["code"],
+        json!(omnicrawl_ipc::error_code::INVALID_PARAMS),
+        "没有可续跑的中断回合时应拒绝：{frame}"
+    );
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("没有可继续的中断回合"),
+        "{frame}"
+    );
+    assert!(server.bodies().is_empty(), "被拒绝的续跑不应发任何模型请求");
+    assert_eq!(transcript_count(&root, "turn_resumed"), 0);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

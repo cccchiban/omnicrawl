@@ -222,6 +222,11 @@ fn bottom_hud_conversation_todos_and_composer_are_on_screen() {
     // 底部单行 HUD：贴齐屏幕底缘，内容是遥测 + 工作区（不再轮播）。
     let hud = lines.last().expect("应有一行底部 HUD");
     assert!(hud.contains("0/1M 0%"), "底栏应带上下文占用：{hud:?}");
+    let wave = hud.split_once("0/1M 0%").unwrap().0.trim();
+    assert_eq!(wave.width(), 12);
+    assert!(wave
+        .chars()
+        .all(|ch| matches!(ch, '▂'..='▆' | '\u{ecac}'..='\u{ecb7}')));
     assert!(hud.contains("t/s"), "底栏应带速率段：{hud:?}");
     assert!(hud.contains("omnicrawl"), "底栏应带工作区名：{hud:?}");
     assert!(

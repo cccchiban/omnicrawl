@@ -64,6 +64,7 @@ impl AppState {
             self.records.clear();
             self.image_previews.get_mut().clear();
             self.todos.clear();
+            self.clear_interrupt_continuation();
             self.touch_conversation();
             self.touch_composer();
         }

@@ -19,11 +19,8 @@ pub struct ToolStatus {
 }
 
 const TOOL_DISPLAY_ICONS: &[(&str, &str)] = &[
-    ("list", "L"),
-    ("find", "F"),
     ("read", "R"),
     ("read_image", "▧"),
-    ("grep", "G"),
     ("web_search", "W"),
     ("fetcher", "⇣"),
     ("image_gen", "✦"),
@@ -33,7 +30,6 @@ const TOOL_DISPLAY_ICONS: &[(&str, &str)] = &[
     ("bash", "B"),
     ("powershell", "P"),
     ("monitor", "◌"),
-    ("git", "G"),
     ("windows_window", "▥"),
     ("windows_control", "⚙"),
     ("windows_input", "⌨"),
@@ -51,6 +47,7 @@ const TOOL_DISPLAY_ICONS: &[(&str, &str)] = &[
     ("memory_read", "◎"),
     ("memory_expand_related", "◎"),
     ("memory_write", "◎"),
+    ("worklog", "W"),
 ];
 
 const MCP_OPERATION_ICONS: &[(&str, &str)] = &[
@@ -174,7 +171,7 @@ mod tests {
         assert_eq!(tool_display("filesystem.read").icon, "R");
         // 命名空间内没有登记的操作名回退到 ⌁，而裸操作名不算 MCP。
         assert_eq!(tool_display("custom.operation").icon, "⌁");
-        assert_eq!(tool_display("grep").icon, "G");
+        assert_eq!(tool_display("worklog").icon, "W");
     }
 
     #[test]

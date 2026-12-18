@@ -29,36 +29,26 @@ use super::decision_search::RerankOptions;
 use super::error::{attach_notice, command_result, text_failure, text_success, ToolError};
 use super::fetcher::{self, FetcherOptions};
 use super::image_gen::{self, ImageGenOptions};
-use super::worklog::{self, WorklogBase};
 use super::memory::{self, MemoryOptions};
 use super::monitor::MonitorManager;
 use super::paths::WorkspacePaths;
 use super::tts::TtsOptions;
 use super::web_search::{self, WebSearchOptions};
 use super::windows;
-use super::{edit, finding, git, grep, listing, read, read_image, skills, write};
-use crate::sandbox::gate::IsolationGate;
+use super::worklog::{self, WorklogBase};
+use super::{edit, read, read_image, skills, write};
 
 /// 本宿主已实现执行体的工具。
-pub const IMPLEMENTED_TOOLS: [&str; 37] = [
+pub const IMPLEMENTED_TOOLS: [&str; 28] = [
     "read",
     "read_image",
     "write_file",
     "Edit_file",
     "bash",
     "powershell",
-    "list",
-    "find",
-    "grep",
     "skill_search",
-    "git",
     "monitor",
-    "worklog_search",
-    "worklog_read",
-    "worklog_write",
-    "worklog_append",
-    "worklog_list",
-    "worklog_delete",
+    "worklog",
     "memory_search",
     "memory_read",
     "memory_expand_related",
@@ -84,17 +74,10 @@ pub const META_RUNNERS: [&str; 3] = ["update_todos", "ask_user", "pause_work"];
 /// 后台完成唤醒后的前台推送入口：执行体只回确认，真正的展示由宿主消费
 /// `notify_user` 的调用参数完成（TUI 落消息、API 发 `user.notification`）。
 pub const NOTIFY_RUNNER: &str = "notify_user";
-/// 工具表里按 runner 绑定进表的工具：本宿主已绑定这三个。
-pub const BOUND_RUNNERS: [&str; 3] = ["find", "git", "monitor"];
+/// 工具表里按 runner 绑定进表的工具：由宿主绑定后台命令。
+pub const BOUND_RUNNERS: [&str; 1] = ["monitor"];
 /// 工作日志工具：runner 名即工具名，整组注册或整组不注册。
-pub const WORKLOG_RUNNERS: [&str; 6] = [
-    "worklog_search",
-    "worklog_read",
-    "worklog_write",
-    "worklog_append",
-    "worklog_list",
-    "worklog_delete",
-];
+pub const WORKLOG_RUNNERS: [&str; 1] = ["worklog"];
 /// 记忆工具：整组由 `memory_enabled` 控制。
 pub const MEMORY_RUNNERS: [&str; 5] = [
     "memory_search",
@@ -283,6 +266,30 @@ impl Default for RegistryOptions {
     }
 }
 
+/// 本次调用的审查入口：区分无上下文默认人工路径与显式审查入口。
+#[derive(Clone, Copy)]
+enum ReviewDispatch<'a> {
+    /// `execute_with_vision_cancel` 等默认路径：保持人工批准。
+    Manual,
+    /// `execute_with_review`：显式携带审查配置与上下文。
+    Explicit {
+        review: Option<&'a crate::review::ReviewOptions>,
+        context: &'a crate::review::ReviewContext,
+    },
+}
+
+/// 显式自动审查入口是否缺少可用审查模型（对话通道缺模型或决策渠道缺失）。
+fn review_model_unavailable(review: Option<&crate::review::ReviewOptions>) -> bool {
+    match review {
+        None => true,
+        Some(options) => match &options.channel {
+            crate::review::ReviewChannel::Chat => !options.active(),
+            crate::review::ReviewChannel::Decision(_) => false,
+            crate::review::ReviewChannel::DecisionMissing => true,
+        },
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolRegistry {
     paths: WorkspacePaths,
@@ -382,7 +389,7 @@ impl ToolRegistry {
             .map(|name| (*name).to_string())
             .collect();
         // 工作日志组整组进表或整组不进表（`[worklog] enabled`）：与记忆组同一口径，
-        // 关掉之后模型看不到 `worklog_*`，也就不会去调用必然失败的入口。
+        // 关掉之后模型看不到 `worklog`，也就不会去调用必然失败的入口。
         if options.worklog_enabled {
             available.extend(WORKLOG_RUNNERS.iter().map(|name| (*name).to_string()));
         }
@@ -513,7 +520,34 @@ impl ToolRegistry {
         let specs: Vec<_> = match options.allowed_tools.as_ref() {
             Some(allowed) => specs
                 .into_iter()
-                .filter(|spec| allowed.iter().any(|name| name == &spec.name))
+                .filter_map(|mut spec| {
+                    if allowed.contains(&spec.name) {
+                        return Some(spec);
+                    }
+                    if spec.name != "worklog" {
+                        return None;
+                    }
+                    let actions: Vec<_> = ["search", "read"]
+                        .into_iter()
+                        .filter(|action| {
+                            allowed.iter().any(|name| {
+                                name == &format!("worklog.{action}")
+                                    || name == &format!("worklog_{action}")
+                            })
+                        })
+                        .collect();
+                    if actions.is_empty() {
+                        return None;
+                    }
+                    let mut schema: Value = serde_json::from_str(&spec.argument_schema).ok()?;
+                    schema["properties"]["action"]["enum"] = serde_json::json!(actions);
+                    spec.argument_schema = schema.to_string();
+                    spec.description = format!(
+                        "只读工作日志。允许的 action 为 {}。search 传 query，read 传 path。",
+                        actions.join("、")
+                    );
+                    Some(spec)
+                })
                 .collect(),
             None => specs,
         };
@@ -729,9 +763,75 @@ impl ToolRegistry {
 
     /// 执行一次工具调用，并带回需要随结果注入的视觉附件（目前只有 `read_image` 用得上）。
     pub fn execute_with_vision(&self, call: &ToolCall) -> Option<ToolExecution> {
+        self.execute_with_vision_cancel(call, &self.cancel)
+    }
+
+    /// 与 [`Self::execute_with_vision`] 相同，但使用按调用分配的取消令牌。
+    ///
+    /// 调用方通常传入 `registry.cancel_token().fork()`：超时/用户中断只取消这一次调用的
+    /// 子进程树，整回合取消仍通过父令牌级联。无审查上下文，跳出沙盒保持默认人工批准路径
+    /// （与直接调用 `run_shell` 一致）。
+    pub fn execute_with_vision_cancel(
+        &self,
+        call: &ToolCall,
+        cancel: &CancelToken,
+    ) -> Option<ToolExecution> {
+        self.execute_inner(call, cancel, ReviewDispatch::Manual)
+    }
+
+    /// 该调用是否满足「沙盒外自动审查」的前提，供上层避免人工与自动双审。
+    ///
+    /// 仅在当前沙盒真隔离、`[sandbox] escape_auto_review = true`、工具为
+    /// bash/powershell 且显式传入 `unsandboxed: true` 时为真。
+    pub fn auto_reviews_escape(&self, call: &ToolCall) -> bool {
         let pairs = self.tool_pairs();
         let (name, arguments) = normalize_tool_call(&call.name, &call.arguments, &pairs);
-        let spec = self.specs.iter().find(|spec| spec.name == name)?;
+        self.auto_review_target(&name, &arguments)
+    }
+
+    fn auto_review_target(&self, name: &str, arguments: &Map<String, Value>) -> bool {
+        self.sandbox.isolates()
+            && self.sandbox.config().escape_auto_review
+            && matches!(name, "bash" | "powershell")
+            && matches!(arguments.get("unsandboxed"), Some(Value::Bool(true)))
+    }
+
+    /// 与 [`Self::execute_with_vision_cancel`] 相同，并携带本次调用的审查配置与上下文。
+    ///
+    /// 仅真实隔离下请求 `unsandboxed: true` 的 bash/powershell 且配置开启
+    /// `escape_auto_review` 时会使用自动审查；缺审查模型时在入口直接
+    /// `approval_denied`，不回退人工、不弹审批框；其余工具与调用行为不变。
+    pub fn execute_with_review(
+        &self,
+        call: &ToolCall,
+        cancel: &CancelToken,
+        review: Option<&crate::review::ReviewOptions>,
+        context: &crate::review::ReviewContext,
+    ) -> Option<ToolExecution> {
+        self.execute_inner(
+            call,
+            cancel,
+            ReviewDispatch::Explicit { review, context },
+        )
+    }
+
+    fn execute_inner(
+        &self,
+        call: &ToolCall,
+        cancel: &CancelToken,
+        dispatch: ReviewDispatch<'_>,
+    ) -> Option<ToolExecution> {
+        let pairs = self.tool_pairs();
+        let (name, arguments) = normalize_tool_call(&call.name, &call.arguments, &pairs);
+        let Some(spec) = self.specs.iter().find(|spec| spec.name == name) else {
+            if let Some(message) = legacy_worklog_tool_hint(&name) {
+                return Some(ToolExecution {
+                    result: text_failure(&ToolError::new(message)),
+                    ..ToolExecution::default()
+                });
+            }
+            return None;
+        };
         if !self.is_implemented(&name) {
             return None;
         }
@@ -743,6 +843,15 @@ impl ToolRegistry {
                 result: from_controllers(rejected),
                 ..ToolExecution::default()
             });
+        }
+        // 显式自动审查但缺模型：在入口直接拒绝，绝不回退人工或触发审批弹窗。
+        if let ReviewDispatch::Explicit { review, .. } = dispatch {
+            if self.auto_review_target(&name, &arguments) && review_model_unavailable(review) {
+                return Some(ToolExecution {
+                    result: text_failure(&super::command::escape_review_missing_model_error()),
+                    ..ToolExecution::default()
+                });
+            }
         }
         if matches!(
             name.as_str(),
@@ -808,11 +917,8 @@ impl ToolRegistry {
             "read" => outcome_result(read::read(&self.paths, &arguments)),
             "write_file" => outcome_result(write::write_file(&self.paths, &arguments)),
             "Edit_file" => outcome_result(edit::edit_file(&self.paths, &arguments)),
-            "bash" => self.run_command(&arguments, Shell::Bash),
-            "powershell" => self.run_command(&arguments, Shell::PowerShell),
-            "list" => outcome_result(listing::list_files(&self.paths, &arguments)),
-            "find" => outcome_result(finding::find_files(&self.paths, &arguments)),
-            "grep" => outcome_result(grep::grep(&self.paths, &arguments)),
+            "bash" => self.run_command(&arguments, Shell::Bash, cancel, dispatch),
+            "powershell" => self.run_command(&arguments, Shell::PowerShell, cancel, dispatch),
             "skill_search" => outcome_result(skills::skill_search(
                 self.paths.root(),
                 &self.config_env,
@@ -820,23 +926,13 @@ impl ToolRegistry {
                 &self.search_embedding,
                 &arguments,
             )),
-            "git" => git::git_tool(
-                &self.paths,
-                &arguments,
-                Some(&IsolationGate::new(self.sandbox.clone())),
-            ),
             "monitor" => self.run_monitor(&arguments),
-            "worklog_search" => outcome_result(worklog::worklog_search(
+            "worklog" => outcome_result(worklog::worklog_dispatch(
                 &self.worklog,
                 &self.worklog_rerank,
                 &self.search_embedding,
                 &arguments,
             )),
-            "worklog_read" => outcome_result(worklog::worklog_read(&self.worklog, &arguments)),
-            "worklog_write" => outcome_result(worklog::worklog_write(&self.worklog, &arguments)),
-            "worklog_append" => outcome_result(worklog::worklog_append(&self.worklog, &arguments)),
-            "worklog_list" => outcome_result(worklog::worklog_list(&self.worklog, &arguments)),
-            "worklog_delete" => outcome_result(worklog::worklog_delete(&self.worklog, &arguments)),
             "memory_search" => outcome_result(memory::memory_search(&self.memory, &arguments)),
             "memory_read" => outcome_result(memory::memory_read(&self.memory, &arguments)),
             "memory_expand_related" => {
@@ -940,7 +1036,13 @@ impl ToolRegistry {
         }
     }
 
-    fn run_command(&self, arguments: &Map<String, Value>, shell: Shell) -> ToolResult {
+    fn run_command(
+        &self,
+        arguments: &Map<String, Value>,
+        shell: Shell,
+        cancel: &CancelToken,
+        dispatch: ReviewDispatch<'_>,
+    ) -> ToolResult {
         // 真隔离下 `bash` 曾经一律拒绝：Git Bash 是 MSYS/Cygwin 程序，启动时要打开
         // `/dev/null`（映射到 `NUL` 设备），而 AppContainer 身份对这个设备拿不到任何访问权
         // （实测 `CreateFileW` 返回 ERROR_ACCESS_DENIED 5），于是 `bash.exe` 在 DLL 初始化
@@ -954,7 +1056,13 @@ impl ToolRegistry {
         } else {
             String::new()
         };
-        match self.commands.run_shell(arguments, shell, &self.cancel) {
+        let outcome = match dispatch {
+            ReviewDispatch::Manual => self.commands.run_shell(arguments, shell, cancel),
+            ReviewDispatch::Explicit { review, context } => self.commands.run_shell_with_review(
+                arguments, shell, cancel, review, context,
+            ),
+        };
+        match outcome {
             Ok(outcome) => command_result(outcome.ok, attach_notice(outcome.output, &notice)),
             Err(error) => text_failure(&error),
         }
@@ -966,6 +1074,22 @@ impl ToolRegistry {
             Err(error) => text_failure(&error),
         }
     }
+}
+
+/// 旧会话可能模仿历史转录调用 `worklog_*` 旧名：返回一次即可纠正的文本错误，不注册别名。
+fn legacy_worklog_tool_hint(name: &str) -> Option<String> {
+    let action = match name {
+        "worklog_search" => "search",
+        "worklog_read" => "read",
+        "worklog_write" => "write",
+        "worklog_append" => "append",
+        "worklog_list" => "list",
+        "worklog_delete" => "delete",
+        _ => return None,
+    };
+    Some(format!(
+        "未知工具 {name}：工作日志的六个工具已合并为 worklog，请改用 worklog(action=\"{action}\") 重试。"
+    ))
 }
 
 fn outcome_result(outcome: super::error::ToolOutcome) -> ToolResult {
@@ -998,9 +1122,16 @@ pub fn declared_names(registry: &ToolRegistry) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review::{ReviewContext, ReviewOptions};
+    use crate::tools::command::TestDir;
     use crate::tools::web_transport::{WebError, WebRequest, WebResponse, WebTransport};
     use serde_json::json;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::sync::Arc;
+    use std::time::Duration;
 
     fn registry(name: &str) -> (ToolRegistry, PathBuf) {
         let root = std::env::temp_dir().join(format!("omnicrawl-tui-registry-{name}"));
@@ -1085,18 +1216,59 @@ mod tests {
     /// 这是 MQTT 回路的安全面——模型由传感器报文触发，报文本身来自现场设备，
     /// 不能因为「工具默认全开」就把 shell 交出去。
     #[test]
+    fn worklog_allowlist_preserves_read_only_actions() {
+        let root = std::env::temp_dir().join(format!("oc-log-allow-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for key in ["worklog.search", "worklog_search"] {
+            let options = RegistryOptions {
+                allowed_tools: Some(vec![key.to_string()]),
+                worklog_root: Some(root.clone()),
+                ..Default::default()
+            };
+            let registry = ToolRegistry::new(&root, &options, 60).unwrap();
+            let spec = registry
+                .specs()
+                .iter()
+                .find(|s| s.name == "worklog")
+                .unwrap();
+            let schema: Value = serde_json::from_str(&spec.argument_schema).unwrap();
+            assert_eq!(schema["properties"]["action"]["enum"], json!(["search"]));
+            for action in ["write", "delete", "read"] {
+                let result = registry
+                    .execute(&call(
+                        "worklog",
+                        json!({"action":action,"path":"test.md","content":"x"}),
+                    ))
+                    .unwrap();
+                assert!(
+                    !result.ok
+                        && result.output.contains("invalid_arguments")
+                        && result.output.contains("action"),
+                    "{}",
+                    result.output
+                );
+                assert!(!root.join("test.md").exists());
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn allowed_tools_keep_only_the_listed_ones() {
         let root = std::env::temp_dir().join("omnicrawl-registry-allowed");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("创建临时工作区");
         let options = RegistryOptions {
-            allowed_tools: Some(vec!["read".to_string(), "list".to_string()]),
+            allowed_tools: Some(vec!["read".to_string(), "read_image".to_string()]),
             ..RegistryOptions::default()
         };
         let registry = ToolRegistry::new(&root, &options, 360).expect("工具表应当构建成功");
         let names = declared_names(&registry);
         assert!(names.contains("read"), "白名单内工具应当进表：{names:?}");
-        assert!(names.contains("list"), "白名单内工具应当进表：{names:?}");
+        assert!(
+            names.contains("read_image"),
+            "白名单内工具应当进表：{names:?}"
+        );
         assert!(!names.contains("bash"), "白名单外工具不得进表：{names:?}");
         assert!(
             !names.contains("write_file"),
@@ -1119,17 +1291,9 @@ mod tests {
             "Edit_file",
             "bash",
             "powershell",
-            "list",
-            "find",
-            "grep",
             "skill_search",
-            "git",
             "monitor",
-            "worklog_search",
-            "worklog_read",
-            "worklog_write",
-            "worklog_append",
-            "worklog_list",
+            "worklog",
             "web_search",
             "fetcher",
             "image_gen",
@@ -1142,11 +1306,21 @@ mod tests {
         // 桌面操作由专职 Computer Use 子代理全权负责：主代理只保留 `computer_use` 入口，
         // 不直接持有 windows_*（子代理在自己的子回合里按自己的白名单调用它们）。
         for hidden in [
+            "list",
+            "find",
+            "grep",
+            "git",
             "subagent_run",
             "subagent_list",
             "subagent_cancel",
             "subagent_apply_worktree",
             "subagent_discard_worktree",
+            "worklog_search",
+            "worklog_read",
+            "worklog_write",
+            "worklog_append",
+            "worklog_list",
+            "worklog_delete",
             "memory_search",
             "windows_window",
             "windows_control",
@@ -1458,22 +1632,23 @@ mode = \"review\"
 
         let written = registry
             .execute(&call(
-                "worklog_write",
+                "worklog",
                 json!({
+                    "action": "write",
                     "path": "projects/demo/note",
                     "content": "正文",
                     "title": "示例",
                     "mode": "create",
                 }),
             ))
-            .expect("worklog_write 应当被本宿主处理");
+            .expect("worklog write 应当被本宿主处理");
         assert!(written.ok, "{}", written.output);
         assert!(worklog_root.join("projects/demo/note.md").is_file());
         assert!(worklog_root.join("INDEX.md").is_file());
 
         let listed = registry
-            .execute(&call("worklog_list", json!({})))
-            .expect("worklog_list 应当被本宿主处理");
+            .execute(&call("worklog", json!({"action": "list"})))
+            .expect("worklog list 应当被本宿主处理");
         assert!(listed.ok, "{}", listed.output);
         assert!(
             listed
@@ -1484,14 +1659,76 @@ mode = \"review\"
         );
 
         let searched = registry
-            .execute(&call("worklog_search", json!({"query": "正文"})))
-            .expect("worklog_search 应当被本宿主处理");
+            .execute(&call(
+                "worklog",
+                json!({"action": "search", "query": "正文"}),
+            ))
+            .expect("worklog search 应当被本宿主处理");
         assert!(searched.ok, "{}", searched.output);
         assert!(
             searched.output.contains("\"score\":"),
             "{}",
             searched.output
         );
+
+        // 扁平 schema 放行的跨动作字段由分发入口按动作拒绝。
+        let rejected = registry
+            .execute(&call(
+                "worklog",
+                json!({"action": "search", "query": "正文", "content": "不该出现"}),
+            ))
+            .expect("worklog 应当被本宿主处理");
+        assert!(!rejected.ok);
+        assert!(
+            rejected.output.contains("search 不支持参数 content"),
+            "{}",
+            rejected.output
+        );
+        assert!(
+            rejected.output.contains("search 可用字段"),
+            "{}",
+            rejected.output
+        );
+
+        let deleted = registry
+            .execute(&call(
+                "worklog",
+                json!({"action": "delete", "path": "projects/demo/note"}),
+            ))
+            .expect("worklog delete 应当被本宿主处理");
+        assert!(deleted.ok, "{}", deleted.output);
+        assert!(!worklog_root.join("projects/demo/note.md").exists());
+    }
+
+    #[test]
+    fn legacy_worklog_tool_names_return_correction_hint() {
+        let root = std::env::temp_dir().join("omnicrawl-tui-registry-worklog-legacy");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("创建临时工作区");
+        let registry =
+            ToolRegistry::new(&root, &RegistryOptions::default(), 360).expect("工具表应当构建成功");
+        for (legacy, action) in [
+            ("worklog_search", "search"),
+            ("worklog_read", "read"),
+            ("worklog_write", "write"),
+            ("worklog_append", "append"),
+            ("worklog_list", "list"),
+            ("worklog_delete", "delete"),
+        ] {
+            let result = registry
+                .execute(&call(legacy, json!({})))
+                .expect("旧名应走提示兜底而不是静默忽略");
+            assert!(!result.ok, "{legacy} 不应被当作可用工具");
+            assert!(
+                result
+                    .output
+                    .contains(&format!("worklog(action=\"{action}\")")),
+                "{legacy}: {}",
+                result.output
+            );
+        }
+        assert!(registry.execute(&call("no_such_tool", json!({}))).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `skill_search` 经工具表可取到工作区内的 Skill（默认不开重排）。
@@ -1544,7 +1781,7 @@ mode = \"review\"
             assert!(names.contains(expected), "开关开启时缺少 {expected}");
         }
 
-        // 关掉之后整组消失：模型看不到入口，也就不会去调用必然失败的 `worklog_*`。
+        // 关掉之后整组消失：模型看不到入口，也就不会去调用必然失败的 `worklog`。
         let off = RegistryOptions {
             worklog_enabled: false,
             worklog_root: Some(root.join("kb-off")),
@@ -2682,5 +2919,364 @@ mode = \"review\"
             std::env::temp_dir().join(".omnicrawl").join(".agent_tmp"),
         );
         assert!(sandbox.discard_container().is_none());
+    }
+
+    /// 自动审查前提只在真隔离 + 配置开启 + 显式 bash/powershell + unsandboxed=true 时成立。
+    #[test]
+    fn auto_reviews_escape_requires_isolation_config_tool_and_bool_flag() {
+        let dir = TestDir::new("omnicrawl-registry-auto-review-gate");
+        let root = dir.path().to_path_buf();
+        let make = |mode, escape_auto_review| {
+            let config = omnicrawl_config::features::sandbox::SandboxConfig {
+                enabled: true,
+                mode,
+                escape_auto_review,
+                ..Default::default()
+            };
+            let sandbox = Arc::new(crate::sandbox::Sandbox::new(
+                config,
+                root.clone(),
+                root.join(".omnicrawl").join(".agent_tmp"),
+            ));
+            let options = RegistryOptions {
+                sandbox: Some(sandbox),
+                ..RegistryOptions::default()
+            };
+            ToolRegistry::new(&root, &options, 60).expect("工具表应当构建成功")
+        };
+
+        let isolated = make(
+            omnicrawl_config::features::sandbox::SandboxMode::AppContainer,
+            true,
+        );
+        assert!(isolated.auto_reviews_escape(&call(
+            "bash",
+            json!({"command": "echo hi", "unsandboxed": true})
+        )));
+        assert!(isolated.auto_reviews_escape(&call(
+            "powershell",
+            json!({"command": "echo hi", "unsandboxed": true})
+        )));
+        assert!(!isolated.auto_reviews_escape(&call("bash", json!({"command": "echo hi"}))));
+        assert!(!isolated.auto_reviews_escape(&call(
+            "bash",
+            json!({"command": "echo hi", "unsandboxed": "true"})
+        )));
+        assert!(!isolated.auto_reviews_escape(&call(
+            "read",
+            json!({"path": "a", "unsandboxed": true})
+        )));
+
+        let config_off = make(
+            omnicrawl_config::features::sandbox::SandboxMode::AppContainer,
+            false,
+        );
+        assert!(!config_off.auto_reviews_escape(&call(
+            "bash",
+            json!({"command": "echo hi", "unsandboxed": true})
+        )));
+
+        let sandbox_off = ToolRegistry::new(
+            &root,
+            &RegistryOptions {
+                sandbox: Some(Arc::new(crate::sandbox::Sandbox::new(
+                    omnicrawl_config::features::sandbox::SandboxConfig {
+                        enabled: false,
+                        mode: omnicrawl_config::features::sandbox::SandboxMode::AppContainer,
+                        escape_auto_review: true,
+                        ..Default::default()
+                    },
+                    root.clone(),
+                    root.join(".omnicrawl").join(".agent_tmp"),
+                ))),
+                ..RegistryOptions::default()
+            },
+            60,
+        )
+        .expect("工具表应当构建成功");
+        assert!(!sandbox_off.auto_reviews_escape(&call(
+            "bash",
+            json!({"command": "echo hi", "unsandboxed": true})
+        )));
+    }
+
+    fn escape_auto_registry(root: &std::path::Path) -> ToolRegistry {
+        let config = omnicrawl_config::features::sandbox::SandboxConfig {
+            enabled: true,
+            mode: omnicrawl_config::features::sandbox::SandboxMode::AppContainer,
+            escape_auto_review: true,
+            ..Default::default()
+        };
+        let sandbox = Arc::new(crate::sandbox::Sandbox::new(
+            config,
+            root.to_path_buf(),
+            root.join(".omnicrawl").join(".agent_tmp"),
+        ));
+        let options = RegistryOptions {
+            sandbox: Some(sandbox),
+            ..RegistryOptions::default()
+        };
+        ToolRegistry::new(root, &options, 60).expect("工具表应当构建成功")
+    }
+
+    fn review_options(base_url: &str) -> ReviewOptions {
+        ReviewOptions {
+            model: "review-model".to_string(),
+            base_url: base_url.to_string(),
+            api_key: "sk-test".to_string(),
+            request_timeout_seconds: 5,
+            channel: crate::review::ReviewChannel::Chat,
+            ..ReviewOptions::default()
+        }
+    }
+
+    fn read_review_request(stream: &std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let mut length = 0usize;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).ok()? == 0 {
+                break;
+            }
+            let trimmed = header.trim_end();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((key, value)) = trimmed.split_once(':') {
+                if key.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).ok()?;
+        Some(body)
+    }
+
+    fn write_review_reply(stream: &mut std::net::TcpStream, content: &str) {
+        let chunk = json!({"choices": [{"delta": {"content": content}}]});
+        let finish = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+        let payload = format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    /// 紧凑本地回环审查桩：按顺序回放预设结论并记录收到的审查请求数。
+    fn serve_review_replies(replies: &[&'static str]) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地回环");
+        let port = listener.local_addr().expect("本地地址").port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let replies: Vec<&'static str> = replies.to_vec();
+        let limit = replies.len().max(1) * 2;
+        std::thread::spawn(move || {
+            for _ in 0..limit {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if read_review_request(&stream).is_none() {
+                    continue;
+                }
+                let index = counter.fetch_add(1, Ordering::SeqCst);
+                let reply = replies
+                    .get(index)
+                    .or_else(|| replies.last())
+                    .copied()
+                    .unwrap_or("{\"approve\": false, \"reason\": \"no reply\"}");
+                write_review_reply(&mut stream, reply);
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), requests)
+    }
+
+    fn serve_delayed_review(reply: &'static str) -> (String, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地回环");
+        let port = listener.local_addr().expect("本地地址").port();
+        let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            if read_review_request(&stream).is_none() {
+                return;
+            }
+            let _ = arrived_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            write_review_reply(&mut stream, reply);
+        });
+        (format!("http://127.0.0.1:{port}"), arrived_rx, release_tx)
+    }
+
+    /// 显式审查入口缺审查模型：立即 approval_denied，不得落回人工或弹审批框。
+    #[test]
+    fn execute_with_review_without_model_denies_escape_without_manual_prompt() {
+        let dir = TestDir::new("omnicrawl-registry-escape-no-model");
+        let root = dir.path().to_path_buf();
+        let registry = escape_auto_registry(&root);
+        registry.sandbox().escape().set_interactive(true);
+        let marker = dir.join("not-created.txt");
+        let execution = registry
+            .execute_with_review(
+                &call(
+                    "powershell",
+                    json!({
+                        "command": format!("Set-Content -Path '{}' -Value ran", marker.display()),
+                        "unsandboxed": true,
+                    }),
+                ),
+                &CancelToken::new(),
+                None,
+                &ReviewContext::default(),
+            )
+            .expect("powershell 应当被本宿主处理");
+        assert!(!execution.result.ok);
+        assert_eq!(
+            execution.result.error_code.as_deref(),
+            Some("approval_denied")
+        );
+        assert!(
+            execution.result.output.contains("自动审查"),
+            "{}",
+            execution.result.output
+        );
+        assert!(
+            execution.result.output.contains("审查模型不可用"),
+            "{}",
+            execution.result.output
+        );
+        assert!(
+            !registry.sandbox().escape().has_pending(),
+            "不得产生人工审批弹窗请求"
+        );
+        assert_eq!(
+            registry.sandbox().escape().denials(),
+            0,
+            "不得走人工审批分支"
+        );
+        assert!(!marker.exists(), "缺模型时不得执行命令");
+    }
+
+    /// 自动明确同意只放行当次；两次调用分别送审，第二次拒绝不得写标记。
+    #[cfg(windows)]
+    #[test]
+    fn auto_review_runs_approved_call_once_and_resubmits_second_call() {
+        let dir = TestDir::new("omnicrawl-registry-escape-auto-review");
+        let root = dir.path().to_path_buf();
+        let registry = escape_auto_registry(&root);
+        let (base_url, requests) = serve_review_replies(&[
+            r#"{"approve": true, "reason": "仅在本次临时目录写标记"}"#,
+            r#"{"approve": false, "reason": "第二次不批准"}"#,
+        ]);
+        let review = review_options(&base_url);
+        let context = ReviewContext::default();
+        let first_marker = dir.join("first.txt");
+        let second_marker = dir.join("second.txt");
+
+        let first = registry
+            .execute_with_review(
+                &call(
+                    "powershell",
+                    json!({
+                        "command": format!("Set-Content -Path '{}' -Value ok", first_marker.display()),
+                        "unsandboxed": true,
+                    }),
+                ),
+                &CancelToken::new(),
+                Some(&review),
+                &context,
+            )
+            .expect("powershell 应当被本宿主处理");
+        assert!(first.result.ok, "{}", first.result.output);
+        assert!(
+            first
+                .result
+                .output
+                .contains("已获自动审查批准跳出沙盒"),
+            "{}",
+            first.result.output
+        );
+        assert!(first_marker.exists(), "批准后应执行本次命令");
+
+        let second = registry
+            .execute_with_review(
+                &call(
+                    "powershell",
+                    json!({
+                        "command": format!("Set-Content -Path '{}' -Value denied", second_marker.display()),
+                        "unsandboxed": true,
+                    }),
+                ),
+                &CancelToken::new(),
+                Some(&review),
+                &context,
+            )
+            .expect("powershell 应当被本宿主处理");
+        assert!(!second.result.ok);
+        assert_eq!(
+            second.result.error_code.as_deref(),
+            Some("approval_denied")
+        );
+        assert!(
+            second.result.output.contains("自动审查未批准跳出沙盒"),
+            "{}",
+            second.result.output
+        );
+        assert!(!second_marker.exists(), "第二次拒绝不得执行命令");
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "两次调用必须分别送审");
+    }
+
+    /// 审查批准迟到在取消之后：不得迟发启动命令。
+    #[cfg(windows)]
+    #[test]
+    fn late_auto_review_approval_after_cancel_does_not_start_command() {
+        let dir = TestDir::new("omnicrawl-registry-escape-late-review");
+        let root = dir.path().to_path_buf();
+        let registry = escape_auto_registry(&root);
+        let (base_url, arrived, release) =
+            serve_delayed_review(r#"{"approve": true, "reason": "迟到批准"}"#);
+        let review = review_options(&base_url);
+        let cancel = CancelToken::new();
+        let marker = dir.join("late.txt");
+        let command = format!("Set-Content -Path '{}' -Value late", marker.display());
+        let worker_registry = registry.clone();
+        let worker_cancel = cancel.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let execution = worker_registry.execute_with_review(
+                &call(
+                    "powershell",
+                    json!({"command": command, "unsandboxed": true}),
+                ),
+                &worker_cancel,
+                Some(&review),
+                &ReviewContext::default(),
+            );
+            let _ = done_tx.send(execution);
+        });
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("审查请求应已送达本地桩");
+        cancel.cancel();
+        release.send(()).expect("放行本地桩的迟到响应");
+        let execution = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("取消后应尽快返回结果")
+            .expect("powershell 应当被本宿主处理");
+        assert!(!execution.result.ok);
+        assert!(
+            execution.result.output.contains("命令已取消"),
+            "{}",
+            execution.result.output
+        );
+        assert!(!marker.exists(), "迟到批准不得启动命令");
     }
 }

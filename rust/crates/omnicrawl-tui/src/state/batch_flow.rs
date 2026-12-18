@@ -52,6 +52,8 @@ impl AppState {
             };
             self.batch = Some(batch);
             self.batch_quiet = quiet;
+            // 新批次开始：上一批的残留（正常收尾不会留下）一并清掉。
+            self.clear_stoppable_tools();
             // 待决面板与任务清单都在输入块里。
             self.touch_composer();
             step
@@ -131,6 +133,14 @@ impl AppState {
             result: omnicrawl_core::ToolResult,
             vision: Option<host::VisionPayload>,
         ) -> bool {
+            // 超时/用户中断已经回填的槽位不接受迟到回执，避免覆盖已给模型的结果。
+            if self
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.has_result(index))
+            {
+                return self.batch.as_ref().is_some_and(|batch| batch.is_ready());
+            }
             // 图片预览与「模型是否在看图」无关：附件到了就先交给后台解码，随后出示缩略图。
             if let Some(vision) = vision.as_ref() {
                 let call_id = self
@@ -145,9 +155,30 @@ impl AppState {
                 Some(batch) => batch.record_result(index, result, vision),
                 None => false,
             };
+            // 该调用已有结果，不再可停止（按批次下标取 call_id）。
+            if let Some(call_id) = self
+                .batch
+                .as_ref()
+                .and_then(|batch| batch.calls().get(index))
+                .map(|call| call.id.clone())
+            {
+                self.set_tool_stoppable(&call_id, false);
+            }
             // 待决面板的进度（还差几个工具）画在输入块里。
             self.touch_composer();
             ready
+        }
+
+        /// 当前批次里指定下标是否已有结果（含超时/中断回填）。
+        pub fn batch_has_result(&self, index: usize) -> bool {
+            self.batch
+                .as_ref()
+                .is_some_and(|batch| batch.has_result(index))
+        }
+
+        /// 当前批次是不是子代理静默批次（不挂主会话卡片与提示）。
+        pub fn batch_is_quiet(&self) -> bool {
+            self.batch_quiet
         }
 
         /// 整批就绪时取走观察并卸下批次；`attach_images` 决定是否把图片注入下一步请求。
@@ -157,6 +188,7 @@ impl AppState {
             }
             let batch = self.batch.take()?;
             self.batch_quiet = false;
+            self.clear_stoppable_tools();
             Some(batch.observations(attach_images))
         }
 
@@ -168,17 +200,16 @@ impl AppState {
             };
             let timed_out = batch.fill_timeout(timeout_seconds);
             let ready = batch.is_ready();
+            let mut filled = Vec::with_capacity(timed_out.len());
+            for (index, call) in &timed_out {
+                if let Some(Some(result)) = batch.results().get(*index) {
+                    filled.push((call.clone(), result.clone()));
+                }
+            }
             let now = Instant::now();
-            for (_, call) in &timed_out {
-                // 与 Python `_tool_timeout_result` 一致：只有 ok=false 与文案，没有错误码。
-                let result = omnicrawl_core::ToolResult {
-                    ok: false,
-                    output: format!("工具执行超时（超过 {timeout_seconds} 秒未完成），已中止等待。"),
-                    full_output: String::new(),
-                    error_code: None,
-                    retryable: false,
-                };
-                self.update_tool(call, &result, now);
+            for (call, result) in &filled {
+                self.update_tool(call, result, now);
+                self.set_tool_stoppable(&call.id, false);
             }
             if !timed_out.is_empty() && !self.batch_quiet {
                 self.records.push(Record::Notice(format!(
@@ -188,15 +219,90 @@ impl AppState {
             ready
         }
 
+        /// 执行超时（按单个调用计时）：只收口该下标，其他并行调用继续等待；
+        /// 返回是否整批就绪。
+        pub fn fill_tool_timeout_for(&mut self, index: usize, timeout_seconds: i64) -> bool {
+            let Some(batch) = self.batch.as_mut() else {
+                return false;
+            };
+            let Some(call) = batch.fill_timeout_for(index, timeout_seconds) else {
+                return batch.is_ready();
+            };
+            let ready = batch.is_ready();
+            let Some(result) = batch.results().get(index).and_then(Option::clone) else {
+                return ready;
+            };
+            self.update_tool(&call, &result, Instant::now());
+            self.set_tool_stoppable(&call.id, false);
+            ready
+        }
+
         /// 取消当前批次（`Esc`）：批次卸下，已在执行的工具由取消令牌回收。
         pub fn cancel_batch(&mut self) {
             self.batch = None;
             self.batch_quiet = false;
+            self.clear_stoppable_tools();
             self.touch_composer();
         }
 
-        /// 执行阶段开始：先落一张「运行中」工具卡。
-        /// 把仍在「调用中」的卡片收口为失败并补一句原因（回合结束、回合失败时用）。
+        /// 标记某个调用当前是否「正在执行且可停止」。
+        ///
+        /// 接线层在真正开始执行 / 结束时调用（内部也由 `begin_tool_run` / `finish_tool_run`
+        /// 自动维护）；只在状态变化时刷新对应卡片，避免无谓重算。
+        pub fn set_tool_stoppable(&mut self, call_id: &str, stoppable: bool) {
+            if call_id.is_empty() {
+                return;
+            }
+            let changed = if stoppable {
+                if self.stoppable_tools.iter().any(|id| id == call_id) {
+                    false
+                } else {
+                    self.stoppable_tools.push(call_id.to_string());
+                    true
+                }
+            } else {
+                let before = self.stoppable_tools.len();
+                self.stoppable_tools.retain(|id| id != call_id);
+                self.stoppable_tools.len() != before
+            };
+            if !changed {
+                return;
+            }
+            if let Some(index) = self.tool_card_slot(call_id) {
+                self.touch_record(index);
+            }
+        }
+
+        /// 清空可停止工具名单（回合收尾、批次取消等）。
+        pub fn clear_stoppable_tools(&mut self) {
+            let ids = std::mem::take(&mut self.stoppable_tools);
+            for call_id in ids {
+                if let Some(index) = self.tool_card_slot(&call_id) {
+                    self.touch_record(index);
+                }
+            }
+        }
+
+        /// 当前可停止的工具调用（按开始顺序，最早一个在最前）。
+        pub fn stoppable_tool_ids(&self) -> &[String] {
+            &self.stoppable_tools
+        }
+
+        /// 某个调用现在能不能被「[ 停止 ]」或 F8 打断。
+        pub fn is_tool_stoppable(&self, call_id: &str) -> bool {
+            !call_id.is_empty() && self.stoppable_tools.iter().any(|id| id == call_id)
+        }
+
+        /// 当前是否存在可停止的工具调用（渲染层据此显示 F8 提示、卡片据此挂按钮）。
+        pub fn has_stoppable_tools(&self) -> bool {
+            !self.stoppable_tools.is_empty()
+        }
+
+        /// 最早开始、当前仍可停止的调用 id（F8 默认目标）。
+        pub fn first_stoppable_tool(&self) -> Option<&str> {
+            self.stoppable_tools.first().map(String::as_str)
+        }
+
         pub(super) fn close_running_cards(&mut self, message: &str) {
             let now = Instant::now();
             let pending: Vec<usize> = self
@@ -218,6 +324,7 @@ impl AppState {
                 }
                 self.touch_record(index);
             }
+            self.clear_stoppable_tools();
         }
 
         /// 批次里**已经有结果**、但卡片还停在「调用中」的调用收口；返回收口的数量。
@@ -262,6 +369,11 @@ impl AppState {
             // 后台回合的一切工具过程都不进主会话；`notify_user` 即使在前台也没有卡片。
             if self.background_turn || call.name == omnicrawl_host::wake::NOTIFY_USER_TOOL {
                 return;
+            }
+            // 只有主会话里真正进入执行阶段的调用才可停止：流式参数卡、审批等待中的
+            // 调用都不算，子代理批次（`batch_quiet`）也不挂到主会话的停止入口上。
+            if !self.batch_quiet && !call.id.is_empty() {
+                self.set_tool_stoppable(&call.id, true);
             }
             // 流式阶段（`turn.tool_call_started`）可能已经为这次调用立过卡片：
             // 同一 `call_id` 只保留**一张**卡片并就地置为执行中。否则会留下两张卡，
@@ -310,6 +422,7 @@ impl AppState {
             result: &omnicrawl_core::ToolResult,
             now: Instant,
         ) {
+            self.set_tool_stoppable(&call.id, false);
             self.update_tool(call, result, now);
         }
 

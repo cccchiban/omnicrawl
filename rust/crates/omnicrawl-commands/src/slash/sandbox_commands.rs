@@ -76,14 +76,8 @@ pub fn handle_sandbox_command(ctx: &CommandContext<'_>) -> CommandResult {
                 }
             };
             lines.push(network.to_string());
-            // Windows 上 `git`/`bash` 是 MSYS 程序，在 AppContainer 内打不开 `NUL`，
-            // 属于"用不了"而不是"被拦"。提前说清，免得模型反复重试。
             #[cfg(windows)]
-            lines.push(
-                "`git` 与 `bash` 在 Windows 沙盒内不可用（MSYS 依赖 `NUL` 设备，容器无访问权，\
-                 授权目录解决不了）。改用 `powershell` 或 `read`/`write_file`/`Edit_file`/`grep`/`find`。"
-                    .to_string(),
-            );
+            lines.push("Windows 沙盒内的 bash 使用 omnicrawl-brush，文件检索可用 rg。".to_string());
         }
     }
     lines.push(format!(

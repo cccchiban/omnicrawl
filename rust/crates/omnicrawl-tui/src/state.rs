@@ -44,6 +44,7 @@ mod telemetry;
 // 这些类型原先直接定义在本文件里，因此对 crate 内可见；拆分后必须原样再导出，
 // 否则 `crate::state::Record` 这类既有路径会失效。
 pub use composer::{Composer, ComposerRow, PendingImage, PendingSubmission};
+pub use failure::{ContinueTurnState, TURN_INTERRUPTED_STATUS};
 pub use records::{
     is_monitor_tool, subagent_status_is_terminal, Record, StreamingTool, SubagentWindowNotice,
     ToolCard, ToolStatus, TurnOutcome, TurnState, UserRecord,
@@ -106,6 +107,16 @@ pub struct AppState {
     /// 当前回合是否由后台任务完成自动唤醒：为真时只收 `notify_user` 与收尾事件，
     /// 普通增量、工具卡和最终回复都不进消息流。
     pub background_turn: bool,
+    /// 当前在跑的回合是否是后台回合（即使 `background_turn` 已被取消路径提前取走）。
+    /// 前台取消才能提供「继续」；后台取消、后台失败都不能挂出继续入口。
+    turn_background: bool,
+    /// 最近一次有效的前台取消：挂在失败记录上的「继续」按钮与 F6 恢复的锚点。
+    interrupted_turn: Option<failure::InterruptedTurn>,
+    /// 「继续」按钮是否被鼠标悬停（渲染层据此把它染成淡黄色）。
+    continue_button_hover: bool,
+    /// 当前真正在执行、可以按 call_id 中断的工具调用（按开始顺序排列）。
+    /// 供 F8 默认取最早一个，也供渲染层给对应卡片挂「[ 停止 ]」按钮。
+    stoppable_tools: Vec<String>,
     /// 上一个回合的结局（终端标签页标题的 ✓ / ⩍ / ✕）；`None` 表示还没跑过回合。
     pub turn_outcome: Option<TurnOutcome>,
     pub telemetry: Telemetry,
@@ -233,6 +244,10 @@ impl AppState {
             paused: false,
             turn: TurnState::Idle,
             background_turn: false,
+            turn_background: false,
+            interrupted_turn: None,
+            continue_button_hover: false,
+            stoppable_tools: Vec::new(),
             turn_outcome: None,
             telemetry: Telemetry::default(),
             mcp_servers: 0,
@@ -497,6 +512,7 @@ impl AppState {
                     }
                     return;
                 }
+                self.set_tool_stoppable(&payload.call.id, false);
                 self.update_tool(&payload.call, &payload.result, now);
                 // 批次执行结束：清掉「仍在写参数」的标记，但**保留**侧信道条目，
                 // 压缩阶段的通知随后还要往它上面写提示（并替换卡片正文）。
@@ -532,6 +548,7 @@ impl AppState {
             }
             HostEvent::TurnFinished(payload) => {
                 let was_background = std::mem::take(&mut self.background_turn);
+                self.turn_background = false;
                 // 工具调用压缩发生在回合收尾、`turn.finished` 之前：压缩后大小随本通知带来，
                 // 这里刷新遥测（上下文压缩那条路走 `turn.context_compaction`）。
                 if let Some(tokens) = payload.post_compaction_context_tokens {
@@ -554,7 +571,11 @@ impl AppState {
                     TurnOutcome::Done
                 });
                 self.turn_started = None;
-                self.status = None;
+                // 前台取消留下的「可按 F6 继续」状态行不能被迟到的 turn.finished 抹掉；
+                // 其余情况下状态行随回合结束消失。
+                if self.interrupted_turn.is_none() {
+                    self.status = None;
+                }
                 // 状态行随回合结束消失：悬停态一并复位，避免下一回合复用旧高亮。
                 self.runtime_esc_hover = false;
                 // 状态行（方框上边框）也在输入块里。

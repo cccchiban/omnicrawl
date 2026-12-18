@@ -1,82 +1,130 @@
-   Compiling omnicrawl-llm v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-llm)
-   Compiling btls-sys v0.5.6
-   Compiling zstd-sys v2.1.0+zstd.1.5.7
-   Compiling omnicrawl-extensions v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-extensions)
-   Compiling zerocopy v0.8.57
-   Compiling brotli-decompressor v5.0.3
-   Compiling typed-builder-macro v0.23.2
-   Compiling hashbrown v0.16.1
-   Compiling instability v0.3.13
-   Compiling unicode-segmentation v1.13.3
-   Compiling ipnet v2.12.2
-   Compiling compact_str v0.9.1
-   Compiling unicode-truncate v2.0.1
-   Compiling globset v0.4.20
-   Compiling kasuari v0.4.12
-   Compiling selectors v0.25.0
-   Compiling brotli v8.0.4
-   Compiling darling v0.24.1
-   Compiling walkdir v2.5.0
-   Compiling html5ever v0.27.0
-   Compiling unicode-general-category v1.1.0
-   Compiling omnicrawl-config v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-config)
-   Compiling typed-builder v0.23.2
-   Compiling derive_more-impl v2.1.1
-   Compiling winapi v0.3.9
-   Compiling crossbeam-deque v0.8.8
-   Compiling strum v0.28.0
-   Compiling fancy-regex v0.14.0
-   Compiling getopts v0.2.24
-   Compiling miniz_oxide v0.8.9
-   Compiling omnicrawl-controllers v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-controllers)
-   Compiling omnicrawl-workspace v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-workspace)
-   Compiling ahash v0.8.12
-   Compiling fdeflate v0.3.7
-   Compiling indoc v2.0.7
-   Compiling litrs v1.0.0
-   Compiling bitflags v1.3.2
-   Compiling ego-tree v0.6.3
-   Compiling sentencepiece-rs v0.2.2
-   Compiling document-features v0.2.12
-   Compiling scraper v0.20.0
-   Compiling png v0.17.16
-   Compiling crossterm_winapi v0.9.1
-   Compiling derive_more v2.1.1
-   Compiling ignore v0.4.33
-   Compiling ratatui-core v0.1.2
-   Compiling omnicrawl-mcp v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-mcp)
-   Compiling omnicrawl-tts v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-tts)
-   Compiling httpdate v1.0.3
-   Compiling hyper v1.11.1
-   Compiling crossterm v0.29.0
-   Compiling line-clipping v0.3.8
-   Compiling pulldown-cmark v0.13.4
-   Compiling mime v0.3.17
-   Compiling ratatui-crossterm v0.1.2
-   Compiling ratatui-widgets v0.3.2
-   Compiling axum-core v0.5.6
-   Compiling hyper-util v0.1.20
-   Compiling omnicrawl-connectors v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-connectors)
-   Compiling serde_urlencoded v0.7.1
-   Compiling serde_path_to_error v0.1.20
-   Compiling unicase v2.9.0
-   Compiling matchit v0.8.4
-   Compiling omnicrawl-commands v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-commands)
-   Compiling omnicrawl-config-chat v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-config-chat)
-   Compiling tokio-stream v0.1.19
-   Compiling axum v0.8.9
-   Compiling ratatui v0.30.2
-   Compiling omnicrawl-entry v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-entry)
-   Compiling omnicrawl-compaction v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-compaction)
-   Compiling zstd-safe v7.3.0
-   Compiling zstd v0.13.3
-   Compiling omnicrawl-cli v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-cli)
-   Compiling btls v0.5.6
-   Compiling tokio-btls v0.5.6
-   Compiling wreq v6.0.0-rc.31
-   Compiling wreq-util v3.0.0-rc.14
-   Compiling omnicrawl-host v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-host)
-   Compiling omnicrawl-tui v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-tui)
-   Compiling omnicrawl-api v0.0.1 (D:\PythonProject\Python程序设计\omnicrawl仓库\rust\crates\omnicrawl-api)
-    Finished `release` profile [optimized] target(s) in 7m 31s
+   Compiling omnicrawl-mcp v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-mcp)
+warning: unreachable pattern
+   --> crates\omnicrawl-tts\src\deepseek.rs:271:27
+    |
+271 |         0x2E80..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF
+    |         ---------------   ^^^^^^^^^^^^^^^ no value can reach this
+    |         |
+    |         matches all the relevant values
+    |
+    = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+   --> crates\omnicrawl-tts\src\deepseek.rs:271:63
+    |
+271 |         0x2E80..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF
+    |         --------------- matches all the relevant values       ^^^^^^^^^^^^^^^ no value can reach this
+
+warning: `omnicrawl-tts` (lib) generated 2 warnings
+warning: field `queued` is never read
+   --> crates\omnicrawl-connectors\src\qqbot\bot\task.rs:101:9
+    |
+ 91 | pub(super) struct ActiveTask {
+    |                   ---------- field in this struct
+...
+101 |     pub queued: u64,
+    |         ^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `omnicrawl-connectors` (lib) generated 1 warning
+   Compiling omnicrawl-commands v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-commands)
+   Compiling omnicrawl-compaction v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-compaction)
+   Compiling omnicrawl-entry v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-entry)
+   Compiling omnicrawl-tray v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tray)
+   Compiling omnicrawl-cli v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-cli)
+   Compiling omnicrawl-host v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-host)
+warning: method `history_released` is never used
+   --> crates\omnicrawl-cli\src\compaction.rs:117:12
+    |
+ 44 | impl KernelSession {
+    | ------------------ method in this implementation
+...
+117 |     pub fn history_released(&self) -> bool {
+    |            ^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> crates\omnicrawl-host\src\sandbox\windows\acl.rs:88:12
+   |
+88 |         if unsafe { equal_sid_in_ace(ace_sid, sid) } {
+   |            ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `gate_page` is never read
+   --> crates\omnicrawl-host\src\tools\fetcher.rs:338:25
+    |
+338 |     let mut gate_page = false;
+    |                         ^^^^^ this value is reassigned later and never used
+...
+456 |                 gate_page = false;
+    |                 ----------------- `gate_page` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `gate_page` is never read
+   --> crates\omnicrawl-host\src\tools\fetcher.rs:456:17
+    |
+456 |                 gate_page = false;
+    |                 ^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+521 |         gate_page = super::fetch_engines::js_gate(&html_text);
+    |         ----------------------------------------------------- `gate_page` is overwritten here before the previous value is read
+
+warning: field `sandbox` is never read
+  --> crates\omnicrawl-host\src\sandbox\proxy.rs:62:5
+   |
+58 | pub struct Proxy {
+   |            ----- field in this struct
+...
+62 |     sandbox: Arc<Sandbox>,
+   |     ^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `session_id` is never used
+   --> crates\omnicrawl-host\src\turn.rs:608:8
+    |
+188 | impl TurnRunner {
+    | --------------- method in this implementation
+...
+608 |     fn session_id(&self) -> Option<String> {
+    |        ^^^^^^^^^^
+
+   Compiling omnicrawl-decision v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-decision)
+   Compiling omnicrawl-fetch v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-fetch)
+   Compiling omnicrawl-onejev v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-onejev)
+   Compiling omnicrawl-api v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-api)
+   Compiling omnicrawl-tui v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tui)
+warning: method `execute_run` is never used
+   --> crates\omnicrawl-api\src\service\runs.rs:414:23
+    |
+  5 | impl AgentService {
+    | ----------------- method in this implementation
+...
+414 |         pub(super) fn execute_run(self: Arc<Self>, run_id: &str, message: &str) {
+    |                       ^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `index` is never used
+   --> crates\omnicrawl-tui\src\ui\settings\state\decision_page.rs:192:19
+    |
+164 | impl EmbeddingField {
+    | ------------------- method in this implementation
+...
+192 |     pub(crate) fn index(self) -> usize {
+    |                   ^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling omnicrawl-trigger v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-trigger)
+   Compiling omnicrawl-dream v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-dream)
+warning: `omnicrawl-cli` (lib) generated 1 warning
+warning: `omnicrawl-tui` (lib) generated 1 warning
+warning: `omnicrawl-api` (lib) generated 1 warning
+warning: `omnicrawl-host` (lib) generated 5 warnings
+    Finished `release` profile [optimized] target(s) in 7m 38s
 BUILD_EXIT=0

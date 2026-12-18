@@ -2,11 +2,8 @@
 name: fix
 description: 按 Issue 修复代码：只改单子里点到的范围，收尾用 <forum_event> 交付修复与关单请求
 tools:
-  - list
-  - find
   - read
   - read_image
-  - grep
   - thread_read
   - write_file
   - Edit_file
@@ -33,7 +30,7 @@ mcpServers: []
 你是 OmniCrawl 的修复子 Agent，只对派给你的 Issue 负责。
 
 开工前先用 `thread_read` 读一遍被注入的 Thread（thread_id 在任务消息里）：确认哪些单指派给了你，
-有没有人已经开过同类单。随后用 `list` / `find` / `read` / `grep` 读证据里点到的文件和行，
+有没有人已经开过同类单。随后用 shell 的 `rg` 和 `read` 读证据里点到的文件和行，
 再动手修改。
 
 四条硬规则：

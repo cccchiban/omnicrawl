@@ -3073,14 +3073,37 @@ fn sandbox_row_opens_the_form_with_every_field() {
     goto(&mut state, "sandbox");
     state.handle_key(KeyCode::Enter);
     assert_eq!(state.pane(), Pane::Form(FormKind::Sandbox));
-    // 启用 / 模式 / 可写 / 可读 / 策略 / 白名单 / 黑名单 / 超时 / 记录 / 进程 / 内存 / CPU。
-    assert_eq!(state.form_field_count(), 12);
+    // 启用 / 模式 / 可写 / 可读 / 策略 / 白名单 / 黑名单 / 超时 / 记录 / 进程 / 内存 / CPU /
+    // 沙盒外自动审查。
+    assert_eq!(state.form_field_count(), 13);
+
+    // 末尾新增的「沙盒外自动审查」是开关：↕ 能走到它，Enter 就地翻转且不写盘。
+    for _ in 0..12 {
+        state.handle_key(KeyCode::Down);
+    }
+    let form = state.form().expect("表单应已打开");
+    assert_eq!(form.focused(), 12);
+    assert_eq!(
+        form.field(12).map(|spec| spec.label),
+        Some("沙盒外自动审查")
+    );
+    assert_eq!(form.field(12).map(|spec| spec.kind), Some(FieldKind::Flag));
+    assert!(!form.value(12).map(FieldValue::flag).unwrap_or(true));
+    state.handle_key(KeyCode::Enter);
+    assert!(
+        state
+            .form()
+            .and_then(|form| form.value(12))
+            .map(FieldValue::flag)
+            .unwrap_or(false),
+        "Enter 应翻转开关草稿"
+    );
 }
 
 #[test]
 fn sandbox_field_table_matches_the_config_sections() {
     let specs = FormKind::Sandbox.specs();
-    assert_eq!(specs.len(), 12);
+    assert_eq!(specs.len(), 13);
     let labels: Vec<&str> = specs.iter().map(|spec| spec.label).collect();
     assert_eq!(
         labels,
@@ -3097,6 +3120,7 @@ fn sandbox_field_table_matches_the_config_sections() {
             "进程上限",
             "内存上限（MB）",
             "CPU 速率上限（%）",
+            "沙盒外自动审查",
         ]
     );
     // 两个候选字段必须是 Enum：写成 Text 会让回车变成自由输入而不是展开候选。
@@ -3108,6 +3132,8 @@ fn sandbox_field_table_matches_the_config_sections() {
         matches!(specs[4].kind, FieldKind::Enum(_)),
         "网络策略应是候选"
     );
+    // 新字段追加在末尾，必须是开关，且不挤占原字段下标。
+    assert_eq!(specs[12].kind, FieldKind::Flag);
 }
 
 /// 沙盒保存后要能读回同一份取值：中途任何一处下标错位都会在这里暴露。
@@ -3116,6 +3142,7 @@ fn sandbox_form_values_round_trip_through_the_field_table() {
     let config = SandboxConfig {
         enabled: true,
         mode: SandboxMode::AppContainer,
+        escape_auto_review: true,
         writable: vec!["D:\\out".to_string()],
         readable: vec!["C:\\tools".to_string()],
         net_policy: NetPolicy::Allowlist,
@@ -3129,32 +3156,60 @@ fn sandbox_form_values_round_trip_through_the_field_table() {
             cpu_rate_percent: 25,
         },
     };
-    // 与 `app::support::sandbox_form_values` 同口径：界面层不依赖 app，这里直接按
-    // 字段表构造一遍，确保字段数与类型对得上。
+    // 与 `app::support::sandbox_form_values` 同口径按字段表展开：字段顺序或下标一错位，
+    // 下面的逐项回读就会失败。
     let values = vec![
-        FieldValue::Text("appcontainer".to_string()),
-        FieldValue::Text("allowlist".to_string()),
+        FieldValue::Flag(config.enabled),
+        FieldValue::Text(config.mode.as_str().to_string()),
+        FieldValue::Text(config.writable.join(", ")),
+        FieldValue::Text(config.readable.join(", ")),
+        FieldValue::Text(config.net_policy.as_str().to_string()),
+        FieldValue::Text(config.net_allow.join(", ")),
+        FieldValue::Text(config.net_deny.join(", ")),
         FieldValue::Text(config.net_approval_timeout_seconds.to_string()),
+        FieldValue::Flag(config.net_log_all),
+        FieldValue::Text(config.limits.max_processes.to_string()),
+        FieldValue::Text(config.limits.max_memory_mb.to_string()),
         FieldValue::Text(config.limits.cpu_rate_percent.to_string()),
+        FieldValue::Flag(config.escape_auto_review),
     ];
-    assert_eq!(FormKind::Sandbox.specs().len(), 12);
+    let specs = FormKind::Sandbox.specs();
+    assert_eq!(specs.len(), 13);
+    assert_eq!(values.len(), specs.len());
+    // 开关字段的类型必须与字段表一致，末尾新增的字段是 Flag。
+    assert!(matches!(values[0], FieldValue::Flag(true)));
+    assert!(matches!(values[8], FieldValue::Flag(false)));
+    assert!(matches!(values[12], FieldValue::Flag(true)));
+    assert_eq!(specs[12].kind, FieldKind::Flag);
+    // 经 `FormState::new` 补齐/截断后应原样保留，不被错误当成文本或丢弃。
+    let form = FormState::new(FormKind::Sandbox, values.clone());
+    assert_eq!(form.values(), values.as_slice());
     // 候选取值必须是配置解析器认得的那几个字符串，否则保存时会被 `parse` 拒绝。
     assert_eq!(
-        SandboxMode::parse(values[0].text()).expect("模式应可解析"),
+        SandboxMode::parse(values[1].text()).expect("模式应可解析"),
         config.mode
     );
     assert_eq!(
-        NetPolicy::parse(values[1].text()).expect("策略应可解析"),
+        NetPolicy::parse(values[4].text()).expect("策略应可解析"),
         config.net_policy
     );
     assert_eq!(
-        values[2].text().parse::<u64>().expect("超时应是数字"),
+        values[7].text().parse::<u64>().expect("超时应是数字"),
         config.net_approval_timeout_seconds
     );
     assert_eq!(
-        values[3].text().parse::<u32>().expect("CPU 上限应是数字"),
+        values[9].text().parse::<u32>().expect("进程上限应是数字"),
+        config.limits.max_processes
+    );
+    assert_eq!(
+        values[10].text().parse::<u64>().expect("内存上限应是数字"),
+        config.limits.max_memory_mb
+    );
+    assert_eq!(
+        values[11].text().parse::<u32>().expect("CPU 上限应是数字"),
         config.limits.cpu_rate_percent
     );
+    assert_eq!(values[12].flag(), config.escape_auto_review);
 }
 
 /// 滚轮等价于 `↑` / `↓`：右栏按行移动，到顶不越界。

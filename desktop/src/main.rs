@@ -51,7 +51,14 @@ use views::{SettingsTab, View};
 /// 任务页「独立窗口」的标题：看门狗要按它找窗口，两处必须同一个字符串。
 const TASKS_WINDOW_TITLE: &str = "OmniCrawl 任务";
 
+/// 编译期由 `build.rs` 放进 `OUT_DIR` 的 `omnicrawl-brush` 执行体：
+/// 桌面版单文件分发时，沙盒内的 bash 在磁盘上找不到它时释放到本地缓存再用。
+const EMBEDDED_SANDBOX_BASH: &[u8] = include_bytes!(env!("OMNICRAWL_EMBEDDED_BRUSH"));
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 单文件分发没有与主程序同目录的 omnicrawl-brush.exe：先把内嵌副本登记给宿主，
+    // `find_sandboxed_bash` 仍优先用磁盘上的（npm 包/构建产物），缺失时才释放内嵌副本。
+    omnicrawl_host::tools::command::install_embedded_sandbox_bash(EMBEDDED_SANDBOX_BASH);
     let args: Vec<String> = std::env::args().skip(1).collect();
     // 双击启动（只有界面开关、没有别的参数）走 GUI 通道：不弹控制台，stdout/stderr 落盘。
     // 其余都是命令行用法（自检 / 出图 / 版本），要接管父进程的控制台才看得见输出。

@@ -24,11 +24,23 @@ $version = (Select-String -Path $manifest -Pattern '^version\s*=\s*"([^"]+)"' |
 if (-not $version) { throw "没能从 $manifest 读到版本号" }
 Write-Host "版本：$version"
 
+# 内置 ripgrep：固定在 rust/assets/rg（版本与归档哈希见 ripgrep.lock.json），
+# 打包前校验 rg.exe 摘要与上游许可；缺失或不匹配直接中止，不带病出包。
+$rgSource = Join-Path $repo 'rust\assets\rg'
+$rgVerified = & (Join-Path $repo 'rust\scripts\verify-ripgrep-bundle.ps1') -Directory $rgSource
+Write-Host "内置 ripgrep：v$($rgVerified.Version)（rg.exe SHA-256=$($rgVerified.ExeSha256)）"
+
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
 
 if (-not $SkipBuild) {
-    Write-Host "编译 release（CARGO_TARGET_DIR=$targetDir）"
+    # 桌面端是单文件分发，沙盒内的 bash 由内嵌在 exe 里的 omnicrawl-brush 提供（desktop/build.rs
+    # 把已构建的 brush 产物嵌进去）。先编出 brush，免去 build.rs 在嵌套 cargo 里再编一遍。
     $env:CARGO_TARGET_DIR = $targetDir
+    Write-Host "编译 omnicrawl-brush（CARGO_TARGET_DIR=$targetDir）"
+    cargo build --release --manifest-path (Join-Path $repo 'rust\Cargo.toml') -p omnicrawl-brush
+    if ($LASTEXITCODE -ne 0) { throw "cargo build -p omnicrawl-brush 失败（退出码 $LASTEXITCODE）" }
+
+    Write-Host "编译 release（CARGO_TARGET_DIR=$targetDir）"
     cargo build --release --manifest-path (Join-Path $desktop 'Cargo.toml')
     if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（退出码 $LASTEXITCODE）" }
 }
@@ -47,6 +59,12 @@ New-Item -ItemType Directory -Path (Join-Path $stage 'fonts') | Out-Null
 
 Copy-Item $exe (Join-Path $stage 'omnicrawl-desktop.exe')
 Copy-Item (Join-Path $fonts '*.ttf') (Join-Path $stage 'fonts')
+# rg\ 必须与桌面 exe 同级：运行期按「exe 目录/rg/rg.exe」发现并前置到 PATH，沙盒只读放行。
+$stageRg = Join-Path $stage 'rg'
+New-Item -ItemType Directory -Path $stageRg | Out-Null
+foreach ($name in @('rg.exe', 'rg.sha256', 'LICENSE-MIT', 'UNLICENSE', 'ripgrep.lock.json')) {
+    Copy-Item -LiteralPath (Join-Path $rgSource $name) -Destination (Join-Path $stageRg $name)
+}
 $license = Join-Path $repo 'LICENSE'
 if (Test-Path $license) { Copy-Item $license (Join-Path $stage 'LICENSE.txt') }
 

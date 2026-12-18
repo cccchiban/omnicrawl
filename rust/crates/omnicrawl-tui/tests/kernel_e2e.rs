@@ -641,28 +641,28 @@ fn drive_tool_turn_in(
 }
 
 #[test]
-fn real_kernel_searches_with_grep_without_approval() {
+fn real_kernel_searches_with_rg_after_approval() {
     let (app, server, workspace, approved) = drive_tool_turn(
-        "grep",
+        "rg",
         &[("src/agent.py", "class Agent:\n    pass\n")],
-        "grep",
-        "{\"pattern\":\"class Agent\",\"path\":\"src\"}",
+        "bash",
+        "{\"command\":\"rg -n 'class Agent' src\"}",
         "已经找到定义",
     );
 
-    assert!(!approved, "grep 在 manual 模式下不该弹审批");
+    assert!(approved, "manual 模式下应确认 shell 检索");
     assert!(
         app.state.records.iter().any(
-            |record| matches!(record, Record::Tool(card) if card.name == "grep" && card.status == ToolStatus::Ok)
+            |record| matches!(record, Record::Tool(card) if card.name == "bash" && card.status == ToolStatus::Ok)
         ),
-        "应当留下成功的 grep 工具卡：{:?}",
+        "应当留下成功的 bash 检索工具卡：{:?}",
         app.state.records
     );
     let bodies = server.bodies();
     assert!(bodies.len() >= 2, "模型服务端应收到两轮请求");
     let second = bodies[1].to_string();
     assert!(
-        second.contains("agent.py:1: class Agent:"),
+        second.contains("agent.py:1:class Agent:"),
         "搜索结果没有进第二轮请求：{second}"
     );
     assert!(workspace.join("src").join("agent.py").is_file());
@@ -685,15 +685,19 @@ fn real_kernel_verifies_changes_with_git_status() {
         return;
     }
 
-    let (app, _server, approved) =
-        drive_tool_turn_in(&workspace, "git", "{\"action\":\"status\"}", "看完了状态");
+    let (app, _server, approved) = drive_tool_turn_in(
+        &workspace,
+        "bash",
+        "{\"command\":\"git status --short\"}",
+        "看完了状态",
+    );
 
-    assert!(!approved, "只读 git 操作不该要人工确认");
+    assert!(approved, "manual 模式下应确认 shell 命令");
     assert!(
         app.state.records.iter().any(
-            |record| matches!(record, Record::Tool(card) if card.name == "git" && card.status == ToolStatus::Ok)
+            |record| matches!(record, Record::Tool(card) if card.name == "bash" && card.status == ToolStatus::Ok)
         ),
-        "应当留下成功的 git 工具卡：{:?}",
+        "应当留下成功的 bash 工具卡：{:?}",
         app.state.records
     );
 }

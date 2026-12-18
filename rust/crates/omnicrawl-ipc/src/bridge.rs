@@ -663,6 +663,14 @@ pub struct TurnSubmitParams {
     /// 早就落过同一条消息，再落一次会让同一句话在转录与上下文里各出现两遍。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry: bool,
+    /// 这一轮是「从上一轮中断处续跑」而不是新的提问（宿主取消后的 `[ 继续 ]`）。
+    ///
+    /// 为真时内核不读 `user_text`、不追加 `user_message`，也不塞任何合成提示词：
+    /// 它按转录重建历史、摘掉上一轮取消/中断留下的占位助手消息（悬空的工具调用已由
+    /// 投影补成「已中断」工具结果），用同一段历史直接再进模型循环。断在模型请求上时，
+    /// 发出去的请求与原请求逐字相同；断在工具之后时，就是接着那次循环继续。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume: bool,
     /// 这一轮是宿主自动提交的后台回合（后台子代理完成后唤醒主代理）。
     ///
     /// 内核照常把触发文本放进模型上下文，但会把它落成 `visibility=background` 的

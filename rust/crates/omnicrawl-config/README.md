@@ -49,8 +49,8 @@ custom 的 model/api_key）、`thinking_enabled`、`ActiveModelRef`、推理强�
 `load_approval_mode`（`mode` 键 > `auto_review` > `auto_approve` > 默认审查）、
 `save_approval_mode`、`load_approval_review_model`。
 
-**`features/tools`**：32 个内置工具开关的键表、默认表（除 `powershell` 全开）、
-旧版按作用域拆分的记忆工具名归一化、`load_tool_switches` / `load_disabled_tools`、
+**`features/tools`**：30 个内置工具开关的键表、默认表（除 `powershell` 全开）、
+读取旧配置时忽略 `list`、`find`、`grep`，新写入拒绝这些键。旧版按作用域拆分的记忆工具名归一化、`load_tool_switches` / `load_disabled_tools`、
 批量写回（先全校验再一次性写盘；写回顺序跟调用方给的顺序）。
 
 **`features/context_compaction`**：`context_compaction` 段的严格校验（整数区间、比值

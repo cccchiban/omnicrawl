@@ -12,6 +12,9 @@ impl AppState {
     pub fn replay_history(&mut self, history: &[serde_json::Value]) {
         self.records.clear();
         self.background_turn = false;
+        self.turn_background = false;
+        // 切会话/撤销后，上一段会话的前台取消与「继续」入口不再有效。
+        self.clear_interrupt_continuation();
         // 回放重建的是「已发生的事实」的投影，工具卡本身不会回来，图片预览也跟着作废。
         self.image_previews.get_mut().clear();
         // 计划清单同属这一屏的会话现场：整视图重建时不先清掉，上一条会话（或上一段任务）
@@ -60,6 +63,8 @@ impl AppState {
     pub fn replay_events(&mut self, events: &[serde_json::Value]) {
         self.records.clear();
         self.background_turn = false;
+        self.turn_background = false;
+        self.clear_interrupt_continuation();
         // 同上：事件流重放出来的卡片没有附件原文，旧预览若留着会挂到不存在（或别的）卡片上。
         self.image_previews.get_mut().clear();
         // 计划清单同理：整视图重建从空清单开始，事件流里的 `update_todos` 再把它写回来

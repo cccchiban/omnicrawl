@@ -11,10 +11,11 @@
 //!
 //! 另有两条范围约束（同样由用户指定）：
 //! * 送审内容里带**用户本回合的请求原文**（`task`），作为判断「还有没有用」的背景；
-//! * 记忆与工作日志工具、编辑与替换（`write_file` / `Edit_file`）与 `git` **永不送审**
+//! * 记忆与工作日志工具、编辑与替换（`write_file` / `Edit_file`）与配置写入 **永不送审**
 //!   （见 [`prunable_tool`]）：前者给出的是跨回合的持久知识，写文件与替换文本是**已落盘的副作用**
-//!   （重跑既不幂等也未必复现，记录必须留在上下文里），`git` 的结果是仓库当时的快照；
-//!   反过来 `read` / `grep` 参与送审（用户指定）：文件内容与检索结果重读重查就能拿回。
+//!   （重跑既不幂等也未必复现，记录必须留在上下文里）；`worklog` 的六种动作共享同一工具名，
+//!   无论 search/read 还是 write/append/delete 都整工具排除；
+//!   反过来 `read` 与 shell 命令参与送审（用户指定）：文件内容与命令输出重读重跑就能拿回。
 //!
 //! 处理方法（用户指定的「先标注-后压缩」）：裁决结果**先即时标注**——当场落一条
 //! [`EVICTED_EVENT_TYPE`] 事件（转录与投影据此记住这次判定），但**不动当回合的上下文**；
@@ -39,30 +40,23 @@ pub const PRUNE_TASK_CHARS: usize = 1_200;
 /// 共同点是「结果本身就是事实，不能靠重跑拿回来」：
 /// * 记忆 / 工作日志是跨回合持久知识的读写口，输出即后续步骤要引用的原文；
 /// * `write_file` / `Edit_file` / `config_edit` 是**已落盘的副作用**，记录一旦被删，模型就不知道
-///   文件或配置已经变成什么样、也无从判断后续还要不要接着改（重跑一次未必得到同一结果，甚至冲突）；
-/// * `git` 的结果是仓库在当时的快照（提交、差异、分支状态），重跑可能落到另一个状态上。
+///   文件或配置已经变成什么样、也无从判断后续还要不要接着改（重跑一次未必得到同一结果，甚至冲突）。
 /// 让决策模型去判「还有没有用」既不可靠也不划算，因此直接从送审范围里排除。
 ///
-/// `read` / `grep` **不在**名单里（用户指定）：文件内容与检索结果重读重查就能拿回，
-/// 判错了也补得回来，所以交给决策模型判断。
-pub const PRUNE_EXCLUDED_TOOLS: [&str; 13] = [
+/// `read` 与 shell 命令**不在**名单里（用户指定）：文件内容与命令输出
+/// 重读重跑就能拿回，判错了也补得回来，所以交给决策模型判断。
+pub const PRUNE_EXCLUDED_TOOLS: [&str; 8] = [
     // 记忆组（`omnicrawl_controllers::tool_catalog` 的 `memory` 组）。
     "memory_search",
     "memory_read",
     "memory_expand_related",
     "memory_write",
-    // 工作日志组（同一个目录的 `worklog` 组：`worklog_search` 到 `worklog_list` 是整组注册的）。
-    "worklog_search",
-    "worklog_read",
-    "worklog_write",
-    "worklog_append",
-    "worklog_list",
+    // 工作日志组：六种 action 合并后整条工具排除。
+    "worklog",
     // 编辑、替换与配置写入：已落盘的副作用，记录本身就是要留的证据（注意大小写，写作 `Edit_file`）。
     "write_file",
     "Edit_file",
     "config_edit",
-    // 版本库查询：结果是仓库在当时的快照，重跑未必落在同一状态上。
-    "git",
 ];
 
 /// 该工具是否参与淘汰送审：只有落在 [`PRUNE_EXCLUDED_TOOLS`] 之外的工具会被送审。
@@ -247,28 +241,21 @@ mod tests {
         PruneCandidate::bounded(call_id, tool, "{}", true, output)
     }
 
-    /// 记忆 / 工作日志 / 编辑替换 / `git` 永不送审；`read` / `grep` 与其余工具照旧参与。
+    /// 记忆 / 工作日志 / 编辑替换永不送审；`read` 与其余工具照旧参与。
     #[test]
     fn excluded_tools_never_enter_the_review() {
         for tool in PRUNE_EXCLUDED_TOOLS {
             assert!(!prunable_tool(tool), "{tool} 不该参与淘汰");
         }
-        for tool in [
-            "bash",
-            "powershell",
-            "list",
-            "find",
-            "read_image",
-            "read",
-            "grep",
-        ] {
+        for tool in ["bash", "powershell", "read_image", "read"] {
             assert!(prunable_tool(tool), "{tool} 应当参与淘汰");
         }
         // 排除名单是精确匹配：`read_image` 不是 `read`；`Edit_file` 的大小写也不能含糊。
         assert!(!PRUNE_EXCLUDED_TOOLS.contains(&"read_image"));
         assert!(!prunable_tool("Edit_file") && !prunable_tool("write_file"));
         assert!(!prunable_tool("config_edit"), "配置写入是已落盘的副作用");
-        assert!(!prunable_tool("git"), "`git` 在本轮被加进白名单");
+        assert!(!PRUNE_EXCLUDED_TOOLS.contains(&"git"));
+        assert!(prunable_tool("monitor"), "monitor 不在排除名单里");
         assert!(
             prunable_tool("edit_file"),
             "拼错的 `edit_file` 不是本宿主的工具名"
@@ -295,7 +282,7 @@ mod tests {
     fn state_and_questions_cover_every_candidate() {
         let groups = vec![
             candidate("c0", "bash", "输出一"),
-            candidate("c1", "grep", "输出二"),
+            candidate("c1", "read_image", "输出二"),
         ];
         let state = prune_state("  把脚本整理一下  ", &groups);
         assert_eq!(state["task"], "把脚本整理一下");
@@ -320,7 +307,7 @@ mod tests {
     fn picked_indexes_map_back_to_call_ids() {
         let groups = vec![
             candidate("c0", "bash", ""),
-            candidate("c1", "grep", ""),
+            candidate("c1", "read_image", ""),
             candidate("c2", "read", ""),
         ];
         assert_eq!(

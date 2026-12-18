@@ -3557,3 +3557,225 @@ mod undo_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod interrupt_and_stop_tests {
+    use super::super::*;
+    use serde_json::Map;
+    use std::time::Instant;
+
+    fn call(id: &str, name: &str) -> omnicrawl_core::ToolCall {
+        omnicrawl_core::ToolCall {
+            name: name.to_string(),
+            arguments: Map::new(),
+            id: id.to_string(),
+            function_name: name.to_string(),
+        }
+    }
+
+    fn running_state() -> AppState {
+        let mut state = AppState::new("prj".to_string(), "m".to_string(), ApprovalMode::Manual);
+        state.begin_turn(
+            "t1".to_string(),
+            "旧任务".to_string(),
+            Vec::new(),
+            Vec::new(),
+        );
+        state
+    }
+
+    #[test]
+    fn foreground_interrupt_keeps_the_original_message_and_offers_continue() {
+        let mut state = running_state();
+        assert!(!state.can_continue_turn());
+        state.interrupt_turn();
+        assert!(!state.turn.is_running());
+        assert_eq!(state.turn_outcome, Some(TurnOutcome::Failed));
+        assert_eq!(state.records.len(), 2);
+        match &state.records[1] {
+            Record::Failure { message, retryable } => {
+                assert_eq!(message, "已取消当前回合。");
+                assert!(!retryable, "取消不是失败重试，不能挂 [ 重试 ]");
+            }
+            other => panic!("取消提示应为失败记录，实际 {other:?}"),
+        }
+        assert_eq!(state.continue_turn_state(), ContinueTurnState::Ready);
+        assert!(state.records.iter().all(
+            |record| !matches!(record, Record::Failure { retryable: true, .. })
+        ));
+        assert_eq!(state.status.as_deref(), Some(TURN_INTERRUPTED_STATUS));
+    }
+
+    #[test]
+    fn background_interrupt_never_offers_continue() {
+        let mut state = AppState::new("prj".to_string(), "m".to_string(), ApprovalMode::Manual);
+        state.begin_background_turn("background-0".to_string());
+        // 模拟 kernel.rs 取消路径先取走 background_turn 再调用 interrupt_turn。
+        let _ = std::mem::take(&mut state.background_turn);
+        state.interrupt_turn();
+        assert_eq!(state.continue_turn_state(), ContinueTurnState::Unavailable);
+        assert!(!state.can_continue_turn());
+        assert_eq!(state.status, None);
+    }
+
+    #[test]
+    fn new_turn_failure_and_replay_all_invalidate_the_continue_entry() {
+        let mut state = running_state();
+        state.interrupt_turn();
+        state.begin_retry_turn("t2".to_string());
+        assert_eq!(state.continue_turn_state(), ContinueTurnState::Unavailable);
+
+        let mut state = running_state();
+        state.interrupt_turn();
+        state.fail_turn("更新失败".to_string());
+        assert_eq!(state.continue_turn_state(), ContinueTurnState::Unavailable);
+
+        let mut state = running_state();
+        state.interrupt_turn();
+        state.replay_history(&[]);
+        assert_eq!(state.continue_turn_state(), ContinueTurnState::Unavailable);
+        assert_eq!(state.status, None);
+
+        let mut state = running_state();
+        state.interrupt_turn();
+        state.clear_conversation();
+        assert_eq!(state.continue_turn_state(), ContinueTurnState::Unavailable);
+    }
+
+    #[test]
+    fn queued_continue_cannot_be_triggered_twice_and_is_consumed_once() {
+        let mut state = running_state();
+        state.interrupt_turn();
+        assert!(state.queue_continue_turn());
+        assert_eq!(state.continue_turn_state(), ContinueTurnState::Queued);
+        assert!(state.has_queued_continue());
+        assert!(!state.can_continue_turn());
+        assert!(!state.queue_continue_turn(), "排队后不能再次排队");
+        assert!(!state.begin_continue_turn(), "排队后不能直接重复触发");
+        assert!(state.take_queued_continue());
+        assert_eq!(state.continue_turn_state(), ContinueTurnState::Unavailable);
+        assert!(!state.take_queued_continue(), "只能消费一次");
+    }
+
+    #[test]
+    fn continue_button_targets_only_the_latest_cancel_slot() {
+        let mut state = running_state();
+        state.interrupt_turn();
+        let first_slot = state.last_failure_slot().unwrap();
+        assert_eq!(
+            state.continue_button_state(first_slot),
+            ContinueTurnState::Ready
+        );
+        assert_eq!(
+            state.continue_button_state(first_slot + 1),
+            ContinueTurnState::Unavailable
+        );
+
+        // 新的前台取消取代旧的：只有最近一次能继续。
+        state.begin_retry_turn("t2".to_string());
+        state.interrupt_turn();
+        let second_slot = state.last_failure_slot().unwrap();
+        assert_eq!(
+            state.continue_button_state(first_slot),
+            ContinueTurnState::Unavailable
+        );
+        assert_eq!(
+            state.continue_button_state(second_slot),
+            ContinueTurnState::Ready
+        );
+    }
+
+    #[test]
+    fn stoppable_tools_track_execution_order_and_cleanup() {
+        let mut state = running_state();
+        let c1 = call("c1", "bash");
+        let c2 = call("c2", "read");
+        state.begin_tool_run(&c1, Instant::now());
+        state.begin_tool_run(&c2, Instant::now());
+        assert!(state.has_stoppable_tools());
+        assert_eq!(state.stoppable_tool_ids(), &["c1".to_string(), "c2".to_string()]);
+        assert_eq!(state.first_stoppable_tool(), Some("c1"));
+        assert!(state.is_tool_stoppable("c1"));
+        assert!(state.is_tool_stoppable("c2"));
+        assert!(!state.is_tool_stoppable("nope"));
+
+        let result = omnicrawl_core::ToolResult {
+            ok: true,
+            output: "ok".to_string(),
+            full_output: String::new(),
+            error_code: None,
+            retryable: false,
+        };
+        state.finish_tool_run(&c1, &result, Instant::now());
+        assert!(!state.is_tool_stoppable("c1"));
+        assert_eq!(state.first_stoppable_tool(), Some("c2"));
+
+        state.cancel_batch();
+        assert!(!state.has_stoppable_tools());
+        assert!(!state.is_tool_stoppable("c2"));
+    }
+
+    #[test]
+    fn streaming_cards_background_and_quiet_batches_are_not_stoppable() {
+        // 只有流式参数卡（尚未进入执行层）时不可停止。
+        let mut state = running_state();
+        state.apply(
+            &omnicrawl_ipc::HostEvent::ToolCallStarted(omnicrawl_ipc::bridge::ToolCallStartedPayload {
+                call_id: "stream".to_string(),
+                tool: "bash".to_string(),
+            }),
+            Instant::now(),
+        );
+        assert!(!state.has_stoppable_tools());
+        assert!(!state.is_tool_stoppable("stream"));
+
+        // 后台回合的工具不进可停止名单。
+        let mut state = AppState::new("prj".to_string(), "m".to_string(), ApprovalMode::Manual);
+        state.begin_background_turn("background-0".to_string());
+        state.begin_tool_run(&call("bg", "bash"), Instant::now());
+        assert!(!state.has_stoppable_tools());
+
+        // 子代理静默批次也不挂主会话的停止入口。
+        let mut state = running_state();
+        let _ = state.start_subagent_batch(
+            Id::Number(1),
+            vec![call("sub1", "bash"), call("sub2", "read")],
+        );
+        for call in [call("sub1", "bash"), call("sub2", "read")] {
+            state.begin_tool_run(&call, Instant::now());
+        }
+        assert!(!state.has_stoppable_tools());
+    }
+
+    #[test]
+    fn explicit_wiring_updates_and_timeout_clear_stoppable_flags() {
+        let mut state = running_state();
+        state.set_tool_stoppable("late", true);
+        assert!(state.is_tool_stoppable("late"));
+        state.set_tool_stoppable("late", false);
+        assert!(!state.is_tool_stoppable("late"));
+        // 空 id 不能参与按 call_id 停止。
+        state.set_tool_stoppable("", true);
+        assert!(!state.has_stoppable_tools());
+
+        let mut state = AppState::new(
+            "prj".to_string(),
+            "m".to_string(),
+            ApprovalMode::Auto,
+        );
+        state.begin_turn(
+            "t1".to_string(),
+            "旧任务".to_string(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let c1 = call("c1", "bash");
+        let step = state.start_batch(Id::Number(2), vec![c1.clone()]);
+        assert!(matches!(step, host::BatchStep::Execute(_)));
+        // 只给真正进入执行的 c1 挂上停止标志，然后模拟超时收口。
+        state.begin_tool_run(&c1, Instant::now());
+        assert!(state.is_tool_stoppable("c1"));
+        assert!(state.fill_tool_timeout(600));
+        assert!(!state.has_stoppable_tools());
+    }
+}

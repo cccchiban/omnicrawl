@@ -54,7 +54,7 @@ git 快照能力由宿主实现，crate 内不起子进程。
   `omnicrawl-host/src/tools/registry.rs`（含 MCP 三类的声明与适配工具），注册规则与导出数据
   仍在 `src/tool_catalog.rs` + `data/agent_tools.json`。
 - `tools/implementations.py`：实现本体在 `omnicrawl-host/src/tools/`（advisor / command / edit /
-  fetcher / finding / git / grep / image_gen / knowledge / listing / memory / monitor / read /
+  fetcher / git_native / image_gen / knowledge / memory / monitor / read /
   read_image / sample / tts / web_search / web_transport / write / windows）；判定面
   （清单投影、`ask_user` 入参、记忆 `scope`）在 `src/tool_impl.rs`。
 - `toolkit/tools.py` 的执行函数绑定：同一张注册表按 `agent_tools.json` 绑定；内核向模型声明的

@@ -48,14 +48,7 @@ pub const MEMORY_TOOL_OPERATIONS: [&str; 5] = [
     "memory_write",
     "memory_delete",
 ];
-pub const KB_TOOL_OPERATIONS: [&str; 6] = [
-    "worklog_search",
-    "worklog_read",
-    "worklog_write",
-    "worklog_append",
-    "worklog_list",
-    "worklog_delete",
-];
+pub const KB_TOOL_OPERATIONS: [&str; 1] = ["worklog"];
 
 /// 文件变更工具：展示变更统计与预览，而不是采样后的原始输出。
 pub const FILE_CHANGE_OPERATIONS: [&str; 2] = ["write_file", "Edit_file"];
@@ -359,7 +352,7 @@ pub fn tool_summary(tool_name: &str, arguments: &Value, result_text: &str) -> St
     let operation = operation_of(name);
     let args = arguments_object(arguments);
     match operation.as_str() {
-        "list" => {
+        "list" if name.contains('.') => {
             let raw_path = compact_line(args.get("path"), MAX_PATH_CHARS);
             let path = if raw_path.is_empty() {
                 "."
@@ -388,7 +381,7 @@ pub fn tool_summary(tool_name: &str, arguments: &Value, result_text: &str) -> St
                 required_compact(&args, "path", "(未指定图片)", MAX_PATH_CHARS)
             );
         }
-        "find" | "grep" => {
+        "find" | "grep" if name.contains('.') => {
             let path = required_compact(&args, "path", ".", MAX_PATH_CHARS);
             let target = compact_line(args.get("pattern"), MAX_PATTERN_CHARS);
             let target = if target.is_empty() {
@@ -472,11 +465,19 @@ pub fn tool_summary(tool_name: &str, arguments: &Value, result_text: &str) -> St
             return name.to_string();
         }
         _ if KB_TOOL_OPERATIONS.contains(&operation.as_str()) => {
+            let action = compact_line(args.get("action"), MAX_PATTERN_CHARS);
             let detail = compact_line(
                 args.get("query").or_else(|| args.get("path")),
                 MAX_PATH_CHARS,
             );
-            return format!("{name} {detail}").trim_end().to_string();
+            let mut parts = vec![name.to_string()];
+            if !action.is_empty() {
+                parts.push(action);
+            }
+            if !detail.is_empty() {
+                parts.push(detail);
+            }
+            return parts.join(" ");
         }
         _ => {}
     }
@@ -969,14 +970,6 @@ mod tests {
             "     1: x\n     9: y\n",
         );
         assert_eq!(summary, "read a/b.py · 第 1-9 行");
-        assert_eq!(
-            tool_summary("list", &json!({"path": "src"}), "a.py\nb.py\n"),
-            "list src · 2 项"
-        );
-        assert_eq!(
-            tool_summary("list", &json!({}), "目录为空。\n"),
-            "list . · 0 项"
-        );
         assert_eq!(
             tool_summary("mcp.files.list", &json!({"path": "x"}), "a\n"),
             "mcp.files.list x · 1 项"

@@ -11,7 +11,7 @@ OmniCrawl 采用 Provider 原生支持的「顶层注册所有工具」方案：
 ## 调用流程
 
 ```text
-Provider -> 顶层 tools = [read, bash, grep, ...]（全部可见工具，压缩声明）
+Provider -> 顶层 tools = [read, bash, worklog, ...]（全部可见工具，压缩声明）
 模型 -> 直接原生调用真实工具（例如 read / bash）
 Host -> 读取 name / arguments / call_id -> 完整 Schema 校验 -> 审批 -> 执行
 Host -> role=tool 结果（tool_call_id 回填模型发起的 call_id）
@@ -75,26 +75,15 @@ Host 侧同时保留对旧式哈希函数名的宽容反查：模型若回显被
 
 命令工具的主命令允许裁剪测试/构建输出（如 `tail`、`head`、`grep`、`rg` 或 PowerShell 输出筛选），便于快速定位失败原因。Bash 启动时默认启用 `pipefail`，裁剪不得掩盖管道上游失败的真实退出码；需要完整输出时，Host 会保留首尾并给出完整日志路径，也可通过独立的 `diagnostic_command` 摘取诊断。
 
-## 结构化 git 工具
+## Shell 检索与 Git
 
-`git` 工具在工作区执行结构化 git 操作，参数不再走 shell 字符串，而是：
+`bash` 和 `powershell` 负责目录、文件名和内容检索及 Git 操作。优先用 `rg --files -g '*.rs'` 和 `rg -n worklog rust/crates`。Windows 安装包携带固定版本的 ripgrep，打包与验收步骤见 [内置 ripgrep](../rg/README.md)。
 
-- `action`：git 子命令（枚举：status/diff/log/show/add/commit/branch/checkout/stash/push/pull/reset/...）。
-- `args`：子命令标志与位置参数（`--short`、`--oneline`、`-n 20`、分支名、stash 子动词等）。
-- `message`：commit（或 annotated tag）的提交信息。
-- `paths`：工作区内相对路径，自动以 `--` 追加在命令末尾。
+`review` 模式自动放行 `git status`、`git diff`、`git log`、`git show` 等只读查询。主命令或诊断命令中出现 `git add`、`git commit`、`git push` 等变更操作会进入审查。人工确认模式逐条确认 shell 调用。只读子代理拒绝 Git 变更。
 
-执行器以 `git <action> <args> ...` 的 argv 形式直接启动子进程（不经 shell、无管道、无重定向），`cwd` 固定为工作区，并设置 `GIT_PAGER=cat`、`GIT_TERMINAL_PROMPT=0`、`GIT_EDITOR=true`；输出做首尾采样有界化。
+## 工作日志
 
-审批按 action 风险分级：
-
-- **只读**（status/diff/log/show/ls-files/rev-parse/...）：直接放行。
-- **本地变更**（add/commit/branch/stash/restore/...）：review 模式直接放行（与文件写入同档），manual 模式人工确认。
-- **高风险**（push/rebase/merge/pull/clean、reset --hard、checkout/switch -f、branch -D、tag -d/-f、stash drop/clear 等）：review 模式进入模型审查，manual 模式人工确认。
-
-执行前 Host 还会拒绝：`--git-dir`/`--work-tree`/`--no-verify` 等逃逸类参数、`config --global/--system/--file`、`archive -o/--output`、`clone`/`init` 目标目录越界、commit 缺少 `message` 且无 `--no-edit`，以及 `paths` 越出工作区。
-
-SubAgent 只读 profile 不暴露 `git` 工具；只读 git 查询通过被只读命令包装的 `bash` 完成。
+`worklog` 按 `action` 分发。先用 `search` 和 `query` 查摘要，再用 `read` 和 `path` 读全文。`list` 支持筛选，`write` 和 `append` 需要 `path` 与 `content`。`delete` 需要 `path`，在 `review` 模式下送审。搜索最多 50 条，列表最多 200 条，动作无关字段会被拒绝。无人值守白名单可分别填写 `worklog.search` 和 `worklog.read`，整项 `worklog` 会开放全部动作。
 
 ## 配置工具
 

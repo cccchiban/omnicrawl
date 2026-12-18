@@ -1070,9 +1070,6 @@ fn spawn_background_with_policy(
     command
         .args(&args[1..])
         .current_dir(root)
-        .env("LANG", "C.UTF-8")
-        .env("LC_ALL", "C.UTF-8")
-        .env("PYTHONIOENCODING", "utf-8")
         .stdin(if policy.is_some() {
             Stdio::piped()
         } else {
@@ -1080,7 +1077,12 @@ fn spawn_background_with_policy(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // 先让沙盒清空/重建环境，再落固定 UTF-8 变量，避免被 `env_clear` 清掉。
     configure(&mut command);
+    command
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("PYTHONIOENCODING", "utf-8");
     // 后台任务自成进程组：停止 / 取消时按组回收，`bash -c '… & …'` 拉起的
     // 后代也一起被终止（Windows 下由 Job Object 递归回收）。
     configure_process_group(&mut command);

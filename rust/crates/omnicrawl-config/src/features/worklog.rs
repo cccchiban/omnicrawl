@@ -1,6 +1,6 @@
 //! 工作日志开关配置（`config.toml` 的 `[worklog]` 段）。
 //!
-//! 只有一项 `enabled`：工作日志工具组（`worklog_search` 到 `worklog_delete`）整组进表或整组不进表。
+//! 只有一项 `enabled`：工作日志工具（`worklog`）整组进表或整组不进表。
 //! 读走 `core::settings::load_feature_enabled`，写走 `save_feature_enabled`——与记忆、
 //! 子代理等既有功能开关同一条链路，这里只补默认值与归一。
 //!

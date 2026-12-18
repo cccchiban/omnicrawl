@@ -94,7 +94,7 @@
         "type": "function",
         "function": {
           "name": "bash",
-          "description": "是什么：在工作区用 Git Bash 执行 POSIX Shell 命令。怎么做：需要运行测试、构建或 Unix 命令时使用；PowerShell 语法用 powershell，结构化 Git 操作用 git；主命令可自行裁剪输出。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；超长输出保留首尾并给出日志路径，失败或超时返回错误。建议：裁剪输出便于快速定位，需要完整验证过程时可保留全量输出或读取日志；pipefail 保证管道上游失败不被掩盖。",
+          "description": "是什么：在工作区用 Git Bash 执行 POSIX Shell 命令。怎么做：需要运行测试、构建、Unix 命令，或列目录、按名找文件、搜内容与 Git 操作时使用；PowerShell 语法用 powershell；优先写法：rg --files 列文件、rg -n 搜内容、git status/diff/log/commit；主命令可自行裁剪输出；长服务用 monitor。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；默认超时 120 秒，可传正整数 timeout_seconds（示例 1800）覆盖默认和统一工具超时，按调用独立计时；每条输出流最多暂存 8 MiB，超长保留首尾并给出日志路径，失败或超时返回错误。建议：裁剪输出便于快速定位，需要完整验证过程时可保留全量输出或读取日志；pipefail 保证管道上游失败不被掩盖；调用超时或停止后先核查副作用，不要自动重试。沙盒真隔离时若命令确需访问沙盒外资源或执行系统管理操作，可传 unsandboxed=true 请求以宿主身份执行；仅本次调用有效，默认由用户人工批准；在设置→沙盒开启“沙盒外自动审查”（[sandbox] escape_auto_review=true）并使用 approval.mode=review 时，主命令与诊断命令一并逐次送审，拒绝、不可用或响应异常不执行；auto 模式不等于自动同意沙盒外执行。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
           "parameters": {
             "type": "object",
             "properties": {
@@ -109,6 +109,9 @@
               "timeout_seconds": {
                 "type": "integer",
                 "minimum": 1
+              },
+              "unsandboxed": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -125,7 +128,7 @@
         "type": "function",
         "function": {
           "name": "powershell",
-          "description": "是什么：在工作区用 PowerShell 执行命令。怎么做：需要 Windows 命令、测试或构建时使用；POSIX Shell 用 bash，结构化 Git 操作用 git；主命令可自行裁剪输出。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；超长输出保留首尾并给出日志路径，失败或超时返回错误。建议：只传 PowerShell 语法并保留真实退出码；可自行裁剪输出快速定位，诊断筛选也可放独立 diagnostic_command。",
+          "description": "是什么：在工作区用 PowerShell 执行命令。怎么做：需要 Windows 命令、测试或构建，或列目录、按名找文件、搜内容与 Git 操作时使用；POSIX Shell 用 bash；等价写法：Get-ChildItem -Recurse -File、Select-String -Pattern、git；主命令可自行裁剪输出；长服务用 monitor。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；默认超时 120 秒，可传正整数 timeout_seconds（示例 1800）覆盖默认和统一工具超时，按调用独立计时；每条输出流最多暂存 8 MiB，超长保留首尾并给出日志路径，失败或超时返回错误。建议：只传 PowerShell 语法并保留真实退出码；可自行裁剪输出快速定位，诊断筛选也可放独立 diagnostic_command；调用超时或停止后先核查副作用，不要自动重试。沙盒真隔离时若命令确需访问沙盒外资源或执行系统管理操作，可传 unsandboxed=true 请求以宿主身份执行；仅本次调用有效，默认由用户人工批准；在设置→沙盒开启“沙盒外自动审查”（[sandbox] escape_auto_review=true）并使用 approval.mode=review 时，主命令与诊断命令一并逐次送审，拒绝、不可用或响应异常不执行；auto 模式不等于自动同意沙盒外执行。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
           "parameters": {
             "type": "object",
             "properties": {
@@ -140,6 +143,9 @@
               "timeout_seconds": {
                 "type": "integer",
                 "minimum": 1
+              },
+              "unsandboxed": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -709,358 +715,6 @@
     {
       "text": "",
       "expected": ""
-    }
-  ],
-  "search": {
-    "list": [
-      {
-        "arguments": {
-          "path": "."
-        },
-        "ok": true,
-        "output": ".gitignore\nnode_modules/\nnotes.md\nREADME.md\nsrc/",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "path": "src"
-        },
-        "ok": true,
-        "output": "src\\agent.py\nsrc\\deep/\nsrc\\helper.py",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "path": "src",
-          "recursive": true
-        },
-        "ok": true,
-        "output": "src\\agent.py\nsrc\\deep/\nsrc\\deep\\tool.py\nsrc\\helper.py",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "path": "README.md"
-        },
-        "ok": true,
-        "output": "README.md",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "path": "nope"
-        },
-        "ok": false,
-        "output": "路径不存在：nope",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "path": "config.toml"
-        },
-        "ok": false,
-        "output": "拒绝访问受保护路径：config.toml",
-        "code": null,
-        "retryable": false
-      }
-    ],
-    "find": [
-      {
-        "arguments": {
-          "pattern": "agent"
-        },
-        "ok": true,
-        "output": "src\\agent.py",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "*.py"
-        },
-        "ok": true,
-        "output": "src\\agent.py\nsrc\\deep\\tool.py\nsrc\\helper.py",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "tool"
-        },
-        "ok": true,
-        "output": "src\\deep\\tool.py",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "AGENT",
-          "case_sensitive": true
-        },
-        "ok": true,
-        "output": "未找到匹配结果。",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "src",
-          "kind": "directory"
-        },
-        "ok": true,
-        "output": "src/\nsrc\\deep/",
-        "code": null,
-        "retryable": false,
-        "compare": "lines_sorted"
-      },
-      {
-        "arguments": {
-          "pattern": "*.py",
-          "max_results": 1
-        },
-        "ok": true,
-        "output": "src\\agent.py\n... 已达到 max_results（1），共 3 条。完整结果已保存至：<WORKSPACE>\\.omnicrawl\\.agent_tmp\\files\\find_results_<ID>.txt",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "x",
-          "kind": "symlink"
-        },
-        "ok": false,
-        "output": "kind 仅支持 all、file 或 directory。",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": ""
-        },
-        "ok": false,
-        "output": "pattern 不能为空。",
-        "code": null,
-        "retryable": false
-      }
-    ],
-    "grep": [
-      {
-        "arguments": {
-          "pattern": "Agent"
-        },
-        "ok": true,
-        "output": "notes.md:1: Agent 说明\nsrc\\agent.py:1: class Agent:\nsrc\\deep\\tool.py:1: TOOL = 'agent'",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "Agent",
-          "count": true
-        },
-        "ok": true,
-        "output": "notes.md: 1\nsrc\\agent.py: 1\nsrc\\deep\\tool.py: 1",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "Agent",
-          "files_with_matches": true
-        },
-        "ok": true,
-        "output": "notes.md\nsrc\\agent.py\nsrc\\deep\\tool.py",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "def run",
-          "context_lines": 1
-        },
-        "ok": true,
-        "output": "src\\agent.py-1- class Agent:\nsrc\\agent.py:2:     def run(self):\nsrc\\agent.py-3-         return self.tools",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "Agent",
-          "include": "*.py"
-        },
-        "ok": true,
-        "output": "src\\agent.py:1: class Agent:\nsrc\\deep\\tool.py:1: TOOL = 'agent'",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "Agent",
-          "exclude": "*.py"
-        },
-        "ok": true,
-        "output": "notes.md:1: Agent 说明",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "self.tools",
-          "use_regex": false
-        },
-        "ok": true,
-        "output": "src\\agent.py:3:         return self.tools",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "AGENT",
-          "case_sensitive": true
-        },
-        "ok": true,
-        "output": "未找到匹配结果。",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "agent",
-          "path": "src"
-        },
-        "ok": true,
-        "output": "src\\agent.py:1: class Agent:\nsrc\\deep\\tool.py:1: TOOL = 'agent'",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "agent",
-          "path": "src/*.py"
-        },
-        "ok": true,
-        "output": "src\\agent.py:1: class Agent:",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "Agent",
-          "max_results": 1
-        },
-        "ok": true,
-        "output": "notes.md:1: Agent 说明\n... 已达到 max_results（1），共 3 条匹配。完整结果已保存至：<WORKSPACE>\\.omnicrawl\\.agent_tmp\\files\\grep_matches_<ID>.txt",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "Agent",
-          "path": "nope"
-        },
-        "ok": false,
-        "output": "路径不存在：nope",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": "Agent",
-          "path": "*.nope"
-        },
-        "ok": false,
-        "output": "路径不存在或 glob 未匹配：*.nope",
-        "code": null,
-        "retryable": false
-      },
-      {
-        "arguments": {
-          "pattern": ""
-        },
-        "ok": false,
-        "output": "pattern 不能为空。",
-        "code": null,
-        "retryable": false
-      }
-    ]
-  },
-  "git": [
-    {
-      "arguments": {
-        "action": "frobnicate"
-      },
-      "ok": false,
-      "output": "不支持的 git 子命令：frobnicate。"
-    },
-    {
-      "arguments": {
-        "action": "status",
-        "args": [
-          "--git-dir=/tmp/x"
-        ]
-      },
-      "ok": false,
-      "output": "git 工具不允许参数：--git-dir=/tmp/x。"
-    },
-    {
-      "arguments": {
-        "action": "config",
-        "args": [
-          "--global",
-          "user.name",
-          "x"
-        ]
-      },
-      "ok": false,
-      "output": "git config 不允许修改全局/系统配置或指定 --file。"
-    },
-    {
-      "arguments": {
-        "action": "archive",
-        "args": [
-          "-o",
-          "out.zip"
-        ]
-      },
-      "ok": false,
-      "output": "git archive 不允许 -o/--output，输出只能走 stdout。"
-    },
-    {
-      "arguments": {
-        "action": "commit"
-      },
-      "ok": false,
-      "output": "commit 必须提供 message，或显式传入 --no-edit。"
-    },
-    {
-      "arguments": {
-        "action": "commit",
-        "message": 5
-      },
-      "ok": false,
-      "output": "message 必须是字符串。"
-    },
-    {
-      "arguments": {
-        "action": "add",
-        "paths": [
-          "../outside.txt"
-        ]
-      },
-      "ok": false,
-      "output": "路径越界（必须在工作区内）：../outside.txt。"
-    },
-    {
-      "arguments": {
-        "action": "status"
-      },
-      "ok": true,
-      "output": "On branch master\n\nNo commits yet\n\nnothing to commit (create/copy files and use \"git add\" to track)\n"
     }
   ]
 }

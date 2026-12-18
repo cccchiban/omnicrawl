@@ -119,6 +119,10 @@ impl Default for SandboxLimits {
 pub struct SandboxConfig {
     pub enabled: bool,
     pub mode: SandboxMode,
+    /// 沙盒外命令（`unsandboxed = true`）是否先走自动审查再执行。
+    ///
+    /// 默认 `false`：保持逐次人工批准；开启后由审查模型判定是否允许以宿主身份执行。
+    pub escape_auto_review: bool,
     /// 额外可写路径（相对路径按工作区根）。
     pub writable: Vec<String>,
     /// 额外可读路径。
@@ -138,6 +142,7 @@ impl Default for SandboxConfig {
         Self {
             enabled: false,
             mode: SandboxMode::Off,
+            escape_auto_review: false,
             writable: Vec::new(),
             readable: Vec::new(),
             net_policy: NetPolicy::Ask,
@@ -224,6 +229,12 @@ pub fn load_sandbox_config(
     if let Some(value) = text(&section, "mode", "sandbox.mode")? {
         config.mode = SandboxMode::parse(&value)?;
     }
+    config.escape_auto_review = flag(
+        &section,
+        "escape_auto_review",
+        "sandbox.escape_auto_review",
+        false,
+    )?;
 
     // `[sandbox.fs]` 在解析后是 `sandbox` 表里的 `fs` 子表，不是顶层 `"sandbox.fs"` 键。
     let fs = nested(&section, "fs")?;
@@ -310,6 +321,10 @@ pub fn save_sandbox_config(
     section.insert(
         "mode".to_string(),
         Value::String(config.mode.as_str().to_string()),
+    );
+    section.insert(
+        "escape_auto_review".to_string(),
+        Value::Boolean(config.escape_auto_review),
     );
 
     let mut fs = nested(&section, "fs")?;
@@ -502,6 +517,7 @@ mod tests {
         let (_, config) = save_roundtrip("", |config| {
             config.enabled = true;
             config.mode = SandboxMode::AppContainer;
+            config.escape_auto_review = true;
             config.writable = vec!["D:\\work\\out".to_string()];
             config.readable = vec!["C:\\tools".to_string()];
             config.net_policy = NetPolicy::Allowlist;
@@ -515,6 +531,7 @@ mod tests {
         });
         assert!(config.enabled);
         assert_eq!(config.mode, SandboxMode::AppContainer);
+        assert!(config.escape_auto_review);
         assert_eq!(config.writable, vec!["D:\\work\\out".to_string()]);
         assert_eq!(config.readable, vec!["C:\\tools".to_string()]);
         assert_eq!(config.net_policy, NetPolicy::Allowlist);
@@ -578,8 +595,25 @@ mod tests {
     fn missing_section_means_disabled() {
         let config = load_from("").expect("空配置可用");
         assert!(!config.enabled);
+        assert!(!config.escape_auto_review);
         assert!(!config.isolates());
         assert!(!config.is_dry_run());
+    }
+
+    #[test]
+    fn escape_auto_review_defaults_to_false_and_reads_explicit_value() {
+        // 缺省关闭：保持逐次人工批准，不改变既有审批通道行为。
+        assert!(!load_from("[sandbox]\nenabled = true\n").expect("应可读").escape_auto_review);
+        assert!(
+            load_from("[sandbox]\nescape_auto_review = true\n")
+                .expect("应可读")
+                .escape_auto_review
+        );
+        assert!(
+            !load_from("[sandbox]\nescape_auto_review = false\n")
+                .expect("应可读")
+                .escape_auto_review
+        );
     }
 
     #[test]
@@ -752,6 +786,18 @@ cpu_rate_percent = 0
         assert!(
             error.message().contains("landlock"),
             "{}",
+            error.message()
+        );
+
+        let error = load_from("[sandbox]\nescape_auto_review = \"yes\"\n").expect_err("应报错");
+        assert!(
+            error.message().contains("sandbox.escape_auto_review"),
+            "类型错误要点明配置项：{}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("布尔"),
+            "类型错误要说明期望类型：{}",
             error.message()
         );
 

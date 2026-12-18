@@ -42,11 +42,7 @@ pub const HIDDEN_BODY_TOOLS: &[&str] = &[
     "memory_read",
     "memory_expand_related",
     "memory_write",
-    "worklog_search",
-    "worklog_read",
-    "worklog_write",
-    "worklog_append",
-    "worklog_list",
+    "worklog",
 ];
 pub const MAX_DIFF_BODY_LINES: usize = 80;
 pub const MAX_PATH_CHARS: usize = 48;
@@ -245,6 +241,27 @@ pub fn tool_title_context(tool_name: &str, arguments: &Value, _result_text: &str
             return format!("{} 条记忆", ids.len());
         }
     }
+    if operation == "worklog" {
+        let action = arg_text(arguments, "action").trim().to_ascii_lowercase();
+        let detail = if action == "search" {
+            arg_text(arguments, "query").trim().to_string()
+        } else {
+            let path = arg_text(arguments, "path").trim().to_string();
+            if path.is_empty() {
+                arg_text(arguments, "query").trim().to_string()
+            } else {
+                path
+            }
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if !action.is_empty() {
+            parts.push(action);
+        }
+        if !detail.is_empty() {
+            parts.push(compact_title_value(&detail, 48));
+        }
+        return parts.join(" ");
+    }
     String::new()
 }
 
@@ -326,7 +343,7 @@ fn workspace_tool_title(
     let mut rendered = StyledText::new();
     rendered.push("● ", status_color(status));
     match operation {
-        "list" => {
+        "list" if display_name.contains('.') => {
             let raw_path = arg_text(arguments, "path");
             let path = if raw_path.is_empty() {
                 "."
@@ -373,7 +390,7 @@ fn workspace_tool_title(
             );
             rendered.push(" · 图片", TEXT_MUTED);
         }
-        "find" | "grep" => {
+        "find" | "grep" if display_name.contains('.') => {
             let raw_path = arg_text(arguments, "path");
             let path = if raw_path.is_empty() {
                 "."
@@ -1174,9 +1191,11 @@ mod tests {
         assert!(tool_disclosure_body("memory_write", &json!({}), "内容")
             .plain()
             .is_empty());
-        assert!(tool_disclosure_body("worklog_search", &json!({}), "内容")
-            .plain()
-            .is_empty());
+        assert!(
+            tool_disclosure_body("worklog", &json!({"action": "search"}), "内容")
+                .plain()
+                .is_empty()
+        );
         assert_eq!(
             tool_disclosure_body("bash", &json!({}), "out").plain(),
             "out"
@@ -1248,7 +1267,7 @@ mod tests {
    3: c"
         );
         // 记忆/工作日志正文完全不展示：不留在 ToolCard 里。
-        assert_eq!(stored_result_text("worklog_search", "很长的一篇笔记"), "");
+        assert_eq!(stored_result_text("worklog", "很长的一篇笔记"), "");
         assert_eq!(stored_result_text("memory_read", "很长的一条记忆"), "");
         // 普通工具仍需完整正文。
         assert_eq!(stored_result_text("bash", "第一行

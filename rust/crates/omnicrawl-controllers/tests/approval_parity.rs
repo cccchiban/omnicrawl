@@ -53,22 +53,6 @@ fn approval_constants_match_python() {
             .expect("text")
     );
     assert_eq!(
-        approval::GIT_TOOL_NAME,
-        expected["git_tool_name"].as_str().expect("text")
-    );
-    assert_eq!(
-        approval::GIT_TIER_READONLY,
-        expected["git_tier_readonly"].as_str().expect("text")
-    );
-    assert_eq!(
-        approval::GIT_TIER_LOCAL,
-        expected["git_tier_local"].as_str().expect("text")
-    );
-    assert_eq!(
-        approval::GIT_TIER_HIGH,
-        expected["git_tier_high"].as_str().expect("text")
-    );
-    assert_eq!(
         approval::SHELL_RISK_REVIEW,
         expected["shell_risk_review"].as_str().expect("text")
     );
@@ -86,18 +70,6 @@ fn approval_constants_match_python() {
     assert_eq!(
         sorted(&approval::GIT_READ_ONLY_SUBCOMMANDS),
         strings(&expected["git_read_only_subcommands"])
-    );
-    assert_eq!(
-        sorted(&approval::GIT_HIGH_RISK_ACTIONS),
-        strings(&expected["git_high_risk_actions"])
-    );
-    assert_eq!(
-        sorted(&approval::GIT_MIXED_ACTIONS),
-        strings(&expected["git_mixed_actions"])
-    );
-    assert_eq!(
-        sorted(&approval::GIT_INTENT_KEYS),
-        strings(&expected["git_intent_keys"])
     );
     assert_eq!(
         sorted(&approval::DELETE_INTENT_KEYS),
@@ -145,11 +117,6 @@ fn approval_names_match_python() {
         let label = case["label"].as_str().expect("label");
         let name = case["name"].as_str().expect("name");
         assert_eq!(
-            approval::is_git_tool_call(name),
-            case["is_git"].as_bool().expect("is_git"),
-            "git 工具识别（{label}）"
-        );
-        assert_eq!(
             approval::is_shell_command_tool_call(name),
             case["is_shell"].as_bool().expect("is_shell"),
             "shell 工具识别（{label}）"
@@ -171,32 +138,66 @@ fn approval_schema_detection_matches_python() {
 }
 
 #[test]
-fn approval_git_tier_matches_python() {
-    let data = approval_section();
-    for case in data["git_tier"].as_array().expect("cases") {
-        let label = case["label"].as_str().expect("label");
+fn shell_git_mutations_are_reviewed() {
+    for command in [
+        "git add a",
+        "git -C 'two words' commit -m x",
+        "git symbolic-ref HEAD refs/heads/dev",
+        "& 'git.exe' 'push'",
+    ] {
         assert_eq!(
-            approval::git_action_tier(&object(&case["arguments"])),
-            case["expected"].as_str().expect("expected"),
-            "git 风险档（{label}）"
+            approval::classify_shell_command(command),
+            approval::SHELL_RISK_REVIEW,
+            "{command}"
         );
     }
-}
-
-#[test]
-fn approval_git_mutation_matches_python() {
-    let data = approval_section();
-    for case in data["git_mutation"].as_array().expect("cases") {
-        let label = case["label"].as_str().expect("label");
-        assert_eq!(
-            approval::is_git_mutation_tool_call(
-                case["name"].as_str().expect("name"),
-                &object(&case["arguments"])
-            ),
-            case["expected"].as_bool().expect("expected"),
-            "git 变更判定（{label}）"
-        );
-    }
+    assert_eq!(
+        approval::decide(
+            "powershell",
+            "",
+            "{}",
+            &object(&serde_json::json!({"command":"git status", "diagnostic_command":"git push"})),
+            ApprovalMode::Review
+        ),
+        ApprovalDecision::Review
+    );
+    assert_eq!(
+        approval::classify_shell_command("git push origin main"),
+        approval::SHELL_RISK_REVIEW
+    );
+    assert_eq!(
+        approval::classify_shell_command("git status --short"),
+        approval::SHELL_RISK_SAFE
+    );
+    assert_eq!(
+        approval::classify_shell_command("git -C sub commit -m x"),
+        approval::SHELL_RISK_REVIEW
+    );
+    assert_eq!(
+        approval::classify_shell_command("git status && git push"),
+        approval::SHELL_RISK_REVIEW
+    );
+    let shell_schema = r#"{"properties":{"command":{"type":"string"}}}"#;
+    assert_eq!(
+        approval::decide(
+            "bash",
+            "运行 shell 命令",
+            shell_schema,
+            &object(&serde_json::json!({"command": "git push origin main"})),
+            ApprovalMode::Review
+        ),
+        ApprovalDecision::Review
+    );
+    assert_eq!(
+        approval::decide(
+            "bash",
+            "运行 shell 命令",
+            shell_schema,
+            &object(&serde_json::json!({"command": "git status --short"})),
+            ApprovalMode::Review
+        ),
+        ApprovalDecision::Approve
+    );
 }
 
 #[test]

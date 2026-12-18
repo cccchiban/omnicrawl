@@ -15,7 +15,7 @@ use windows_sys::Win32::Security::{
     FreeSid, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectCpuRateControlInformation,
+    CreateJobObjectW, JobObjectCpuRateControlInformation,
     JobObjectExtendedLimitInformation, SetInformationJobObject,
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
@@ -23,8 +23,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, TerminateProcess, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+    CreateProcessW, TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
@@ -219,9 +219,12 @@ impl Isolation {
         // 沙盒内 bash 由自带的 `omnicrawl-brush.exe` 解释（Git Bash 在容器里起不来）。
         // 它通常和主程序装在同一个安装目录（如 `...\@omnicrawl\cli-win32-x64\host\`），
         // 那个目录对容器默认不可读，直接 spawn 会以「拒绝访问 (os error 5)」失败（退出码 126）。
+        // 桌面端单文件分发没有旁路文件时，`find_sandboxed_bash` 会在这里把内嵌副本释放到
+        // `%LOCALAPPDATA%\OmniCrawl\runtime\`，返回的释放路径同样由下面授阅读执行权与祖先遍历权。
         // 这里只给这**一个文件**授读取执行权，并给它的祖先目录补只遍历权：全是不可继承 ACE，
         // 走快速路径毫秒级，不触碰无关子树。
         prepare_sandbox_bash(sid);
+        prepare_bundled_ripgrep(sid);
 
         // 解释器根目录：`node`/`npm`/`python`/`cargo` 常装在用户目录下，容器默认读不到。
         //
@@ -445,7 +448,7 @@ impl Isolation {
     /// 另附一个 [`Terminator`]：子进程交给等待线程后，停止路径仍要能终止它。
     pub fn spawn_streamed(&self, args: &[String]) -> io::Result<Streamed> {
         let (child, stdout_read, stderr_read) = self.spawn_raw(args)?;
-        let terminator = Terminator::duplicate(child.process_handle())?;
+        let terminator = Terminator::duplicate(&child)?;
         // SAFETY: 两个读端由本函数独占，转换后由 `File` 负责关闭，不会重复关闭。
         let stdout = unsafe { std::fs::File::from_raw_handle(stdout_read.into_inner() as _) };
         // SAFETY: 同上。
@@ -493,7 +496,7 @@ impl Isolation {
             }
         }
 
-        let job = self.create_job().map_err(other)?;
+        let job = Self::create_job(&self.limits).map_err(other)?;
         // 能力结构体必须活到 `CreateProcessW` 返回：属性列表只存指针，不复制内容。
         // 无能力（`capabilities` 为空）时 `CapabilityCount = 0`，容器完全断网。
         let mut capability_attrs = self.capability_attributes();
@@ -533,7 +536,10 @@ impl Isolation {
                 std::ptr::null(),
                 std::ptr::null(),
                 1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | CREATE_NO_WINDOW
+                    | CREATE_SUSPENDED,
                 environment.as_mut_ptr() as *const c_void,
                 directory.as_ptr(),
                 &info as *const STARTUPINFOEXW as *const STARTUPINFOW,
@@ -553,40 +559,19 @@ impl Isolation {
             return Err(describe_create_error(create_error));
         }
 
-        // 线程句柄用不上；进程句柄与 Job 由 `SandboxChild` 持有。
-        // SAFETY: 两个句柄都刚由 CreateProcessW 输出，各关闭一次。
-        unsafe { CloseHandle(process_info.hThread) };
+        let thread = OwnedHandle::new(process_info.hThread);
         let process = OwnedHandle::new(process_info.hProcess)
             .ok_or_else(|| io::Error::other("CreateProcessW 未返回进程句柄"))?;
-
-        // 实测 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 会让 `CreateProcessW` 以
-        // `ERROR_INVALID_HANDLE` 失败，因此统一改为创建后纳入。风险窗口是创建到 `Assign`
-        // 之间的几微秒：此时进程已在容器里（读不到用户目录），只是尚未受 Job 限额约束。
-        if let Some(job) = job.as_ref() {
-            // SAFETY: 两个句柄均有效。
-            let assigned = unsafe { AssignProcessToJobObject(job.get(), process.get()) };
-            if assigned == 0 {
-                let code = last_error();
-                // 起得来但管不住的后代比不隔离更危险：直接拒绝这条命令。
-                // SAFETY: 进程已创建，终止后句柄仍归本函数关闭。
-                unsafe { TerminateProcess(process.get(), 1) };
-                return Err(other(io_error("把沙盒进程纳入 Job", code)));
-            }
-        }
-
-        Ok((
-            SandboxChild {
-                process,
-                job,
-                pid: process_info.dwProcessId,
-                exited: None,
-            },
-            stdout_read,
-            stderr_read,
-        ))
+        let Some(thread) = thread else {
+            unsafe { TerminateProcess(process.get(), 1) };
+            return Err(io::Error::other("CreateProcessW 未返回线程句柄"));
+        };
+        // 此处的 AppContainer 不能使用 JOB_LIST，先挂起再纳入 Job。
+        let child = attach_and_resume(process, thread, job, process_info.dwProcessId)?;
+        Ok((child, stdout_read, stderr_read))
     }
 
-    pub(super) fn create_job(&self) -> Result<Option<OwnedHandle>, String> {
+    pub(super) fn create_job(limits: &SandboxLimits) -> Result<Arc<OwnedHandle>, String> {
         // SAFETY: 名字与属性都为空，得到匿名 Job。
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         let Some(job) = OwnedHandle::new(raw) else {
@@ -595,13 +580,13 @@ impl Isolation {
 
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if self.limits.max_processes > 0 {
+        if limits.max_processes > 0 {
             info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-            info.BasicLimitInformation.ActiveProcessLimit = self.limits.max_processes;
+            info.BasicLimitInformation.ActiveProcessLimit = limits.max_processes;
         }
-        if self.limits.max_memory_mb > 0 {
+        if limits.max_memory_mb > 0 {
             info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-            info.JobMemoryLimit = (self.limits.max_memory_mb as usize) * 1024 * 1024;
+            info.JobMemoryLimit = (limits.max_memory_mb as usize) * 1024 * 1024;
         }
         // SAFETY: 结构体按 Win32 定义零值初始化后逐字段赋值；大小按类型给出。
         let ok = unsafe {
@@ -616,12 +601,12 @@ impl Isolation {
             return Err(io_error("设置 Job 限额", last_error()));
         }
 
-        if self.limits.cpu_rate_percent > 0 {
+        if limits.cpu_rate_percent > 0 {
             let mut rate: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
             rate.ControlFlags =
                 JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
             // 单位是 1/100 百分比：50% → 5000。
-            rate.Anonymous.CpuRate = self.limits.cpu_rate_percent.min(100) * 100;
+            rate.Anonymous.CpuRate = limits.cpu_rate_percent.min(100) * 100;
             // SAFETY: 同上。CPU 速率不被支持时（部分容器/虚拟化环境）不致命，忽略即可。
             unsafe {
                 SetInformationJobObject(
@@ -632,7 +617,7 @@ impl Isolation {
                 )
             };
         }
-        Ok(Some(job))
+        Ok(Arc::new(job))
     }
 }
 
@@ -661,7 +646,8 @@ fn ensure_writable_directory(path: &Path) -> Result<(), String> {
 /// 让容器能读到、能执行 `find_sandboxed_bash` 选中的 `omnicrawl-brush.exe`。
 ///
 /// 只授权那一个可执行文件（不可继承 ACE）加它祖先目录的只遍历权：安装目录/`target/`
-/// 往往很大，若改成对目录做可继承授予会把整棵目录树重算一遍继承。
+/// 往往很大，若改成对目录做可继承授予会把整棵目录树重算一遍继承。桌面端内嵌副本释放到
+/// `%LOCALAPPDATA%\OmniCrawl\runtime\` 的路径也走同一套授权（释放发生在这次查找里）。
 fn prepare_sandbox_bash(sid: *mut c_void) {
     let Some(executable) =
         crate::tools::command::find_sandboxed_bash(&|name| std::env::var(name).ok())
@@ -681,9 +667,122 @@ fn prepare_sandbox_bash(sid: *mut c_void) {
     }
 }
 
+fn prepare_bundled_ripgrep(sid: *mut c_void) {
+    let Some(dir) = crate::tools::bundled_rg::bundled_rg_dir() else {
+        return;
+    };
+    grant_ancestors(&dir, sid, &mut Vec::new());
+    for path in [&dir, &dir.join("rg.exe")] {
+        if !has_access(path, sid, READ_EXECUTE) {
+            if let Err(error) = grant(path, sid, READ_EXECUTE, false) {
+                eprintln!("[sandbox] 无法授予 {} 只读执行权：{error}", path.display());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "由 rust/scripts/smoke-ripgrep.ps1 在一次性安装目录运行"]
+    fn appcontainer_smoke_bundled_rg_in_both_shells() {
+        use crate::tools::command::{invocation_for_isolation, Shell};
+        let base = PathBuf::from(std::env::var_os("OMNICRAWL_RG_SMOKE_ROOT").unwrap());
+        let rg = crate::tools::bundled_rg::bundled_rg_dir().expect("找不到已校验的 rg");
+        assert_eq!(rg, base.join("rg"));
+        let workspace = base.join("workspace");
+        let temp = workspace.join("temp");
+        std::fs::create_dir_all(temp.join("home")).unwrap();
+        std::fs::write(workspace.join("sample.rs"), "// worklog smoke\n").unwrap();
+        let name = container_name(&workspace);
+        struct Profile(String);
+        impl Drop for Profile {
+            fn drop(&mut self) {
+                Isolation::destroy_container_named(&self.0);
+            }
+        }
+        let _profile = Profile(name.clone());
+        let container = Container::ensure(&name).unwrap();
+        let sid = container.sid();
+        // 测试进程没有 TUI 的授权辅助进程，只在自己的临时安装目录准备 ACL。
+        apply_grant(&base, sid, TRAVERSE_ONLY, false).unwrap();
+        apply_grant(&workspace, sid, FULL_CONTROL_FOR_SANDBOX, true).unwrap();
+        apply_grant(&base.join("omnicrawl-brush.exe"), sid, READ_EXECUTE, false).unwrap();
+        apply_grant(&rg, sid, READ_EXECUTE, true).unwrap();
+        let isolation = Isolation {
+            container,
+            temp,
+            workspace,
+            limits: SandboxLimits::default(),
+            runtimes: vec![],
+            skipped: vec![],
+            capabilities: vec![],
+            capability_owned: vec![],
+            proxy_url: Default::default(),
+            powershell: Default::default(),
+        };
+        let run = |shell, command: &str| {
+            let env = |key: &str| (key == "PATH").then(|| base.display().to_string());
+            let call = invocation_for_isolation(command, shell, &env, &isolation).unwrap();
+            let mut child = isolation.spawn(&call.args).unwrap();
+            let start = std::time::Instant::now();
+            let status = loop {
+                if let Some(status) = child.child.try_wait() {
+                    break status;
+                }
+                assert!(start.elapsed().as_secs() < 45, "{command}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let text = String::from_utf8_lossy(&child.stdout.join().unwrap()).into_owned();
+            let err = String::from_utf8_lossy(&child.stderr.join().unwrap()).into_owned();
+            eprintln!("{} ({status}) {text} {err}", call.label);
+            (status, text)
+        };
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&isolation.workspace)
+            .status()
+            .unwrap()
+            .success());
+        let (code, text) = run(Shell::Bash, "git status --short && git add sample.rs && git diff --cached && git -c user.name=Smoke -c user.email=smoke@example.invalid commit -m smoke && git log -1 --oneline");
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("sample.rs")
+                && text.contains("+// worklog smoke")
+                && text.contains("smoke")
+        );
+        assert_eq!(run(Shell::PowerShell, "git status --short").0, 0);
+        for (shell, command) in [
+            (
+                Shell::Bash,
+                "rg --version && rg --files -g '*.rs' | head -5 && rg -n worklog . | head -5",
+            ),
+            (
+                Shell::PowerShell,
+                "rg --version; rg --files -g '*.rs'; rg -n worklog . | Select-Object -First 5",
+            ),
+        ] {
+            let (code, text) = run(shell, command);
+            assert_eq!(code, 0);
+            assert!(
+                text.contains("ripgrep 14.1.1")
+                    && text.contains("sample.rs")
+                    && text.contains("1:// worklog smoke")
+            );
+        }
+        let probe = rg.join("probe.tmp");
+        let (code, _) = run(
+            Shell::PowerShell,
+            &format!(
+                "[IO.File]::WriteAllText('{}','x')",
+                probe.display().to_string().replace('\'', "''")
+            ),
+        );
+        assert_ne!(code, 0);
+        assert!(!probe.exists());
+    }
 
     /// `[sandbox.fs] writable` 指定但尚不存在的目录必须先被创建出来，否则沙盒永远写不进去。
     #[test]

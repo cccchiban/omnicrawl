@@ -152,57 +152,6 @@
       ]
     },
     {
-      "tool": "list",
-      "arguments": {
-        "path": "src"
-      },
-      "status": "成功",
-      "duration_seconds": 0.2,
-      "expanded": true,
-      "result_text": "共 12 个文件",
-      "expected_plain": "● list src · 1 项 · ✓ 成功 · 200ms",
-      "expected_spans": [
-        [
-          "green",
-          "● "
-        ],
-        [
-          "default",
-          "list"
-        ],
-        [
-          "dim",
-          " src · 1 项 · ✓ 成功 · 200ms"
-        ]
-      ]
-    },
-    {
-      "tool": "grep",
-      "arguments": {
-        "path": "src",
-        "pattern": "tool_disclosure_title"
-      },
-      "status": "调用中",
-      "duration_seconds": 0.0,
-      "expanded": true,
-      "result_text": "",
-      "expected_plain": "● grep src · 目标: tool_disclosure_title · … 调用中 · 0ms",
-      "expected_spans": [
-        [
-          "blue",
-          "● "
-        ],
-        [
-          "default",
-          "grep"
-        ],
-        [
-          "dim",
-          " src · 目标: tool_disclosure_title · … 调用中 · 0ms"
-        ]
-      ]
-    },
-    {
       "tool": "write_file",
       "arguments": {
         "path": "a.py",
@@ -424,8 +373,9 @@
       "expected_spans": []
     },
     {
-      "tool": "worklog_search",
+      "tool": "worklog",
       "arguments": {
+        "action": "search",
         "query": "q"
       },
       "result_text": "命中 3 条",

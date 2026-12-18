@@ -21,8 +21,30 @@ pub const TOOL_RESULT_CONTEXT_PREFIX: &str = "工具执行结果：";
 pub const TURN_UNDONE_EVENT_TYPE: &str = "turn_undone";
 pub const RUN_GUARD_TODO_TOOL_NAME: &str = "update_todos";
 pub const CANCELLED_TURN_DEFAULT_SUMMARY: &str = "（上一回合被取消，未生成最终回复）";
+/// 回合取消后留下的占位助手消息共用这个开头：默认摘要止于 `）`，带工具清单的摘要继续写
+/// `，已执行工具：…`，两种都算占位。
+pub const CANCELLED_TURN_SUMMARY_PREFIX: &str = "（上一回合被取消，未生成最终回复";
 pub const INTERRUPTED_TOOL_RESULT_TEXT: &str = "（已中断：回合结束前未返回结果，执行状态未知。）";
 pub const INTERRUPTED_TURN_DEFAULT_SUMMARY: &str = "（上一回合因异常中断，未生成最终回复）";
+
+/// 这条协议消息是不是取消/异常中断收尾时补的「占位助手消息」。
+///
+/// 占位只是给下一轮模型看的事件记录，不是模型真的说过的话；「从中断处续跑」
+/// （`turn_resumed`）会把它摘掉——那半截回合由同一次循环接着跑完，模型不该在
+/// 上下文里看到「上一回合被取消」这种提示。
+pub fn is_turn_abort_placeholder(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    if message.get("tool_calls").is_some() {
+        return false;
+    }
+    let Some(content) = message.get("content").and_then(Value::as_str) else {
+        return false;
+    };
+    let trimmed = content.trim();
+    trimmed == INTERRUPTED_TURN_DEFAULT_SUMMARY || trimmed.starts_with(CANCELLED_TURN_SUMMARY_PREFIX)
+}
 
 const RUN_GUARD_PENDING_EVENTS: [&str; 5] = [
     "run_guard_continue",

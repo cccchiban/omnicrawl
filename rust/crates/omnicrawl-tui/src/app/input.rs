@@ -384,6 +384,7 @@ impl App {
         self.update_hud_workspace_hover(column, row);
         self.update_stop_button_hover(column, row);
         self.update_subagent_view_hover(column, row);
+        self.update_continue_button_hover(column, row);
         self.update_retry_button_hover(column, row);
         if !self.state.turn.is_running() {
             self.state.runtime_esc_hover = false;
@@ -450,7 +451,8 @@ impl App {
         self.state.set_retry_button_hover(hovered);
     }
 
-    /// 悬停判定：鼠标是否落在某个「立即结束」按钮上。
+    /// 悬停判定：鼠标是否落在某个卡片「停止」类按钮上（monitor 的「立即结束」或
+    /// 运行中工具的「[ 停止 ]」）。
     pub(super) fn update_stop_button_hover(&mut self, column: u16, row: u16) {
         let area = ui::layout(self.viewport, &self.state).conversation;
         if !area.contains(Position::new(column, row)) {
@@ -459,11 +461,63 @@ impl App {
         }
         let relative = usize::from(row - area.y);
         let hovered = if self.on_card_button(area, relative, column) {
-            self.monitor_call_id_at(area, relative)
+            match conversation::card_button_kind(
+                &self.state,
+                area,
+                self.state.scroll_from_bottom,
+                relative,
+            ) {
+                Some(conversation::CardButtonKind::MonitorStop) => {
+                    self.monitor_call_id_at(area, relative)
+                }
+                Some(conversation::CardButtonKind::ToolStop) => {
+                    self.tool_stop_call_id_at(area, relative)
+                }
+                _ => None,
+            }
         } else {
             None
         };
         self.state.set_stop_button_hover(hovered);
+    }
+
+    /// 悬停判定：鼠标是否落在某个「[ 继续 ]」按钮上（只认仍处于可点状态的那一个）。
+    pub(super) fn update_continue_button_hover(&mut self, column: u16, row: u16) {
+        let area = ui::layout(self.viewport, &self.state).conversation;
+        if !area.contains(Position::new(column, row)) {
+            self.state.set_continue_button_hover(false);
+            return;
+        }
+        let relative = usize::from(row - area.y);
+        let hovered = !self.on_card_button(area, relative, column)
+            && self.on_continue_button(area, relative, column)
+            && matches!(
+                conversation::hit_test(
+                    &self.state,
+                    area,
+                    self.state.scroll_from_bottom,
+                    relative
+                ),
+                Some(LineHit::ContinueTurn { index })
+                    if self.state.continue_button_state(index)
+                        == crate::state::ContinueTurnState::Ready
+            );
+        self.state.set_continue_button_hover(hovered);
+    }
+
+    /// 屏幕列是否落在该行 `[ 继续 ]` 按钮的实际字符列上。
+    pub(super) fn on_continue_button(&self, area: Rect, relative: usize, column: u16) -> bool {
+        let text = conversation::text_area(area);
+        conversation::continue_button_columns(
+            &self.state,
+            area,
+            self.state.scroll_from_bottom,
+            relative,
+        )
+        .is_some_and(|(start, width)| {
+            let column = usize::from(column.saturating_sub(text.x));
+            column >= usize::from(start) && column < usize::from(start) + usize::from(width)
+        })
     }
 
     /// 悬停判定：鼠标是否落在某个「查看会话」按钮上。
@@ -474,7 +528,14 @@ impl App {
             return;
         }
         let relative = usize::from(row - area.y);
-        let hovered = if self.on_card_button(area, relative, column) {
+        let hovered = if self.on_card_button(area, relative, column)
+            && conversation::card_button_kind(
+                &self.state,
+                area,
+                self.state.scroll_from_bottom,
+                relative,
+            ) == Some(conversation::CardButtonKind::ViewSession)
+        {
             self.subagent_view_call_id_at(area, relative)
         } else {
             None
@@ -582,16 +643,40 @@ impl App {
             return;
         }
         let relative = (row - areas.conversation.y) as usize;
-        // 标题行右缘的卡片按钮优先：先于卡片的收起/展开判定，也先于选区。
+        // 卡片按钮优先：先于卡片的收起/展开判定，也先于选区。
         if self.on_card_button(areas.conversation, relative, column) {
-            if let Some(call_id) = self.monitor_call_id_at(areas.conversation, relative) {
-                self.stop_monitor_poll(&call_id);
-                return;
+            let kind = conversation::card_button_kind(
+                &self.state,
+                areas.conversation,
+                self.state.scroll_from_bottom,
+                relative,
+            );
+            match kind {
+                Some(conversation::CardButtonKind::MonitorStop) => {
+                    if let Some(call_id) =
+                        self.monitor_call_id_at(areas.conversation, relative)
+                    {
+                        self.stop_monitor_poll(&call_id);
+                    }
+                }
+                Some(conversation::CardButtonKind::ToolStop) => {
+                    if let Some(call_id) =
+                        self.tool_stop_call_id_at(areas.conversation, relative)
+                    {
+                        self.stop_tool_call(&call_id);
+                    }
+                }
+                Some(conversation::CardButtonKind::ViewSession) => {
+                    if let Some(call_id) =
+                        self.subagent_view_call_id_at(areas.conversation, relative)
+                    {
+                        self.state.open_subagent_window(&call_id);
+                    }
+                }
+                // 按钮格子命中但已没有对应按钮（缓存过期等）：直接返回，不误触发折叠/展开。
+                None => {}
             }
-            if let Some(call_id) = self.subagent_view_call_id_at(areas.conversation, relative) {
-                self.state.open_subagent_window(&call_id);
-                return;
-            }
+            return;
         }
         let hit = conversation::hit_test(
             &self.state,
@@ -603,6 +688,11 @@ impl App {
             Some(LineHit::ToolHint { call_id }) => self.state.expand_tool(&call_id),
             Some(LineHit::ToolStop { call_id }) => self.stop_monitor_poll(&call_id),
             Some(LineHit::RetryTurn { index }) => self.retry_turn(index),
+            Some(LineHit::ContinueTurn { index }) => {
+                if self.on_continue_button(areas.conversation, relative, column) {
+                    self.continue_turn_at(index);
+                }
+            }
             Some(LineHit::ToolCard { call_id }) => {
                 // 对映 Python：缩略态点卡片无效，展开态点卡片才是收起。
                 self.state.collapse_tool(&call_id);
@@ -659,6 +749,68 @@ impl App {
                 .then_some(call_id),
             _ => None,
         }
+    }
+
+    /// 某一行所属的可停止工具卡 `call_id`（正在执行、可点 `[ 停止 ]` 的调用）。
+    pub(super) fn tool_stop_call_id_at(&self, area: Rect, relative: usize) -> Option<String> {
+        match conversation::hit_test(&self.state, area, self.state.scroll_from_bottom, relative) {
+            Some(LineHit::ToolCard { call_id }) if self.state.is_tool_stoppable(&call_id) => {
+                Some(call_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// 点击 `[ 继续 ]`：只认当前仍处于可点状态的那条失败记录（过期行不触发）。
+    pub(super) fn continue_turn_at(&mut self, index: usize) {
+        if self.state.continue_button_state(index) == crate::state::ContinueTurnState::Ready {
+            self.continue_interrupted_turn();
+        }
+    }
+
+    /// 点击运行中工具卡的 `[ 停止 ]`：按 call_id 只打断这一条调用。
+    pub(super) fn stop_tool_call(&mut self, call_id: &str) {
+        if !self.state.is_tool_stoppable(call_id) {
+            self.state.show_notice_line(
+                "该工具调用已结束或当前不可停止。",
+                Instant::now(),
+            );
+            return;
+        }
+        let stopped = self.interrupt_tool_by_id(call_id);
+        let message = if stopped {
+            format!("已请求停止工具调用 {call_id}。")
+        } else {
+            format!("工具调用 {call_id} 当前无法停止（可能已结束）。")
+        };
+        self.state.show_notice_line(message, Instant::now());
+    }
+
+    /// F8：停止最早开始的正在执行工具（接线层实现 `interrupt_tool`）。
+    ///
+    /// 审批/提问面板开着时不抢键，避免误触；没有可停止工具时只给一行提示。
+    pub(super) fn interrupt_running_tool(&mut self) {
+        if self.kernel_lost || self.settings.is_some() {
+            return;
+        }
+        if self.state.waiting().is_some()
+            || self.state.net_approval.is_some()
+            || self.state.escape_approval.is_some()
+        {
+            return;
+        }
+        if !self.state.has_stoppable_tools() {
+            self.state
+                .show_notice_line("当前没有正在执行且可停止的工具。", Instant::now());
+            return;
+        }
+        let stopped = self.interrupt_tool();
+        let message = if stopped {
+            "已请求停止最早开始的工具调用。".to_string()
+        } else {
+            "当前没有可停止的工具调用（可能已结束）。".to_string()
+        };
+        self.state.show_notice_line(message, Instant::now());
     }
 
     /// 某一行所属的子代理调用卡 `call_id`（只有派发过批次的卡才算）。
@@ -758,6 +910,10 @@ impl App {
             // 生成期间按 Enter 排队（FIFO），空闲时直接提交：与 Python
             // `_submit_composer_text` 的分叉一致。
             KeyCode::Enter => self.submit_or_queue(),
+            // 前台取消后的快捷恢复：仅最近一次有效前台取消、且当前没有活动回合时生效。
+            KeyCode::F(6) => self.continue_interrupted_turn(),
+            // F8：停止最早开始的正在执行工具（审批/提问面板会先吃掉按键）。
+            KeyCode::F(8) => self.interrupt_running_tool(),
             KeyCode::Char('j') if ctrl => self.state.composer.newline(),
             KeyCode::Char('l') if ctrl => {
                 self.state.clear_conversation();

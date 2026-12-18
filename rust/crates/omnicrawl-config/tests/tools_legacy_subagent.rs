@@ -116,3 +116,23 @@ fn unknown_tool_key_still_errors() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn removed_core_tools_are_dropped_on_load_but_rejected_for_new_writes() {
+    let root = temp_root("removed");
+    let (env, _) = seed(
+        &root,
+        "[tools]\nlist = false\nfind = false\ngrep = false\nread = false\n",
+    );
+    let switches = tools::load_tool_switches(&env, None).expect("旧配置仍能加载");
+    assert_eq!(switches.len(), tools::TOOL_SWITCH_KEYS.len());
+    for name in ["list", "find", "grep"] {
+        assert!(!switches.contains_key(name), "{name} 不应出现在开关表里");
+        assert!(
+            tools::validate_tool_switch_name(name).is_err(),
+            "{name} 不应被新写入校验接受"
+        );
+    }
+    assert_eq!(switches.get("read"), Some(&false), "其余工具照常生效");
+    let _ = std::fs::remove_dir_all(&root);
+}

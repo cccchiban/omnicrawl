@@ -544,6 +544,38 @@ fn handshake(host: &mut Host, server: &StubServer, tools: Value, retry: Option<i
 }
 
 #[test]
+fn read_only_shell_filters_mutations_before_dispatch() {
+    let args = json!({"tasks":[{"description":"只读检查","prompt":"查看状态","subagent_type":"review"}]});
+    let server = StubServer::spawn(vec![
+        ok_stream(tool_call_stream("subagent_run", &args.to_string())),
+        ok_stream(multi_tool_call_stream(&[
+            ("bash", r#"{"command":"git status --short"}"#),
+            ("bash", r#"{"command":"git push origin main"}"#),
+            ("bash", r#"{"command":"rg -n worklog ."}"#),
+        ])),
+        ok_stream(text_stream(CHILD_TEXT)),
+        ok_stream(text_stream(PARENT_TEXT)),
+    ]);
+    let (root, workspace, agents, config) = prepare_root("shell-readonly", "[subagents]\nenabled = true\n");
+    let mut host = Host::start(&workspace, &agents, &config);
+    handshake(&mut host, &server, json!([
+        {"type":"function","function":{"name":"bash"}},
+        {"type":"function","function":{"name":"subagent_run"}}
+    ]), None);
+    host.run_turn("检查仓库");
+    host.shutdown();
+    assert_eq!(host.batches.len(), 1);
+    assert_eq!(host.batches[0].1, ["bash", "bash"]);
+    let results = host.notifications("subagent.event", Some("subagent.tool.completed"));
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["params"]["payload"]["ok"], true);
+    assert_eq!(results[1]["params"]["payload"]["ok"], false);
+    assert!(results[1]["params"]["payload"]["output"].as_str().unwrap().contains("Git 子命令"));
+    assert_eq!(results[2]["params"]["payload"]["ok"], true);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn kernel_runs_subagent_with_host_tool_batch() {
     let tool_arguments = json!({
         "tasks": [{
@@ -572,7 +604,7 @@ fn kernel_runs_subagent_with_host_tool_batch() {
         &server,
         json!([
             {"type": "function", "function": {"name": "read"}},
-            {"type": "function", "function": {"name": "grep"}},
+            {"type": "function", "function": {"name": "bash"}},
             {"type": "function", "function": {"name": "subagent_run"}}
         ]),
         &session_root,

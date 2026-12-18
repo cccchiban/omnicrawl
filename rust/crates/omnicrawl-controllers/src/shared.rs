@@ -62,12 +62,9 @@ pub const CONTINUE_LAST_TASK_TEXTS: [&str; 10] = [
     "continue",
 ];
 
-pub const READ_ONLY_UNDO_TOOLS: [&str; 9] = [
-    "list",
-    "find",
+pub const READ_ONLY_UNDO_TOOLS: [&str; 6] = [
     "read",
     "read_image",
-    "grep",
     "recall_session_evidence",
     "memory_search",
     "memory_read",
@@ -132,6 +129,10 @@ pub fn unknown_tool_result(requested_name: &str, active_tools: &[&str]) -> ToolR
         ..ToolResult::default()
     }
 }
+
+/// 超时结果给模型的操作建议：长命令显式设时限或用后台 monitor，先核查副作用再重试。
+pub const TIMEOUT_ADVICE: &str =
+    " 若是长命令，请显式传入 timeout_seconds，或改用 monitor 在后台运行；重试或继续前请先核查是否已产生副作用。";
 
 pub fn tool_timeout_result(timeout_seconds: i64, hint: &str) -> ToolResult {
     let mut output = format!(

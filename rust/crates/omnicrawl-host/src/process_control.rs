@@ -14,7 +14,66 @@
 //! 函数由所有 Unix C 运行时无条件提供，与 Windows 侧声明 `windows-sys` 的用法
 //! 保持同一风格。
 
+use std::collections::VecDeque;
 use std::process::Child;
+
+/// 单条输出流的暂存上限；超出后保留头尾并插入 ASCII 截断标记。
+const OUTPUT_BUFFER_LIMIT: usize = 8 * 1024 * 1024;
+const OUTPUT_HEAD_BYTES: usize = 4 * 1024 * 1024;
+const OUTPUT_TRUNCATION_MARKER: &[u8] = b"\n[... output truncated ...]\n";
+const OUTPUT_TAIL_BYTES: usize =
+    OUTPUT_BUFFER_LIMIT - OUTPUT_HEAD_BYTES - OUTPUT_TRUNCATION_MARKER.len();
+
+/// 命令输出的有界原始字节缓冲：小输出原样保留，超限后只留头尾加截断标记。
+#[derive(Debug, Default)]
+pub(crate) struct CommandOutputBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl CommandOutputBuffer {
+    pub(crate) fn push(&mut self, mut bytes: &[u8]) {
+        if !self.truncated {
+            if self.head.len() + bytes.len() <= OUTPUT_BUFFER_LIMIT {
+                self.head.extend_from_slice(bytes);
+                return;
+            }
+            self.truncated = true;
+            if self.head.len() > OUTPUT_HEAD_BYTES {
+                let excess = self.head.split_off(OUTPUT_HEAD_BYTES);
+                self.head.shrink_to_fit();
+                self.push_tail(&excess);
+            } else if self.head.len() < OUTPUT_HEAD_BYTES {
+                let take = (OUTPUT_HEAD_BYTES - self.head.len()).min(bytes.len());
+                self.head.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+            }
+        }
+        self.push_tail(bytes);
+    }
+
+    fn push_tail(&mut self, bytes: &[u8]) {
+        self.tail.extend(bytes.iter().copied());
+        let excess = self.tail.len().saturating_sub(OUTPUT_TAIL_BYTES);
+        if excess > 0 {
+            self.tail.drain(..excess);
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<u8> {
+        if !self.truncated {
+            return self.head;
+        }
+        let mut out = Vec::with_capacity(OUTPUT_BUFFER_LIMIT);
+        out.extend_from_slice(&self.head);
+        out.extend_from_slice(OUTPUT_TRUNCATION_MARKER);
+        let (front, back) = self.tail.as_slices();
+        out.extend_from_slice(front);
+        out.extend_from_slice(back);
+        out
+    }
+}
 
 #[cfg(windows)]
 mod platform {
@@ -524,5 +583,44 @@ mod tests {
         );
         kill_process_tree_by_pid(child.id());
         let _ = child.wait();
+    }
+
+    #[test]
+    fn output_buffer_preserves_small_and_exact_limit_output() {
+        let mut small = CommandOutputBuffer::default();
+        small.push(b"a\xff\x00");
+        small.push(b"b");
+        assert_eq!(small.finish(), b"a\xff\x00b");
+
+        let mut exact = CommandOutputBuffer::default();
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..(OUTPUT_BUFFER_LIMIT / chunk.len()) {
+            exact.push(&chunk);
+        }
+        let out = exact.finish();
+        assert_eq!(out.len(), OUTPUT_BUFFER_LIMIT);
+        assert!(out.iter().all(|&byte| byte == b'x'));
+    }
+
+    #[test]
+    fn output_buffer_keeps_head_tail_and_marker_when_overflowing() {
+        let mut buffer = CommandOutputBuffer::default();
+        let total = OUTPUT_BUFFER_LIMIT + 1024 * 1024;
+        let mut pushed = 0usize;
+        while pushed < total {
+            let len = (total - pushed).min(64 * 1024);
+            let chunk: Vec<u8> = (0..len).map(|i| (pushed + i) as u8).collect();
+            buffer.push(&chunk);
+            pushed += len;
+        }
+        let out = buffer.finish();
+        assert_eq!(out.len(), OUTPUT_BUFFER_LIMIT);
+        let expected_head: Vec<u8> = (0..OUTPUT_HEAD_BYTES).map(|i| i as u8).collect();
+        assert_eq!(&out[..OUTPUT_HEAD_BYTES], &expected_head[..]);
+        let marker_end = OUTPUT_HEAD_BYTES + OUTPUT_TRUNCATION_MARKER.len();
+        assert_eq!(&out[OUTPUT_HEAD_BYTES..marker_end], OUTPUT_TRUNCATION_MARKER);
+        assert!(OUTPUT_TRUNCATION_MARKER.is_ascii());
+        let expected_tail: Vec<u8> = (total - OUTPUT_TAIL_BYTES..total).map(|i| i as u8).collect();
+        assert_eq!(&out[OUTPUT_BUFFER_LIMIT - OUTPUT_TAIL_BYTES..], &expected_tail[..]);
     }
 }

@@ -778,27 +778,35 @@ impl Sandbox {
 /// 不依赖这里的准确性。
 fn command_paths(command: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for raw in command.split(|value: char| {
+    let separator = |value: char| {
         value.is_whitespace()
             || matches!(
                 value,
                 '"' | '\'' | '|' | '&' | ';' | '(' | ')' | '<' | '>' | ','
             )
-    }) {
-        let token = raw.trim();
-        if token.is_empty() {
+    };
+    let mut rest = command.trim_start_matches(separator);
+    while !rest.is_empty() {
+        let (token, tail) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
+        rest = tail.trim_start_matches(separator);
+        let env_name = |text: &str| {
+            text.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("$env:"))
+                && is_env_name(&text[5..])
+        };
+        // 赋值左侧不读取宿主旧值，右侧的变量引用仍需解析。
+        if env_name(token) && tail.trim_start().starts_with('=') {
             continue;
         }
-        collect_env_paths(token, &mut out);
         if let Some((name, value)) = token.split_once('=') {
-            let name = name.strip_prefix("$env:").unwrap_or(name);
-            if is_env_name(name) {
+            if env_name(name) || is_env_name(name) {
+                collect_env_paths(value, &mut out);
                 if looks_like_path(value) {
                     out.push(value.to_string());
                 }
                 continue;
             }
         }
+        collect_env_paths(token, &mut out);
         if token.len() < 3 {
             continue;
         }
@@ -1439,6 +1447,16 @@ mod tests {
         assert_eq!(
             sandbox.blocked_paths_in_command(r"xcopy %OMNICRAWL_SANDBOX_TEST_TARGET_DIR% .\x"),
             vec![r"C:\omnicrawl-env-target".to_string()]
+        );
+        for command in [
+            r"$env:OMNICRAWL_SANDBOX_TEST_TARGET_DIR = C:\new",
+            r"$Env:OMNICRAWL_SANDBOX_TEST_TARGET_DIR=C:\new",
+        ] {
+            assert_eq!(sandbox.blocked_paths_in_command(command), vec![r"C:\new"]);
+        }
+        assert_eq!(
+            sandbox.blocked_paths_in_command(r"$env:OTHER=$env:OMNICRAWL_SANDBOX_TEST_TARGET_DIR"),
+            vec![r"C:\omnicrawl-env-target"]
         );
         std::env::remove_var(name);
         assert!(sandbox.decisions().is_empty());

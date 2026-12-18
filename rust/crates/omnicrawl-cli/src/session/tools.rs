@@ -14,6 +14,7 @@ use omnicrawl_controllers::tool_args::is_kernel_subagent_tool;
 
 /// 工具端口：整批交给宿主执行，按调用顺序取回观察。
 pub(super) struct RemoteTools {
+    pub(super) read_only: bool,
     pub(super) conn: Rc<RefCell<Conn>>,
     pub(super) turn_id: String,
     /// 隔离根：子任务把工具批次指到 worktree 里执行；主回合与共享子任务为 `None`。
@@ -283,7 +284,7 @@ impl ToolBatchHost for RemoteTools {
         // 送审裁决就在那里发生（本批此刻还是「小登」，从不被淘汰）。
         // 只有落事件的批次参与：子代理批次的调用不进父会话，也不该按父会话的历史淘汰。
         if persist_events {
-            // 淘汰范围在这里定：记忆 / 工作日志 / `read` / `grep` 永不进送审（`prunable_tool`）。
+            // 淘汰范围在这里定：记忆 / 工作日志 / 编辑替换永不进送审；`read`、shell 与其余工具参与（`prunable_tool`）。
             // 放在内核而不是宿主，是为了让这些原文根本不离开本进程——送审负载是出网内容，
             // 「判了也大概率保留」的调用没必要先带出去再请宿主说保留。
             let batch: Vec<&AgentLoopObservation> = ordered
@@ -487,6 +488,27 @@ impl RemoteTools {
 
     /// 内核侧工具：命中即本地作答；返回 None 表示交给宿主。
     fn local_tool(&self, call: &ToolCall) -> Option<AgentLoopObservation> {
+        use omnicrawl_controllers::subagents::read_only::{
+            read_only_command_denial_reason, segment_denial_reason, READ_ONLY_COMMAND_TOOL_NAMES,
+        };
+        if self.read_only && READ_ONLY_COMMAND_TOOL_NAMES.contains(&call.name.as_str()) {
+            let shell = if call.name == "monitor" {
+                call.arguments
+                    .get("shell")
+                    .and_then(Value::as_str)
+                    .unwrap_or("powershell")
+                    .trim()
+                    .to_ascii_lowercase()
+            } else {
+                call.name.clone()
+            };
+            let reason = read_only_command_denial_reason(&call.name, &call.arguments, |segment| {
+                segment_denial_reason(segment, &shell)
+            });
+            if !reason.is_empty() {
+                return Some(self.local_observation(call, false, &reason));
+            }
+        }
         if call.name == crate::computer_use::COMPUTER_USE_TOOL_NAME {
             let (ok, output) = run_computer_use(&self.conn, &call.arguments, &call.id);
             return Some(self.local_observation(call, ok, &output));

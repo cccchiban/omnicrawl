@@ -12,13 +12,11 @@ use crate::subagents::definitions::{AgentDefinition, AgentDefinitionRegistry};
 use crate::subagents::read_only::READ_ONLY_COMMAND_TOOL_NAMES;
 use crate::subagents::verify::VERIFY_COMMAND_TOOL_NAME;
 
-/// delegated-read-only 可直接继承的只读工具。
-pub const READ_ONLY_TOOL_NAMES: [&str; 10] = [
-    "list",
-    "find",
+/// delegated-read-only 可直接继承的只读工具（旧 `list`/`find`/`grep` 已由 shell 替代表达，
+/// 这里不再放行它们自动免确认）。
+pub const READ_ONLY_TOOL_NAMES: [&str; 7] = [
     "read",
     "read_image",
-    "grep",
     "web_search",
     "memory_search",
     "memory_read",
@@ -42,7 +40,7 @@ pub const READ_ONLY_BLOCKED_TOOL_NAMES: [&str; 9] = [
     "subagent_cancel",
     "subagent_apply_worktree",
     "subagent_discard_worktree",
-    "git",
+    "worklog",
 ];
 
 /// standard 写 Agent 额外允许的写入与命令工具。
@@ -180,8 +178,6 @@ pub struct ToolSelection {
     pub names: Vec<String>,
     /// 需要套只读命令包装的工具名。
     pub wrap_read_only_command: Vec<String>,
-    /// `git` 是否需要只读包装（`false` 表示按定义要求放开完整子命令）。
-    pub wrap_read_only_git: bool,
     /// 需要清除审批要求的工具名。
     pub clear_confirmation: Vec<String>,
 }
@@ -343,20 +339,6 @@ pub fn select_profile_tools(
             selection.wrap_read_only_command.push(name);
         }
     }
-    if definition.tools.iter().any(|name| name == "git")
-        && parent_tools.iter().any(|name| name == "git")
-    {
-        selection.wrap_read_only_git = definition.git_mode != "full";
-        if selection.wrap_read_only_git
-            && !selection.clear_confirmation.contains(&"git".to_string())
-        {
-            selection.clear_confirmation.push("git".to_string());
-        }
-        if !selection.names.iter().any(|name| name == "git") {
-            selection.names.push("git".to_string());
-            selection.names.sort();
-        }
-    }
     selection
 }
 
@@ -387,7 +369,6 @@ fn filter_profile_tools(
     ToolSelection {
         names,
         wrap_read_only_command: Vec::new(),
-        wrap_read_only_git: false,
         clear_confirmation,
     }
 }

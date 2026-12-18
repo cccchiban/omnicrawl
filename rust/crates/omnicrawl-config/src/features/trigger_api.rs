@@ -35,22 +35,16 @@ pub const SESSION_MODE_PER_TRIGGER: &str = "per_trigger";
 pub const SESSION_MODE_KEYED: &str = "keyed";
 pub const SESSION_MODES: [&str; 2] = [SESSION_MODE_PER_TRIGGER, SESSION_MODE_KEYED];
 
-/// 无人值守默认工具白名单：只读 + 记忆/工作日志 + 联网检索。
-///
-/// 与 `[mqtt]` 回路同一份口径与同一批工具——两者都是「外部事件驱动、没人在终端前」，
-/// 因此默认都不给 shell、文件写入、桌面控制与子代理。要放开就显式写 `[trigger_api] tools`。
-pub const DEFAULT_TRIGGER_TOOLS: [&str; 13] = [
+/// 无人值守默认只开放工作日志搜索和读取，整项 worklog 会授权全部动作。
+pub const DEFAULT_TRIGGER_TOOLS: [&str; 10] = [
     "read",
     "read_image",
-    "list",
-    "find",
-    "grep",
     "memory_search",
     "memory_read",
     "memory_expand_related",
     "memory_write",
-    "worklog_search",
-    "worklog_read",
+    "worklog.search",
+    "worklog.read",
     "web_search",
     "fetcher",
 ];

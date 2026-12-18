@@ -248,6 +248,7 @@ pub(crate) fn sandbox_form_values(config: &SandboxConfig) -> Vec<FieldValue> {
         FieldValue::Text(config.limits.max_processes.to_string()),
         FieldValue::Text(config.limits.max_memory_mb.to_string()),
         FieldValue::Text(config.limits.cpu_rate_percent.to_string()),
+        FieldValue::Flag(config.escape_auto_review),
     ]
 }
 
