@@ -377,4 +377,3 @@ fn split_parent(path: &str) -> (String, String) {
         None => (".".to_string(), path.to_string()),
     }
 }
-

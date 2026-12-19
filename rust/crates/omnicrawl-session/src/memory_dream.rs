@@ -260,9 +260,8 @@ mod tests {
         // 刚好 24 小时仍算窗口内，多出一分钟就不再补偿整理。
         let changed_at = state.changed_at.expect("刚记过变更");
         assert!(state.is_fresh(changed_at + Duration::hours(DREAM_WINDOW_HOURS)));
-        assert!(!state.is_fresh(
-            changed_at + Duration::hours(DREAM_WINDOW_HOURS) + Duration::minutes(1)
-        ));
+        assert!(!state
+            .is_fresh(changed_at + Duration::hours(DREAM_WINDOW_HOURS) + Duration::minutes(1)));
         let _ = std::fs::remove_dir_all(&root);
     }
 

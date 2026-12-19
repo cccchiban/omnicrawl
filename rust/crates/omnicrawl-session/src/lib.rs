@@ -17,6 +17,7 @@ pub mod memory_ranking;
 pub mod memory_dream;
 pub mod worklog_dream;
 pub mod memory_store;
+pub mod memory_vector;
 pub mod naming;
 pub mod project;
 pub mod projection;
@@ -65,6 +66,10 @@ pub use memory_ranking::{
 pub use memory_store::{
     migrate_legacy_memory, MemoryMigrationResult, MemoryRecord, MemorySearchResult, MemoryStore,
     MemoryWriteRequest,
+};
+pub use memory_vector::{
+    chunk_markdown, memory_vector_index_path, MemoryEmbedder, MEMORY_VECTOR_CHUNK_MAX_CHARS,
+    MEMORY_VECTOR_DIR, MEMORY_VECTOR_INDEX_FILE,
 };
 pub use naming::{
     clean_title, event_type_from_json, new_session_id, normalize_event_type,

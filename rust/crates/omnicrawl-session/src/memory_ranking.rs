@@ -388,9 +388,7 @@ impl MemoryScorer {
         now: DateTime<FixedOffset>,
     ) -> f64 {
         match self.profiles.get(index) {
-            Some(profile) => {
-                self.score_profile(profile, entry, query, candidate_directories, now)
-            }
+            Some(profile) => self.score_profile(profile, entry, query, candidate_directories, now),
             None => 0.0,
         }
     }
@@ -432,10 +430,9 @@ impl MemoryScorer {
 
         // 使用次数与新鲜度只做同分附近的微调：相关度为 0 时不靠它把无关条目捞上来。
         let usage = (entry.touch_count.min(10) as f64) * USAGE_BOOST;
-        let age_days = ((now - entry.timestamp).num_microseconds().unwrap_or(0) as f64
-            / 1e6
-            / 86400.0)
-            .max(0.0);
+        let age_days =
+            ((now - entry.timestamp).num_microseconds().unwrap_or(0) as f64 / 1e6 / 86400.0)
+                .max(0.0);
         let freshness = (1.0 - age_days.min(30.0) / 30.0).max(0.0) * FRESHNESS_BOOST;
         let base = relevance + directory;
         if base <= 0.0 {

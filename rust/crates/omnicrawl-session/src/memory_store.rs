@@ -1,14 +1,8 @@
-//! 长期记忆的存储：索引读写与读取加深（对齐 Python `omnicrawl/state/memory.py`）。
-//!
-//! 本片落地「索引 + 读取」这条链路：`index.json` 的解析与落盘（含排序与原子替换、
-//! Windows 短重试）、`read` 的读取加深（刷新时间戳与 touch_count、重写 Markdown）、
-//! 以及记忆路径的越界防护。写入、检索入口与过期清理在后续切片接上。
-//!
-//! 未搬：`write` / `search` / `expand_related` / `clean_expired_memories` 与旧目录迁移。
+//! 长期记忆的原始索引、Markdown 正文、访问计数与向量检索。
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, FixedOffset, Local};
 use serde_json::{json, Value};
@@ -22,9 +16,9 @@ use crate::memory::{
 use crate::memory_ranking::{
     classify_storage_directory, directories_overlap, make_summary, merge_memory_content,
     normalize_for_compare, score_related_entry, text_similarity, DocumentProfile, MemoryScorer,
-    SearchQuery,
-    DEFAULT_STORAGE_DIRECTORIES,
+    SearchQuery, DEFAULT_STORAGE_DIRECTORIES,
 };
+use crate::memory_vector::MemoryEmbedder;
 
 /// 候选记忆摘要，供模型先低成本判断是否需要读取全文。
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +57,7 @@ pub struct MemoryStore {
     root: PathBuf,
     index_path: PathBuf,
     policy: DurableWritePolicy,
+    embedder: Option<Arc<dyn MemoryEmbedder>>,
 }
 
 impl MemoryStore {
@@ -76,6 +71,7 @@ impl MemoryStore {
             index_path: root.join("index.json"),
             root,
             policy,
+            embedder: None,
         }
     }
 
@@ -83,33 +79,66 @@ impl MemoryStore {
         &self.root
     }
 
+    /// 挂载记忆向量化执行器：搜索、读取与写后同步/失效会走持久化向量索引。
+    pub fn with_embedder(mut self, embedder: Arc<dyn MemoryEmbedder>) -> Self {
+        self.embedder = Some(embedder);
+        self
+    }
+
+    pub(crate) fn memory_embedder(&self) -> Option<&Arc<dyn MemoryEmbedder>> {
+        self.embedder.as_ref()
+    }
+
+    pub(crate) fn durable_policy(&self) -> &DurableWritePolicy {
+        &self.policy
+    }
+
     /// 读取指定记忆全文，并对实际读到的记忆执行加深回忆。
+    ///
+    /// 挂载嵌入器且向量库里有校验通过的完整正文时优先从向量库读回；否则回退 Markdown 文件。
     pub fn read(&self, memory_ids: &[Value]) -> Result<Vec<MemoryRecord>, SessionStoreError> {
         let ids = crate::memory::dedupe_strings(memory_ids);
         if ids.is_empty() {
             return Ok(Vec::new());
         }
 
-        let touched = self.touch_entries(&ids)?;
+        let mut preferred = self.vector_backed_bodies(&ids);
+        let using_vectors = !preferred.is_empty();
+        let mut entries = self.load_entries()?;
+        let now = Local::now().fixed_offset();
         let mut records = Vec::new();
-        for memory_id in &ids {
-            let Some(entry) = touched
-                .iter()
-                .find(|(key, _)| key == memory_id)
-                .map(|(_, entry)| entry)
-            else {
+        for id in ids {
+            let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
                 continue;
             };
-            let path = self.memory_path(entry)?;
-            if !path.is_file() {
-                continue;
-            }
+            let content = if let Some(content) = preferred.remove(&id) {
+                content
+            } else {
+                let path = self.memory_path(entry)?;
+                if !path.is_file() {
+                    continue;
+                }
+                let content = read_markdown_body(&path)?;
+                let markdown = format_memory_markdown(now, &entry.related_directories, &content);
+                std::fs::write(&path, markdown).map_err(|error| {
+                    SessionStoreError::new(format!("写入记忆文件失败：{}，{error}", path.display()))
+                })?;
+                content
+            };
+            entry.timestamp = now;
+            entry.touch_count += 1;
             records.push(MemoryRecord {
-                id: entry.id.clone(),
-                timestamp: entry.timestamp,
+                id,
+                timestamp: now,
                 related_directories: entry.related_directories.clone(),
-                content: read_markdown_body(&path)?,
+                content,
             });
+        }
+        if !records.is_empty() {
+            self.save_entries(&mut entries)?;
+            if using_vectors {
+                self.touch_snapshot(&entries);
+            }
         }
         Ok(records)
     }
@@ -189,38 +218,6 @@ impl MemoryStore {
         Ok(path)
     }
 
-    /// 读出这些记忆并把「最近用过」记下来：刷新时间戳、touch_count + 1、重写 Markdown。
-    fn touch_entries(
-        &self,
-        memory_ids: &[String],
-    ) -> Result<Vec<(String, MemoryIndexEntry)>, SessionStoreError> {
-        let mut entries = self.load_entries()?;
-        let mut touched: Vec<(String, MemoryIndexEntry)> = Vec::new();
-        let now = Local::now().fixed_offset();
-        for entry in entries.iter_mut() {
-            if !memory_ids.iter().any(|memory_id| memory_id == &entry.id) {
-                continue;
-            }
-            let path = self.memory_path(entry)?;
-            if !path.is_file() {
-                continue;
-            }
-            entry.timestamp = now;
-            entry.touch_count += 1;
-            let content = read_markdown_body(&path)?;
-            let markdown = format_memory_markdown(now, &entry.related_directories, &content);
-            std::fs::write(&path, markdown).map_err(|error| {
-                SessionStoreError::new(format!("写入记忆文件失败：{}，{error}", path.display()))
-            })?;
-            touched.push((entry.id.clone(), entry.clone()));
-        }
-
-        if !touched.is_empty() {
-            self.save_entries(&mut entries)?;
-        }
-        Ok(touched)
-    }
-
     pub fn to_search_result(&self, entry: &MemoryIndexEntry) -> MemorySearchResult {
         MemorySearchResult {
             id: entry.id.clone(),
@@ -280,9 +277,24 @@ impl MemoryStore {
 
     /// 按查询文本和候选目录返回摘要，不读取完整记忆正文。
     ///
-    /// 没有查询文本也没有候选目录时返回全部候选（按新鲜度与使用次数排序），
-    /// 便于调用方先看一眼有哪些记忆。
+    /// 挂载嵌入器且向量库完整可用时走全库分块语义召回；否则退回本地规则打分
+    /// （没有查询文本也没有候选目录时仍按新鲜度与使用次数返回全部候选）。
     pub fn search(
+        &self,
+        query: &str,
+        candidate_directories: &[Value],
+        max_results: u32,
+    ) -> Result<Vec<MemorySearchResult>, SessionStoreError> {
+        if self.embedder.is_some() && !query.trim().is_empty() {
+            if let Some(results) = self.semantic_search(query, candidate_directories, max_results) {
+                return Ok(results);
+            }
+        }
+        self.search_local(query, candidate_directories, max_results)
+    }
+
+    /// 本地规则检索（不访问向量库）；宿主在向量链路回退时显式走这里。
+    pub fn search_local(
         &self,
         query: &str,
         candidate_directories: &[Value],
@@ -385,8 +397,6 @@ impl MemoryStore {
         }
         Ok(present)
     }
-
-
 
     /// 沿关联目录扩展候选摘要，默认只展开一层关系。
     pub fn expand_related(
@@ -575,6 +585,12 @@ impl MemoryStore {
         // 内容变了就抬一次做梦水位：整理时机由状态层判定，这里只报事实。
         crate::memory_dream::record_memory_change(&self.root);
         self.clean_expired_memories()?;
+        if self.embedder.is_some() {
+            self.prepare_vectors();
+        } else {
+            let ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
+            self.invalidate_vector_entries(&ids);
+        }
         Ok(records)
     }
 
@@ -602,6 +618,7 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         self.save_entries(&mut entries)?;
+        self.invalidate_vector_entries(&removed);
         self.clean_empty_directories();
         crate::memory_dream::record_memory_change(&self.root);
         Ok(removed)
@@ -853,6 +870,7 @@ impl MemoryStore {
         let now = Local::now().fixed_offset();
         let mut kept: Vec<MemoryIndexEntry> = Vec::new();
         let mut deleted_paths: Vec<String> = Vec::new();
+        let mut deleted_ids: Vec<String> = Vec::new();
         for entry in std::mem::take(&mut entries) {
             let age_days =
                 (now - entry.timestamp).num_microseconds().unwrap_or(0) as f64 / 1e6 / 86400.0;
@@ -864,6 +882,7 @@ impl MemoryStore {
 
             let path = self.memory_path(&entry)?;
             deleted_paths.push(entry.path.clone());
+            deleted_ids.push(entry.id.clone());
             if path.is_file() {
                 std::fs::remove_file(&path).map_err(|error| {
                     SessionStoreError::new(format!("删除过期记忆失败：{}，{error}", entry.path))
@@ -873,6 +892,7 @@ impl MemoryStore {
 
         if !deleted_paths.is_empty() {
             self.save_entries(&mut kept)?;
+            self.invalidate_vector_entries(&deleted_ids);
             self.clean_empty_directories();
             crate::memory_dream::record_memory_change(&self.root);
         }
@@ -886,6 +906,7 @@ impl MemoryStore {
     pub fn clear_all(&self) -> Result<Vec<String>, SessionStoreError> {
         let entries = self.load_entries()?;
         if entries.is_empty() {
+            self.clear_vector_index();
             return Ok(Vec::new());
         }
         let mut removed: Vec<String> = Vec::new();
@@ -899,10 +920,14 @@ impl MemoryStore {
             }
         }
         self.save_entries(&mut Vec::new())?;
+        self.clear_vector_index();
         self.clean_empty_directories();
         // 清空之后没有内容可整理：把水位一并归零，免得一次「消除所有记忆」还留下
         // 一个待整理标记、随后为一片空白做一次梦。
-        let _ = crate::memory_dream::save_state(&self.root, &crate::memory_dream::DreamState::default());
+        let _ = crate::memory_dream::save_state(
+            &self.root,
+            &crate::memory_dream::DreamState::default(),
+        );
         Ok(removed)
     }
 
@@ -1114,7 +1139,9 @@ fn index_signature(path: &Path) -> Option<(u128, u64)> {
 /// 取这批候选的档案：索引没变就直接复用，变了才重新分词。
 fn cached_scorer(index_path: &Path, entries: &[MemoryIndexEntry]) -> MemoryScorer {
     let signature = index_signature(index_path);
-    let mut guard = profile_cache().lock().unwrap_or_else(|error| error.into_inner());
+    let mut guard = profile_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let key = index_path.to_path_buf();
     if let Some(signature) = signature {
         if let Some(cached) = guard.get(&key) {
