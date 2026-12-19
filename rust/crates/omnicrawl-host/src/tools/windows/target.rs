@@ -30,6 +30,8 @@ pub struct Target {
     pub session_id: Option<u32>,
     pub integrity: String,
     pub dpi: u32,
+    pub monitor_dpi: u32,
+    pub monitor_bounds: [i64; 4],
     pub visible: bool,
     pub enabled: bool,
     pub minimized: bool,
@@ -47,6 +49,7 @@ pub struct Target {
 impl Target {
     /// 解析句柄；句柄失效是调用方最常犯的错，错误文案要能指导它先 `list`。
     pub fn resolve(handle: isize) -> Result<Self, ToolError> {
+        let _dpi = ffi::DpiGuard::enter();
         let hwnd = handle as ffi::Hwnd;
         if handle <= 0 || unsafe { ffi::IsWindow(hwnd) } == 0 {
             return Err(ToolError::new(format!(
@@ -81,6 +84,11 @@ impl Target {
         };
 
         let dpi = unsafe { ffi::GetDpiForWindow(hwnd) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let (monitor_bounds, monitor_dpi) = ffi::monitor_info(hwnd, dpi).unwrap_or((
+            [rect.left, rect.top, rect.right, rect.bottom].map(i64::from),
+            dpi,
+        ));
         let cloaked = cloaked(hwnd);
         let (process_path, process_name) = process_image(process_id);
 
@@ -93,7 +101,9 @@ impl Target {
             process_path,
             session_id: session,
             integrity: integrity_of(process_id),
-            dpi: if dpi == 0 { 96 } else { dpi },
+            dpi,
+            monitor_bounds,
+            monitor_dpi,
             visible: unsafe { ffi::IsWindowVisible(hwnd) } != 0,
             enabled: unsafe { ffi::IsWindowEnabled(hwnd) } != 0,
             minimized: unsafe { ffi::IsIconic(hwnd) } != 0,
@@ -173,7 +183,7 @@ impl Target {
             "background_capture": !self.minimized,
             "session_id": self.session_id,
             "integrity": self.integrity,
-            "dpi": self.dpi,
+            "dpi": self.dpi,"monitor_dpi":self.monitor_dpi,"monitor_bounds": self.monitor_bounds,
             "cloaked": self.cloaked,
             "minimized": self.minimized,
             "visible": self.visible,
@@ -192,7 +202,7 @@ impl Target {
             "process": self.process_json(),
             "session_id": self.session_id,
             "integrity": self.integrity,
-            "dpi": self.dpi,
+            "dpi": self.dpi,"monitor_dpi":self.monitor_dpi,"monitor_bounds": self.monitor_bounds,
             "cloaked": self.cloaked,
             "is_visible": self.visible,
             "is_enabled": self.enabled,
@@ -339,8 +349,8 @@ pub fn app_kind(process_name: &str) -> &'static str {
         "excel.exe" => "excel",
         // WPS Office 三个组件分别是 Writer / Spreadsheets / Presentation。
         "wps.exe" | "kwps.exe" | "et.exe" | "ket.exe" | "wpp.exe" | "kwpp.exe" => "wps",
-        "chrome.exe" | "msedge.exe" | "firefox.exe" | "iexplore.exe" | "brave.exe" | "opera.exe"
-        | "vivaldi.exe" | "chromium.exe" | "msedgewebview2.exe" => "browser",
+        "chrome.exe" | "msedge.exe" | "firefox.exe" | "iexplore.exe" | "brave.exe"
+        | "opera.exe" | "vivaldi.exe" | "chromium.exe" | "msedgewebview2.exe" => "browser",
         _ => "generic",
     }
 }
@@ -415,6 +425,8 @@ mod tests {
             session_id: Some(1),
             integrity: "medium".to_string(),
             dpi: 96,
+            monitor_dpi: 96,
+            monitor_bounds: [0; 4],
             visible: true,
             enabled: true,
             minimized: false,

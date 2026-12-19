@@ -91,13 +91,7 @@ pub fn describe(target: &Target) -> Value {
     })
 }
 
-fn order(
-    kind: &str,
-    uia: bool,
-    office: bool,
-    browser: bool,
-    message: bool,
-) -> Value {
+fn order(kind: &str, uia: bool, office: bool, browser: bool, message: bool) -> Value {
     let mut semantic: Vec<&str> = Vec::new();
     if uia {
         semantic.push("uia");
@@ -146,13 +140,7 @@ fn order(
     })
 }
 
-fn recommended(
-    kind: &str,
-    uia: bool,
-    office: bool,
-    browser: bool,
-    message: bool,
-) -> Value {
+fn recommended(kind: &str, uia: bool, office: bool, browser: bool, message: bool) -> Value {
     let semantic = if uia {
         "uia"
     } else if message {

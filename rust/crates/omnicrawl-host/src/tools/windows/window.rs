@@ -1,6 +1,6 @@
 //! `windows_window`：枚举顶层窗口、读取窗口详情与前台激活。
 //!
-//! 激活会换掉前台画面，因此那一次调用附带一张截图；`list` / `get` 是只读的，不带图。
+//! 激活可按需返回确认图。
 
 use omnicrawl_controllers::json::python_dumps;
 use serde_json::{json, Map, Value};
@@ -18,7 +18,9 @@ use super::target::Target;
 
 const MAX_WINDOW_RESULTS: i64 = 100;
 
-const ALLOWED_KEYS: [&str; 9] = [
+const ALLOWED_KEYS: [&str; 11] = [
+    "observe",
+    "settle_ms",
     "action",
     "window_handle",
     "title_contains",
@@ -34,8 +36,24 @@ pub fn windows_window(
     paths: &WorkspacePaths,
     arguments: &Map<String, Value>,
 ) -> Result<DesktopOutcome, ToolError> {
+    use super::observe::{settle_ms, Mode, Observation};
+    let _dpi = ffi::DpiGuard::enter();
+    let mode = Mode::read(arguments)?;
+    let max = settle_ms(arguments)?;
+    let activate = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("activate"));
+    let watch = if activate {
+        Observation::begin(mode, None, max, true)
+    } else {
+        None
+    };
     let mut payload = operation(arguments)?;
-    let images = if payload["action"] == "activate" {
+    if let Some(watch) = watch {
+        watch.finish(&mut payload, None);
+    }
+    let images = if activate && mode == Mode::Image {
         snapshot_attachments(paths, &mut payload)
     } else {
         Vec::new()
@@ -48,7 +66,10 @@ pub fn windows_window(
 
 fn operation(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
     ensure_allowed_keys(arguments, &ALLOWED_KEYS)?;
-    let action = read_action(arguments, &["list", "get", "activate", "bind", "strategies"])?;
+    let action = read_action(
+        arguments,
+        &["list", "get", "activate", "bind", "strategies"],
+    )?;
     if action == "list" {
         let title_contains = read_optional_text(arguments, "title_contains", 512)?;
         let class_name_contains = read_optional_text(arguments, "class_name_contains", 512)?;
@@ -74,9 +95,7 @@ fn operation(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
                 if visible_only && !item["is_visible"].as_bool().unwrap_or(true) {
                     return false;
                 }
-                if process_id > 0
-                    && item["process"]["id"].as_u64() != Some(process_id as u64)
-                {
+                if process_id > 0 && item["process"]["id"].as_u64() != Some(process_id as u64) {
                     return false;
                 }
                 if !include_untitled && title.is_empty() {

@@ -3850,6 +3850,7 @@ dependencies = [
  "omnicrawl-core",
  "omnicrawl-ipc",
  "omnicrawl-session",
+ "serde",
  "serde_json",
 ]
 
@@ -3942,6 +3943,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+ "windows",
  "windows-sys 0.52.0",
 ]
 

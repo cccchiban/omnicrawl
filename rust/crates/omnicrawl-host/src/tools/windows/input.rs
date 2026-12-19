@@ -1,9 +1,9 @@
 //! `windows_input`：受约束的鼠标与键盘输入（SendInput）。
 //!
-//! 每次成功动作后附带一张当前画面截图：模型核对点击/输入效果不必再单独截图。
+//! 默认观察窗口变化，observe=image 时附确认截图。
 
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use omnicrawl_controllers::json::python_dumps;
 use serde_json::{json, Map, Value};
@@ -15,7 +15,7 @@ use super::args::{
     read_optional_text,
 };
 use super::ffi;
-use super::message::{self, CoordSpace, InputMode, Session};
+use super::message::{CoordSpace, InputMode, Session};
 use super::screenshot::{snapshot_attachments_for, DesktopOutcome};
 use super::target::Target;
 
@@ -25,7 +25,10 @@ const MAX_HOLD_MS: i64 = 10_000;
 /// 一次 `actions` 里最多的动作数：够拼「输入网址 + 回车」这类短序列，又不至于变脚本。
 const MAX_ACTIONS: usize = 20;
 
-const ALLOWED_KEYS: [&str; 17] = [
+const ALLOWED_KEYS: [&str; 20] = [
+    "observe",
+    "settle_ms",
+    "frame_id",
     "action",
     "actions",
     "x",
@@ -46,7 +49,10 @@ const ALLOWED_KEYS: [&str; 17] = [
     "strategy",
 ];
 /// `actions` 模式下允许出现在顶层的参数：它们描述的是「发往哪个窗口」，不是某个动作本身。
-const TOP_LEVEL_KEYS: [&str; 6] = [
+const TOP_LEVEL_KEYS: [&str; 9] = [
+    "observe",
+    "settle_ms",
+    "frame_id",
     "actions",
     "window_handle",
     "mode",
@@ -67,8 +73,18 @@ pub fn windows_input(
     paths: &WorkspacePaths,
     arguments: &Map<String, Value>,
 ) -> Result<DesktopOutcome, ToolError> {
+    use super::observe::{settle_ms, Mode, Observation};
+    let _dpi = ffi::DpiGuard::enter();
+    let observe = Mode::read(arguments)?;
+    let max = settle_ms(arguments)?;
     let mode = resolve_mode(arguments)?;
-    let target = optional_target(arguments)?;
+    let target = optional_target(arguments).map_err(|e| {
+        if arguments.get("frame_id").is_some_and(|v| !v.is_null()) {
+            super::frame::stale()
+        } else {
+            e
+        }
+    })?;
     let background = target.is_some() && mode != InputMode::Foreground;
     if mode == InputMode::Message && target.is_none() {
         return Err(ToolError::new(
@@ -80,7 +96,11 @@ pub fn windows_input(
             .as_ref()
             .map(Target::capabilities)
             .unwrap_or(Value::Null);
-        if capabilities.get("background_input").and_then(Value::as_bool) != Some(true) {
+        if capabilities
+            .get("background_input")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
             let blockers = capabilities
                 .get("blockers")
                 .cloned()
@@ -93,14 +113,6 @@ pub fn windows_input(
     }
 
     let verify = super::args::read_bool(arguments, "verify", true)?;
-    let before = if background && verify {
-        target.as_ref().and_then(message::fingerprint)
-    } else {
-        None
-    };
-    let started = Instant::now();
-    let foreground_before = unsafe { ffi::GetForegroundWindow() } as isize;
-    // 后台操作跨进程互斥：同一时刻只允许一段脚本「取帧 + 动作 + 校验」。
     let _lease = if background {
         Some(super::lease::DesktopLease::acquire(
             super::lease::DEFAULT_LEASE_TIMEOUT_MS,
@@ -109,46 +121,56 @@ pub fn windows_input(
         None
     };
 
-    let mut payload = match (&target, background) {
-        (Some(target), true) => operation_background(target, arguments)?,
-        _ => operation(arguments)?,
+    let handle = target.as_ref().map(|t| t.handle);
+    let binding = super::frame::check(arguments, handle)?;
+    let bound = arguments.get("frame_id").is_some_and(|v| !v.is_null());
+    let mut session = if let (Some(t), true) = (&target, background) {
+        Some(Session::new(t, CoordSpace::parse(arguments.get("coord"))?))
+    } else {
+        None
     };
-
-    // 后台调用无论能不能校验，结果里都要能看出「走的是哪条通道、发给谁」；
-    // 只有 `verified` 会因为取不到 before 帧而缺席（写成 null，而不是假装成功）。
-    if let (Some(target), true) = (target.as_ref(), background) {
-        let verified = match before {
-            Some(before) => Value::Bool(message::wait_for_change(
-                target,
-                before,
-                Duration::from_millis(280),
-            )),
-            None => Value::Null,
-        };
-        if let Value::Object(map) = &mut payload {
-            map.insert("input".to_string(), Value::from("message"));
-            map.insert("verified".to_string(), verified);
-            map.insert(
-                "window".to_string(),
-                Value::from(super::window::format_window_handle(target.handle)),
-            );
+    let multi = arguments.get("actions").is_some_and(|v| !v.is_null());
+    let plans = if multi {
+        plan_actions(arguments, session.as_ref())?
+    } else {
+        vec![plan_action(arguments, session.as_ref())?]
+    };
+    let watch = Observation::begin(observe, handle, max, verify);
+    let mut results = Vec::with_capacity(plans.len());
+    for (index, plan) in plans.into_iter().enumerate() {
+        if let Some(geometry) = &binding {
+            if let Err(e) = geometry.recheck(!background) {
+                if !background && index > 0 {
+                    release_on_exit();
+                }
+                return Err(e);
+            }
         }
+        let mut result = match &mut session {
+            Some(s) => execute_plan_message(s, plan)?,
+            None => execute_plan(plan)?,
+        };
+        if multi {
+            result["index"] = json!(index);
+        }
+        results.push(result);
     }
-
-    let foreground_after = unsafe { ffi::GetForegroundWindow() } as isize;
-    if let Value::Object(map) = &mut payload {
-        map.insert(
-            "foreground_changed".to_string(),
-            Value::Bool(foreground_after != foreground_before),
-        );
-        map.insert(
-            "elapsed_ms".to_string(),
-            Value::from(started.elapsed().as_millis() as i64),
-        );
+    drop(session);
+    let mut payload = if multi {
+        json!({"action":"actions","count":results.len(),"results":results})
+    } else {
+        results.pop().expect("单动作结果")
+    };
+    payload["frame_bound"] = json!(bound);
+    if let (Some(target), true) = (&target, background) {
+        payload["input"] = json!("message");
+        payload["window"] = json!(super::window::format_window_handle(target.handle));
     }
-
-    let images = if changes_screen(arguments) {
-        snapshot_attachments_for(paths, &mut payload, target.as_ref().map(|item| item.handle))
+    if let Some(watch) = watch {
+        watch.finish(&mut payload, handle);
+    }
+    let images = if observe == Mode::Image {
+        snapshot_attachments_for(paths, &mut payload, handle)
     } else {
         Vec::new()
     };
@@ -195,50 +217,11 @@ fn optional_target(arguments: &Map<String, Value>) -> Result<Option<Target>, Too
     }
 }
 
-fn operation(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
-    match arguments.get("actions") {
-        None | Some(Value::Null) => execute_plan(plan_action(arguments)?),
-        Some(_) => run_actions(arguments),
-    }
-}
-
-/// 这次调用会不会改变画面：移动指针和按下都不算，所以拖拽中间步骤不截图。
-///
-/// 拖拽是 press → move → release，每一步都配图只会让上下文堆满同一画面；
-/// 收尾的 release 才截一张。
-fn changes_screen(arguments: &Map<String, Value>) -> bool {
-    const SILENT: [&str; 2] = ["move", "press"];
-    let quiet = |value: Option<&Value>| {
-        value
-            .and_then(Value::as_str)
-            .map(|action| SILENT.contains(&action.trim().to_lowercase().as_str()))
-            .unwrap_or(false)
-    };
-    match arguments.get("actions") {
-        Some(Value::Array(items)) => !items.iter().all(|item| quiet(item.get("action"))),
-        _ => !quiet(arguments.get("action")),
-    }
-}
-
-/// 一次调用执行多个动作：`actions` 是动作对象数组，按顺序各跑一遍。
-///
-/// 存在的理由是「输入网址 + 回车」这类成对操作：拆成两次调用会在中间被别的事件
-/// 插队（焦点被抢、弹窗出现），也白白多一次模型往返。
-fn run_actions(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
-    let plans = plan_actions(arguments)?;
-    let mut results = Vec::new();
-    for (index, plan) in plans.into_iter().enumerate() {
-        let mut payload = execute_plan(plan)?;
-        if let Value::Object(map) = &mut payload {
-            map.insert("index".to_string(), Value::from(index));
-        }
-        results.push(payload);
-    }
-    Ok(json!({"action": "actions", "count": results.len(), "results": results}))
-}
-
 /// `actions` 的解析与整串校验：参数错误必须在发出任何事件之前暴露。
-fn plan_actions(arguments: &Map<String, Value>) -> Result<Vec<Plan>, ToolError> {
+fn plan_actions(
+    arguments: &Map<String, Value>,
+    session: Option<&Session>,
+) -> Result<Vec<Plan>, ToolError> {
     let Some(Value::Array(items)) = arguments.get("actions") else {
         return Err(ToolError::new("actions 必须是动作对象数组。"));
     };
@@ -271,12 +254,20 @@ fn plan_actions(arguments: &Map<String, Value>) -> Result<Vec<Plan>, ToolError> 
         let Some(action) = item.as_object() else {
             return Err(ToolError::new(format!("actions[{index}] 必须是动作对象。")));
         };
+        if ["observe", "settle_ms", "frame_id"]
+            .iter()
+            .any(|k| action.contains_key(*k))
+        {
+            return Err(ToolError::new(format!(
+                "actions[{index}] 的 observe、settle_ms、frame_id 只能放在顶层。"
+            )));
+        }
         if action.contains_key("actions") {
             return Err(ToolError::new(format!(
                 "actions[{index}] 不能再嵌套 actions。"
             )));
         }
-        let plan = plan_action(action)
+        let plan = plan_action(action, session)
             .map_err(|error| ToolError::new(format!("actions[{index}] 失败：{}", error.message)))?;
         plans.push(plan);
     }
@@ -329,14 +320,21 @@ const ACTIONS: [&str; 8] = [
     "type_text",
 ];
 
-fn plan_action(arguments: &Map<String, Value>) -> Result<Plan, ToolError> {
+fn plan_action(
+    arguments: &Map<String, Value>,
+    session: Option<&Session>,
+) -> Result<Plan, ToolError> {
     ensure_allowed_keys(arguments, &ALLOWED_KEYS)?;
+    let validate = |x, y| match session {
+        Some(s) => s.client_point(x, y).map(|_| ()),
+        None => validate_position(x, y),
+    };
     let action = read_action(arguments, &ACTIONS)?;
     Ok(match action.as_str() {
         "move" => {
             let (x, y) = read_coordinates(arguments, true)?;
             let (x, y) = (x.expect("必填 x"), y.expect("必填 y"));
-            normalised_position(x, y)?;
+            validate(x, y)?;
             Plan::Move { x, y }
         }
         "click" => {
@@ -348,7 +346,7 @@ fn plan_action(arguments: &Map<String, Value>) -> Result<Plan, ToolError> {
                 return Err(ToolError::new("hold_ms 只适用于单次点击（clicks=1）。"));
             }
             let (x, y) = (x.expect("必填 x"), y.expect("必填 y"));
-            normalised_position(x, y)?;
+            validate(x, y)?;
             Plan::Click {
                 x,
                 y,
@@ -362,7 +360,7 @@ fn plan_action(arguments: &Map<String, Value>) -> Result<Plan, ToolError> {
             let button = read_button(arguments)?;
             let position = x.zip(y);
             if let Some((x, y)) = position {
-                normalised_position(x, y)?;
+                validate(x, y)?;
             }
             Plan::Press { position, button }
         }
@@ -372,7 +370,7 @@ fn plan_action(arguments: &Map<String, Value>) -> Result<Plan, ToolError> {
             let delta = read_bounded_int(arguments, "wheel_delta", 0, -12_000, 12_000, false)?;
             let position = x.zip(y);
             if let Some((x, y)) = position {
-                normalised_position(x, y)?;
+                validate(x, y)?;
             }
             Plan::Scroll { position, delta }
         }
@@ -493,31 +491,6 @@ fn execute_plan(plan: Plan) -> Result<Value, ToolError> {
             send_unicode_text(&text)?;
             // 不回显文本，避免输入密码、令牌等内容被工具结果或会话记录持久化。
             Ok(json!({"action": "type_text", "text_length": length}))
-        }
-    }
-}
-
-/// 后台执行：动作全部走目标窗口的消息队列，全程不碰前台与光标。
-fn operation_background(
-    target: &Target,
-    arguments: &Map<String, Value>,
-) -> Result<Value, ToolError> {
-    ensure_allowed_keys(arguments, &ALLOWED_KEYS)?;
-    let space = CoordSpace::parse(arguments.get("coord"))?;
-    let mut session = Session::new(target, space);
-    match arguments.get("actions") {
-        None | Some(Value::Null) => execute_plan_message(&mut session, plan_action(arguments)?),
-        Some(_) => {
-            let plans = plan_actions(arguments)?;
-            let mut results = Vec::new();
-            for (index, plan) in plans.into_iter().enumerate() {
-                let mut payload = execute_plan_message(&mut session, plan)?;
-                if let Value::Object(map) = &mut payload {
-                    map.insert("index".to_string(), Value::from(index));
-                }
-                results.push(payload);
-            }
-            Ok(json!({"action": "actions", "count": results.len(), "results": results}))
         }
     }
 }
@@ -778,7 +751,7 @@ fn keyboard_input(virtual_key: u16, scan_code: u16, flags: u32) -> ffi::Input {
     }
 }
 
-fn virtual_desktop_metrics() -> (i64, i64, i64, i64) {
+pub(super) fn virtual_desktop_metrics() -> (i64, i64, i64, i64) {
     let left = unsafe { ffi::GetSystemMetrics(ffi::SM_XVIRTUALSCREEN) } as i64;
     let top = unsafe { ffi::GetSystemMetrics(ffi::SM_YVIRTUALSCREEN) } as i64;
     let width = unsafe { ffi::GetSystemMetrics(ffi::SM_CXVIRTUALSCREEN) } as i64;
@@ -1055,7 +1028,9 @@ mod tests {
         let error = input(json!({"action": "move", "x": 1, "y": 1, "strategy": "uia"}))
             .expect_err("uia 策略应当被拒绝");
         assert!(
-            error.message.starts_with("windows_input 的 strategy 只支持"),
+            error
+                .message
+                .starts_with("windows_input 的 strategy 只支持"),
             "{}",
             error.message
         );
@@ -1172,26 +1147,12 @@ mod tests {
     }
 
     #[test]
-    fn only_actions_that_change_the_screen_ask_for_a_snapshot() {
-        // 指针移动与按住不带确认截图；拖拽由收尾的 release 出一张。
-        assert!(!changes_screen(&arguments(
-            json!({"action": "move", "x": 1, "y": 1})
-        )));
-        assert!(!changes_screen(&arguments(
-            json!({"action": "press", "x": 1, "y": 1})
-        )));
-        assert!(changes_screen(&arguments(json!({"action": "release"}))));
-        assert!(changes_screen(&arguments(
-            json!({"action": "click", "x": 1, "y": 1})
-        )));
-        assert!(!changes_screen(&arguments(json!({"actions": [
-            {"action": "press", "x": 1, "y": 1},
-            {"action": "move", "x": 9, "y": 9},
-        ]}))));
-        assert!(changes_screen(&arguments(json!({"actions": [
-            {"action": "type_text", "text": "a"},
-            {"action": "key", "key": "enter"},
-        ]}))));
+    fn input_frame_and_observe_are_top_level_only() {
+        let err = input(json!({"actions":[{"action":"click","frame_id":"bad"}],"observe":"none"}))
+            .unwrap_err();
+        assert!(err.message.contains("顶层"));
+        let e = input(json!({"action":"click","frame_id":"bad","observe":"none"})).unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("STALE_FRAME"));
     }
 
     #[test]
@@ -1201,6 +1162,51 @@ mod tests {
             .collect();
         let error = input(json!({ "actions": items })).expect_err("动作数量应当有上限");
         assert_eq!(error.message, "actions 最多 20 个动作。");
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 消息窗口"]
+    fn input_accepts_only_latest_frame_before_window_moves() {
+        let _dpi = ffi::DpiGuard::enter();
+        let w = super::super::test_support::TestWindow::spawn("OmniCrawlFrameBinding");
+        let root = std::env::temp_dir().join("oc-frame-binding");
+        let paths = WorkspacePaths::new(&root);
+        let shot = || {
+            super::super::screenshot::target_snapshot(&paths, Some(w.handle))
+                .unwrap()
+                .payload["frame_id"]
+                .clone()
+        };
+        let click = |id: Value| {
+            input(
+                json!({"window_handle":w.handle,"frame_id":id,"observe":"none","action":"click","x":10,"y":20}),
+            )
+        };
+        let old = shot();
+        let new = shot();
+        assert_eq!(click(old).unwrap_err().code.as_deref(), Some("STALE_FRAME"));
+        let ok = click(new.clone()).unwrap();
+        let result: Value = serde_json::from_str(&ok.output).unwrap();
+        assert_eq!(result["frame_bound"], true);
+        assert!(ok.images.is_empty());
+        assert!(result.get("verified").is_none());
+        assert_ne!(
+            unsafe {
+                ffi::SetWindowPos(
+                    w.handle as _,
+                    std::ptr::null_mut(),
+                    90,
+                    80,
+                    0,
+                    0,
+                    ffi::SWP_NOSIZE | 0x14,
+                )
+            },
+            0
+        );
+        assert_eq!(click(new).unwrap_err().code.as_deref(), Some("STALE_FRAME"));
+        assert_eq!(w.count(ffi::WM_LBUTTONDOWN), 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// 工具入口的后台闭环：点一下自建窗口，结果必须自带通道/校验/前台三件事。

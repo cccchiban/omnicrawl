@@ -12,7 +12,7 @@
 //! 2. **键盘发给焦点子窗口**：顶层窗口收到 `WM_KEYDOWN` 不会转给编辑框。
 //! 3. **抬起兜底**：任何一步失败都要把按下的键/鼠标补一条 up，否则目标停在按下态。
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -88,6 +88,7 @@ impl InputMode {
 
 /// 一次后台输入会话：记住最后位置与按下的键，异常路径统一抬起。
 pub struct Session<'a> {
+    _dpi: ffi::DpiGuard,
     target: &'a Target,
     space: CoordSpace,
     last_point: Option<(i64, i64)>,
@@ -97,8 +98,11 @@ pub struct Session<'a> {
 
 impl<'a> Session<'a> {
     pub fn new(target: &'a Target, space: CoordSpace) -> Self {
+        // Windows 按接收窗口的 DPI 转换鼠标消息，发送线程保持物理像素。
+        let _dpi = ffi::DpiGuard::enter();
         let focus = focus_child(target);
         Self {
+            _dpi,
             target,
             space,
             last_point: None,
@@ -107,7 +111,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn client_point(&self, x: i64, y: i64) -> Result<(i64, i64), ToolError> {
+    pub(super) fn client_point(&self, x: i64, y: i64) -> Result<(i64, i64), ToolError> {
         let (x, y) = match self.space {
             CoordSpace::Client => (x, y),
             CoordSpace::Screen => self.target.to_client(x, y),
@@ -456,27 +460,6 @@ fn send_timeout(
     Ok(value)
 }
 
-/// 取帧指纹：`verified` 判定用，取不到就返回 `None`（不阻断动作）。
-pub fn fingerprint(target: &Target) -> Option<u64> {
-    super::capture::capture_window(target, super::capture::CaptureMethod::Auto)
-        .ok()
-        .map(|frame| frame.fingerprint())
-}
-
-/// 在 `deadline` 内轮询目标窗口，直到画面变化或超时。
-pub fn wait_for_change(target: &Target, before: u64, deadline: Duration) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < deadline {
-        std::thread::sleep(Duration::from_millis(40));
-        if let Some(after) = fingerprint(target) {
-            if after != before {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +498,28 @@ mod tests {
         assert_eq!(up, ffi::WM_XBUTTONUP);
         assert_eq!(state, 0);
         assert_eq!(extra, (ffi::XBUTTON1 << 16) as usize);
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 消息窗口"]
+    fn messages_to_unaware_window_use_its_logical_pixels() {
+        let window =
+            super::super::test_support::TestWindow::with_dpi("OmniCrawlUnawareMessageTest", false);
+        let target = Target::resolve(window.handle).unwrap();
+        let mut session = Session::new(&target, CoordSpace::Client);
+        let x = target.monitor_dpi as i64;
+        session.click(x, x, "left", 1, 0).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        let expected = target.dpi as i16;
+        assert!(
+            window
+                .messages()
+                .iter()
+                .any(|(msg, point, _)| *msg == ffi::WM_LBUTTONDOWN
+                    && *point == pack(expected, expected)),
+            "{target:?} {:?}",
+            window.messages()
+        );
     }
 
     /// 真实窗口冒烟：手工执行 `cargo test -- --ignored`。

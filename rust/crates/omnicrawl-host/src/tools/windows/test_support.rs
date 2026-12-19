@@ -54,10 +54,14 @@ pub struct TestWindow {
 impl TestWindow {
     /// 建一个不可见窗口并开始泵消息。类名要唯一：重复注册同一个类会失败。
     pub fn spawn(class: &'static str) -> Self {
+        Self::with_dpi(class, true)
+    }
+    pub fn with_dpi(class: &'static str, aware: bool) -> Self {
         let received: Received = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&received);
         let (sender, receiver) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
+            let _dpi = aware.then(ffi::DpiGuard::enter);
             let class_name: Vec<u16> = format!("{class}\0").encode_utf16().collect();
             let instance = unsafe { ffi::GetModuleHandleW(std::ptr::null()) };
             let class = ffi::WndClassW {
@@ -102,6 +106,7 @@ impl TestWindow {
                     ffi::DispatchMessageW(&message);
                 }
             }
+            unsafe { ffi::DestroyWindow(hwnd) };
             inboxes().lock().expect("收件箱锁").remove(&(hwnd as isize));
         });
 

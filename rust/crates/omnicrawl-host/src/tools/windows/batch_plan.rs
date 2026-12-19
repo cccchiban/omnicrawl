@@ -24,9 +24,9 @@ pub const MAX_TOTAL_WAIT_MS: i64 = 120_000;
 /// `focus` 之后留给窗口切换前台的时间：执行侧真的睡这么久，预算里也要按此计费。
 pub const FOCUS_SETTLE_MS: i64 = 80;
 
-const OPS: [&str; 13] = [
-    "click", "drag", "expect", "focus", "key", "move", "repeat", "shot", "stroke", "type", "wait",
-    "wheel", "window",
+const OPS: [&str; 14] = [
+    "invoke", "click", "drag", "expect", "focus", "key", "move", "repeat", "shot", "stroke",
+    "type", "wait", "wheel", "window",
 ];
 
 /// 坐标原点：脚本里写的 `[x, y]` 相对什么。
@@ -68,6 +68,10 @@ pub struct PixelProbe {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
+    Invoke {
+        id: String,
+        rev: Option<String>,
+    },
     Focus,
     Move {
         at: Offset,
@@ -176,7 +180,10 @@ impl BatchMode {
     }
 }
 
-const TOP_KEYS: [&str; 8] = [
+pub(super) const TOP_KEYS: [&str; 11] = [
+    "frame_id",
+    "observe",
+    "settle_ms",
     "steps",
     "window",
     "window_handle",
@@ -199,7 +206,7 @@ fn read_mode(arguments: &Map<String, Value>) -> Result<BatchMode, ToolError> {
         "foreground" => BatchMode::Foreground,
         other => {
             return Err(ToolError::new(format!(
-                "windows_batch 的 strategy 只支持 auto、message/background、foreground，不支持 {other}；批处理没有 UIA/COM 步骤。"
+                "windows_batch 的 strategy 只支持 auto、message/background、foreground，不支持 {other}。UIA 控件请使用 invoke 步骤。"
             )))
         }
     };
@@ -314,7 +321,9 @@ fn expanded_size(op: &Op) -> usize {
         }
         // 描边一步会发出与采样点数同样多的输入事件，按 1 计费就能被 repeat 放大成
         // 千万级事件，绕过 `MAX_EXPANDED_STEPS`。
-        Op::Stroke { points, spacing, .. } => stroke_samples(points, *spacing).max(0) as usize,
+        Op::Stroke {
+            points, spacing, ..
+        } => stroke_samples(points, *spacing).max(0) as usize,
         _ => 1,
     }
 }
@@ -374,7 +383,7 @@ fn parse_op(
 ) -> Result<Op, ToolError> {
     let Some(Value::String(raw_op)) = object.get("op") else {
         return Err(ToolError::new(
-            "op 必须是字符串；可用值：click、drag、expect、focus、key、move、repeat、shot、stroke、type、wait、wheel、window。",
+            "op 必须是字符串；可用值：invoke、click、drag、expect、focus、key、move、repeat、shot、stroke、type、wait、wheel、window。",
         ));
     };
     let op = raw_op.trim().to_lowercase();
@@ -387,6 +396,16 @@ fn parse_op(
         )));
     }
     let origin = read_origin(object.get("coord"), default_origin)?;
+    if op == "invoke" || (op == "click" && object.contains_key("element_id")) {
+        reject_unknown_keys(object, &["op", "element_id", "tree_rev"], &op)?;
+        let id = read_optional_text(object.get("element_id"), "element_id")?
+            .ok_or_else(|| ToolError::new("invoke 必须提供 element_id。"))?;
+        let rev = read_optional_text(object.get("tree_rev"), "tree_rev")?;
+        if object.get("tree_rev").is_some_and(|v| !v.is_null()) && rev.is_none() {
+            return Err(ToolError::new("tree_rev 不能为空。"));
+        }
+        return Ok(Op::Invoke { id, rev });
+    }
     reject_unknown_keys(object, &op_keys(&op)?, &op)?;
     Ok(match op.as_str() {
         "focus" => Op::Focus,
@@ -873,6 +892,17 @@ mod tests {
     }
 
     #[test]
+    fn element_steps_require_unambiguous_targeting() {
+        for op in ["click", "invoke"] {
+            let p = plan(json!({"steps":[{"op":op,"element_id":"e3","tree_rev":"2:5"}]})).unwrap();
+            assert!(
+                matches!(&p.steps[0],Op::Invoke{id,rev} if id=="e3" && rev.as_deref()==Some("2:5"))
+            );
+            assert!(plan(json!({"steps":[{"op":op,"element_id":"e3","at":[1,2]}]})).is_err());
+        }
+    }
+
+    #[test]
     fn a_script_parses_into_an_ordered_plan() {
         let parsed = plan(json!({
             "window": "画笔",
@@ -935,7 +965,7 @@ mod tests {
             "steps": [{"op": "wait", "ms": 1}],
             "strategy": "uia"
         }))
-        .expect_err("批处理没有 UIA 通道");
+        .expect_err("批处理不接受全局 UIA 策略");
         assert!(error.message.contains("只支持 auto"), "{}", error.message);
 
         let error = plan(json!({
@@ -1031,7 +1061,10 @@ mod tests {
             ], "spacing": 0.5}]
         }))
         .expect("极端坐标应当被采样上限兜住，而不是 panic");
-        let Op::Stroke { points, spacing, .. } = &parsed.steps[0] else {
+        let Op::Stroke {
+            points, spacing, ..
+        } = &parsed.steps[0]
+        else {
             panic!("应当是 stroke");
         };
         assert_eq!(sampled_count(polyline_length(points), *spacing), 20_000);

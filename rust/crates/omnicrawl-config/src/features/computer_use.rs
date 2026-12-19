@@ -29,6 +29,7 @@ pub const THINKING_EFFORT_OPTIONS: [&str; 5] = ["low", "medium", "high", "xhigh"
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputerUseConfig {
     pub enabled: bool,
+    pub uia_worker: bool,
     /// 专用子代理的模型；空串或 `inherit` 表示继承主模型。
     pub model: String,
     /// 专用子代理是否默认继承父代理的对话（默认开）。
@@ -48,6 +49,7 @@ impl Default for ComputerUseConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            uia_worker: true,
             model: String::new(),
             inherit_context: true,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
@@ -139,6 +141,11 @@ fn parse_section(section: &Table) -> Result<ComputerUseConfig, ConfigError> {
         }
     };
     ComputerUseConfig {
+        uia_worker: match section.get("uia_worker") {
+            None => true,
+            Some(Value::Boolean(flag)) => *flag,
+            _ => return Err(ConfigError::new("computer_use.uia_worker 必须是布尔值。")),
+        },
         enabled: match section.get("enabled") {
             None => false,
             Some(Value::Boolean(flag)) => *flag,
@@ -178,6 +185,7 @@ pub fn save_computer_use_config(
     let config = config.clone().normalize()?;
     let mut data = load_config_data(env, config_path)?;
     let mut section = Table::new();
+    section.insert("uia_worker".to_string(), Value::Boolean(config.uia_worker));
     section.insert("enabled".to_string(), Value::Boolean(config.enabled));
     section.insert("model".to_string(), Value::String(config.model.clone()));
     section.insert(
@@ -215,6 +223,13 @@ mod tests {
     fn defaults_are_disabled_with_bounded_budget() {
         let config = parse_section(&Table::new()).expect("空段应当可解析");
         assert!(!config.enabled);
+        assert!(config.uia_worker);
+        assert!(
+            !parse_section(&section(&[("uia_worker", Value::Boolean(false))]))
+                .unwrap()
+                .uia_worker
+        );
+        assert!(parse_section(&section(&[("uia_worker", Value::Integer(1))])).is_err());
         assert_eq!(config.effective_model(), None);
         assert!(!config.active());
         assert!(config.inherit_context, "默认继承父代理对话");

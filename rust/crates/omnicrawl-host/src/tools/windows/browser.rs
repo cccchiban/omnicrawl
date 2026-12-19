@@ -72,10 +72,9 @@ pub fn pages(port: u16) -> Result<Vec<Value>, String> {
         .timeout_recv_body(Some(Duration::from_millis(800)))
         .build()
         .into();
-    let response = agent
-        .get(&url)
-        .call()
-        .map_err(|error| format!("DevTools 端口 {port} 连不上：{error}。浏览器可能已退出，或端口被别的进程占用。"))?;
+    let response = agent.get(&url).call().map_err(|error| {
+        format!("DevTools 端口 {port} 连不上：{error}。浏览器可能已退出，或端口被别的进程占用。")
+    })?;
     let status = response.status().as_u16();
     let body = response
         .into_body()
@@ -159,8 +158,8 @@ fn build_expression(
     expression: Option<&str>,
     text: Option<&str>,
 ) -> Result<String, ToolError> {
-    let selector_json = selector
-        .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string()));
+    let selector_json =
+        selector.map(|value| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string()));
     match action {
         "browser_text" => Ok(match selector_json {
             Some(selector) => format!(
@@ -208,8 +207,8 @@ fn evaluate(ws_url: &str, expression: &str) -> Result<Value, ToolError> {
         "expression": expression,
         "timeout_ms": CDP_TIMEOUT_MS,
     });
-    let encoded = base64::engine::general_purpose::STANDARD
-        .encode(python_dumps_compact(&request).as_bytes());
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(python_dumps_compact(&request).as_bytes());
     let mut child = Command::new(&executable)
         .args([
             "-NoLogo",
@@ -325,9 +324,8 @@ struct Endpoint {
 
 fn endpoint(process_id: u32) -> Result<Endpoint, String> {
     let command_line = process_command_line(process_id)?;
-    let port = parse_debug_port(&command_line).ok_or_else(|| {
-        "进程命令行里没有可用的 --remote-debugging-port。".to_string()
-    })?;
+    let port = parse_debug_port(&command_line)
+        .ok_or_else(|| "进程命令行里没有可用的 --remote-debugging-port。".to_string())?;
     Ok(Endpoint { port })
 }
 
@@ -393,7 +391,11 @@ fn parse_debug_port(command_line: &str) -> Option<u16> {
             return None;
         }
         if let Some(value) = token.strip_prefix("--remote-debugging-port=") {
-            return value.trim_matches('"').parse::<u16>().ok().filter(|port| *port != 0);
+            return value
+                .trim_matches('"')
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0);
         }
         if token == "--remote-debugging-port" {
             if let Some(value) = tokens.get(index + 1) {
@@ -440,7 +442,10 @@ mod tests {
             parse_debug_port("msedge.exe --remote-debugging-port 9333"),
             Some(9333)
         );
-        assert_eq!(parse_debug_port("chrome.exe --remote-debugging-port=0"), None);
+        assert_eq!(
+            parse_debug_port("chrome.exe --remote-debugging-port=0"),
+            None
+        );
         assert_eq!(parse_debug_port("chrome.exe --remote-debugging-pipe"), None);
         assert_eq!(parse_debug_port("chrome.exe"), None);
     }
@@ -456,13 +461,9 @@ mod tests {
 
     #[test]
     fn builds_safe_selector_expressions() {
-        let expression = build_expression(
-            "browser_click",
-            Some("button[data-x=\"1\"]"),
-            None,
-            None,
-        )
-        .expect("表达式应当生成");
+        let expression =
+            build_expression("browser_click", Some("button[data-x=\"1\"]"), None, None)
+                .expect("表达式应当生成");
         assert!(expression.contains("querySelector"));
         assert!(expression.contains("\\\"1\\\""));
         assert!(build_expression("browser_click", None, None, None).is_err());

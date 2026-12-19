@@ -286,8 +286,66 @@ pub struct Input {
     pub data: InputUnion,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct MonitorInfo {
+    size: u32,
+    bounds: Rect,
+    work: Rect,
+    flags: u32,
+}
+
+pub struct DpiGuard(Handle);
+impl DpiGuard {
+    pub fn enter() -> Self {
+        Self(unsafe { SetThreadDpiAwarenessContext(-4isize as Handle) })
+    }
+}
+impl Drop for DpiGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+
+#[link(name = "shcore")]
+unsafe extern "system" {
+    fn GetDpiForMonitor(monitor: Handle, kind: i32, x: *mut u32, y: *mut u32) -> i32;
+}
+
+pub fn monitor_info(hwnd: Hwnd, fallback: u32) -> Option<([i64; 4], u32)> {
+    let monitor = unsafe { MonitorFromWindow(hwnd, 2) };
+    let mut info = MonitorInfo {
+        size: std::mem::size_of::<MonitorInfo>() as u32,
+        ..Default::default()
+    };
+    if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
+    }
+    let (mut x, mut y) = (0, 0);
+    let dpi = if unsafe { GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) }
+        == 2
+    {
+        fallback
+    } else if unsafe { GetDpiForMonitor(monitor, 0, &mut x, &mut y) } == 0 && x > 0 {
+        x
+    } else {
+        fallback
+    };
+    let r = info.bounds;
+    Some(([r.left, r.top, r.right, r.bottom].map(i64::from), dpi))
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn GetWindowDpiAwarenessContext(hwnd: Hwnd) -> Handle;
+    fn GetAwarenessFromDpiAwarenessContext(context: Handle) -> i32;
+    fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
+    fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;
+    fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> Bool;
     pub fn EnumWindows(
         callback: Option<unsafe extern "system" fn(Hwnd, Lparam) -> Bool>,
         param: Lparam,
@@ -417,12 +475,7 @@ unsafe extern "system" {
 
 #[link(name = "dwmapi")]
 unsafe extern "system" {
-    pub fn DwmGetWindowAttribute(
-        hwnd: Hwnd,
-        attribute: u32,
-        value: *mut c_void,
-        size: u32,
-    ) -> i32;
+    pub fn DwmGetWindowAttribute(hwnd: Hwnd, attribute: u32, value: *mut c_void, size: u32) -> i32;
 }
 
 #[link(name = "gdi32")]

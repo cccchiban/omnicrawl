@@ -11,8 +11,8 @@ omnicrawl-config = { path = "../omnicrawl-config" }
 omnicrawl-core = { path = "../omnicrawl-core" }
 omnicrawl-ipc = { path = "../omnicrawl-ipc" }
 omnicrawl-session = { path = "../omnicrawl-session" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-serde = { workspace = true }
 sha2 = { workspace = true }

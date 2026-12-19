@@ -102,8 +102,8 @@ fn run(request: Value) -> Result<Value, ToolError> {
             "未找到 Windows PowerShell，无法调用 Excel/WPS 的 COM 接口。",
         ));
     };
-    let encoded = base64::engine::general_purpose::STANDARD
-        .encode(python_dumps_compact(&request).as_bytes());
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(python_dumps_compact(&request).as_bytes());
 
     let first = run_with(&executable, &encoded);
     let error = match first {

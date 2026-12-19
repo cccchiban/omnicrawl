@@ -13,7 +13,7 @@ use super::batch_plan::{self, sampled_count, BatchMode, Offset, OnError, Op, Ori
 use super::capture::{self, CaptureMethod};
 use super::ffi;
 use super::input::{self, Step};
-use super::lease::{self, DesktopLease};
+
 use super::message::{CoordSpace, Session};
 use super::target::Target;
 use super::window;
@@ -59,7 +59,11 @@ impl Frame {
         self.target = if self.background {
             let target = Target::resolve(handle)?;
             let capabilities = target.capabilities();
-            if capabilities.get("background_input").and_then(Value::as_bool) != Some(true) {
+            if capabilities
+                .get("background_input")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
                 let blockers = capabilities
                     .get("blockers")
                     .cloned()
@@ -120,6 +124,8 @@ pub struct Report {
     pub completed: usize,
     pub total: usize,
     pub stopped_at: Option<usize>,
+    pub stale: Option<(String, Option<String>)>,
+    binding: Option<super::frame::Geometry>,
     pub notes: Vec<String>,
     pub samples: Vec<Value>,
     pub shots: Vec<ShotRecord>,
@@ -135,17 +141,68 @@ pub struct Report {
 /// 预演与不带存储的单元测试传 `None`，`shot` 退化成只记标签。
 pub type ShotCapture<'a> = &'a mut dyn FnMut(&str, Option<isize>) -> Result<Value, ToolError>;
 
-/// 执行整份计划。`expect` 不成立时按各自的 `on_error` 决定是否停下。
-///
-/// `capture` 是 `shot` 步骤的截图落盘实现；传 `None` 时 `shot` 只记标签（预演与
-/// 不关心截图的测试走这条路）。
-pub fn run_with_shot_capture(
-    plan: &Plan,
-    mut capture: Option<ShotCapture<'_>>,
-) -> Result<Report, ToolError> {
-    let dry_run = plan.dry_run;
-    let total = expanded_len(&plan.steps);
-    let background = match plan.mode {
+fn resolve_window(
+    handle: &Option<isize>,
+    title_contains: &Option<String>,
+) -> Result<isize, ToolError> {
+    Ok(match (handle, title_contains) {
+        (Some(handle), _) => *handle,
+        (None, Some(needle)) => {
+            let matches = window::find_windows_by_title(needle)?;
+            match matches.len() {
+                0 => {
+                    return Err(ToolError::new(format!(
+                    "找不到标题含「{needle}」的可见窗口：先用 windows_window 的 list 确认它开着。"
+                )))
+                }
+                1 => interpret_handle(&matches[0])?,
+                count => {
+                    let titles: Vec<String> = matches
+                        .iter()
+                        .take(5)
+                        .filter_map(|item| item["title"].as_str().map(str::to_string))
+                        .collect();
+                    return Err(ToolError::new(format!(
+                                "标题含「{needle}」的窗口有 {count} 个：{}。改用更精确的标题或直接给 window_handle。",
+                                titles.join("、")
+                            )));
+                }
+            }
+        }
+        (None, None) => {
+            return Err(ToolError::new("window 步骤缺少定位信息。"));
+        }
+    })
+}
+
+pub fn prepare(steps: &mut [Op], handle: &mut Option<isize>, bound: bool) -> Result<(), ToolError> {
+    for op in steps {
+        match op {
+            Op::Window {
+                handle: h,
+                title_contains,
+            } => {
+                let resolved = resolve_window(h, title_contains)?;
+                if bound && handle.is_some_and(|old| old != resolved) {
+                    return Err(super::frame::stale());
+                }
+                *h = Some(resolved);
+                *title_contains = None;
+                *handle = Some(resolved);
+            }
+            Op::Repeat { body, .. } => prepare(body, handle, bound)?,
+            Op::Invoke { id, rev } => {
+                let h = handle.ok_or_else(|| ToolError::new("element_id 需要先指定窗口。"))?;
+                super::uia_worker::validate(h, id, rev.as_deref())?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn is_background(plan: &Plan) -> bool {
+    match plan.mode {
         BatchMode::Background => true,
         BatchMode::Foreground => false,
         // 自动判定：有目标窗口且没有显式 focus，就走后台。写了 focus 的脚本
@@ -154,22 +211,36 @@ pub fn run_with_shot_capture(
             contains_op(&plan.steps, |op| matches!(op, Op::Window { .. }))
                 && !contains_op(&plan.steps, |op| matches!(op, Op::Focus))
         }
-    };
-    // 后台脚本整段持有租约：中间被别的脚本插进来会把坐标与校验全部打乱。
-    let _lease = if background && !dry_run {
-        Some(DesktopLease::acquire(lease::DEFAULT_LEASE_TIMEOUT_MS)?)
-    } else {
-        None
-    };
+    }
+}
+
+/// 执行整份计划。`expect` 不成立时按各自的 `on_error` 决定是否停下。
+///
+/// `capture` 是 `shot` 步骤的截图落盘实现；传 `None` 时 `shot` 只记标签（预演与
+/// 不关心截图的测试走这条路）。
+pub fn run_with_shot_capture(
+    plan: &Plan,
+    mut capture: Option<ShotCapture<'_>>,
+    binding: Option<super::frame::Geometry>,
+) -> Result<Report, ToolError> {
+    let dry_run = plan.dry_run;
+    let total = expanded_len(&plan.steps);
+    let background = is_background(plan);
     let mut frame = Frame::new(background);
     let mut report = Report {
         completed: 0,
         total,
+        binding,
         stopped_at: None,
+        stale: None,
         notes: Vec::new(),
         samples: Vec::new(),
         shots: Vec::new(),
-        mode: if background { "background" } else { "foreground" },
+        mode: if background {
+            "background"
+        } else {
+            "foreground"
+        },
         target: None,
     };
 
@@ -213,7 +284,43 @@ fn run_op(
         return Ok(None);
     }
 
+    if matches!(
+        op,
+        Op::Move { .. }
+            | Op::Click { .. }
+            | Op::Drag { .. }
+            | Op::Stroke { .. }
+            | Op::Wheel { .. }
+            | Op::Expect { .. }
+    ) {
+        if let Some(binding) = &report.binding {
+            if let Err(e) = binding.recheck(!frame.background && !dry_run) {
+                report.stale = Some((e.message, None));
+                return Ok(Some(report.completed + 1));
+            }
+        }
+    }
     let outcome = match op {
+        Op::Invoke { id, rev } => {
+            let h = frame
+                .handle
+                .ok_or_else(|| ToolError::new("element_id 需要先指定窗口。"))?;
+            if !dry_run {
+                if let Err(e) = super::uia_worker::request(
+                    json!({"action":"invoke","window_handle":h,"element_id":id,"tree_rev":rev}),
+                ) {
+                    if e.code.as_deref().is_some_and(|c| c.starts_with("STALE_"))
+                        || e.code.as_deref() == Some("UIA_WORKER_LOST")
+                    {
+                        report.notes.push(e.message.clone());
+                        report.stale = Some((e.message, super::uia_worker::revision(h)));
+                        return Ok(Some(report.completed + 1));
+                    }
+                    return Err(e);
+                }
+            }
+            StepOutcome::note_only(format!("invoke {id}"))
+        }
         Op::Focus => {
             let Some(handle) = frame.handle else {
                 return Err(ToolError::new(
@@ -230,9 +337,7 @@ fn run_op(
                 ))
             } else {
                 window::focus_window(handle)?;
-                std::thread::sleep(Duration::from_millis(
-                    batch_plan::FOCUS_SETTLE_MS as u64,
-                ));
+                std::thread::sleep(Duration::from_millis(batch_plan::FOCUS_SETTLE_MS as u64));
                 StepOutcome::note_only(format!("聚焦 {}", window::format_window_handle(handle)))
             }
         }
@@ -240,34 +345,7 @@ fn run_op(
             handle,
             title_contains,
         } => {
-            let resolved = match (handle, title_contains) {
-                (Some(handle), _) => *handle,
-                (None, Some(needle)) => {
-                    let matches = window::find_windows_by_title(needle)?;
-                    match matches.len() {
-                        0 => {
-                            return Err(ToolError::new(format!(
-                                "找不到标题含「{needle}」的可见窗口：先用 windows_window 的 list 确认它开着。"
-                            )))
-                        }
-                        1 => interpret_handle(&matches[0])?,
-                        count => {
-                            let titles: Vec<String> = matches
-                                .iter()
-                                .take(5)
-                                .filter_map(|item| item["title"].as_str().map(str::to_string))
-                                .collect();
-                            return Err(ToolError::new(format!(
-                                "标题含「{needle}」的窗口有 {count} 个：{}。改用更精确的标题或直接给 window_handle。",
-                                titles.join("、")
-                            )));
-                        }
-                    }
-                }
-                (None, None) => {
-                    return Err(ToolError::new("window 步骤缺少定位信息。"));
-                }
-            };
+            let resolved = resolve_window(handle, title_contains)?;
             frame.retarget(resolved)?;
             StepOutcome::note_only(format!(
                 "目标窗口 {}",
@@ -887,7 +965,7 @@ mod tests {
         .expect("参数对象")
         .clone();
         let plan = batch_plan::parse(&arguments).expect("后台脚本应当解析成功");
-        let report = run_with_shot_capture(&plan, None).expect("后台脚本应当跑完");
+        let report = run_with_shot_capture(&plan, None, None).expect("后台脚本应当跑完");
 
         assert_eq!(report.mode, "background", "必须走后台通道");
         // 顶层 window_handle 会先摊成一条 window 预置步骤，所以是 50 次点击 + 1。

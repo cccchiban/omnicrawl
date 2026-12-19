@@ -1,8 +1,6 @@
 //! `windows_control`：通过 Windows PowerShell 的 UI Automation 定位与操作控件。
 //!
-//! PowerShell 脚本与 Python 侧逐字一致（`data/windows_uia.ps1`），请求经
-//! `OMNICRAWL_UIA_REQUEST_B64` 传入，结果从标准输出解析。
-//!
+//! 常驻进程与一次性入口共享 UI Automation 实现。
 //! `tree` 动作把整个窗口的控件树压成缩进文本返回：语义结构一次到位，比截图省得多，
 //! 也比逐节点 JSON 省得多。其余动作在结果里带 `state`（值、勾选态、可用 pattern），
 //! 核对效果读它即可，截图改为 `screenshot: true` 显式索取。
@@ -25,7 +23,7 @@ use super::args::{
 };
 use super::browser;
 use super::com;
-use super::screenshot::{snapshot_attachments, DesktopOutcome};
+use super::screenshot::{snapshot_attachments_for, DesktopOutcome};
 use super::target::Target;
 
 const MAX_CONTROL_RESULTS: i64 = 100;
@@ -41,7 +39,7 @@ const MAX_TREE_NODES: i64 = 1_000;
 const DEFAULT_TREE_DEPTH: i64 = 6;
 const MAX_TREE_DEPTH: i64 = 20;
 /// 单行长度上限：控件名偶尔带整段正文，不截断会把一条树行撑成一篇文字。
-const MAX_TREE_LINE_CHARS: usize = 160;
+const MAX_TREE_LINE_CHARS: usize = 176;
 const MAX_TREE_NAME_CHARS: usize = 80;
 const MAX_TREE_VALUE_CHARS: usize = 80;
 
@@ -88,7 +86,11 @@ const CONTROL_TYPES: [&str; 39] = [
     "titlebar",
 ];
 
-const UIA_SCRIPT: &str = include_str!("data/windows_uia.ps1");
+const UIA_SCRIPT: &str = concat!(
+    include_str!("data/windows_uia_funcs.ps1"),
+    "\n",
+    include_str!("data/windows_uia.ps1")
+);
 
 const ACTIONS: [&str; 13] = [
     "list",
@@ -106,7 +108,11 @@ const ACTIONS: [&str; 13] = [
     "browser_type",
 ];
 
-const ALLOWED_KEYS: [&str; 20] = [
+const ALLOWED_KEYS: [&str; 24] = [
+    "element_id",
+    "tree_rev",
+    "diff",
+    "settle_ms",
     "action",
     "window_handle",
     "name",
@@ -163,10 +169,34 @@ pub fn windows_control(
     paths: &WorkspacePaths,
     arguments: &Map<String, Value>,
 ) -> Result<DesktopOutcome, ToolError> {
+    let _dpi = super::ffi::DpiGuard::enter();
+    let max = super::observe::settle_ms(arguments)?;
     let (mut payload, want_screenshot) = operation(arguments)?;
+    let handle = read_window_handle(arguments)?;
+    if matches!(
+        payload["action"].as_str(),
+        Some(
+            "invoke"
+                | "toggle"
+                | "select"
+                | "focus"
+                | "set_value"
+                | "browser_click"
+                | "browser_type"
+                | "browser_eval"
+        )
+    ) {
+        let (settled, waited) = if payload["strategy"] == "uia" && super::uia_worker::enabled() {
+            super::uia_worker::settle(handle, max)
+        } else {
+            super::observe::settle_window(Some(handle), max)
+        };
+        payload["settled"] = json!(settled);
+        payload["waited_ms"] = json!(waited);
+    }
     // 默认不附图：`tree` 的语义结构、其余动作的 `state` 回读都已足够核对，截图是可选的开销。
     let images = if want_screenshot {
-        snapshot_attachments(paths, &mut payload)
+        snapshot_attachments_for(paths, &mut payload, Some(handle))
     } else {
         Vec::new()
     };
@@ -196,7 +226,25 @@ fn operation(arguments: &Map<String, Value>) -> Result<(Value, bool), ToolError>
 
     let is_tree = action == "tree";
     let is_browser = action.starts_with("browser_");
-    let is_office = action == "get_value" || (action == "set_value" && cell.is_some());
+    let is_office = cell.is_some() && matches!(action.as_str(), "get_value" | "set_value");
+    let element_id = read_optional_text(arguments, "element_id", 64)?;
+    let tree_rev = read_optional_text(arguments, "tree_rev", 64)?;
+    let diff = read_bool(arguments, "diff", true)?;
+    if provided(arguments, "diff") && !is_tree {
+        return Err(ToolError::new("diff 只用于 tree。"));
+    }
+    if (arguments.get("element_id").is_some_and(|v| !v.is_null()) && element_id.is_none())
+        || (arguments.get("tree_rev").is_some_and(|v| !v.is_null()) && tree_rev.is_none())
+    {
+        return Err(ToolError::new("element_id 和 tree_rev 不能为空。"));
+    }
+    if (element_id.is_some() || tree_rev.is_some())
+        && (is_tree || action == "list" || is_office || is_browser)
+    {
+        return Err(ToolError::new(
+            "element_id 和 tree_rev 仅用于 UIA 控件动作。",
+        ));
+    }
 
     // tree 从窗口根开始遍历，定位条件与它无关，给了也只会误导。
     if is_tree {
@@ -256,31 +304,42 @@ fn operation(arguments: &Map<String, Value>) -> Result<(Value, bool), ToolError>
         return Err(ToolError::new("只有 browser_type 操作支持 text 参数。"));
     }
     if action != "browser_eval" && provided(arguments, "expression") {
-        return Err(ToolError::new("只有 browser_eval 操作支持 expression 参数。"));
+        return Err(ToolError::new(
+            "只有 browser_eval 操作支持 expression 参数。",
+        ));
     }
     if action != "get_value" && action != "set_value" && provided(arguments, "cell") {
-        return Err(ToolError::new("只有 get_value / set_value 支持 cell 参数。"));
+        return Err(ToolError::new(
+            "只有 get_value / set_value 支持 cell 参数。",
+        ));
     }
     if provided(arguments, "sheet") && !provided(arguments, "cell") {
         return Err(ToolError::new("sheet 只能和 cell 一起使用。"));
     }
-    if !matches!(action.as_str(), "browser_text" | "browser_click" | "browser_type")
-        && provided(arguments, "selector")
+    if !matches!(
+        action.as_str(),
+        "browser_text" | "browser_click" | "browser_type"
+    ) && provided(arguments, "selector")
     {
         return Err(ToolError::new(
             "selector 只用于 browser_text / browser_click / browser_type。",
         ));
     }
     if !is_browser && (provided(arguments, "page_id") || provided(arguments, "url_contains")) {
-        return Err(ToolError::new(
-            "page_id / url_contains 只用于浏览器动作。",
-        ));
+        return Err(ToolError::new("page_id / url_contains 只用于浏览器动作。"));
     }
     if action != "browser_text" && provided(arguments, "max_chars") {
         return Err(ToolError::new("max_chars 只用于 browser_text。"));
     }
 
-    if action == "get_value" && cell.is_none() {
+    if action == "get_value"
+        && cell.is_none()
+        && element_id.is_none()
+        && name.is_none()
+        && automation_id.is_none()
+        && class_name.is_none()
+        && control_type.is_none()
+    {
         return Err(ToolError::new("get_value 需要 cell（例如 A1）。"));
     }
     if strategy == Strategy::Office && !is_office {
@@ -302,8 +361,11 @@ fn operation(arguments: &Map<String, Value>) -> Result<(Value, bool), ToolError>
         ));
     }
 
-    let has_selector =
-        name.is_some() || automation_id.is_some() || class_name.is_some() || control_type.is_some();
+    let has_selector = element_id.is_some()
+        || name.is_some()
+        || automation_id.is_some()
+        || class_name.is_some()
+        || control_type.is_some();
     let needs_uia_selector = matches!(
         action.as_str(),
         "invoke" | "select" | "toggle" | "focus" | "set_value"
@@ -382,14 +444,21 @@ fn operation(arguments: &Map<String, Value>) -> Result<(Value, bool), ToolError>
 
     if is_office {
         let target = Target::resolve(window_handle)?;
-        if (target.app_kind() != "excel" && target.app_kind() != "wps") || !target.supports_cells() {
+        if (target.app_kind() != "excel" && target.app_kind() != "wps") || !target.supports_cells()
+        {
             return Err(ToolError::new(format!(
                 "目标进程 {} 不是 Excel/WPS 表格，无法用单元格接口；改用 UIA 定位控件。",
                 target.process_name
             )));
         }
         let mut attempts = Vec::new();
-        match office_operation(&target, &action, cell.as_deref().unwrap_or_default(), sheet.as_deref(), value.as_ref()) {
+        match office_operation(
+            &target,
+            &action,
+            cell.as_deref().unwrap_or_default(),
+            sheet.as_deref(),
+            value.as_ref(),
+        ) {
             Ok(payload) => return Ok((payload, screenshot)),
             Err(error) => {
                 attempts.push(json!({"strategy":"office_com","ok":false,"error":error.message}));
@@ -455,6 +524,7 @@ fn operation(arguments: &Map<String, Value>) -> Result<(Value, bool), ToolError>
 
     // 到这里只剩 UIA。显式 strategy=office/browser 已在上面排除。
     let result = run_ui_automation(json!({
+        "element_id":element_id,"tree_rev":tree_rev,"diff":diff,"explicit_diff":provided(arguments,"diff") && diff,
         "action": action,
         "window_handle": window_handle,
         "name": name,
@@ -467,7 +537,7 @@ fn operation(arguments: &Map<String, Value>) -> Result<(Value, bool), ToolError>
         "max_depth": max_depth,
     }))?;
     if is_tree {
-        let mut payload = render_tree(result, window_handle, max_depth);
+        let mut payload = result;
         mark_strategy(&mut payload, "uia", None);
         return Ok((payload, false));
     }
@@ -550,7 +620,7 @@ fn attempts_text(attempts: &[Value]) -> String {
 /// 把控件树压成缩进文本：一行一个控件，只留模型定位与判断要用的字段。
 ///
 /// 逐节点 JSON 一组括号就几十字节，一条树行十几字节，同样一屏差一个数量级。
-fn render_tree(result: Value, window_handle: isize, max_depth: i64) -> Value {
+pub(super) fn render_tree(result: Value, window_handle: isize, max_depth: i64) -> Value {
     // PowerShell 5.1 把单元素数组压成裸对象：只剩一个控件时 `nodes` 不是数组。
     let nodes: Vec<Value> = match result.get("nodes") {
         Some(Value::Array(items)) => items.clone(),
@@ -581,7 +651,7 @@ fn render_tree(result: Value, window_handle: isize, max_depth: i64) -> Value {
     json!({
         "action": "tree",
         "window_handle": format!("{window_handle:#x}"),
-        "node_count": lines.len(),
+        "node_count": lines.len(), "node_count_total":lines.len(),"changed":"full",
         "max_depth": max_depth,
         "truncated": truncated,
         "tree": text,
@@ -592,16 +662,23 @@ fn render_tree(result: Value, window_handle: isize, max_depth: i64) -> Value {
 }
 
 /// 一条树行：`缩进 control_type "name" #automation_id 标记...`。
-fn tree_line(node: &Value) -> String {
+pub(super) fn tree_line(node: &Value) -> String {
     let depth = node.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize;
     let control_type = node
         .get("control_type")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let mut line = "  ".repeat(depth.min(MAX_TREE_DEPTH as usize));
+    if let Some(id) = node["element_id"].as_str() {
+        line.push_str(&format!("[{id}] "));
+    }
     line.push_str(control_type);
 
-    let name = node.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let name = node
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if !name.is_empty() {
         line.push_str(&format!(" {}", quote(&truncate(name, MAX_TREE_NAME_CHARS))));
     }
@@ -650,7 +727,7 @@ fn tree_line(node: &Value) -> String {
     if !marks.is_empty() {
         line.push_str(&format!(" {}", marks.join(" ")));
     }
-    truncate(&line, MAX_TREE_LINE_CHARS)
+    truncate(&line.replace(['\r', '\n'], " "), MAX_TREE_LINE_CHARS)
 }
 
 fn quote(text: &str) -> String {
@@ -698,6 +775,10 @@ pub(super) fn probe(window_handle: isize) -> Result<Value, ToolError> {
 }
 
 fn run_ui_automation(request: Value) -> Result<Value, ToolError> {
+    super::uia_worker::request(request)
+}
+
+pub(super) fn oneshot(request: Value) -> Result<Value, ToolError> {
     let Some(executable) = find_powershell() else {
         return Err(ToolError::new(
             "未找到 Windows PowerShell，无法加载 Windows UI Automation。",
@@ -887,7 +968,11 @@ mod tests {
             "strategy": "office"
         }))
         .expect_err("office 策略不能用于 UIA 控件");
-        assert!(error.message.starts_with("strategy=office 只适用于"), "{}", error.message);
+        assert!(
+            error.message.starts_with("strategy=office 只适用于"),
+            "{}",
+            error.message
+        );
 
         let error = control(json!({
             "action": "invoke",
@@ -916,11 +1001,19 @@ mod tests {
             "strategy": "uia"
         }))
         .expect_err("browser 动作不接受 uia 策略");
-        assert!(error.message.starts_with("strategy=uia 不支持 browser_"), "{}", error.message);
+        assert!(
+            error.message.starts_with("strategy=uia 不支持 browser_"),
+            "{}",
+            error.message
+        );
 
         let error = control(json!({"action": "list", "window_handle": 42, "strategy": "bogus"}))
             .expect_err("未知 strategy 应当被拒绝");
-        assert!(error.message.starts_with("strategy 不支持：bogus"), "{}", error.message);
+        assert!(
+            error.message.starts_with("strategy 不支持：bogus"),
+            "{}",
+            error.message
+        );
     }
 
     /// tree 走窗口根的整树遍历：定位条件与 value 都会误导，直接拒绝。
@@ -936,13 +1029,17 @@ mod tests {
 
         let error = control(json!({"action": "tree", "window_handle": 42, "index": 0}))
             .expect_err("tree 不接受 index");
-        assert!(error.message.starts_with("tree 动作遍历整个窗口"), "{}", error.message);
+        assert!(
+            error.message.starts_with("tree 动作遍历整个窗口"),
+            "{}",
+            error.message
+        );
     }
 
     /// 一条树行要同时表达层级、类型、名称、自动化 ID 与可操作 pattern。
     #[test]
     fn tree_lines_carry_structure_and_patterns() {
-        let node = json!({
+        let node = json!({"element_id":"e12",
             "depth": 2,
             "control_type": "button",
             "name": "保存",
@@ -951,7 +1048,10 @@ mod tests {
             "is_enabled": true,
             "is_offscreen": false,
         });
-        assert_eq!(tree_line(&node), "    button \"保存\" #btnSave [invoke]");
+        assert_eq!(
+            tree_line(&node),
+            "    [e12] button \"保存\" #btnSave [invoke]"
+        );
     }
 
     /// 值、勾选态、禁用与离屏都要在行内可见：这是「不截图也能核对」的基础。
@@ -985,7 +1085,11 @@ mod tests {
             "has_focus": true,
             "is_offscreen": false,
         });
-        assert!(tree_line(&focused).contains("focused"), "{}", tree_line(&focused));
+        assert!(
+            tree_line(&focused).contains("focused"),
+            "{}",
+            tree_line(&focused)
+        );
         let background = json!({
             "depth": 1,
             "control_type": "document",
@@ -999,6 +1103,12 @@ mod tests {
     /// 长控件名与整段正文会撑爆一行；截断必须按字符算，不能切出半个汉字。
     #[test]
     fn tree_lines_are_truncated_by_characters() {
+        assert_eq!(
+            tree_line(&json!({"name":"first\r\nsecond"}))
+                .lines()
+                .count(),
+            1
+        );
         let long_name = "保存".repeat(100);
         let node = json!({"depth": 0, "control_type": "text", "name": long_name});
         let line = tree_line(&node);

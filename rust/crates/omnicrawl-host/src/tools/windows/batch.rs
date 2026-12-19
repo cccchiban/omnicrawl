@@ -10,7 +10,7 @@
 //!   它比 `computer_use` 快，但能力面比 `bash` + `pyautogui` 窄得多，这是故意的。
 //! - **先校验再动手**：整份脚本先解析成计划，参数错、坐标越界、未知 op 一律在发出第一个
 //!   输入事件之前报错，不留半套动作。
-//! - **只在检查点截图**：默认只在开头与结尾各截一张，中间用 `expect` 采样像素自检。
+//! - **只在检查点截图**：observe=image 时在开头与结尾各截一张，中间用 `expect` 采样像素自检。
 //!   每次动作都配图等于把 `computer_use` 的开销原样搬过来，那就没有意义了。
 
 use omnicrawl_controllers::json::python_dumps;
@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 use super::super::error::ToolError;
 use super::super::paths::WorkspacePaths;
 use super::args::ensure_allowed_keys;
-use super::batch_plan;
+use super::batch_plan::{self, Op};
 use super::batch_run;
 use super::screenshot::{
     snapshot_attachments_for, target_snapshot_with_dimension, DesktopOutcome,
@@ -28,35 +28,72 @@ use super::screenshot::{
 
 const MAX_NOTES: usize = 40;
 
-const ALLOWED_KEYS: [&str; 8] = [
-    "steps",
-    "window",
-    "window_handle",
-    "coord",
-    "dry_run",
-    "on_error",
-    "mode",
-    "strategy",
-];
+fn first_target_step(steps: &[Op]) -> Option<&Op> {
+    steps.iter().find_map(|step| match step {
+        Op::Wait { .. } => None,
+        Op::Repeat { body, .. } => first_target_step(body),
+        _ => Some(step),
+    })
+}
 
 pub fn windows_batch(
     paths: &WorkspacePaths,
     arguments: &Map<String, Value>,
 ) -> Result<DesktopOutcome, ToolError> {
-    ensure_allowed_keys(arguments, &ALLOWED_KEYS)?;
-    let plan = batch_plan::parse(arguments)?;
+    use super::observe::{self, Mode, Observation};
+    let _dpi = super::ffi::DpiGuard::enter();
+    ensure_allowed_keys(arguments, &batch_plan::TOP_KEYS)?;
+    let mode = Mode::read(arguments)?;
+    let max = observe::settle_ms(arguments)?;
+    let mut plan = batch_plan::parse(arguments)?;
+    let bound = arguments.get("frame_id").is_some_and(|v| !v.is_null());
+    let _lease = if !plan.dry_run && batch_run::is_background(&plan) {
+        Some(super::lease::DesktopLease::acquire(
+            super::lease::DEFAULT_LEASE_TIMEOUT_MS,
+        )?)
+    } else {
+        None
+    };
+    let mut last = None;
+    batch_run::prepare(&mut plan.steps, &mut last, bound)?;
+    let handle = match first_target_step(&plan.steps) {
+        Some(Op::Window { handle, .. }) => *handle,
+        _ => None,
+    };
+    if bound && last != handle {
+        return Err(super::frame::stale());
+    }
     let mut shot_images = Vec::new();
+    let mut first = json!({});
+    let binding = super::frame::check(arguments, handle)?;
+    let watch = if plan.dry_run {
+        None
+    } else {
+        Observation::begin(mode, handle, max, true)
+    };
+    if mode == Mode::Image && !plan.dry_run {
+        shot_images.extend(snapshot_attachments_for(paths, &mut first, handle));
+    }
     let report = {
         let mut capture = |_label: &str, handle: Option<isize>| -> Result<Value, ToolError> {
-            let snapshot =
+            let (settled, waited) = if mode == Mode::None {
+                (false, 0)
+            } else {
+                observe::settle_window(handle, max)
+            };
+            let mut snapshot =
                 target_snapshot_with_dimension(paths, handle, SNAPSHOT_MAX_DIMENSION)?;
+            if mode != Mode::None {
+                snapshot.payload["settled"] = json!(settled);
+                snapshot.payload["waited_ms"] = json!(waited);
+            }
             shot_images.push(snapshot.attachment);
             Ok(snapshot.payload)
         };
         if plan.dry_run {
-            batch_run::run_with_shot_capture(&plan, None)?
+            batch_run::run_with_shot_capture(&plan, None, binding)?
         } else {
-            batch_run::run_with_shot_capture(&plan, Some(&mut capture))?
+            batch_run::run_with_shot_capture(&plan, Some(&mut capture), binding)?
         }
     };
 
@@ -73,7 +110,11 @@ pub fn windows_batch(
             row
         })
         .collect();
-    let shot_labels: Vec<&str> = report.shots.iter().map(|shot| shot.label.as_str()).collect();
+    let shot_labels: Vec<&str> = report
+        .shots
+        .iter()
+        .map(|shot| shot.label.as_str())
+        .collect();
 
     let mut payload = json!({
         "action": "batch",
@@ -88,20 +129,19 @@ pub fn windows_batch(
         "shots": shots,
     });
 
-    // 预演不碰桌面，因此也不该产生「操作后截图」：让模型看到的是它写的脚本走了哪条路。
-    let images = if plan.dry_run {
-        Vec::new()
-    } else {
-        // 后台脚本截目标窗口：用户可能正在前台打游戏，截前台只会截到无关画面。
-        let handle = if report.mode == "background" {
-            report.target
-        } else {
-            None
-        };
-        let mut images = snapshot_attachments_for(paths, &mut payload, handle);
-        images.extend(shot_images);
-        images
-    };
+    payload["frame_bound"] = json!(bound);
+    if let Some((message, rev)) = report.stale {
+        payload["error"] = json!(message);
+        payload["rev"] = json!(rev);
+    }
+    if let Some(watch) = watch {
+        watch.finish(&mut payload, report.target);
+    }
+    if mode == Mode::Image && !plan.dry_run {
+        payload["before"] = first;
+        shot_images.extend(snapshot_attachments_for(paths, &mut payload, report.target));
+    }
+    let images = shot_images;
 
     Ok(DesktopOutcome {
         output: python_dumps(&payload, 2),
@@ -139,6 +179,20 @@ fn trimmed(notes: &[String]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_window_skips_waits_but_not_prior_actions() {
+        let steps = [
+            Op::Wait { ms: 1 },
+            Op::Repeat {
+                times: 2,
+                body: vec![Op::Window { handle: Some(42), title_contains: None }],
+            },
+        ];
+        assert!(matches!(first_target_step(&steps), Some(Op::Window { handle: Some(42), .. })));
+        let before = [Op::Shot { as_name: String::new() }, steps.into_iter().nth(1).unwrap()];
+        assert!(matches!(first_target_step(&before), Some(Op::Shot { .. })));
+    }
 
     fn arguments(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap_or_default()
@@ -246,6 +300,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn batch_observe_controls_attachments() {
+        let (paths, root) = paths("observe");
+        for (mode, images) in [("none", 0), ("status", 0), ("image", 2)] {
+            let out = windows_batch(
+                &paths,
+                &arguments(json!({"steps":[{"op":"wait","ms":1}],"observe":mode,"settle_ms":0})),
+            )
+            .unwrap();
+            let result: Value = serde_json::from_str(&out.output).unwrap();
+            assert_eq!(out.images.len(), images);
+            assert_eq!(result.get("settled").is_some(), mode != "none");
+            assert_eq!(result["frame_bound"], false);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// `shot` 步骤必须真的留下一张截图：结果里带 label 与 path，并作为视觉附件交出去。
     #[test]
     fn shot_steps_capture_real_frames() {
@@ -267,12 +338,15 @@ mod tests {
         assert_eq!(shots[0]["label"], "first");
         assert_eq!(shots[1]["label"], "second");
         assert!(
-            shots[0]["path"].as_str().unwrap_or_default().ends_with(".png"),
+            shots[0]["path"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with(".png"),
             "shot 应带落盘路径：{shots:?}"
         );
         assert_eq!(payload["shot_labels"], json!(["first", "second"]));
-        // 两张 shot + 收尾的确认截图，都要以视觉附件交出去。
-        assert_eq!(outcome.images.len(), 3, "每张 shot 都应附上图片");
+        assert_ne!(shots[0]["frame_id"], shots[1]["frame_id"]);
+        assert_eq!(outcome.images.len(), 2, "每张 shot 都应附上图片");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

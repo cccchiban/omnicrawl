@@ -4,7 +4,7 @@
 //! `PrintWindow(PW_RENDERFULLCONTENT)` 让窗口把内容画进我们提供的 DC，
 //! 因此被别的窗口遮挡、被切到后台都不影响结果。
 //!
-//! 取帧阶梯只有两级：`PrintWindow` → 屏幕 `BitBlt`。后者只在目标确实位于
+//! 取帧顺序为 `PrintWindow` → WGC → 屏幕 `BitBlt`。后者只在目标确实位于
 //! 最上层时才有意义，命中它时会在结果里标 `background=false`，让模型知道
 //! 自己看的可能不是这个窗口的内容。
 
@@ -22,11 +22,12 @@ use super::target::Target;
 pub enum CaptureMethod {
     Auto,
     PrintWindow,
+    Wgc,
     BitBlt,
 }
 
 impl CaptureMethod {
-    pub const VALUES: [&'static str; 3] = ["auto", "printwindow", "bitblt"];
+    pub const VALUES: [&'static str; 4] = ["auto", "printwindow", "wgc", "bitblt"];
 
     pub fn parse(value: Option<&Value>) -> Result<Self, ToolError> {
         let raw = match value {
@@ -42,6 +43,7 @@ impl CaptureMethod {
         match raw.as_str() {
             "auto" => Ok(Self::Auto),
             "printwindow" => Ok(Self::PrintWindow),
+            "wgc" => Ok(Self::Wgc),
             "bitblt" => Ok(Self::BitBlt),
             _ => Err(ToolError::new(format!(
                 "method 不支持：{raw}。可用值：{}。",
@@ -58,6 +60,7 @@ pub struct Captured {
     pub height: i64,
     /// RGBA，顶向下，`width * height * 4` 字节。
     pub pixels: Vec<u8>,
+    tiles: Vec<u64>,
     pub source: &'static str,
     pub fallbacks: Vec<&'static str>,
     pub target: Target,
@@ -73,8 +76,8 @@ impl Captured {
         let scale_x = self.scale_x();
         let scale_y = self.scale_y();
         (
-            self.origin_x + (x as f64 * scale_x).round() as i64,
-            self.origin_y + (y as f64 * scale_y).round() as i64,
+            self.origin_x + (x as f64 / scale_x).round() as i64,
+            self.origin_y + (y as f64 / scale_y).round() as i64,
         )
     }
 
@@ -85,8 +88,8 @@ impl Captured {
         }
         let scale_x = self.scale_x();
         let scale_y = self.scale_y();
-        let fx = ((x - self.origin_x) as f64 / scale_x).round() as i64;
-        let fy = ((y - self.origin_y) as f64 / scale_y).round() as i64;
+        let fx = ((x - self.origin_x) as f64 * scale_x).round() as i64;
+        let fy = ((y - self.origin_y) as f64 * scale_y).round() as i64;
         if fx < 0 || fy < 0 || fx >= self.width || fy >= self.height {
             return None;
         }
@@ -96,7 +99,7 @@ impl Captured {
     pub fn scale_x(&self) -> f64 {
         let window_width = self.target.width();
         if window_width > 0 && self.width > 0 {
-            window_width as f64 / self.width as f64
+            self.width as f64 / window_width as f64
         } else {
             1.0
         }
@@ -105,7 +108,7 @@ impl Captured {
     pub fn scale_y(&self) -> f64 {
         let window_height = self.target.height();
         if window_height > 0 && self.height > 0 {
-            window_height as f64 / self.height as f64
+            self.height as f64 / window_height as f64
         } else {
             1.0
         }
@@ -121,14 +124,7 @@ impl Captured {
 
     /// 帧的身份：内容是否变化靠它比较，避免重复截同一画面。
     pub fn fingerprint(&self) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        // 抽样即可：整帧逐像素在 4K 下太贵，而状态变化通常成片出现。
-        let step = (self.pixels.len() / 4 / 4096).max(1) * 4;
-        for byte in self.pixels.iter().step_by(step) {
-            hash ^= *byte as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash
+        aggregate(&self.tiles)
     }
 
     /// 给模型看的元数据：帧尺寸、来源、坐标映射与回退链。
@@ -137,7 +133,7 @@ impl Captured {
             "width": self.width,
             "height": self.height,
             "source": self.source,
-            "background": self.source == "printwindow",
+            "background": self.source != "bitblt",
             "fallbacks": self.fallbacks,
             "mapping": {
                 "space": "window",
@@ -155,6 +151,7 @@ impl Captured {
 
 /// 按窗口取帧。最小化窗口直接报错：它不渲染，任何方法都只会给出陈旧画面。
 pub fn capture_window(target: &Target, method: CaptureMethod) -> Result<Captured, ToolError> {
+    let _dpi = ffi::DpiGuard::enter();
     if target.minimized {
         return Err(ToolError::new(
             "目标窗口已最小化：后台取帧拿不到内容，请先恢复窗口（不需要切到前台）。",
@@ -162,40 +159,113 @@ pub fn capture_window(target: &Target, method: CaptureMethod) -> Result<Captured
     }
     let width = target.width();
     let height = target.height();
+    if width.saturating_mul(height) > 100_000_000 {
+        return Err(ToolError::new("窗口像素过多。"));
+    }
     if width <= 0 || height <= 0 {
         return Err(ToolError::new("目标窗口尺寸为 0，无法取帧。"));
     }
 
     let mut fallbacks: Vec<&'static str> = Vec::new();
-    if method != CaptureMethod::BitBlt {
-        match print_window_bitmap(target) {
-            Ok(bitmap) => {
-                let pixels = bitmap_pixels(bitmap, width, height)?;
-                unsafe { ffi::DeleteObject(bitmap) };
-                if !looks_blank(&pixels) {
-                    return Ok(build(target, pixels, "printwindow", fallbacks));
-                }
-                // 内容全黑：PrintWindow 成功但窗口没画（GPU 合成、硬件保护内容）。
-                fallbacks.push("printwindow_blank");
+    if matches!(method, CaptureMethod::Auto | CaptureMethod::PrintWindow) {
+        match print_window_bitmap(target).and_then(|bmp| read_bitmap(bmp, width, height)) {
+            Ok(pixels) if !looks_blank(&pixels) => {
+                return Ok(build(target, pixels, "printwindow", fallbacks))
             }
-            Err(error) => {
-                if method == CaptureMethod::PrintWindow {
-                    return Err(error);
-                }
-                fallbacks.push("printwindow_failed");
+            Ok(_) if method == CaptureMethod::PrintWindow => {
+                return Err(ToolError::new(
+                    "PrintWindow 取帧返回空白，请改用 method=auto。",
+                ))
             }
-        }
-        if method == CaptureMethod::PrintWindow {
-            return Err(ToolError::new(
-                "PrintWindow 取帧返回空白：该窗口可能是 GPU 合成或受保护内容，改用 method=bitblt 并确保窗口在最上层。",
-            ));
+            Err(e) if method == CaptureMethod::PrintWindow => return Err(e),
+            _ => fallbacks.push("printwindow"),
         }
     }
-
+    if matches!(method, CaptureMethod::Auto | CaptureMethod::Wgc) {
+        match super::wgc::capture(target) {
+            Ok(pixels) if !looks_blank(&pixels) => {
+                return Ok(build(target, pixels, "wgc", fallbacks))
+            }
+            Ok(_) if method == CaptureMethod::Wgc => {
+                return Err(ToolError::new("WGC 取帧返回空白。"))
+            }
+            Err(e) if method == CaptureMethod::Wgc => return Err(e),
+            _ => fallbacks.push("wgc"),
+        }
+    }
     let bitmap = screen_bitmap(target.window_left, target.window_top, width, height)?;
-    let pixels = bitmap_pixels(bitmap, width, height)?;
+    Ok(build(
+        target,
+        read_bitmap(bitmap, width, height)?,
+        "bitblt",
+        fallbacks,
+    ))
+}
+
+fn read_bitmap(bitmap: ffi::Hbitmap, width: i64, height: i64) -> Result<Vec<u8>, ToolError> {
+    let result = bitmap_pixels(bitmap, width, height);
     unsafe { ffi::DeleteObject(bitmap) };
-    Ok(build(target, pixels, "bitblt", fallbacks))
+    result
+}
+
+const TILE: usize = 32;
+const OFFSET: u64 = 0xcbf29ce484222325;
+const PRIME: u64 = 0x100000001b3;
+
+pub(super) fn tile_hashes(pixels: &[u8], width: i64) -> Vec<u64> {
+    let stride = width as usize * 4;
+    let columns = (width as usize).div_ceil(TILE);
+    let mut hashes = vec![OFFSET; columns * (pixels.len() / stride).div_ceil(TILE)];
+    for (y, row) in pixels.chunks_exact(stride).enumerate() {
+        for (x, part) in row.chunks(TILE * 4).enumerate() {
+            let hash = &mut hashes[y / TILE * columns + x];
+            *hash = part
+                .iter()
+                .fold(*hash, |h, b| (h ^ u64::from(*b)).wrapping_mul(PRIME));
+        }
+    }
+    hashes
+}
+
+pub(super) fn aggregate(tiles: &[u64]) -> u64 {
+    tiles
+        .iter()
+        .fold(OFFSET, |h, b| (h ^ b).wrapping_mul(PRIME))
+}
+
+#[derive(Debug)]
+pub struct FrameDelta {
+    pub changed_tiles: usize,
+    pub changed_ratio: f64,
+    pub region: Option<(i64, i64, i64, i64)>,
+}
+
+pub fn diff_frames(before: &Captured, after: &Captured) -> FrameDelta {
+    let resized = (before.width, before.height) != (after.width, after.height);
+    let cols = (after.width as usize).div_ceil(TILE);
+    let (mut left, mut top, mut right, mut bottom) = (after.width, after.height, 0, 0);
+    let mut count = 0;
+    for (i, hash) in after.tiles.iter().enumerate() {
+        if !resized && before.tiles.get(i) == Some(hash) {
+            continue;
+        }
+        count += 1;
+        let (x, y) = ((i % cols * TILE) as i64, (i / cols * TILE) as i64);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + TILE as i64);
+        bottom = bottom.max(y + TILE as i64);
+    }
+    FrameDelta {
+        changed_tiles: count,
+        changed_ratio: count as f64 / after.tiles.len().max(1) as f64,
+        region: (count > 0).then_some((
+            left,
+            top,
+            right.min(after.width),
+            bottom.min(after.height),
+        )),
+    }
 }
 
 fn build(
@@ -207,6 +277,7 @@ fn build(
     Captured {
         width: target.width(),
         height: target.height(),
+        tiles: tile_hashes(&pixels, target.width()),
         pixels,
         source,
         fallbacks,
@@ -401,7 +472,7 @@ fn bitmap_pixels(bitmap: ffi::Hbitmap, width: i64, height: i64) -> Result<Vec<u8
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -425,11 +496,10 @@ mod tests {
     #[test]
     fn capture_method_rejects_unknown_values() {
         let error = CaptureMethod::parse(Some(&json!("dwm"))).unwrap_err();
-        assert!(error.message.contains("auto、printwindow、bitblt"));
+        assert!(error.message.contains("auto、printwindow、wgc、bitblt"));
     }
 
-    #[test]
-    fn mapping_round_trips_a_point() {
+    pub(crate) fn sample_target() -> Target {
         let target = Target {
             handle: 1,
             title: String::new(),
@@ -440,6 +510,8 @@ mod tests {
             session_id: Some(1),
             integrity: "medium".to_string(),
             dpi: 96,
+            monitor_dpi: 96,
+            monitor_bounds: [0, 0, 1920, 1080],
             visible: true,
             enabled: true,
             minimized: false,
@@ -453,16 +525,45 @@ mod tests {
             client_width: 784,
             client_height: 461,
         };
-        let frame = Captured {
-            width: 800,
-            height: 500,
-            pixels: vec![0u8; 800 * 500 * 4],
-            source: "printwindow",
-            fallbacks: Vec::new(),
-            target,
-            origin_x: 100,
-            origin_y: 200,
-        };
+        target
+    }
+
+    fn fixture(pixels: Vec<u8>) -> Captured {
+        build(&sample_target(), pixels, "printwindow", vec![])
+    }
+    #[test]
+    fn frame_delta_detects_small_change() {
+        let mut p = vec![0; 800 * 500 * 4];
+        let before = fixture(p.clone());
+        for y in 488..500 {
+            for x in 788..800 {
+                p[(y * 800 + x) * 4 + 2] = 1;
+            }
+        }
+        let after = fixture(p);
+        let delta = diff_frames(&before, &after);
+        assert_eq!(delta.changed_tiles, 1);
+        assert_eq!(delta.region, Some((768, 480, 800, 500)));
+        assert_ne!(before.fingerprint(), after.fingerprint());
+    }
+    #[test]
+    fn identical_frames_report_none() {
+        let f = fixture(vec![1; 800 * 500 * 4]);
+        assert!(diff_frames(&f, &f).region.is_none());
+    }
+    #[test]
+    fn fingerprint_stable_across_calls() {
+        let f = fixture(vec![2; 800 * 500 * 4]);
+        assert_eq!(f.fingerprint(), fixture(f.pixels.clone()).fingerprint());
+    }
+    #[test]
+    fn mapping_round_trips_a_point() {
+        let mut frame = fixture(vec![0; 800 * 500 * 4]);
+        for dpi in [96, 144, 192] {
+            frame.target.monitor_dpi = dpi;
+            assert_eq!(frame.to_frame(108, 231), Some((8, 31)));
+            assert_eq!(frame.to_screen(8, 31), (108, 231));
+        }
         assert_eq!(frame.to_frame(100, 200), Some((0, 0)));
         assert_eq!(frame.to_screen(0, 0), (100, 200));
         assert_eq!(frame.to_frame(899, 699), Some((799, 499)));
