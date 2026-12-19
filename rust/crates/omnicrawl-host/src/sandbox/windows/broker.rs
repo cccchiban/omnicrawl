@@ -24,15 +24,17 @@ use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, OPEN_EXISTING};
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, WaitForSingleObject,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::base::wide;
 
@@ -102,7 +104,9 @@ struct ClientSlot {
 static CLIENT: Mutex<Option<ClientSlot>> = Mutex::new(None);
 
 fn lock_client() -> std::sync::MutexGuard<'static, Option<ClientSlot>> {
-    CLIENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    CLIENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 启动沙盒提权辅助进程（未提权的 TUI 在启动时调用一次）。
@@ -233,8 +237,8 @@ fn spawn_broker_process(argument: &str) -> Result<(), String> {
     /// `SW_HIDE`：辅助进程的控制台窗口隐藏，桌面上看不到第二个窗口。
     const SW_HIDE: i32 = 0;
 
-    let executable = std::env::current_exe()
-        .map_err(|error| format!("无法取得当前可执行文件路径：{error}"))?;
+    let executable =
+        std::env::current_exe().map_err(|error| format!("无法取得当前可执行文件路径：{error}"))?;
     let executable_wide = wide(&executable.to_string_lossy());
     let verb_wide = wide("runas");
     let parameters_wide = wide(argument);
@@ -659,7 +663,10 @@ mod tests {
     fn broker_spec_is_split_on_first_colon() {
         assert_eq!(
             split_broker_spec("1234:\\\\.\\pipe\\omnicrawl-sandbox-broker-1234-abcd"),
-            Some((1234, "\\\\.\\pipe\\omnicrawl-sandbox-broker-1234-abcd".to_string()))
+            Some((
+                1234,
+                "\\\\.\\pipe\\omnicrawl-sandbox-broker-1234-abcd".to_string()
+            ))
         );
         assert_eq!(split_broker_spec(":pipe"), None);
         assert_eq!(split_broker_spec("1234:"), None);
@@ -678,7 +685,10 @@ mod tests {
     fn path_with_control_characters_is_rejected() {
         assert!(path_text(Path::new("C:\\a\tb")).is_err());
         assert!(path_text(Path::new("C:\\a\nb")).is_err());
-        assert_eq!(path_text(Path::new("C:\\work\\a b")).unwrap(), "C:\\work\\a b");
+        assert_eq!(
+            path_text(Path::new("C:\\work\\a b")).unwrap(),
+            "C:\\work\\a b"
+        );
     }
 
     #[test]

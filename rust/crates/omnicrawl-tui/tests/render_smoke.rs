@@ -222,11 +222,10 @@ fn bottom_hud_conversation_todos_and_composer_are_on_screen() {
     // 底部单行 HUD：贴齐屏幕底缘，内容是遥测 + 工作区（不再轮播）。
     let hud = lines.last().expect("应有一行底部 HUD");
     assert!(hud.contains("0/1M 0%"), "底栏应带上下文占用：{hud:?}");
-    let wave = hud.split_once("0/1M 0%").unwrap().0.trim();
-    assert_eq!(wave.width(), 12);
-    assert!(wave
-        .chars()
-        .all(|ch| matches!(ch, '▂'..='▆' | '\u{ecac}'..='\u{ecb7}')));
+    let progress = hud.split_once("0/1M 0%").unwrap().0.trim();
+    assert_eq!(progress.width(), 15);
+    assert!(progress.chars().all(|ch| ('⠀'..='⣿').contains(&ch)));
+    assert!(progress.ends_with('⡱'));
     assert!(hud.contains("t/s"), "底栏应带速率段：{hud:?}");
     assert!(hud.contains("omnicrawl"), "底栏应带工作区名：{hud:?}");
     assert!(
@@ -322,20 +321,110 @@ fn block_cursor_sits_in_the_composer() {
     terminal
         .draw(|frame| ui::render(frame, &state, None))
         .expect("渲染不应失败");
-    // 光标是自绘的白色粗块（不再设终端光标）：
-    // 输入卡正文紧贴左边缘 + 三个全角字的 6 列。
+    // 光标是自绘的绿色粗块（不再设终端光标）：
+    // 提示符 `› ` 占最左两列，正文紧跟在它后面——三个全角字的 6 列排在第 2..8 列，光标落在第 8 列。
     let buffer = terminal.backend().buffer();
-    let cell = &buffer[(6, 9)];
+    assert_eq!(buffer[(0, 9)].symbol(), "›", "输入中提示符也要在最左侧");
+    assert_eq!(buffer[(1, 9)].symbol(), " ", "提示符后空一格再接正文");
+    assert_eq!(buffer[(2, 9)].symbol(), "输", "正文应排在提示符 `› ` 之后");
+    let cell = &buffer[(8, 9)];
     assert_eq!(
         cell.style().bg,
-        Some(ratatui::style::Color::White),
-        "光标格应是白底粗块：{:?}",
+        Some(ratatui::style::Color::LightGreen),
+        "光标格应是绿色粗块：{:?}",
         cell.style()
     );
     assert_eq!(
         terminal.backend().cursor_position().y,
         0,
         "不再让终端自己画光标"
+    );
+}
+
+#[test]
+fn empty_composer_caret_sits_after_the_prompt_arrow() {
+    let state = AppState::new(
+        "omnicrawl".to_string(),
+        "stub-model".to_string(),
+        ApprovalMode::Manual,
+    );
+    let backend = TestBackend::new(80, 12);
+    let mut terminal = Terminal::new(backend).expect("测试终端应当可用");
+    terminal
+        .draw(|frame| ui::render(frame, &state, None))
+        .expect("渲染不应失败");
+    let buffer = terminal.backend().buffer();
+    // 提示符 `› ` 占两列：箭头本身保持蓝色，绿色光标块落在它后面那一格（第 2 列）。
+    let arrow = &buffer[(0, 9)];
+    assert_eq!(
+        arrow.symbol(),
+        "›",
+        "箭头不能被光标盖住：{:?}",
+        arrow.symbol()
+    );
+    assert_ne!(
+        arrow.style().bg,
+        Some(ratatui::style::Color::LightGreen),
+        "光标不能画在箭头上"
+    );
+    let cell = &buffer[(2, 9)];
+    assert_eq!(
+        cell.style().bg,
+        Some(ratatui::style::Color::LightGreen),
+        "空输入时光标应停在 `› ` 之后：{:?}",
+        cell.style()
+    );
+    assert_eq!(
+        state.composer_caret(),
+        Some(ratatui::layout::Position::new(2, 9)),
+        "插入点登记也要在箭头之后"
+    );
+}
+
+#[test]
+fn composer_caret_blinks_and_redraws_on_phase_change() {
+    let mut state = AppState::new(
+        "omnicrawl".to_string(),
+        "stub-model".to_string(),
+        ApprovalMode::Manual,
+    );
+    // 相位起点是构造时刻（`reset_caret_blink` 也取实时钟），测试从「现在」之后推时间。
+    let start = Instant::now();
+    state.reset_caret_blink();
+    let before = state.refresh_versions().composer;
+    assert!(!state.tick_caret_blink(start + Duration::from_millis(100)));
+    assert!(state.caret_blink_visible(), "周期内保持可见");
+    assert_eq!(state.refresh_versions().composer, before, "未切换不置脏");
+
+    assert!(state.tick_caret_blink(start + Duration::from_millis(600)));
+    assert!(!state.caret_blink_visible(), "半周期后应隐藏");
+    assert!(state.refresh_versions().composer > before, "切换要请求重绘");
+
+    // 隐藏相位下渲染不出绿色块，但插入点仍登记（输入法落点不变）。
+    let backend = TestBackend::new(80, 12);
+    let mut terminal = Terminal::new(backend).expect("测试终端应当可用");
+    terminal
+        .draw(|frame| ui::render(frame, &state, None))
+        .expect("渲染不应失败");
+    let buffer = terminal.backend().buffer();
+    assert_ne!(
+        buffer[(2, 9)].style().bg,
+        Some(ratatui::style::Color::LightGreen),
+        "隐藏相位不应画光标块"
+    );
+    assert_eq!(state.composer_caret(), Some(ratatui::layout::Position::new(2, 9)));
+
+    // 再过一个半周期回到可见，渲染重新出现绿色块。
+    assert!(state.tick_caret_blink(start + Duration::from_millis(1100)));
+    assert!(state.caret_blink_visible(), "一周期后应重新可见");
+    let backend = TestBackend::new(80, 12);
+    let mut terminal = Terminal::new(backend).expect("测试终端应当可用");
+    terminal
+        .draw(|frame| ui::render(frame, &state, None))
+        .expect("渲染不应失败");
+    assert_eq!(
+        terminal.backend().buffer()[(2, 9)].style().bg,
+        Some(ratatui::style::Color::LightGreen)
     );
 }
 
@@ -354,9 +443,10 @@ fn terminal_cursor_follows_the_composer_caret() {
     state.composer.insert("输入中");
     let _terminal = draw(&mut state, 80, 12);
     let caret = state.composer_caret().expect("输入框在屏上时应有插入点");
+    // 提示符 `› ` 占最左两列，3 个全角字的正文从第 2 列起、占 6 列，插入点在第 8 列。
     assert_eq!(
         caret,
-        ratatui::layout::Position::new(6, 9),
+        ratatui::layout::Position::new(8, 9),
         "插入点应是自绘粗块那一格"
     );
 
@@ -482,10 +572,27 @@ fn history_scroll_hides_the_newest_lines() {
     );
 
     state.scroll_by(-999);
+    let top = screen(&state, 80, 14).join("\n");
+    assert!(
+        top.contains("██████"),
+        "上翻到顶先看到欢迎块（Logo 随显示流滚动、可回看）：{top}"
+    );
+    assert!(
+        !top.contains("最后一条"),
+        "上翻后不该再跟最新：{top}"
+    );
+    // 越过欢迎块（宽 80 时 4 行留白 + 8 行 Logo）就能看到最早的消息。
+    let viewport = ratatui::layout::Rect::new(0, 0, 80, 14);
+    let area = ui::layout(viewport, &state).conversation;
+    let text = ui::conversation::text_area(area);
+    let total = ui::conversation::display_line_count(&state, text.width);
+    let offset_to_first = total - usize::from(text.height) - 12;
+    state.scroll_to_bottom();
+    state.scroll_by(-(offset_to_first as isize));
     let scrolled = screen(&state, 80, 14).join("\n");
     assert!(
         scrolled.contains("第1条消息"),
-        "上翻到顶应看到最早的消息：{scrolled}"
+        "欢迎块之后是最早的消息：{scrolled}"
     );
     assert!(
         !scrolled.contains("最后一条"),
@@ -733,9 +840,6 @@ fn welcome_logo_shows_the_session_badge_beneath_it() {
         state.mcp_servers as i64,
     );
     state.logo.set_subtitle(badge);
-    let start = Instant::now();
-    state.logo.start(start);
-    state.logo.tick(start + Duration::from_secs(2));
 
     let text = screen(&state, 120, 30).join("\n");
     assert!(

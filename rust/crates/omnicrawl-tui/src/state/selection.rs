@@ -169,13 +169,19 @@ pub struct NetApprovalPanel {
     pub remaining_seconds: u64,
 }
 
-/// 一条待决的「跳出沙盒」授权（模型请求以宿主身份执行命令）。
+/// 一条待决的「跳出沙盒」授权（代码识别到需要宿主执行的命令，等待用户决定）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EscapeApprovalPanel {
     /// 授权站里的编号：回答时要带回去配对。
     pub id: u64,
-    /// 展示给用户的命令摘要（单行、已截断）。
+    /// 判定需要宿主执行的原因。
+    pub reason: String,
+    /// Shell 名（`bash` / `powershell`）。
+    pub shell: String,
+    /// 待执行主命令（保留完整文本；展示时可缩放，但不能作为授权键）。
     pub command: String,
+    /// 待执行诊断命令（完整文本；没有则为空串）。
+    pub diagnostic_command: String,
     /// 剩余秒数：到点由等待线程按超时拒绝。
     pub remaining_seconds: u64,
 }

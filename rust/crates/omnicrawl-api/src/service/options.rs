@@ -146,35 +146,22 @@ pub(super) fn options_from_process_profile(
             eprintln!("[api] 记忆目录归口失败：{}", error.message());
         }
     }
-    options.registry_options.memory = MemoryOptions {
-        project_enabled: true,
-        user_enabled: true,
-        session_enabled: false,
-        rerank: Arc::new(omnicrawl_host::tools::rerank_options_from_config(
-            env,
-            DECISION_SWITCH_MEMORY_SEARCH,
-        )),
-        embedding: Arc::new(
-            omnicrawl_host::embedding_client::embedding_options_from_config(
-                env,
-                load_feature_enabled(env, "memory_embedding", false, None, None).unwrap_or(false),
-                load_feature_enabled(env, "memory_rerank", false, None, None).unwrap_or(false),
-            ),
-        ),
-        ..MemoryOptions::default()
-    };
-    // 工作日志与 Skill 检索的第二阶段精排：与记忆召回共用同一份向量模型配置。
-    options.registry_options.search_embedding = Arc::new(
+    let embedding = Arc::new(
         omnicrawl_host::embedding_client::embedding_options_from_config(
             env,
             load_feature_enabled(env, "memory_embedding", false, None, None).unwrap_or(false),
             load_feature_enabled(env, "memory_rerank", false, None, None).unwrap_or(false),
         ),
     );
-    // 工作日志检索重排：与 TUI 同源，按 `[decision_models.features] worklog_search_rerank` 装配。
-    options.registry_options.worklog_rerank = Arc::new(
-        omnicrawl_host::tools::rerank_options_from_config(env, DECISION_SWITCH_KB_SEARCH),
-    );
+    options.registry_options.memory = MemoryOptions {
+        project_enabled: true,
+        user_enabled: true,
+        session_enabled: false,
+        embedding: Arc::clone(&embedding),
+        ..MemoryOptions::default()
+    };
+    // 同一重排服务失败时，记忆、工作日志和 Skill 检索共用冷却期。
+    options.registry_options.search_embedding = embedding;
     // Skill 检索重排：同一装配口径（`[decision_models.features] skill_search_rerank`）。
     options.registry_options.skill_rerank = Arc::new(
         omnicrawl_host::tools::rerank_options_from_config(env, DECISION_SWITCH_SKILL_SEARCH),

@@ -1490,6 +1490,46 @@ fn wheel_over_the_composer_scrolls_the_input_not_the_conversation() {
     );
 }
 
+#[test]
+fn dragging_long_history_reaches_both_ends_without_repainting_same_row() {
+    use omnicrawl_tui::ui::{conversation, layout};
+
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().unwrap();
+    let viewport = Rect::new(0, 0, 100, 30);
+    let app = &mut harness.app;
+    app.set_viewport(viewport);
+    app.state.clear_conversation();
+    for i in 0..40_000 {
+        app.state.notice(format!("row-{i:05}"));
+    }
+    app.settle_reading_scroll();
+    let area = layout(viewport, &app.state).conversation;
+    let column = conversation::scrollbar_column(area).unwrap();
+    let bottom = area.bottom() - 1;
+    let mid = area.y + area.height / 2;
+    let total = conversation::display_line_count(&app.state, conversation::text_area(area).width);
+    assert!(total > u16::MAX as usize);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), column, bottom));
+    assert_eq!(app.state.scroll_from_bottom, 0);
+    app.handle_event(mouse(drag, column, mid));
+    let offset = app.state.scroll_from_bottom;
+    assert!(offset > 0 && offset < total - usize::from(area.height));
+    assert!(app.needs_redraw());
+    app.handle_event(mouse(drag, column - 1, mid));
+    assert!(!app.needs_redraw());
+    app.handle_event(mouse(drag, column, area.y));
+    assert!(app.needs_redraw());
+    assert_eq!(app.state.scroll_from_bottom, total - usize::from(area.height));
+    assert!(screen_text(&harness).iter().any(|row| row.contains("row-00000")));
+    harness.app.handle_event(mouse(MouseEventKind::Up(MouseButton::Left), column, bottom));
+    assert_eq!(harness.app.state.scroll_from_bottom, 0);
+    assert!(screen_text(&harness).iter().any(|row| row.contains("row-39999")));
+    harness.app.handle_event(mouse(drag, column, area.y));
+    assert_eq!(harness.app.state.scroll_from_bottom, 0);
+}
+
 /// 一只不按修饰键的鼠标事件（鼠标用例专用）。
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
     Event::Mouse(MouseEvent {
@@ -1679,6 +1719,137 @@ fn type_text(harness: &mut Harness, text: &str) {
     for character in text.chars() {
         harness.press(KeyCode::Char(character));
     }
+}
+
+#[test]
+fn codex_auto_review_setting_persists_without_changing_approval_mode() {
+    use omnicrawl_config::features::approval::{load_codex_auto_review, save_approval_mode};
+
+    const CHILD: &str = "OMNICRAWL_TEST_CODEX_REVIEW_HOME";
+    if std::env::var_os(CHILD).is_none() {
+        let home = workspace_dir();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, &home)
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
+            .env("APPDATA", &home)
+            .status();
+        std::fs::remove_dir_all(home).unwrap();
+        assert!(result.unwrap().success());
+        return;
+    }
+
+    let env = ConfigEnvironment::from_process();
+    assert_eq!(env.home(), Path::new(&std::env::var_os(CHILD).unwrap()));
+    let _config = LlmConfigGuard::install();
+    save_approval_mode(&env, "manual", None).unwrap();
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().unwrap();
+    for enabled in [true, false] {
+        type_text(&mut harness, "/settings");
+        harness.press(KeyCode::Enter);
+        let settings = harness
+            .app
+            .settings
+            .as_ref()
+            .unwrap_or_else(|| panic!("{:?}", notices(&harness)));
+        assert_eq!(settings.selected_key(), "model_management");
+        assert_eq!(settings.codex_auto_review(), !enabled);
+        harness.press(KeyCode::Enter);
+        harness.press(KeyCode::Up);
+        harness.press(KeyCode::Right);
+        assert_eq!(load_codex_auto_review(&env, None).unwrap(), enabled);
+        assert_eq!(harness.app.settings.as_ref().unwrap().codex_auto_review(), enabled);
+        assert_eq!(harness.app.state.approval, ApprovalMode::Manual);
+        harness.press(KeyCode::Esc);
+        harness.press(KeyCode::Esc);
+        assert!(harness.app.settings.is_none());
+    }
+}
+
+#[test]
+fn model_menu_keyboard_switches_only_on_confirmation() {
+    use omnicrawl_config::models::channels::{
+        default_channel, load_channel_configuration, save_channel_configuration, ChannelConfiguration,
+    };
+
+    const CHILD: &str = "OMNICRAWL_TEST_MODEL_MENU_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = workspace_dir();
+        let env = ConfigEnvironment::new(&home, std::env::consts::OS);
+        let channels = ["alpha", "beta", "disabled"]
+            .into_iter()
+            .map(|key| {
+                let mut channel = default_channel("openai", Some(key)).unwrap();
+                channel.api_key = TEST_KEY.into();
+                channel.base_url = "http://127.0.0.1:1/v1".into();
+                channel.enabled = key != "disabled";
+                channel
+            })
+            .collect();
+        let config = ChannelConfiguration {
+            channels,
+            default_key: "beta".into(),
+        };
+        save_channel_configuration(&env, &config, None, None).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, &home)
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
+            .env("APPDATA", &home)
+            .status();
+        std::fs::remove_dir_all(home).unwrap();
+        assert!(result.unwrap().success());
+        return;
+    }
+
+    let env = ConfigEnvironment::from_process();
+    assert_eq!(env.home(), Path::new(&std::env::var_os(CHILD).unwrap()));
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().unwrap();
+    let active = || load_channel_configuration(&env, None, None).unwrap().default_key;
+    let submit = |h: &mut Harness, text: &str| {
+        type_text(h, text);
+        h.press(KeyCode::Enter);
+    };
+    submit(&mut harness, "/model");
+    let menu = &harness.app.state.model_menu;
+    assert_eq!(menu.items().len(), 2);
+    assert_eq!(menu.selected().unwrap().selection, "beta");
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.state.model_menu.selected().unwrap().selection, "alpha");
+    harness.press(KeyCode::Esc);
+    assert!(!harness.app.state.model_menu.is_open());
+    assert_eq!(active(), "beta");
+    assert!(!harness.frames().iter().any(|f| f.method() == Some("session.settings")));
+
+    submit(&mut harness, "/model");
+    harness.press(KeyCode::Down);
+    assert_eq!(active(), "beta");
+    harness.press(KeyCode::Enter);
+    assert!(!harness.app.state.model_menu.is_open());
+    assert_eq!(active(), "alpha", "{:?}", notices(&harness));
+    assert!(harness.frames().iter().any(|f| f.method() == Some("session.settings")));
+    submit(&mut harness, "/model");
+    assert_eq!(harness.app.state.model_menu.selected().unwrap().selection, "alpha");
+    harness.press(KeyCode::Esc);
+    submit(&mut harness, "/model beta");
+    assert_eq!(active(), "beta");
+    assert!(!harness.frames().iter().any(|f| f.method() == Some("turn.submit")));
+
+    submit(&mut harness, "/model");
+    harness.app.handle_event(Event::Paste("草稿".into()));
+    assert!(!harness.app.state.model_menu.is_open());
+    assert_eq!(harness.app.state.composer.text(), "草稿");
+    harness.press(KeyCode::Enter);
+    assert!(harness.frames().iter().any(|f| f.method() == Some("turn.submit")));
+    submit(&mut harness, "/model");
+    assert!(harness.app.state.model_menu.is_open());
+    harness.press(KeyCode::Esc);
+    assert_eq!(harness.app.state.pending_len(), 0);
+    assert_eq!(active(), "beta");
 }
 
 #[test]
@@ -2894,6 +3065,83 @@ fn clipboard_pasted_image_is_archived_when_the_turn_is_sent() {
     );
 }
 
+/// 粘贴文档：发给模型的正文带「粘贴的文档：」路径注脚，界面只在用户消息下方显示一次路径。
+///
+/// 回归：注脚曾经连同正文一起进了 `UserRecord.text`，`push_user_documents` 又在下方
+/// 逐行铺同一批路径，同一条路径在屏幕上出现两遍。
+#[test]
+fn pasted_document_path_is_shown_once_under_the_user_message() {
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().expect("握手应当成功");
+    let file = harness.workspace.join("plan.md");
+    std::fs::write(&file, "# 计划\n").expect("写测试文档");
+    let path = file.to_string_lossy().to_string();
+
+    harness.app.state.composer.insert("读一下 ");
+    harness.app.handle_event(Event::Paste(path.clone()));
+    assert_eq!(
+        harness.app.state.composer.text(),
+        "读一下 [ #1 .md ]",
+        "整段文档路径应折成文档块"
+    );
+
+    harness.press(KeyCode::Enter);
+    let submitted = harness
+        .frames()
+        .into_iter()
+        .find(|frame| frame.method() == Some("turn.submit"))
+        .expect("应发出 turn.submit");
+    let params = submitted.params.clone().unwrap_or(Value::Null);
+    let user_text = params["user_text"]
+        .as_str()
+        .expect("user_text 应当是字符串");
+    assert!(
+        user_text.starts_with("读一下 plan.md"),
+        "占位符应展开成文件名：{user_text}"
+    );
+    assert_eq!(
+        user_text.matches("粘贴的文档：").count(),
+        1,
+        "模型正文只带一段文档注脚：{user_text}"
+    );
+    assert!(
+        user_text.contains(&path),
+        "注脚里要有完整路径供模型读文件：{user_text}"
+    );
+
+    let Some(Record::User(message)) = harness
+        .app
+        .state
+        .records
+        .iter()
+        .find(|record| matches!(record, Record::User(_)))
+    else {
+        panic!("应有用户消息记录：{:?}", harness.app.state.records);
+    };
+    assert_eq!(message.text, "读一下 plan.md ", "显示正文不含路径注脚");
+    assert_eq!(message.documents, vec![path.clone()], "路径单独挂在文档列表上");
+
+    let rendered: Vec<String> = omnicrawl_tui::ui::conversation::display_lines(&harness.app.state, 200)
+        .iter()
+        .map(|line| {
+            line.line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(
+        rendered.iter().all(|line| !line.contains("粘贴的文档：")),
+        "界面不该渲染给模型看的注脚：{rendered:?}"
+    );
+    assert_eq!(
+        rendered.iter().filter(|line| line.contains(&path)).count(),
+        1,
+        "路径只在用户消息下方出现一次：{rendered:?}"
+    );
+}
+
 /// 混有其它内容的粘贴仍是文本：不能因为里面出现了一个图片路径就转成图片块。
 #[test]
 fn pasted_text_mentioning_an_image_path_stays_text() {
@@ -3803,8 +4051,8 @@ fn screen_text(harness: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// `/new` 之后不能只剩一片空白：新会话没有任何对话内容，欢迎页（Logo + 徽标）必须在位，
-/// 回执那一行提示排在 Logo 之后，上一会话的正文则要彻底消失。
+/// `/new` 之后回到首屏：会话清空、欢迎块（Logo + 徽标）静态复位（旧乱码入场已移除），
+/// 上一会话的正文彻底消失，且不再往会话流里追加任何 `/new` 提示。
 ///
 /// 用户报的场景：输入 `/new` 回车后，会话区上方是一大片空白。
 #[test]
@@ -3813,12 +4061,12 @@ fn a_new_session_keeps_the_welcome_page() {
     harness.app.handshake().unwrap();
     harness.app.set_viewport(Rect::new(0, 0, 100, 30));
     disable_suggestions(&mut harness);
-    // 与真实启动同一条路：先把欢迎页的入场动画跑完，徽标（模型 / 审批模式 / MCP）落定。
+    // 与真实启动同一条路：先对齐欢迎页徽标（模型 / 审批模式 / MCP），首屏字形保持静态。
     let started = Instant::now();
-    harness.app.start_welcome_logo_animation(started);
+    harness.app.start_startup_transition(started);
     harness
         .app
-        .tick_welcome_logo_animation(started + Duration::from_secs(2));
+        .tick_startup_transition(started + Duration::from_secs(2));
 
     // 先跑一轮真实对话，让 `/new` 有东西可清。
     type_text(&mut harness, "你好");
@@ -3855,25 +4103,30 @@ fn a_new_session_keeps_the_welcome_page() {
         "等待新会话回执",
     );
     harness.app.drain_frames();
+    assert!(
+        harness.app.state.records.is_empty(),
+        "/new 后不该再追加提示记录：{:?}",
+        harness.app.state.records
+    );
+    // `/new` 回到静态首屏，启动转场不会重播；推进到落定后再看首屏。
+    harness
+        .app
+        .tick_startup_transition(Instant::now() + Duration::from_secs(2));
 
     let rows = screen_text(&harness);
-    let logo_row = rows
-        .iter()
-        .position(|line| line.contains("██████"))
-        .unwrap_or_else(|| panic!("新会话必须回到欢迎页（块字 Logo）：{rows:#?}"));
-    let notice_row = rows
-        .iter()
-        .position(|line| line.contains("已新开会话"))
-        .unwrap_or_else(|| panic!("新建回执不能丢：{rows:#?}"));
     assert!(
-        logo_row < notice_row,
-        "回执提示排在欢迎 Logo 之后，不能把它顶掉：{rows:#?}"
+        rows.iter().any(|line| line.contains("██████")),
+        "新会话必须回到欢迎页（块字 Logo）：{rows:#?}"
+    );
+    assert!(
+        !rows.iter().any(|line| line.contains("已新开会话")),
+        "/new 成功后不再显示提示：{rows:#?}"
     );
     assert!(
         !rows.iter().any(|line| line.contains("旧会话的回复")),
         "上一会话的正文必须清干净：{rows:#?}"
     );
-    // 徽标仍在欢迎块的最后一行：回执提示跟在它后面，不能让四段可点区算错行。
+    // 徽标仍在欢迎块的最后一行且四段可点。
     let areas = harness.app.state.welcome_badge_areas();
     assert!(
         areas.iter().all(Option::is_some),
@@ -4100,10 +4353,15 @@ fn net_and_escape_approvals_share_keys_in_render_order() {
     });
     harness.app.state.escape_approval = Some(omnicrawl_tui::state::EscapeApprovalPanel {
         id: 1,
+        reason: "命令涉及沙盒允许范围外的路径".to_string(),
+        shell: "bash".to_string(),
         command: "whoami".to_string(),
+        diagnostic_command: String::new(),
         remaining_seconds: 9,
     });
 
+    harness.press(KeyCode::Char('a'));
+    assert!(harness.app.state.escape_approval.is_some());
     harness.press(KeyCode::Char('y'));
     assert!(
         harness.app.state.net_approval.is_none(),

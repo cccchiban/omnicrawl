@@ -75,7 +75,7 @@ impl EmbeddingChannel {
     }
 
     /// 缓存键里的渠道指纹：换模型或换地址后旧向量不该再被复用。
-    fn fingerprint(&self) -> String {
+    pub(crate) fn fingerprint(&self) -> String {
         format!("{}|{}|{}", self.base_url, self.model, self.dimensions)
     }
 }
@@ -87,11 +87,11 @@ pub struct EmbeddingCache {
 }
 
 impl EmbeddingCache {
-    fn get(&self, key: &str) -> Option<Arc<Vec<f32>>> {
+    pub(crate) fn get(&self, key: &str) -> Option<Arc<Vec<f32>>> {
         self.entries.lock().ok()?.get(key).cloned()
     }
 
-    fn put(&self, key: String, vector: Arc<Vec<f32>>) {
+    pub(crate) fn put(&self, key: String, vector: Arc<Vec<f32>>) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.insert(key, vector);
         }
@@ -244,18 +244,7 @@ impl RerankClient for HttpRerankClient {
             .header("User-Agent", USER_AGENT)
             .send(body_text)
             .map_err(|error| error.to_string())?;
-        let status = response.status().as_u16();
-        let text = response
-            .into_body()
-            .read_to_string()
-            .map_err(|error| error.to_string())?;
-        if status >= 400 {
-            return Err(format!(
-                "重排服务返回 HTTP {status}：{}",
-                shorten(text.trim())
-            ));
-        }
-        parse_rerank(&text)
+        parse_rerank_response(response, &channel.model)
     }
 }
 
@@ -596,7 +585,7 @@ pub fn semantic_scores(
 }
 
 /// 输入收敛：空白压成单空格并截断，避免超长正文把请求撑爆。
-fn clamp_input(text: &str) -> String {
+pub(crate) fn clamp_input(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= INPUT_MAX_CHARS {
         return collapsed;
@@ -650,6 +639,44 @@ fn shorten(text: &str) -> String {
     }
     let head: String = text.chars().take(limit).collect();
     format!("{head}…")
+}
+
+fn parse_rerank_response(
+    response: ureq::http::Response<ureq::Body>,
+    model: &str,
+) -> Result<Vec<(usize, f32)>, String> {
+    let status = response.status();
+    if status.is_server_error() {
+        let request = ["ah-request-id", "x-request-id"]
+            .into_iter()
+            .find_map(|name| {
+                let id = response.headers().get(name)?.to_str().ok()?.trim();
+                ((1..=64).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)))
+                .then_some(id)
+            })
+            .map(|id| format!("，请求编号 {id}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "重排服务返回 HTTP {}（模型 {model}{request}），{} 秒内暂停重排。",
+            status.as_u16(),
+            FAILURE_COOLDOWN.as_secs()
+        ));
+    }
+    let text = response
+        .into_body()
+        .read_to_string()
+        .map_err(|error| error.to_string())?;
+    if status.as_u16() >= 400 {
+        return Err(format!(
+            "重排服务返回 HTTP {}：{}",
+            status.as_u16(),
+            shorten(text.trim())
+        ));
+    }
+    parse_rerank(&text)
 }
 
 #[cfg(test)]
@@ -1099,5 +1126,66 @@ mod tests {
         assert!(!options.rerank_active());
         assert!(rerank_scores(&options, "q", &candidates).is_none());
         assert_eq!(*client.calls.lock().unwrap(), 0, "缺凭据不该外发");
+    }
+
+    #[test]
+    fn rerank_5xx_reports_only_valid_request_ids_and_omits_the_body() {
+        for (primary, fallback, expected) in [
+            ("ar-123", "x-456", "，请求编号 ar-123"),
+            ("invalid/id", "x-456", "，请求编号 x-456"),
+            ("", "", ""),
+            (&"a".repeat(65), "", ""),
+        ] {
+            let body = r#"{"error":{"message":"Internal server error","type":"api_error"}}"#;
+            let response = ureq::http::Response::builder()
+                .status(500)
+                .header("Ah-Request-Id", primary)
+                .header("X-Request-Id", fallback)
+                .body(ureq::Body::builder().data(body))
+                .unwrap();
+            let message = parse_rerank_response(response, "test-model").unwrap_err();
+            assert_eq!(
+                message,
+                format!("重排服务返回 HTTP 500（模型 test-model{expected}），60 秒内暂停重排。")
+            );
+        }
+    }
+
+    #[test]
+    fn rerank_http_response_keeps_scores_and_client_errors() {
+        let response = |status: u16, body: &str| {
+            ureq::http::Response::builder()
+                .status(status)
+                .body(ureq::Body::builder().data(body))
+                .unwrap()
+        };
+        let body = r#"{"results":[{"index":0,"score":0.1},{"index":1,"score":0.9}]}"#;
+        assert_eq!(
+            parse_rerank_response(response(200, body), "m").unwrap(),
+            vec![(1, 0.9), (0, 0.1)]
+        );
+        assert_eq!(
+            parse_rerank_response(response(400, "bad input"), "m").unwrap_err(),
+            "重排服务返回 HTTP 400：bad input"
+        );
+    }
+
+    #[test]
+    fn rerank_recovers_after_failure_cooldown() {
+        let client = Arc::new(StubRerank::new(&[("无关", 0.1), ("相近", 0.9)]));
+        let options = EmbeddingOptions {
+            rerank_enabled: true,
+            rerank_channel: Some(rerank_channel()),
+            rerank_client: client.clone(),
+            ..EmbeddingOptions::default()
+        };
+        let candidates = vec!["无关".to_string(), "相近".to_string()];
+        options.record_rerank_failure();
+        assert!(rerank_scores(&options, "查询", &candidates).is_none());
+        *options.last_rerank_failure.lock().unwrap() = Instant::now().checked_sub(FAILURE_COOLDOWN);
+        let scored = rerank_scores(&options, "查询", &candidates).unwrap();
+        assert_eq!(scored, vec![(1, 0.9), (0, 0.1)]);
+        assert!(options.last_rerank_failure.lock().unwrap().is_none());
+        assert_eq!(*client.calls.lock().unwrap(), 1);
     }
 }

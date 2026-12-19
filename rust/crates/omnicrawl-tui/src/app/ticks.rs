@@ -5,16 +5,16 @@
 use super::*;
 
 impl App {
-
-
-    /// 首屏挂载后启动欢迎 Logo 的入场动画（对映 Python 的
-    /// `_start_welcome_logo_animation`：只在空会话首屏播放一次，重复调用无效）。
+    /// 首屏挂载后启动空会话转场（只在成功进入空会话时播放一次，重复调用无效）。
     ///
-    /// 块字下方那行会话徽标（模型 * THINKING 推理档 APPROVAL 审批模式 MCP 数量）取当前配置，
-    /// 与块字同一段动画一起入场。
-    pub fn start_welcome_logo_animation(&mut self, now: Instant) {
+    /// 块字下方那行会话徽标（模型 * THINKING 推理档 APPROVAL 审批模式 MCP 数量）先对齐到
+    /// 当前配置并入最终布局，再由渲染层按转场阶段依次淡入；旧版乱码入场已移除。
+    pub fn start_startup_transition(&mut self, now: Instant) -> bool {
         self.refresh_welcome_badge();
-        self.state.logo.start(now);
+        if self.settings.is_some() || self.kernel_lost {
+            return false;
+        }
+        self.state.start_startup_transition(now, self.viewport)
     }
 
     /// 把欢迎页徽标对齐到当前配置（模型 / 推理档 / 审批模式 / MCP 数量）。
@@ -28,21 +28,19 @@ impl App {
             self.state.mcp_servers as i64,
         );
         if self.state.logo.set_subtitle(badge) {
-            self.state.touch_conversation();
+            self.state.touch_welcome();
         }
     }
 
-
-    /// 推进一帧欢迎 Logo 动画（对映 Textual 的 0.05s 定时器）。
-    ///
-    /// 事件循环的节拍跟随按键与内核帧，不能按计次推进，因此把当前时刻交给动画
-    /// 游标按经过时间换算帧号；动画落定后这里不再做任何事。
-    pub fn tick_welcome_logo_animation(&mut self, now: Instant) {
-        if self.state.logo.is_playing() {
-            // 空会话首屏那幅块字是按帧拼接的：动画没停就都是会话区的内容变化。
-            self.state.touch_conversation();
-            self.state.logo.tick(now);
+    /// 按经过时间推进启动转场一帧；非阻塞，输入/设置/恢复会话等安全路径会立即取消。
+    pub fn tick_startup_transition(&mut self, now: Instant) -> bool {
+        if !self.state.startup_transition_active() {
+            return false;
         }
+        if self.settings.is_some() || self.kernel_lost {
+            return self.state.cancel_startup_transition();
+        }
+        self.state.tick_startup_transition(now)
     }
 
 
@@ -71,10 +69,11 @@ impl App {
     /// 空闲时又白醒一次做整帧判断。这里：
     ///
     /// - 有回合在跑、有在途后台结果 → 按活动帧率短睡；
-    /// - 欢迎 Logo 动画在播 → 精确睡到下一帧到期时刻；
+    /// - 回合同在跑/启动转场在播 → 精确睡到下一帧到期时刻；
     /// - 其余（真正空闲）→ 睡到上限，靠终端事件唤醒。
     pub fn poll_budget(&self, now: Instant) -> Duration {
         let active = self.state.turn.is_running()
+            || self.state.startup_transition_active()
             || self.slow_task.is_some()
             || self.onejev_task.is_some()
             || self.channel_models_task.is_some()
@@ -82,6 +81,7 @@ impl App {
             || self.prune_in_flight > 0
             // 建议还在后台跑：结果一到就要把提问发出去。
             || self.suggest_in_flight > 0
+            || self.scrollbar_drag.is_active()
             || self.state.has_running_activity()
             // 思考段还在逐帧铺开：必须按活动帧率短睡，否则显现会一顿一顿。
             || self.state.is_reasoning_revealing()
@@ -102,7 +102,7 @@ impl App {
     /// 审查配置的热应用：外部改 `config.toml` / `decision_models.toml` 后无需重启。
     ///
     /// 主循环每帧调一次；探测器自己按文件修改时间与最小间隔节流。命中变更时重建审查运行期
-    /// （审查模型 / 决策通道 / 脱敏旁路），并按需跟随配置里的审批模式——命令行 `--approval`
+    /// （审查模型 / `codex_auto_review` / 决策通道 / 脱敏旁路），并按需跟随配置里的审批模式——命令行 `--approval`
     /// 显式给过模式时，只有 `[approval] mode` 这一项本身被改写才跟随。
     ///
     /// 与设置面板保存不同，这里只提示一行，不碰设置面板状态：用户没打开面板时也没有可同步的视图。

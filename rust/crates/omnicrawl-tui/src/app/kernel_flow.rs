@@ -116,7 +116,7 @@ impl App {
                     self.sessions_request = None;
                     self.apply_sessions_response(&frame);
                 } else if let Some(command) = self.pending_commands.remove(&id) {
-                    let is_new_session = matches!(&command, KernelCommand::New { .. });
+                    let is_new_session = matches!(&command, KernelCommand::New);
                     self.finish_kernel_command(command, &frame);
                     if is_new_session {
                         self.drain_pending_inputs();
@@ -321,6 +321,7 @@ impl App {
         };
         // 子代理回合的调用不算主代理的动作：照旧执行，但不往主会话挂卡片，否则子代理的
         // 过程会混进主代理的消息区（它们由子代理独立窗口渲染）。
+        self.review_context.recent_context = batch.recent_context;
         let step = if quiet {
             self.state.start_subagent_batch(id.clone(), batch.calls)
         } else {
@@ -348,16 +349,6 @@ impl App {
                 let batch_id = request_id.clone();
                 let default_command_timeout = self.options.command_timeout_seconds;
                 let batch_timeout = self.options.tool_timeout_seconds;
-                // 自动审查沙盒外请求只用于正常用户前台回合：后台唤醒与子代理 / Computer Use
-                // 静默批次一律不自动批准，保持原有闸门行为。
-                let escape_auto_review_allowed = self.options.approval == ApprovalMode::Review
-                    && !self.state.background_turn
-                    && !self
-                        .state
-                        .turn
-                        .turn_id()
-                        .is_some_and(omnicrawl_host::wake::is_background_turn)
-                    && !self.state.batch_is_quiet();
                 for (index, call) in jobs {
                     let timeout_seconds = omnicrawl_host::tools::call_timeout_seconds(
                         &call.name,
@@ -376,12 +367,6 @@ impl App {
                         deadline,
                     });
                     self.state.begin_tool_run(&call, Instant::now());
-                    if escape_auto_review_allowed && self.batch().auto_reviews_escape(&call) {
-                        // 沙盒外自动审查：审查与执行都在后台线程里由专用入口完成，
-                        // 不再走这里的普通审查（避免双审），也不在 UI 线程联网。
-                        self.spawn_escape_review_job(batch_id.clone(), index, call, cancel);
-                        continue;
-                    }
                     // 审查闸：`review` 模式下判定为 Review 的调用交给审查模型（与
                     // `omnicrawl-host::turn` 同序）。审查是一次网络请求，同步跑会卡界面，
                     // 因此这里只做判定：需要审查的调用单独起一个后台线程跑模型，
@@ -440,21 +425,25 @@ impl App {
         self.state.answer_question(answer)
     }
 
-    /// 审查闸判定：`review` 模式下删除类 / 下载并执行类 / 高风险 Git 调用需要审查。
+    /// 审查闸判定：`review` 模式下网络访问 / MCP 工具调用 / 写文件 / 删除文件 / 请求扩大权限
+    /// 类调用需要审查，其余类型不触发审查。
     ///
     /// 判定复用 `omnicrawl-host::review::needs_review`（语义基准是 Python
-    /// `_approve_tool_call` 的 `Review` 分支）；工具说明与参数 schema 取自本批工具表。
+    /// `_approve_tool_call` 的 `Review` 分支）；工具说明与参数 schema 取自本批工具表，
+    /// 是否为 MCP Tool 同样由本批工具表判定。
     pub(super) fn needs_review_gate(&self, call: &ToolCall) -> bool {
         if self.options.approval != ApprovalMode::Review {
             return false;
         }
         let (description, schema) = self.batch().approval_facts(&call.name).unwrap_or_default();
+        let is_mcp_tool = self.batch().is_mcp_tool(&call.name);
         omnicrawl_host::review::needs_review(
             self.options.approval,
             &call.name,
             &description,
             &schema,
             &call.arguments,
+            is_mcp_tool,
         )
     }
 
@@ -471,10 +460,9 @@ impl App {
         cancel: crate::tools::command::CancelToken,
     ) {
         let review = self.review.clone();
-        let context = self.review_context.clone();
+        let mut context = self.review_context.clone();
         let registry = Arc::clone(self.batch());
         let sender = self.completion_sender.clone();
-        let workspace_root = self.workspace.to_string_lossy().to_string();
         thread::spawn(move || {
             if cancel.is_cancelled() {
                 return;
@@ -483,6 +471,8 @@ impl App {
                 Some(options) => {
                     let (description, _) =
                         registry.approval_facts(&call.name).unwrap_or_default();
+                    let workspace_root = registry.paths().root().to_string_lossy();
+                    context.load_workspace(&registry);
                     omnicrawl_host::review::review_tool_call(
                         options,
                         &omnicrawl_host::review::ReviewRequest {
@@ -553,55 +543,6 @@ impl App {
                     });
                 }
             }
-        });
-    }
-
-    /// 沙盒外自动审查：专用执行入口在 `run_shell` 内完成严格审查并执行，结果经
-    /// [`ToolCompletion`] 回填；审查与执行都不占 UI 线程。取消后不再迟发回执。
-    pub(super) fn spawn_escape_review_job(
-        &self,
-        batch_id: Id,
-        index: usize,
-        call: ToolCall,
-        cancel: crate::tools::command::CancelToken,
-    ) {
-        let review = self.review.clone();
-        let context = self.review_context.clone();
-        let registry = Arc::clone(self.batch());
-        let sender = self.completion_sender.clone();
-        thread::spawn(move || {
-            if cancel.is_cancelled() {
-                return;
-            }
-            let tool_name = call.name.clone();
-            let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                registry.execute_with_review(&call, &cancel, review.as_ref(), &context)
-            }));
-            let (result, vision) = match executed {
-                Ok(Some(execution)) => {
-                    let vision = if execution.images.is_empty() {
-                        None
-                    } else {
-                        Some(host::VisionPayload {
-                            prompt: execution.vision_prompt,
-                            images: execution.images,
-                        })
-                    };
-                    (execution.result, vision)
-                }
-                Ok(None) => (host::unavailable_result(&tool_name), None),
-                Err(_) => (host::panicked_result(&tool_name), None),
-            };
-            if cancel.is_cancelled() {
-                return;
-            }
-            let _ = sender.send(ToolCompletion {
-                batch_id,
-                index,
-                call,
-                result,
-                vision,
-            });
         });
     }
 

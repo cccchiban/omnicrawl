@@ -57,17 +57,8 @@ enabled = true
 # 解析模型输出，因此更快。审查不可用时按 fail-closed 拒绝，不退化成对话模型审查。
 tool_call_review = false
 
-# 记忆搜索使用决策模型排序：开启后 memory_search 先取更宽的候选池（最多 20 条），
-# 再让决策模型按相关度排序，按各候选项的置信度降序返回，条数仍按调用方给的
-# max_results。决策服务不可用（缺渠道/凭据、超时、响应不可解析）时回退本地排序，
-# 检索工具不会因此失败。
-memory_search_rerank = false
-
-# 工作日志检索使用决策模型排序：对 worklog(action="search") 同理，候选描述用标题、路径与摘要。
-worklog_search_rerank = false
-
 # Skill 检索使用决策模型排序：开启后 skill_search 带关键词检索时先取更宽的候选池（最多 20 条），
-# 再让决策模型按相关程度排序，按各候选项的置信度降序返回，条数仍按调用方给的 max_results。
+# 再按关键词覆盖面选出最多 10 条交给决策模型排序，最终最多返回 10 条。
 # 不带关键词（按作用域列出全部）时没有「相关度」可判，不送审。决策服务不可用时回退本地排序，
 # 检索工具不会因此失败。
 skill_search_rerank = false

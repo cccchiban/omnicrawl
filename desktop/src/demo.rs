@@ -265,8 +265,8 @@ impl Demo {
             chat.finish("");
             chat.tool_started(
                 &format!("stress-{round}"),
-                "worklog_search_rerank",
-                json!({ "query": format!("unsafe 用法 {round}"), "limit": 5 }),
+                "worklog",
+                json!({ "action": "search", "query": format!("unsafe 用法 {round}"), "max_results": 5 }),
             );
             chat.tool_finished(
                 &format!("stress-{round}"),
@@ -333,8 +333,8 @@ impl Demo {
             );
             chat.tool_started(
                 "call-1",
-                "worklog_search_rerank",
-                json!({ "query": "unsafe 用法", "limit": 5 }),
+                "worklog",
+                json!({ "action": "search", "query": "unsafe 用法", "max_results": 5 }),
             );
             chat.tool_finished("call-1", true, "命中 3 条工作日志。");
             chat.tool_started(

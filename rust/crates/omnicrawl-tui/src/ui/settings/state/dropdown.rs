@@ -12,6 +12,7 @@ impl SettingsState {
             Pane::ModelManagement if self.model_management.form.is_none() => self
                 .model_management
                 .param_selected()
+                .filter(|row| *row != ModelParamRow::CodexAutoReview)
                 .map(DropdownField::ModelParam),
             Pane::Suggestion if self.suggestion.selected == suggestion::RESIDENT_SKILL_ROW => {
                 Some(DropdownField::ResidentSkill)
@@ -59,6 +60,7 @@ impl SettingsState {
             DropdownField::ModelParam(ModelParamRow::Reasoning) => {
                 OptionValue::Text(self.model_management.reasoning.clone())
             }
+            DropdownField::ModelParam(ModelParamRow::CodexAutoReview) => return,
             // 视觉页的候选没有「当前值」：游标停在第一项。
             DropdownField::VisionAdd => OptionValue::Text(String::new()),
             // 常驻候选是多选：光标停在第一个已勾选的项上，没勾时停在「全部取消」。
@@ -206,6 +208,7 @@ impl SettingsState {
                     )
                 })
                 .collect(),
+            ModelParamRow::CodexAutoReview => Vec::new(),
         }
     }
 

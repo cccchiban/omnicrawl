@@ -8,13 +8,38 @@ use super::*;
 impl App {
     /// 处理一个终端事件。
     pub fn handle_event(&mut self, event: Event) {
-        // 用户输入一律视为「输入块脏」：键盘/鼠标/粘贴都可能改输入框、命令菜单、
-        // 排队预览、悬停态或拖选。没有输入、也没有内核帧时，事件循环可以整帧跳过绘制。
+        if self.state.startup_transition_active() {
+            match &event {
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => return,
+                Event::Mouse(_) => {
+                    self.state.skip_startup_transition();
+                    return;
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Release && !is_ctrl_v_release(*key) => {}
+                Event::Key(_) | Event::Paste(_) => {
+                    self.state.skip_startup_transition();
+                }
+                _ => {}
+            }
+        }
+        if let Event::Mouse(mouse) = &event {
+            if self.settings.is_none()
+                && self.scrollbar_drag.handle(&mut self.state, self.viewport, mouse)
+            {
+                return;
+            }
+        }
+        // 其他输入可能改变输入框、命令菜单、排队预览、悬停态或拖选。
         if matches!(
             event,
             Event::Key(_) | Event::Mouse(_) | Event::Paste(_) | Event::Resize(..)
         ) {
             self.state.touch_composer();
+        }
+        // 键盘与粘贴打断闪烁：相位重新起算为可见，光标跟着输入立刻出现。
+        // 鼠标移动不算（悬停探针一直在动，会把光标钉成常亮）。
+        if matches!(event, Event::Key(_) | Event::Paste(_)) {
+            self.state.reset_caret_blink();
         }
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -40,6 +65,7 @@ impl App {
                 }
             }
             Event::Paste(text) if !self.kernel_lost => {
+                self.state.model_menu.close();
                 // 整段就是一个存在的文档/图片路径 → 转成对应块；否则按文本折叠
                 // （多行折成 `[粘贴 #n +N 行]`，提交时还原）。
                 if !self.paste_document_path(&text) && !self.paste_image_path(&text) {
@@ -53,10 +79,6 @@ impl App {
 
     /// 鼠标事件：滚轮滚动消息区，左键拖选复制、按落点分派到排队预览或消息流。
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        // 滚动条拖动优先，且不受「等审批」限制：按住右缘那格上下滑就是滚会话。
-        if self.handle_scrollbar_mouse(&mouse) {
-            return;
-        }
         // 提问面板开着时不允许点击展开/撤回：回填内容会被提问模式吞掉
         // （与 Python `_withdraw_pending_input` 的守卫同源）。
         let interactive = self.state.waiting().is_none();
@@ -312,39 +334,6 @@ impl App {
     }
 
     /// 松左键：有选区就写剪切板并清掉高亮；没拖动（空选区）就当普通点击。
-    /// 滚动条拖动：命中返回 `true`（这一下不再当点选/拖选处理）。
-    pub(super) fn handle_scrollbar_mouse(&mut self, mouse: &MouseEvent) -> bool {
-        let areas = ui::layout(self.viewport, &self.state);
-        let Some(column) = conversation::scrollbar_column(areas.conversation) else {
-            return false;
-        };
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) if mouse.column == column => {
-                self.scrollbar_drag = true;
-                self.drag_scrollbar_to(mouse.row);
-                true
-            }
-            MouseEventKind::Drag(MouseButton::Left) if self.scrollbar_drag => {
-                self.drag_scrollbar_to(mouse.row);
-                true
-            }
-            MouseEventKind::Up(MouseButton::Left) if self.scrollbar_drag => {
-                self.scrollbar_drag = false;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn drag_scrollbar_to(&mut self, row: u16) {
-        let areas = ui::layout(self.viewport, &self.state);
-        if let Some(offset) =
-            conversation::scroll_offset_for_row(&self.state, areas.conversation, row)
-        {
-            self.state.scroll_from_bottom = offset;
-        }
-    }
-
     pub(super) fn finish_selection(&mut self) {
         let Some(selection) = self.state.selection() else {
             return;
@@ -891,6 +880,11 @@ impl App {
             return;
         }
 
+        // `/model` 模型菜单开着时优先吃上下键 / Enter / Esc。
+        if self.handle_model_menu_key(key) {
+            return;
+        }
+
         // `/sessions` 菜单开着时优先吃上下键 / Enter / Esc。
         if self.handle_sessions_menu_key(key) {
             return;
@@ -949,6 +943,44 @@ impl App {
             KeyCode::PageUp => self.state.scroll_by(-PAGE_STEP),
             KeyCode::PageDown => self.state.scroll_by(PAGE_STEP),
             _ => {}
+        }
+    }
+
+    fn handle_model_menu_key(&mut self, key: KeyEvent) -> bool {
+        if !self.state.model_menu.is_open() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Up => {
+                self.state.model_menu.move_selection(-1);
+                true
+            }
+            KeyCode::Down => {
+                self.state.model_menu.move_selection(1);
+                true
+            }
+            KeyCode::Enter => {
+                let selection = self
+                    .state
+                    .model_menu
+                    .selected()
+                    .map(|item| item.selection.clone());
+                self.state.model_menu.close();
+                if let Some(selection) = selection {
+                    self.state.composer.set_text(&format!("/model {selection}"));
+                    self.submit_or_queue();
+                }
+                true
+            }
+            KeyCode::Esc => {
+                self.state.model_menu.close();
+                true
+            }
+            // 其余键收起菜单，但不等同消费：让输入继续落到输入框。
+            _ => {
+                self.state.model_menu.close();
+                false
+            }
         }
     }
 
@@ -1012,21 +1044,45 @@ impl App {
         }
     }
 
-    /// 待决的跳出沙盒授权优先吃 Y/N：工具线程正卡在等这一句回答，越早回答越好。
-    ///
-    /// 与网络审批相同，只认明确的三键（`y`/`n`/`Esc`），其余按键放行给输入框。
+    /// 待决的跳出沙盒授权优先吃 Y/A/N：工具线程正卡在等这一句回答，越早回答越好。
+    /// 与网络审批相同，只认明确按键，其余按键放行给输入框。
     pub(super) fn handle_escape_approval_key(&mut self, key: KeyEvent) -> bool {
         if self.state.escape_approval.is_none() {
             return false;
         }
+        if self.state.net_approval.is_some() || !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+            return true;
+        }
         match key.code {
-            // 面板既然挂着，这三个键一律消费：站点未接受（过期/已撤销）也不能落进输入框。
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                self.answer_escape_approval(true);
+            KeyCode::Up | KeyCode::Down | KeyCode::Home => {
+                self.state.escape_scroll = match key.code {
+                    KeyCode::Up => self.state.escape_scroll.saturating_sub(1),
+                    KeyCode::Down => self.state.escape_scroll.saturating_add(1),
+                    _ => 0,
+                };
+                self.state.touch_conversation();
                 true
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.answer_escape_approval(false);
+            // 面板既然挂着，这些键一律消费：站点未接受（过期/已撤销）也不能落进输入框。
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('1') => {
+                self.answer_escape_approval_decision(
+                    omnicrawl_host::sandbox::escape::EscapeDecision::AllowOnce,
+                );
+                true
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char('2') => {
+                self.answer_escape_approval_decision(
+                    omnicrawl_host::sandbox::escape::EscapeDecision::AlwaysAllow,
+                );
+                true
+            }
+            KeyCode::Char('n')
+            | KeyCode::Char('N')
+            | KeyCode::Char('3')
+            | KeyCode::Esc => {
+                self.answer_escape_approval_decision(
+                    omnicrawl_host::sandbox::escape::EscapeDecision::Deny,
+                );
                 true
             }
             _ => false,

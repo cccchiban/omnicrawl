@@ -381,7 +381,7 @@ pub fn load_raw_file(path: &Path) -> Result<Table, ConfigError> {
 
 /// 原子写文本（同目录临时文件 + 替换）。
 pub fn atomic_write_text(path: &Path, text: &str) -> Result<(), ConfigError> {
-    write_atomic(path, text)
+    write_atomic(path, text.as_bytes(), false)
         .map_err(|error| ConfigError::new(format!("写入配置文件失败：{}，{error}", path.display())))
 }
 
@@ -424,15 +424,26 @@ fn load_mapping_file(path: &Path) -> Result<Table, ConfigError> {
     })
 }
 
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic(path, bytes, true)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], _preserve_mode: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
     let (mut handle, temp_path) = create_temp_file(path)?;
+    #[cfg(unix)]
+    if let Some(metadata) = _preserve_mode.then(|| fs::metadata(path).ok()).flatten() {
+        if let Err(error) = handle.set_permissions(metadata.permissions()) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+    }
     let mut outcome = handle
-        .write_all(text.as_bytes())
+        .write_all(bytes)
         .and_then(|()| handle.flush())
         .and_then(|()| handle.sync_all());
     drop(handle);

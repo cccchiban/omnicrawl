@@ -28,6 +28,7 @@ use omnicrawl_config::models::model_catalog::{
 };
 use omnicrawl_config::models::model_store::{load_model_store, ModelStore};
 use omnicrawl_host::kernel::KernelClient;
+use omnicrawl_host::sandbox::escape::EscapeDecision;
 use omnicrawl_ipc::bridge::TurnImageAttachment;
 use serde_json::{Map, Value};
 
@@ -63,10 +64,10 @@ pub enum Command {
         id: u64,
         approved: bool,
     },
-    /// 回答跳出沙盒授权（模型请求以宿主身份执行命令）。
+    /// 回答跳出沙盒授权（允许一次 / 总是允许 / 不允许）。
     AnswerEscape {
         id: u64,
-        approved: bool,
+        decision: EscapeDecision,
     },
     /// 登记重绘唤醒器（每帧更新一次，界面重建后仍然有效）。
     Waker(Waker),
@@ -348,8 +349,8 @@ pub enum Update {
     Mode(String),
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)；`None` 表示没有待决。
     NetApproval(Option<(u64, String, u64)>),
-    /// 跳出沙盒授权的待决请求：(编号, 命令摘要, 剩余秒数)；`None` 表示没有待决。
-    EscapeApproval(Option<(u64, String, u64)>),
+    /// 跳出沙盒授权的待决请求；`None` 表示没有待决。
+    EscapeApproval(Option<EscapeApprovalData>),
     /// `config.toml` 的段快照（设置页配置栏）。
     Config(Vec<ConfigSection>),
     /// 一份结构化清单（读成功 / 写成功之后回推最新内容）。
@@ -368,6 +369,17 @@ pub enum Update {
     ModelProgress { ratio: Option<f32>, text: String },
     /// 下载收场：`ok` 假时 `text` 是失败原因。
     ModelDone { ok: bool, text: String },
+}
+
+/// 推到桌面界面的跳出沙盒授权待决请求（完整字段，不用截断预览作授权键）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscapeApprovalData {
+    pub id: u64,
+    pub reason: String,
+    pub shell: String,
+    pub command: String,
+    pub diagnostic_command: String,
+    pub remaining_seconds: u64,
 }
 
 /// 后端句柄：工作线程的生命周期跟着它走。
@@ -529,7 +541,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     // 上一轮看到的网络审批（用于去重，避免每秒都因为倒计时而重画）。
     let mut net_seen: Option<(u64, String, u64)> = None;
     // 上一轮看到的跳出沙盒授权（同样按值去重）。
-    let mut escape_seen: Option<(u64, String, u64)> = None;
+    let mut escape_seen: Option<EscapeApprovalData> = None;
     // 在途的权重下载：有就每轮取一次进度，变了才推。
     let mut model_fetch: Option<ModelFetch> = None;
     let mut discovery: Option<JoinHandle<ModelList>> = None;
@@ -1035,10 +1047,19 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                     station.answer(id, approved);
                 }
             }
-            Ok(Command::AnswerEscape { id, approved }) => {
-                if let Some(station) = service.escape_approval() {
-                    station.answer(id, approved);
-                }
+            Ok(Command::AnswerEscape { id, decision }) => {
+                let accepted = service.escape_approval()
+                    .is_some_and(|station| station.answer_decision(id, decision));
+                let message = if accepted {
+                    match decision {
+                        EscapeDecision::AllowOnce => "已允许本次沙盒外执行",
+                        EscapeDecision::AlwaysAllow => "本会话已允许在沙盒外执行该命令组合",
+                        EscapeDecision::Deny => "已拒绝沙盒外执行",
+                    }
+                } else {
+                    "沙盒外执行请求已失效，本次选择未生效"
+                };
+                push!(dirty, Update::Notice(message.to_string()));
             }
             Ok(Command::LoadConfig) => push!(dirty, Update::Config(config_sections(&service))),
             Ok(Command::SetConfig {
@@ -1342,13 +1363,14 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
             let now = std::time::Instant::now();
             let next = station
                 .pending()
-                .filter(|pending| pending.remaining_seconds(now) > 0)
-                .map(|pending| {
-                    (
-                        pending.id,
-                        pending.command.clone(),
-                        pending.remaining_seconds(now),
-                    )
+                .filter(|pending| pending.deadline > now)
+                .map(|pending| EscapeApprovalData {
+                    id: pending.id,
+                    reason: pending.reason.clone(),
+                    shell: pending.shell.clone(),
+                    command: pending.command.clone(),
+                    diagnostic_command: pending.diagnostic_command.clone(),
+                    remaining_seconds: pending.remaining_seconds(now),
                 });
             if next != escape_seen {
                 escape_seen = next.clone();

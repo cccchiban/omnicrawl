@@ -5,22 +5,17 @@ use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::PSID;
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
-use windows_sys::Win32::Security::{
-    FreeSid, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-};
+use windows_sys::Win32::Security::{FreeSid, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JobObjectCpuRateControlInformation,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
-    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    CreateJobObjectW, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED,
@@ -34,8 +29,8 @@ use super::environment::*;
 use super::network::*;
 use super::process::*;
 use super::toolchain::*;
-use omnicrawl_config::features::sandbox::SandboxLimits;
 use crate::sandbox::Sandbox;
+use omnicrawl_config::features::sandbox::SandboxLimits;
 
 /// 一个 AppContainer profile 及其 package SID。
 ///
@@ -201,9 +196,9 @@ impl Isolation {
             let resolved = resolve_configured_path(&workspace, entry);
             ensure_writable_directory(&resolved)?;
             grant_ancestors(&resolved, sid, &mut granted);
-            grant(&resolved, sid, FULL_CONTROL_FOR_SANDBOX, resolved.is_dir()).map_err(|error| {
-                format!("无法给 {} 授予沙盒访问权：{error}", resolved.display())
-            })?;
+            grant(&resolved, sid, FULL_CONTROL_FOR_SANDBOX, resolved.is_dir()).map_err(
+                |error| format!("无法给 {} 授予沙盒访问权：{error}", resolved.display()),
+            )?;
         }
         for entry in &config.readable {
             let resolved = resolve_configured_path(&workspace, entry);
@@ -344,7 +339,8 @@ impl Isolation {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let stdout = String::from_utf8_lossy(&spawned.stdout.join().unwrap_or_default()).to_string();
+        let stdout =
+            String::from_utf8_lossy(&spawned.stdout.join().unwrap_or_default()).to_string();
         stdout.contains("__omnicrawl_probe__")
     }
 
@@ -462,7 +458,10 @@ impl Isolation {
     }
 
     /// 真正的一次 `CreateProcessW`：返回子进程与两个**原始**读端句柄。
-    pub(super) fn spawn_raw(&self, args: &[String]) -> io::Result<(SandboxChild, OwnedHandle, OwnedHandle)> {
+    pub(super) fn spawn_raw(
+        &self,
+        args: &[String],
+    ) -> io::Result<(SandboxChild, OwnedHandle, OwnedHandle)> {
         if args.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

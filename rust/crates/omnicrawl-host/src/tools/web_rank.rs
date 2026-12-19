@@ -63,7 +63,8 @@ const PURPOSE_LEVELS: [f64; 3] = [1.0, 0.5, 0.0];
 
 const INSTRUCTIONS_RELEVANT: &str = "state.site 是一条网页搜索结果。判断它是否与 state.query \
 表达的检索需求相关：网页主题与查询指向同一件事就算相关，只是出现相同字词但讲的不是一回事算不相关。";
-const INSTRUCTIONS_DEGREE: &str = "state.site 是一条网页搜索结果。判断它与 state.query 的相关程度：\
+const INSTRUCTIONS_DEGREE: &str =
+    "state.site 是一条网页搜索结果。判断它与 state.query 的相关程度：\
 越高档表示越能直接满足查询所需的信息。";
 const INSTRUCTIONS_PURPOSE: &str = "state.site 是一条网页搜索结果。判断它是否符合提问目的：\
 能直接用来回答提问、还是需要再点开核实、还是与提问目的不同。";
@@ -222,9 +223,7 @@ pub fn channel_ranking(
 /// 用名次而不是「1/名次」：引擎自己的名次是强先验，但线性递减才让另外两路有足够的
 /// 空间把一个靠后的候选顶上来；陡降会让原始名次事实上决定一切。
 fn source_scores(count: usize) -> Vec<f64> {
-    (0..count)
-        .map(|rank| position_score(rank, count))
-        .collect()
+    (0..count).map(|rank| position_score(rank, count)).collect()
 }
 
 /// 名次分：第 `rank` 名（0 起）在 `total` 条里得多少分；只有一条时恒为 1.0。
@@ -650,10 +649,7 @@ mod tests {
     fn site_state_carries_the_collapsed_site_text() {
         let state = site_state(&json!({"query": "q", "language": "zh"}), "  标题\n\n链接  ");
         assert_eq!(state.get("query").and_then(Value::as_str), Some("q"));
-        assert_eq!(
-            state.get("site").and_then(Value::as_str),
-            Some("标题 链接")
-        );
+        assert_eq!(state.get("site").and_then(Value::as_str), Some("标题 链接"));
     }
 
     const DAY: i64 = 86_400;
@@ -720,8 +716,14 @@ mod tests {
         }));
         let mut stamps = vec![Some(now - 2_000 * DAY), Some(now)];
         stamps.extend(std::iter::repeat(Some(now - 2_000 * DAY)).take(8));
-        let ranking = channel_ranking(&options, &json!({"query": "rust"}), &candidates(), &stamps, now)
-            .expect("决策模型参与时应当排出来");
+        let ranking = channel_ranking(
+            &options,
+            &json!({"query": "rust"}),
+            &candidates(),
+            &stamps,
+            now,
+        )
+        .expect("决策模型参与时应当排出来");
         assert_eq!(ranking.lane, RankLane::Decision);
         assert_eq!(ranking.order[0], 0, "更贴题的旧结果仍然排第一");
     }

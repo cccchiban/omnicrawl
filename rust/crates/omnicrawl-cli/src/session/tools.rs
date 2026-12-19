@@ -25,6 +25,7 @@ pub(super) struct RemoteTools {
     pub(super) undo: Option<Rc<RefCell<crate::undo::TurnUndo>>>,
     /// 取消摘要按工具观察计数，独立于执行前登记的 Git 快照。
     pub(super) executed_tools: Vec<String>,
+    pub(super) review_history: review::ReviewHistory,
     /// 本轮执行清单：`update_todos` 调用按内核投影写进来，供 run_guard 续跑判定读。
     pub(super) todos: Option<Rc<RefCell<Vec<TodoItem>>>>,
     /// 工具事件落盘开关与来源：`Some` 时本批写 `tool_call_requested` / `tool_result`，
@@ -59,7 +60,10 @@ impl ToolBatchHost for RemoteTools {
     /// 处理方式（用户指定的「先标注-后压缩」）：两条路径都只当场**标注**（落到
     /// [`EVICTED_EVENT_TYPE`] / `tool_call_summary` 事件与本轮账本），**不改写本回合的上下文**；
     /// 整组剔除统一在回合收尾做（见 `run_session_tail`）。
-    fn before_tool_batch(&mut self, _messages: &mut Vec<Value>) -> Result<(), LoopError> {
+    fn before_tool_batch(&mut self, messages: &mut Vec<Value>) -> Result<(), LoopError> {
+        if let Some(message) = messages.last() {
+            self.review_history.assistant(message);
+        }
         if self.previous_batch.is_empty() {
             return Ok(());
         }
@@ -156,6 +160,7 @@ impl ToolBatchHost for RemoteTools {
                 turn_id: self.turn_id.clone(),
                 step: first_step,
                 calls: remote_calls,
+                recent_context: self.review_history.snapshot(),
                 workspace_root: self.workspace_root.clone(),
             };
             let params = serde_json::to_value(&batch)
@@ -298,6 +303,7 @@ impl ToolBatchHost for RemoteTools {
                 batch.iter().map(|item| item.tool_call.id.clone()).collect();
             self.previous_batch_event_ids = self.batch_event_ids(&call_ids);
         }
+        self.review_history.completed(&ordered);
         Ok(ordered)
     }
 }
@@ -569,6 +575,7 @@ impl RemoteTools {
 
 mod background;
 mod child_budget;
+pub(super) mod review;
 pub(super) mod subagent_tools;
 mod task_execution;
 

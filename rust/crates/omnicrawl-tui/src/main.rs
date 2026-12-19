@@ -12,7 +12,7 @@ use crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event, KeyEvent, KeyEventKind,
 };
-use crossterm::execute;
+use crossterm::{execute, SynchronizedUpdate};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
 };
@@ -135,8 +135,8 @@ fn run() -> Result<ExitCode, String> {
         options.session_root = Some(user_config_dir(&environment).join(".agent_sessions"));
     }
     // 启动画面在普通屏幕上显示（左侧 Logo + 右侧圆角日志框 + 底部 XP 滚动条），
-    // 准备（内核进程、配置与工具表、MCP 能力、握手）在后台线程并行完成；准备结束
-    // 后再进备用屏幕交给工作台，因此握手失败的错误留在普通终端上才看得见。
+    // 准备（内核进程、配置与工具表、MCP 能力、握手）在后台线程并行完成；准备成功时
+    // 启动页只留下原色 Braille 薯片交接给备用屏幕的首帧，失败时仍清屏把错误留在普通终端。
     let mut app = splash::run_startup_splash(
         |sink| prepare_startup(options, &workspace, sink),
         Duration::from_secs_f64(splash::DEFAULT_DURATION),
@@ -149,18 +149,28 @@ fn run() -> Result<ExitCode, String> {
     omnicrawl_tui::diagnostics::install_panic_hook(&environment);
     let diagnostic_lines = omnicrawl_tui::diagnostics::install(&environment);
     app.attach_diagnostics(diagnostic_lines);
-    let mut guard = TerminalGuard::start()?;
+    let first_frame = stdout()
+        .sync_update(|_| -> Result<_, String> {
+            let guard = TerminalGuard::start()?;
+            let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))
+                .map_err(|error| format!("初始化终端失败：{error}"))?;
+            app.set_viewport(terminal_viewport(&terminal)?);
+            app.start_startup_transition(Instant::now());
+            draw_app(&mut terminal, &app)?;
+            Ok((guard, terminal))
+        })
+        .map_err(|error| format!("同步终端首帧失败：{error}"))
+        .and_then(|result| result);
+    let (mut guard, mut terminal) = first_frame.inspect_err(|_| {
+        let _ = execute!(stdout(), crossterm::cursor::Show);
+        let _ = disable_raw_mode();
+    })?;
     // 登记「工作台在前台」：记忆的后台整理只在工作台关闭时才跑，判据是这个标记里的
     // 进程是否还活着。登记失败只影响整理的时机，不阻断工作台。
     omnicrawl_workspace::mark_workspace_running(&environment);
     // 事件循环按时间窗等待终端事件：Windows 默认计时器粒度约 15.6ms，睡 20ms 可能变成 31ms，
     // 这段白等待直接叠加在「回车 → 首字」上。提升到 1ms，随进程退出恢复。
     let timer_resolution = TimerResolutionGuard::acquire();
-    let backend = CrosstermBackend::new(stdout());
-    let mut terminal =
-        Terminal::new(backend).map_err(|error| format!("初始化终端失败：{error}"))?;
-    // 首屏挂载即开播欢迎 Logo 入场动画（对映 Python `on_mount` 里的启动时机）。
-    app.start_welcome_logo_animation(Instant::now());
 
     let result = event_loop(&mut terminal, &mut app, &mut guard);
     app.shutdown();
@@ -270,24 +280,26 @@ fn write_title(text: &str, last: &mut String) {
     *last = text.to_string();
 }
 
+fn draw_app(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &App,
+) -> Result<(), String> {
+    terminal
+        .draw(|frame| ui::render(frame, &app.state, app.settings.as_ref()))
+        .map_err(|error| format!("渲染失败：{error}"))?;
+    settle_terminal_cursor(terminal, app.state.composer_caret())
+}
+
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
     guard: &mut TerminalGuard,
 ) -> Result<(), String> {
-    // 终端尺寸只在「首次」与「收到 `Event::Resize`」时读：Windows 上 `terminal.size()`
-    // 是一次控制台往返，空闲时每帧问一次纯属浪费，而尺寸变化一定会以 resize 事件到达。
-    let mut viewport: Option<Rect> = None;
     // 粘贴识别状态：跨控制台输入批次的多行粘贴要挂起等后续批次。
     let mut paste_tracker = paste::PasteTracker::new();
     let mut last_title = String::new();
     loop {
-        if viewport.is_none() {
-            viewport = Some(terminal_viewport(terminal)?);
-            app.set_viewport(viewport.expect("刚写入视口"));
-        }
         let now = Instant::now();
-        app.tick_welcome_logo_animation(now);
         app.tick_subagent_trees();
         // 自部署（OneJev）后台任务：环境安装 / 权重下载 / 本地服务启停的结果。
         app.tick_onejev_tasks();
@@ -295,6 +307,8 @@ fn event_loop(
         app.tick_hud();
         // 输入框上方那行瞬时提示（拖选复制等）到时自散。
         app.state.tick_notice_line(now);
+        // 输入框光标闪烁：相位切换时置脏输入块并请求重绘。
+        app.state.tick_caret_blink(now);
         // 慢命令（`/workspace`、`/mcp`）的后台结果：工作区切换在这里提交。
         app.tick_slow_command();
         app.tick_monitor_events(now);
@@ -309,6 +323,8 @@ fn event_loop(
         // 闲置的会话上下文按 `[ui] session_release_seconds` 换出（默认 1800 秒）。
         app.tick_session_release(now);
         app.drain_frames();
+        // 启动转场按真实经过时间推进一帧（不阻塞）；若这一批帧让会话不再为空则立即取消。
+        app.tick_startup_transition(Instant::now());
         // 终端标签页标题：状态标记随回合状态变化，不再按帧轮换，因此只在真的变了时写 OSC。
         let title = title_text(
             app.state.turn.is_running(),
@@ -337,15 +353,13 @@ fn event_loop(
                 .map_err(|error| format!("清理终端失败：{error}"))?;
         }
         if healed || changed {
-            terminal
-                .draw(|frame| ui::render(frame, &app.state, app.settings.as_ref()))
-                .map_err(|error| format!("渲染失败：{error}"))?;
-            // 显示缓存推进过 `first_index` 后，把已经被裁出可见窗口的 records 一并丢掉：
-            // 否则显示行有 2000 行上限，正文/工具卡却会随会话长度无限常驻。
-            app.state.prune_records_to_cache();
-            // 绘制完把（隐藏的）终端光标挪到输入框插入点：输入法的候选窗与前摄文本跟的是
-            // 终端光标，不挪就停在最后一处写屏位置，打字时前摄文字飘到会话区末尾。
-            settle_terminal_cursor(terminal, app.state.composer_caret())?;
+            if app.state.startup_transition_active() {
+                stdout()
+                    .sync_update(|_| draw_app(terminal, app))
+                    .map_err(|error| format!("同步转场失败：{error}"))??;
+            } else {
+                draw_app(terminal, app)?;
+            }
         }
         if app.quit {
             return Ok(());
@@ -364,9 +378,7 @@ fn event_loop(
         if event::poll(wait).map_err(|error| format!("读取终端事件失败：{error}"))? {
             let event = event::read().map_err(|error| format!("读取终端事件失败：{error}"))?;
             if matches!(event, Event::Resize(..)) {
-                let resized = terminal_viewport(terminal)?;
-                viewport = Some(resized);
-                app.set_viewport(resized);
+                app.set_viewport(terminal_viewport(terminal)?);
             }
             handle_event(app, &mut paste_tracker, event);
         } else if paste_tracker.poll_timeout(Instant::now()) {
@@ -593,6 +605,9 @@ impl Drop for TerminalGuard {
             DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+            crossterm::cursor::MoveTo(0, 0),
+            crossterm::cursor::Show,
             SetTitle(TITLE_NAME)
         );
         let _ = disable_raw_mode();

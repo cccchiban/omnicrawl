@@ -6,14 +6,14 @@
 //! 串 `white` 呈现。块字的行首缩进是字形升部（i 点、l 顶）的定位，必须原样保留，
 //! 因此只去掉行尾填充空白（本文件的字面量已按此处理，与 Python 逐字一致）。
 //!
-//! 本模块只提供静态字形与常量，逐帧动画在 [`super::logo_anim`]；两者都不持有
-//! Widget/定时器，因此可以脱离终端做确定性测试。
+//! 本模块提供静态字形、静态欢迎块与常量；旧版逐帧乱码入场已移除，
+//! 启动转场由 `ui::startup_transition` 在渲染层用遮罩完成，不改变字形本身。
 
 use crate::ui::fullscreen::terminal::theme::TEXT_MUTED;
 use crate::ui::fullscreen::text::StyledText;
 
 /// 8 行块字 Logo。行首缩进与内部空格共同决定各字母的列对齐，不可去除。
-const WELCOME_LOGO_LINES: [&str; 8] = [
+pub(crate) const WELCOME_LOGO_LINES: [&str; 8] = [
     "                                      ███                                               ████",
     "                                     ▒▒▒                                               ▒▒███",
     "  ██████  █████████████   ████████   ████   ██████  ████████   ██████   █████ ███ █████ ▒███",
@@ -38,6 +38,75 @@ pub fn welcome_logo_lines() -> Vec<String> {
 /// 返回用于 TUI 展示的纯白 Logo 文本。
 pub fn welcome_logo_text() -> StyledText {
     StyledText::styled(&WELCOME_LOGO_LINES.join("\n"), LOGO_STYLE)
+}
+
+/// 块字最宽一行的显示列数（均为单宽块字符）。
+pub fn welcome_logo_width() -> usize {
+    WELCOME_LOGO_LINES
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// 空会话首屏的静态欢迎块：8 行块字 + 可选的会话徽标。
+///
+/// 旧版逐帧乱码动画已彻底移除；块字从第一帧到结束始终是同一份最终字形，
+/// 启动转场只在渲染层做逐格遮罩与入场，不替换字符、不重排。
+#[derive(Debug, Clone)]
+pub struct WelcomeLogo {
+    subtitle: Option<StyledText>,
+    text: StyledText,
+}
+
+impl Default for WelcomeLogo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WelcomeLogo {
+    pub fn new() -> Self {
+        Self {
+            subtitle: None,
+            text: welcome_logo_text(),
+        }
+    }
+
+    /// 同步块字下方那行会话徽标；返回内容是否真的变了。
+    pub fn set_subtitle(&mut self, subtitle: StyledText) -> bool {
+        let subtitle = if subtitle.is_empty() {
+            None
+        } else {
+            Some(subtitle)
+        };
+        if self.subtitle == subtitle {
+            return false;
+        }
+        self.subtitle = subtitle;
+        self.text = self.compose_static();
+        true
+    }
+
+    /// 静态终态文本：块字 + 空行 + 徽标。
+    fn compose_static(&self) -> StyledText {
+        let mut text = welcome_logo_text();
+        if let Some(subtitle) = self.subtitle.as_ref() {
+            text.push("\n\n", "");
+            text.append_text(subtitle);
+        }
+        text
+    }
+
+    /// 徽标原文；没有徽标时为 `None`。
+    pub fn subtitle(&self) -> Option<&StyledText> {
+        self.subtitle.as_ref()
+    }
+
+    /// 当前应展示的静态文本（块字 + 可选徽标）。
+    pub fn text(&self) -> &StyledText {
+        &self.text
+    }
 }
 
 /// Logo 下方那行会话徽标：`模型 * THINKING 推理档 APPROVAL 审批模式 MCP 数量`。

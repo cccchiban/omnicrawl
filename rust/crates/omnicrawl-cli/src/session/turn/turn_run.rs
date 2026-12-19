@@ -1,6 +1,7 @@
 //! 由 `turn.rs` 按职责拆出，语义未变。
 
 use super::*;
+use crate::session::tools::review::ReviewHistory;
 
 /// 读取 `[run_guard].continuation`：与其它内核旁路配置同一套解析
 /// （显式路径 > 用户目录）。
@@ -300,6 +301,7 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
         vision_model: model_config.clone(),
         undo: Some(Rc::clone(&undo)),
         executed_tools: Vec::new(),
+        review_history: ReviewHistory::from_history(&messages),
         todos: Some(Rc::clone(&active_todos)),
         active_assistant: Some(active_assistant),
         task_hint: model_text.clone(),
@@ -379,6 +381,7 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
                             combined.extend(context_messages.iter().cloned());
                             combined.extend(projection);
                             messages = combined;
+                            tools.review_history = ReviewHistory::from_history(&messages);
                             continue;
                         }
                         None => break Err(LoopError::ReplySource(message)),
@@ -423,6 +426,7 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
                 }));
                 // 上一段循环的最终回复要进上下文（它不在 `messages` 里），随后才是补发指令。
                 if let Some(reply) = result.last_reply.as_ref() {
+                    tools.review_history.assistant(&reply.message);
                     messages.push(reply.message.clone());
                 }
                 messages.push(json!({

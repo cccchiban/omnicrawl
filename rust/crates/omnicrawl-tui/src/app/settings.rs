@@ -69,6 +69,9 @@ impl App {
                 ).map_err(|error| format!("设置未完成：{}", error.message()))?;
                 if *enabled { "GPT 原生压缩已开启。" } else { "已切换为摘要压缩。" }.to_string()
             }
+            SettingsChange::CodexAutoReview { enabled } => {
+                self.apply_codex_auto_review(*enabled)?
+            }
             SettingsChange::CompactionPercent { percent } => {
                 self.apply_compaction_percent(*percent)?
             }

@@ -56,6 +56,8 @@ impl App {
     /// 记录当前终端区域（每帧由事件循环在渲染前更新）。
     pub fn set_viewport(&mut self, area: Rect) {
         self.viewport = area;
+        // 小窗/最小化时转场不硬塞：取消后直接按正常最终帧绘制。
+        self.state.on_viewport_changed(area);
     }
 
     /// 重装命令菜单候选表：注册表声明 + 当前工作区发现的 Skill。
@@ -87,13 +89,17 @@ impl App {
     }
 
     /// 本帧是否需要重画：三个刷新块（会话 / 输入框 / 底部）自上次绘制以来是否变过，
-    /// 再加上终端是否换过尺寸。
+    /// 再加上终端是否换过尺寸，以及启动转场是否推进了一帧。
     ///
     /// 全都没变时返回 `false`，事件循环就整帧跳过 `terminal.draw`——空闲时 TUI
     /// 不再以 20fps 空转（三块的内容也不会被无谓地重建）。
     /// 模态页（设置面板）自己铺满整屏，仍按老规矩每帧重画。
     pub fn needs_redraw(&mut self) -> bool {
-        let current = (self.state.refresh_versions(), self.viewport);
+        let current = (
+            self.state.refresh_versions(),
+            self.viewport,
+            self.state.startup_transition_revision(),
+        );
         if self.settings.is_some() {
             self.drawn = Some(current);
             return true;

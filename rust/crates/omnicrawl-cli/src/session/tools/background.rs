@@ -36,6 +36,7 @@ pub(crate) fn run_background_task(
         batch_id: task.batch_id.clone(),
         agent_type: task.agent_type.clone(),
         stream: stream_conversation,
+        review_history: review::ReviewHistory::from_history(&messages),
         tool_calls: 0,
     };
     let runner = AgentLoopRunner::new(Box::new(SystemClock::new()));
@@ -91,6 +92,7 @@ pub(crate) struct BackgroundTools {
     pub(super) stream: bool,
     /// 已经执行完的工具调用数：按批次的观察条数累加，覆盖一个批次多个调用的情况。
     pub tool_calls: usize,
+    pub(super) review_history: review::ReviewHistory,
 }
 
 impl BackgroundTools {
@@ -112,6 +114,13 @@ impl BackgroundTools {
 }
 
 impl ToolBatchHost for BackgroundTools {
+    fn before_tool_batch(&mut self, messages: &mut Vec<Value>) -> Result<(), LoopError> {
+        if let Some(message) = messages.last() {
+            self.review_history.assistant(message);
+        }
+        Ok(())
+    }
+
     fn execute_tool_batch(
         &mut self,
         calls: &[ToolCall],
@@ -151,15 +160,16 @@ impl ToolBatchHost for BackgroundTools {
                 vision_model: self.conn.borrow().model.clone(),
                 undo: None,
                 executed_tools: Vec::new(),
+                review_history: std::mem::take(&mut self.review_history),
                 todos: None,
                 active_assistant: None,
                 task_hint: String::new(),
                 previous_batch: Vec::new(),
                 previous_batch_event_ids: Vec::new(),
             };
-            tools
-                .execute_tool_batch(calls, 0)
-                .map_err(|error| LoopError::ToolBatch(error.tag().to_string()))?
+            let observations = tools.execute_tool_batch(calls, 0);
+            self.review_history = tools.review_history;
+            observations.map_err(|error| LoopError::ToolBatch(error.tag().to_string()))?
         };
         let elapsed = started.elapsed().as_secs_f64();
         // 工具调用数在这里累加：批次的观察条数就是真正执行过的调用数。

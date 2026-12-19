@@ -86,7 +86,10 @@ fn writable_parent(limits: &SandboxLimits) -> Option<PathBuf> {
     let scope = current_scope();
     let candidates = [
         // 父级优先：systemd 的 slice 可设限额，scope 不行。
-        scope.as_deref().and_then(Path::parent).map(Path::to_path_buf),
+        scope
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf),
         scope,
         Some(root.to_path_buf()),
     ];
@@ -130,7 +133,10 @@ fn can_write_limits(parent: &Path) -> bool {
 /// `/proc/self/cgroup` 给出的本进程所属 cgroup（v2 只有一行 `0::<path>`）。
 fn current_scope() -> Option<PathBuf> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
+    let path = text
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim();
     if path.is_empty() || path == "/" {
         return None;
     }
@@ -162,7 +168,8 @@ fn enable_controller(parent: &Path, controller: &str) -> bool {
 ///
 /// 返回 `Err` 只表示"完全没能建起来"，调用方据此不设置任何限额并如实说明原因。
 pub fn create(limits: &SandboxLimits) -> Result<Applied, String> {
-    let parent = writable_parent(limits).ok_or_else(|| "本机没有可写的 cgroup v2 委派".to_string())?;
+    let parent =
+        writable_parent(limits).ok_or_else(|| "本机没有可写的 cgroup v2 委派".to_string())?;
     // 名字取宿主 pid：同一会话复用同一个 cgroup，不随命令数累积。
     let path = parent.join(format!("{SCOPE_PREFIX}-{}", std::process::id()));
 
@@ -175,7 +182,10 @@ pub fn create(limits: &SandboxLimits) -> Result<Applied, String> {
     // 已存在（上一轮复用）时 `create_dir` 会失败，属正常。
     if let Err(error) = std::fs::create_dir(&path) {
         if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(format!("无法在 {} 下建立子 cgroup：{error}", parent.display()));
+            return Err(format!(
+                "无法在 {} 下建立子 cgroup：{error}",
+                parent.display()
+            ));
         }
     }
 
@@ -183,7 +193,12 @@ pub fn create(limits: &SandboxLimits) -> Result<Applied, String> {
     // 真机上这两者会不一致：控制器在父级启用成功、子目录也建起来了，
     // 但若中间层没启用，子目录里就根本没有 `pids.max`。只看启用结果会得到假限额。
     if limits.max_processes > 0 {
-        write_limit(&path, &mut applied, "pids.max", limits.max_processes.to_string());
+        write_limit(
+            &path,
+            &mut applied,
+            "pids.max",
+            limits.max_processes.to_string(),
+        );
     }
     if limits.max_memory_mb > 0 {
         let bytes = limits.max_memory_mb.saturating_mul(1024 * 1024);
@@ -213,9 +228,7 @@ fn write_limit(path: &Path, applied: &mut Applied, file: &str, content: String) 
     // 判断"能不能写"的唯一可靠方式是写一次。文件可能压根不存在（控制器未在中间层启用），
     // 也可能存在但只读（父级未委派）——两种情况都要如实记进 `skipped`。
     match std::fs::write(path.join(file), &content) {
-        Ok(()) => applied
-            .items
-            .push(format!("{file}={}", content.trim())),
+        Ok(()) => applied.items.push(format!("{file}={}", content.trim())),
         Err(error) => applied.skipped.push(format!("{file}（{error}）")),
     }
 }

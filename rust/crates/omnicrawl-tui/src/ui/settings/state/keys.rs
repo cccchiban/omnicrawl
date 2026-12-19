@@ -113,8 +113,9 @@ impl SettingsState {
 
     /// 模型管理页：列表态与表单态各有一组键位。
     ///
-    /// 列表态的行 = 渠道行 + 「模型与参数」分区的四行（标题行不参与选中）；渠道行上
-    /// `Enter` 进表单，参数行上 `Enter`/`←`/`→` 展开候选，选中即保存。
+    /// 列表态的行 = 渠道行 + 「模型与参数」分区的行（标题行不参与选中）；渠道行上
+    /// `Enter` 进表单，参数行上 `Enter`/`←`/`→` 展开候选，选中即保存；
+    /// `codex-auto-review` 用 Enter、→ 或空格直接切换并保存。
     pub(super) fn handle_model_management_key(&mut self, key: KeyCode) -> Option<SettingsEvent> {
         if self.model_management.form.is_some() {
             return self.handle_channel_form_key(key);
@@ -129,7 +130,13 @@ impl SettingsState {
                 None
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => {
-                if self.model_management.param_selected().is_some() {
+                if let Some(row) = self.model_management.param_selected() {
+                    if row == ModelParamRow::CodexAutoReview {
+                        let enabled = !self.model_management.codex_auto_review;
+                        return Some(SettingsEvent::Apply(SettingsChange::CodexAutoReview {
+                            enabled,
+                        }));
+                    }
                     self.open_dropdown();
                     return None;
                 }

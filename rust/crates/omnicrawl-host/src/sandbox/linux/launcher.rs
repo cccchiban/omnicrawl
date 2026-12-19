@@ -235,10 +235,7 @@ fn decode_policy_lines(text: &str) -> Result<Policy, String> {
                     .next()
                     .and_then(|value| value.parse().ok())
                     .ok_or_else(|| {
-                        format!(
-                            "SANDBOX_EXEC_FAILED 策略第 {} 行的端口无效",
-                            index + 1
-                        )
+                        format!("SANDBOX_EXEC_FAILED 策略第 {} 行的端口无效", index + 1)
                     })?;
                 match kind {
                     "connect" => policy.connect_ports.push(port),
@@ -297,10 +294,7 @@ pub fn encode_policy(policy: &Policy) -> String {
     for port in &policy.bind_udp_ports {
         out.push_str(&format!("bind-udp {port}\n"));
     }
-    out.push_str(&format!(
-        "network {}\n",
-        u8::from(policy.control_network)
-    ));
+    out.push_str(&format!("network {}\n", u8::from(policy.control_network)));
     out.push_str(&format!("udp {}\n", u8::from(policy.control_udp)));
     if let Some(path) = &policy.cgroup {
         out.push_str(&format!("cgroup {}\n", path.display()));
@@ -319,23 +313,20 @@ pub fn read_policy(reader: &mut impl Read) -> Result<(String, u32), String> {
     let abi: u32 = header
         .strip_prefix("abi ")
         .and_then(|value| value.trim().parse().ok())
-        .ok_or_else(|| {
-            format!("SANDBOX_EXEC_FAILED 策略头无效（应为 `abi <N>`）：{header:?}")
-        })?;
+        .ok_or_else(|| format!("SANDBOX_EXEC_FAILED 策略头无效（应为 `abi <N>`）：{header:?}"))?;
     Ok((lines.next().unwrap_or_default().to_string(), abi))
 }
 
 fn open_rule_fds(policy: &Policy) -> Result<Vec<i32>, String> {
     let mut fds = Vec::with_capacity(policy.fs_rules.len());
     for rule in &policy.fs_rules {
-        let c_path = std::ffi::CString::new(rule.path.to_string_lossy().as_bytes()).map_err(
-            |_| {
+        let c_path =
+            std::ffi::CString::new(rule.path.to_string_lossy().as_bytes()).map_err(|_| {
                 format!(
                     "SANDBOX_UNAVAILABLE 路径含 NUL 字节：{}",
                     rule.path.display()
                 )
-            },
-        )?;
+            })?;
         // SAFETY: O_PATH 只取"指向该 inode 的句柄"，不读内容、不要求读权限；
         // 返回的 fd 由本函数负责关闭（调用方在施加规则后统一 close）。
         let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
@@ -385,7 +376,9 @@ fn set_no_new_privs() -> Result<(), String> {
     };
     if result != 0 {
         let error = std::io::Error::last_os_error();
-        return Err(format!("SANDBOX_UNAVAILABLE 无法设置 no_new_privs：{error}"));
+        return Err(format!(
+            "SANDBOX_UNAVAILABLE 无法设置 no_new_privs：{error}"
+        ));
     }
     Ok(())
 }
@@ -592,7 +585,12 @@ mod tests {
         assert_eq!(decoded.cgroup, policy.cgroup);
         // 不带这一行时解出来必须是 `None`：不能凭空给一个路径。
         policy.cgroup = None;
-        assert_eq!(decode_policy_lines(&encode_policy(&policy)).expect("应可解回").cgroup, None);
+        assert_eq!(
+            decode_policy_lines(&encode_policy(&policy))
+                .expect("应可解回")
+                .cgroup,
+            None
+        );
     }
 
     #[test]

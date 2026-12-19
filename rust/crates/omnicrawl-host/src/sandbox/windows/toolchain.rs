@@ -21,9 +21,7 @@ use crate::sandbox::runtime::RuntimeRoot;
 ///
 /// `Program Files` 下的解释器默认带 `ALL APPLICATION PACKAGES: RX`，因此这是最常见的情形：
 /// 零成本直接可用。
-pub(super) fn prepare_runtimes(
-    sid: *mut c_void,
-) -> (Vec<RuntimeRoot>, Vec<(PathBuf, String)>) {
+pub(super) fn prepare_runtimes(sid: *mut c_void) -> (Vec<RuntimeRoot>, Vec<(PathBuf, String)>) {
     let env = |name: &str| std::env::var(name).ok();
     // 先收集**全部**候选（不做可读性判定）：auto-discovery 的两类来源合在一起，
     // 后面的授权环节再决定谁能真正可用。

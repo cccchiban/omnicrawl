@@ -204,8 +204,12 @@ mode = "review"
 # 自动审查使用的独立模型（可选）：留空时沿用 [llm] model。
 # 审查请求与主对话完全隔离（不携带主对话上下文），独立模型不影响主对话成本，
 # 且主模型被提示词注入时也不影响审查独立性；建议指定更便宜/更严格的模型。
-# 审查范围是删除类、下载即执行类与高风险 Git 调用；memory_delete 不在其中。
+# 审查范围仅限五类审批对象：网络访问（shell 联网命令，不含 web_search / fetcher 等专用工具）、
+# MCP 工具调用、写文件、删除文件、请求扩大权限；其余工具调用不触发审查。
 review_model = ""
+# 仅在自动审查模式下生效。开启后优先使用当前渠道的 codex-auto-review，调用失败时拒绝执行。
+# 关闭后恢复原有的决策模型或对话模型审查设置。
+codex_auto_review = false
 
 # ── 沙盒（子进程隔离）──────────────────────────────────────────
 # 设计见 docs/sandbox_windows_design.md（Windows）与 docs/sandbox_linux_design.md（Linux）。
@@ -225,8 +229,11 @@ review_model = ""
 #
 # 管理员权限：Windows 真隔离（enabled = true 且 mode = "appcontainer"）启动时会自动请求
 # UAC 提权（回环豁免 / 目录 ACL 授权需要管理员）；用户拒绝则按普通权限继续，不重复弹窗。
-# 跳出沙盒：真隔离下模型可对 bash / powershell 传 `unsandboxed: true` 请求以宿主身份执行；
-# 每次调用都需用户在界面上逐次授权，批准仅对当次调用有效（下次重新询问）。
+# 跳出沙盒：真隔离下模型不能自行请求跳出沙盒（旧 `unsandboxed` 参数会被明确拒绝）。
+# 宿主的代码会在执行前识别可能需要边界外资源或外部工具链的命令（如 cargo build/check/test），
+# 主命令与 diagnostic_command 分别判定；仅在用户选择「允许一次 / 总是允许 / 不允许」后，
+# 对应命令才以宿主身份执行。总是允许仅限本工作区当前会话、同 Shell、精确命令组合，切会话清空。
+# 拒绝、无界面、超时、撤销或取消均不执行；auto/review 模式也不会自动同意。
 # 只读/可写范围可用 `[sandbox.fs] readable` / `writable` 显式扩缩，沙盒不会自动放开工作区外目录。
 #
 # Windows：工作区可读写，宿主用户目录（含 ~/.ssh、~/.OmniCrawl）不可读。

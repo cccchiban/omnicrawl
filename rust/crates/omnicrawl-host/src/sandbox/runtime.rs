@@ -413,9 +413,7 @@ mod tests {
             "{paths:?}"
         );
         assert!(
-            found
-                .iter()
-                .any(|entry| entry.path.ends_with(".rustup")),
+            found.iter().any(|entry| entry.path.ends_with(".rustup")),
             "{paths:?}"
         );
         // `.cargo` 本体（根上有 credentials.toml）不能出现在授权列表里。

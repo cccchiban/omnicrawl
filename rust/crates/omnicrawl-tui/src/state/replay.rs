@@ -10,6 +10,8 @@ impl AppState {
     /// 这正是 `/undo` 要的效果（被撤回的消息与工具卡不能留着）。内容是多模态数组或
     /// 非字符串的消息跳过，不把 JSON 塞进消息流。
     pub fn replay_history(&mut self, history: &[serde_json::Value]) {
+        // 恢复/撤销/新会话都是显式重建：启动转场一律取消，绝不遮住重放内容。
+        self.cancel_startup_transition();
         self.records.clear();
         self.background_turn = false;
         self.turn_background = false;
@@ -61,6 +63,8 @@ impl AppState {
     /// SubAgent 进度树。事件流为空是权威结果（例如 `/undo` 撤掉了唯一一轮），因此必须
     /// 清空视图，而不是保留旧消息。
     pub fn replay_events(&mut self, events: &[serde_json::Value]) {
+        // 事件流回放（/resume、/undo、子任务窗口等）不走启动转场。
+        self.cancel_startup_transition();
         self.records.clear();
         self.background_turn = false;
         self.turn_background = false;

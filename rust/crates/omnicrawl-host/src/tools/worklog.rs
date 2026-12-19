@@ -12,7 +12,7 @@ use omnicrawl_controllers::json::{python_dumps, python_number_text};
 use omnicrawl_controllers::tool_args::{read_limited_int, read_optional_string_list};
 use serde_json::{json, Map, Value};
 
-use super::decision_search::{apply_order, reranked_order, RerankOptions, RERANK_POOL_LIMIT};
+use super::decision_search::{apply_order, RERANK_POOL_LIMIT};
 use super::error::{ToolError, ToolOutcome};
 use super::paths::resolve_lenient;
 use crate::embedding_client::{rerank_scores, EmbeddingOptions};
@@ -326,7 +326,10 @@ impl WorklogBase {
             )));
         }
         let bytes = fs::read(&target).map_err(|error| {
-            ToolError::new(format!("读取工作日志笔记失败：{}。", python_os_error(&error)))
+            ToolError::new(format!(
+                "读取工作日志笔记失败：{}。",
+                python_os_error(&error)
+            ))
         })?;
         String::from_utf8(bytes).map_err(|_| ToolError::new("工作日志笔记必须是 UTF-8 文本。"))
     }
@@ -362,7 +365,10 @@ impl WorklogBase {
         let mut extra: Vec<(String, Value)> = Vec::new();
         if existed {
             let bytes = fs::read(&target).map_err(|error| {
-                ToolError::new(format!("读取工作日志笔记失败：{}。", python_os_error(&error)))
+                ToolError::new(format!(
+                    "读取工作日志笔记失败：{}。",
+                    python_os_error(&error)
+                ))
             })?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| ToolError::new("工作日志笔记必须是 UTF-8 文本。"))?;
@@ -471,7 +477,10 @@ impl WorklogBase {
 
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| {
-                ToolError::new(format!("创建工作日志目录失败：{}，{error}", parent.display()))
+                ToolError::new(format!(
+                    "创建工作日志目录失败：{}，{error}",
+                    parent.display()
+                ))
             })?;
         }
         let mut parts = vec![format_frontmatter(&merged, &extra)];
@@ -488,7 +497,10 @@ impl WorklogBase {
             ToolError::new(format!("写入工作日志笔记失败：{}，{error}", tmp.display()))
         })?;
         fs::rename(&tmp, &target).map_err(|error| {
-            ToolError::new(format!("保存工作日志笔记失败：{}，{error}", target.display()))
+            ToolError::new(format!(
+                "保存工作日志笔记失败：{}，{error}",
+                target.display()
+            ))
         })?;
         self.refresh_index()?;
         self.record_change();
@@ -554,11 +566,7 @@ impl WorklogBase {
         for (path, rel_path) in self.scan_note_files() {
             match fs::remove_file(&path) {
                 Ok(()) => removed.push(rel_path),
-                Err(error) => failures.push(format!(
-                    "{}：{}",
-                    rel_path,
-                    python_os_error(&error)
-                )),
+                Err(error) => failures.push(format!("{}：{}", rel_path, python_os_error(&error))),
             }
         }
         if !failures.is_empty() {
@@ -580,7 +588,10 @@ impl WorklogBase {
 
     fn meta_for(&self, target: &Path) -> Result<NoteMeta, ToolError> {
         let bytes = fs::read(target).map_err(|error| {
-            ToolError::new(format!("读取工作日志笔记失败：{}。", python_os_error(&error)))
+            ToolError::new(format!(
+                "读取工作日志笔记失败：{}。",
+                python_os_error(&error)
+            ))
         })?;
         let text = String::from_utf8(bytes)
             .map_err(|_| ToolError::new("工作日志笔记必须是 UTF-8 文本。"))?;
@@ -1142,14 +1153,8 @@ fn rerank_candidate_text(hit: &SearchHit) -> String {
     parts.join("\n")
 }
 
-/// 重排指令：只要求按相关度排序，不做其他判断。
-const RERANK_INSTRUCTIONS: &str =
-    "给定 state 里的检索查询与过滤条件，判断每个候选项与查询的相关程度；\
-state 是事实来源，不要根据候选项自身措辞推测查询。";
-
 pub fn worklog_search(
     base: &WorklogBase,
-    rerank: &RerankOptions,
     embedding: &EmbeddingOptions,
     arguments: &Map<String, Value>,
 ) -> ToolOutcome {
@@ -1162,8 +1167,8 @@ pub fn worklog_search(
     let note_type = optional_text(arguments, "type");
     let status = optional_text(arguments, "status");
     let max_results = read_limited_int(arguments, "max_results", 10, MAX_SEARCH_RESULTS);
-    // 任一路重排开启时先取更宽的一池候选：本地排序只用于挑池子，最终顺序与条数由外发通道决定。
-    let pooling = rerank.active() || embedding.rerank_active();
+    // 重排开启时先取更宽的一池候选：本地排序只用于挑池子，最终顺序由 [memory_rerank] 决定。
+    let pooling = embedding.rerank_active();
     let pool = if pooling {
         max_results.max(RERANK_POOL_LIMIT as i64)
     } else {
@@ -1183,22 +1188,6 @@ pub fn worklog_search(
         if let Some(scored) = rerank_scores(embedding, &query, &texts) {
             let order: Vec<usize> = scored.into_iter().map(|(index, _)| index).collect();
             hits = apply_order(hits, &order);
-        }
-        if rerank.active() {
-            let state = json!({
-                "query": query,
-                "filters": {
-                    "project": project,
-                    "tags": tags,
-                    "type": note_type,
-                    "status": status,
-                },
-            });
-            let texts: Vec<String> = hits.iter().map(rerank_candidate_text).collect();
-            if let Some(order) = reranked_order(rerank, state, RERANK_INSTRUCTIONS, &query, &texts)
-            {
-                hits = apply_order(hits, &order);
-            }
         }
     }
     hits.truncate(max_results as usize);
@@ -1321,7 +1310,6 @@ pub fn worklog_list(base: &WorklogBase, arguments: &Map<String, Value>) -> ToolO
 /// 不支持的字段都在这里以文本错误拒绝，不静默忽略。
 pub fn worklog_dispatch(
     base: &WorklogBase,
-    rerank: &RerankOptions,
     embedding: &EmbeddingOptions,
     arguments: &Map<String, Value>,
 ) -> ToolOutcome {
@@ -1434,7 +1422,7 @@ pub fn worklog_dispatch(
     }
 
     match action.as_str() {
-        "search" => worklog_search(base, rerank, embedding, arguments),
+        "search" => worklog_search(base, embedding, arguments),
         "read" => worklog_read(base, arguments),
         "write" => worklog_write(base, arguments),
         "append" => worklog_append(base, arguments),
@@ -1474,7 +1462,6 @@ fn validate_bounded_integer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("omnicrawl-tui-worklog-{name}"));
@@ -1492,7 +1479,10 @@ mod tests {
 
         let root = migrate_legacy_root(&parent);
         assert_eq!(root, parent.join("worklog"));
-        assert!(parent.join("worklog").join("note.md").is_file(), "内容跟着搬过去");
+        assert!(
+            parent.join("worklog").join("note.md").is_file(),
+            "内容跟着搬过去"
+        );
         assert!(!parent.join("knowledge").exists(), "旧目录不留副本");
         // 再调一次是幂等的：新目录已在，直接返回它。
         assert_eq!(migrate_legacy_root(&parent), parent.join("worklog"));
@@ -1545,7 +1535,13 @@ mod tests {
         let (meta, _, _) = parse_frontmatter(text);
         assert_eq!(
             meta_tags(meta.get("tags")),
-            vec!["plain", "quoted tag", "hash#inside", "commented", "#leading"]
+            vec![
+                "plain",
+                "quoted tag",
+                "hash#inside",
+                "commented",
+                "#leading"
+            ]
         );
     }
 
@@ -1555,10 +1551,7 @@ mod tests {
         let text = "---\ntitle: 行内\ntags: [a, b]\ntype: note\nstatus: draft\n---\n";
         let (meta, _, extra) = parse_frontmatter(text);
         assert_eq!(meta_tags(meta.get("tags")), vec!["a", "b"]);
-        assert!(
-            extra.is_empty(),
-            "白名单外观测到的键不该重复：{extra:?}"
-        );
+        assert!(extra.is_empty(), "白名单外观测到的键不该重复：{extra:?}");
     }
 
     /// 键值对之间的空列表 `tags:` 之后若紧跟下一个键，应按空字符串而不是吞掉后续键。
@@ -1639,7 +1632,6 @@ mod tests {
         .expect("写入应当成功");
         let hits = worklog_search(
             &base,
-            &RerankOptions::default(),
             &EmbeddingOptions::default(),
             &arguments(json!({"query": "rust"})),
         )
@@ -1652,19 +1644,41 @@ mod tests {
         assert_eq!(entries[1]["score"], 1);
     }
 
-    /// 重排桩：按给定顺序返回下标，并记录收到的候选文本（不起网络）。
-    struct StubRerank {
-        order: Vec<usize>,
-        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    /// 重排桩（[memory_rerank]）：倒序返回下标，并记录收到的文档数。
+    struct StubEmbeddingRerank {
+        seen: std::sync::Mutex<Vec<usize>>,
+        fail: bool,
     }
 
-    impl super::super::decision_search::RerankClient for StubRerank {
-        fn rank(
+    impl crate::embedding_client::RerankClient for StubEmbeddingRerank {
+        fn rerank(
             &self,
-            request: &super::super::decision_search::RerankRequest<'_>,
-        ) -> Result<Vec<usize>, String> {
-            *self.seen.lock().expect("记录未被毒化") = request.candidates.to_vec();
-            Ok(self.order.clone())
+            _channel: &crate::embedding_client::RerankChannel,
+            _query: &str,
+            documents: &[String],
+        ) -> Result<Vec<(usize, f32)>, String> {
+            self.seen.lock().expect("记录未毒化").push(documents.len());
+            if self.fail {
+                return Err("桩：故意失败".to_string());
+            }
+            Ok((0..documents.len())
+                .rev()
+                .map(|index| (index, index as f32 * 0.1))
+                .collect())
+        }
+    }
+
+    fn embedding_rerank_options(stub: &std::sync::Arc<StubEmbeddingRerank>) -> EmbeddingOptions {
+        EmbeddingOptions {
+            rerank_enabled: true,
+            rerank_channel: Some(crate::embedding_client::RerankChannel {
+                model: "stub-rerank".to_string(),
+                base_url: "https://example.invalid/v1".to_string(),
+                api_key: "stub-key".to_string(),
+                timeout_seconds: 5,
+            }),
+            rerank_client: stub.clone(),
+            ..EmbeddingOptions::default()
         }
     }
 
@@ -1690,26 +1704,14 @@ mod tests {
         }
 
         // 倒序重排：结果顺序按重排给出的下标，条数仍按 max_results。
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let options = RerankOptions {
-            enabled: true,
-            channel: Some(super::super::decision_search::RerankChannel {
-                mode: omnicrawl_config::features::decision_model::DECISION_MODE_JEV.to_string(),
-                model: "jev-latest".to_string(),
-                base_url: "http://127.0.0.1:1".to_string(),
-                api_key: "jv_test".to_string(),
-                retry_count: 0,
-            }),
-            client: Arc::new(StubRerank {
-                order: vec![2, 1, 0],
-                seen: Arc::clone(&seen),
-            }),
-            ..RerankOptions::default()
-        };
+        let stub = std::sync::Arc::new(StubEmbeddingRerank {
+            seen: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let options = embedding_rerank_options(&stub);
         let hits = worklog_search(
             &base,
             &options,
-            &EmbeddingOptions::default(),
             &arguments(json!({"query": "rust 检索", "max_results": 2})),
         )
         .expect("搜索应当成功");
@@ -1718,44 +1720,42 @@ mod tests {
         assert_eq!(entries.len(), 2, "返回条数仍按 max_results：{hits}");
         assert_eq!(entries[0]["path"], "topics/c.md", "按重排顺序返回：{hits}");
         assert_eq!(entries[1]["path"], "topics/b.md", "{hits}");
-
-        let recorded = seen.lock().expect("记录未被毒化").clone();
-        assert_eq!(recorded.len(), 3, "候选池比 max_results 宽：{recorded:?}");
-        assert!(
-            recorded.iter().all(|text| text.contains("标题：")),
-            "候选描述应带标题：{recorded:?}"
-        );
+        assert_eq!(stub.seen.lock().expect("记录未毒化").as_slice(), [3]);
     }
 
     #[test]
     fn rerank_failure_falls_back_to_local_order() {
         let root = temp_root("rerank-fail");
         let base = WorklogBase::new(&root);
-        base.write(
-            "topics/only.md",
-            "rust 检索回退",
-            &WriteRequest {
-                title: Some("回退"),
-                mode: "create",
-                ..WriteRequest::default()
-            },
-        )
-        .expect("写入应当成功");
-        // 开关开着但没有可用渠道：重排不可用，检索照旧返回本地排序结果。
-        let options = RerankOptions {
-            enabled: true,
-            channel: None,
-            ..RerankOptions::default()
-        };
-        let hits = worklog_search(
-            &base,
-            &options,
-            &EmbeddingOptions::default(),
-            &arguments(json!({"query": "检索回退"})),
-        )
-            .expect("检索不该因为重排不可用而失败");
-        let parsed: Value = serde_json::from_str(&hits).expect("结果是 JSON");
-        assert_eq!(parsed.as_array().map(Vec::len), Some(1), "{hits}");
+        for (path, title, body) in [
+            ("topics/only.md", "回退", "rust 检索回退"),
+            ("topics/second.md", "次条", "rust 检索次条"),
+        ] {
+            base.write(
+                path,
+                body,
+                &WriteRequest {
+                    title: Some(title),
+                    mode: "create",
+                    ..WriteRequest::default()
+                },
+            )
+            .expect("写入应当成功");
+        }
+        // 重排不可用：检索照旧返回本地排序结果，且失败进入冷却不再外发。
+        let stub = std::sync::Arc::new(StubEmbeddingRerank {
+            seen: std::sync::Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let options = embedding_rerank_options(&stub);
+        let query = arguments(json!({"query": "rust 检索"}));
+        let local = worklog_search(&base, &EmbeddingOptions::default(), &query).expect("本地检索");
+        let hits = worklog_search(&base, &options, &query).expect("重排失败后回退");
+        assert_eq!(hits, local);
+        assert!(options.rerank_cooling_down());
+        let second = worklog_search(&base, &options, &query).expect("冷却期内本地检索");
+        assert_eq!(second, local);
+        assert_eq!(stub.seen.lock().expect("记录未毒化").as_slice(), [2]);
     }
 
     /// 删除笔记：文件消失、索引同步、元数据回传。
@@ -1776,8 +1776,8 @@ mod tests {
         .expect("写入应当成功");
         assert_eq!(base.list_notes().len(), 1);
 
-        let output =
-            worklog_delete(&base, &arguments(json!({"path": "topics/gone"}))).expect("删除应当成功");
+        let output = worklog_delete(&base, &arguments(json!({"path": "topics/gone"})))
+            .expect("删除应当成功");
         let parsed: Value = serde_json::from_str(&output).expect("结果是 JSON");
         assert_eq!(parsed["deleted"]["title"], "待删", "{output}");
         assert_eq!(parsed["deleted"]["path"], "topics/gone.md", "{output}");
@@ -1844,7 +1844,10 @@ mod tests {
         let mut removed = base.clear_notes().expect("清除应当成功");
         removed.sort();
 
-        assert_eq!(removed, vec!["a.md".to_string(), "projects/b.md".to_string()]);
+        assert_eq!(
+            removed,
+            vec!["a.md".to_string(), "projects/b.md".to_string()]
+        );
         assert!(root.is_dir(), "根目录不该被删");
         assert!(root.join("README.md").is_file(), "README 由工作日志维护");
         assert!(root.join(INDEX_FILENAME).is_file(), "索引要重建出来");
@@ -1875,7 +1878,6 @@ mod tests {
     fn dispatch(base: &WorklogBase, value: Value) -> ToolOutcome {
         worklog_dispatch(
             base,
-            &RerankOptions::default(),
             &EmbeddingOptions::default(),
             &arguments(value),
         )
@@ -1964,7 +1966,6 @@ mod tests {
         let direct_root = temp_root("dispatch-six-b");
         let dispatch_base = WorklogBase::new(&dispatch_root);
         let direct_base = WorklogBase::new(&direct_root);
-        let rerank = RerankOptions::default();
         let embedding = EmbeddingOptions::default();
 
         // write
@@ -1977,7 +1978,6 @@ mod tests {
         });
         let written = worklog_dispatch(
             &dispatch_base,
-            &rerank,
             &embedding,
             &arguments(write_args.clone()),
         )
@@ -1993,7 +1993,6 @@ mod tests {
         assert_eq!(
             worklog_dispatch(
                 &dispatch_base,
-                &rerank,
                 &embedding,
                 &arguments(read_args.clone())
             )
@@ -2010,7 +2009,6 @@ mod tests {
         assert_eq!(
             worklog_dispatch(
                 &dispatch_base,
-                &rerank,
                 &embedding,
                 &arguments(append_args.clone())
             )
@@ -2024,7 +2022,6 @@ mod tests {
         assert_eq!(
             worklog_dispatch(
                 &dispatch_base,
-                &rerank,
                 &embedding,
                 &arguments(list_args.clone())
             )
@@ -2037,14 +2034,12 @@ mod tests {
         assert_eq!(
             worklog_dispatch(
                 &dispatch_base,
-                &rerank,
                 &embedding,
                 &arguments(search_args.clone())
             )
             .expect("search 成功"),
             worklog_search(
                 &direct_base,
-                &rerank,
                 &embedding,
                 &direct_arguments(search_args)
             )
@@ -2056,7 +2051,6 @@ mod tests {
         assert_eq!(
             worklog_dispatch(
                 &dispatch_base,
-                &rerank,
                 &embedding,
                 &arguments(delete_args.clone())
             )

@@ -99,7 +99,9 @@ impl Capability {
                 }
                 parts.join("，")
             }
-            Probe::Disabled => "Landlock 已在启动时被禁用（内核参数 lsm= 未含 landlock）".to_string(),
+            Probe::Disabled => {
+                "Landlock 已在启动时被禁用（内核参数 lsm= 未含 landlock）".to_string()
+            }
             Probe::Unsupported => "内核不含 Landlock（需 5.13+）".to_string(),
             Probe::Failed(code) => format!("Landlock 探测失败（errno {code}）"),
         }
@@ -284,7 +286,11 @@ impl Isolation {
         self.apply_environment_with(command, |name| std::env::var_os(name));
     }
 
-    fn apply_environment_with(&self, command: &mut Command, lookup: impl Fn(&str) -> Option<OsString>) {
+    fn apply_environment_with(
+        &self,
+        command: &mut Command,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) {
         command.env_clear();
         for &name in INHERITED_ENV_VARS {
             if let Some(value) = lookup(name) {
@@ -501,10 +507,8 @@ mod tests {
 
     /// 测试用的临时工作区：绝不写 `/work` 这类系统路径。
     fn scratch(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let base = std::env::temp_dir().join(format!(
-            "omnicrawl-sandbox-{label}-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("omnicrawl-sandbox-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let temp = base.join(".omnicrawl/.agent_tmp/sandbox");
         std::fs::create_dir_all(&temp).expect("应能建临时目录");
@@ -603,7 +607,8 @@ mod tests {
                 .map(|(_, value)| value.clone())
         };
 
-        let isolation = Isolation::prepare(&config, &root, &temp, abi, Some(43210)).expect("应可准备");
+        let isolation =
+            Isolation::prepare(&config, &root, &temp, abi, Some(43210)).expect("应可准备");
         let env = env_of(&isolation);
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             assert_eq!(
@@ -614,12 +619,18 @@ mod tests {
         }
         // `HOME` 必须在沙盒内，否则真实家目录（不可读）会被指过去。
         assert!(
-            find(&env, "HOME")
-                .is_some_and(|value| value.as_deref().is_some_and(|text| text.contains("sandbox"))),
+            find(&env, "HOME").is_some_and(|value| value
+                .as_deref()
+                .is_some_and(|text| text.contains("sandbox"))),
             "HOME 必须落在沙盒目录里"
         );
         // 依赖缓存必须重定向到沙盒内：指回宿主缓存等于允许沙盒污染宿主依赖树。
-        for name in ["CARGO_HOME", "npm_config_cache", "PIP_CACHE_DIR", "XDG_CACHE_HOME"] {
+        for name in [
+            "CARGO_HOME",
+            "npm_config_cache",
+            "PIP_CACHE_DIR",
+            "XDG_CACHE_HOME",
+        ] {
             let value = find(&env, name).flatten().unwrap_or_default();
             assert!(
                 value.contains("sandbox") && value.contains("cache"),
@@ -634,7 +645,11 @@ mod tests {
                 Some(Some(expected.to_string_lossy().to_string())),
                 "RUSTUP_HOME 应按宿主原值继承，不能被改写"
             ),
-            None => assert_eq!(find(&env, "RUSTUP_HOME"), None, "宿主无 RUSTUP_HOME 时不应凭空注入"),
+            None => assert_eq!(
+                find(&env, "RUSTUP_HOME"),
+                None,
+                "宿主无 RUSTUP_HOME 时不应凭空注入"
+            ),
         }
 
         // `offline` 不注入代理：端口层不放行任何端口，注入只会让客户端白等。
@@ -678,11 +693,25 @@ mod tests {
             "RUSTUP_HOME" => Some("/opt/rustup".into()),
             _ => Some("host".into()),
         });
-        let env = command.get_envs().collect::<std::collections::HashMap<_, _>>();
+        let env = command
+            .get_envs()
+            .collect::<std::collections::HashMap<_, _>>();
         assert_eq!(env[OsStr::new("PATH")], Some(path.as_os_str()));
-        assert_eq!(env[OsStr::new("RUSTUP_HOME")], Some(OsStr::new("/opt/rustup")));
-        for key in ["UNLISTED", "OMNICRAWL_TOKEN", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY",
-                    "GITHUB_TOKEN", "HTTP_PROXY", "https_proxy", "ALL_PROXY", "no_proxy"] {
+        assert_eq!(
+            env[OsStr::new("RUSTUP_HOME")],
+            Some(OsStr::new("/opt/rustup"))
+        );
+        for key in [
+            "UNLISTED",
+            "OMNICRAWL_TOKEN",
+            "SSH_AUTH_SOCK",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "HTTP_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+        ] {
             assert!(!env.contains_key(OsStr::new(key)), "{key}");
         }
     }
@@ -693,12 +722,27 @@ mod tests {
         let mut isolation = environment_fixture();
         isolation.proxy_url = Some("http://127.0.0.1:43210".into());
         let command = isolation.command(&["true".into()]).unwrap();
-        let env = command.get_envs().collect::<std::collections::HashMap<_, _>>();
-        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-            assert_eq!(env[OsStr::new(key)], Some(OsStr::new("http://127.0.0.1:43210")));
+        let env = command
+            .get_envs()
+            .collect::<std::collections::HashMap<_, _>>();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert_eq!(
+                env[OsStr::new(key)],
+                Some(OsStr::new("http://127.0.0.1:43210"))
+            );
         }
         assert_eq!(env[OsStr::new("HOME")], Some(isolation.home.as_os_str()));
         assert_eq!(env[OsStr::new("TMPDIR")], Some(isolation.temp.as_os_str()));
-        assert_eq!(env[OsStr::new("CARGO_HOME")], Some(isolation.cache.as_os_str()));
+        assert_eq!(
+            env[OsStr::new("CARGO_HOME")],
+            Some(isolation.cache.as_os_str())
+        );
     }
 }

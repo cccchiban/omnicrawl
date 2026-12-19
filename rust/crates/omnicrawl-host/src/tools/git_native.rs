@@ -85,15 +85,30 @@ pub fn scope_of(action: &str, args: &[String]) -> Option<Scope> {
         }
         // `branch` 无位置参数 = 列举；有名字或 `-d/-m/-c` = 改引用。
         "branch" => {
-            let mutating = !positionals.is_empty() || has("-d") || has("-D") || has("-m")
-                || has("-M") || has("-c") || has("-C") || has("--delete") || has("--move")
+            let mutating = !positionals.is_empty()
+                || has("-d")
+                || has("-D")
+                || has("-m")
+                || has("-M")
+                || has("-c")
+                || has("-C")
+                || has("--delete")
+                || has("--move")
                 || has("--copy");
-            Some(if mutating { Scope::Write } else { Scope::ReadOnly })
+            Some(if mutating {
+                Scope::Write
+            } else {
+                Scope::ReadOnly
+            })
         }
         // `tag` 同理：无参数或 `-l` = 列举。
         "tag" => {
             let mutating = !positionals.is_empty() && !has("-l") && !has("--list");
-            Some(if mutating { Scope::Write } else { Scope::ReadOnly })
+            Some(if mutating {
+                Scope::Write
+            } else {
+                Scope::ReadOnly
+            })
         }
         "add" | "rm" => Some(Scope::Write),
         "commit" => {
@@ -184,13 +199,11 @@ fn status(repo: &gix::Repository, args: &[String]) -> ToolResult {
     let short = args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--short" | "-s" | "--porcelain"));
-    let entries = repo
-        .status(gix::progress::Discard)
-        .and_then(|platform| {
-            platform
-                .untracked_files(gix::status::UntrackedFiles::Files)
-                .into_index_worktree_iter(Vec::new())
-        });
+    let entries = repo.status(gix::progress::Discard).and_then(|platform| {
+        platform
+            .untracked_files(gix::status::UntrackedFiles::Files)
+            .into_index_worktree_iter(Vec::new())
+    });
     let iter = match entries {
         Ok(iter) => iter,
         Err(error) => return error_result(format!("git status 读取失败：{error}。")),
@@ -316,14 +329,23 @@ fn log(repo: &gix::Repository, args: &[String]) -> ToolResult {
             Ok(info) => info,
             Err(error) => return error_result(format!("git log 遍历失败：{error}。")),
         };
-        let commit = match info.id().object().and_then(|object| object.try_into_commit()) {
+        let commit = match info
+            .id()
+            .object()
+            .and_then(|object| object.try_into_commit())
+        {
             Ok(commit) => commit,
             Err(error) => return error_result(format!("git log 读取提交失败：{error}。")),
         };
         let first_line = commit
             .message_raw()
             .ok()
-            .and_then(|message| message.lines().next().map(|line| String::from_utf8_lossy(line).to_string()))
+            .and_then(|message| {
+                message
+                    .lines()
+                    .next()
+                    .map(|line| String::from_utf8_lossy(line).to_string())
+            })
             .unwrap_or_default();
         if oneline {
             text.push_str(&format!("{} {}\n", short_id(&commit.id), first_line));
@@ -354,7 +376,9 @@ fn short_id(id: impl std::fmt::Display) -> String {
 /// 逐行正文没有现成的高层渲染，硬拼会引入一大段与 git 输出格式不一致的实现；
 /// 需要看具体内容时用 `read` 读文件本身，模型侧反而更准。
 fn diff(repo: &gix::Repository, args: &[String]) -> ToolResult {
-    let cached = args.iter().any(|arg| arg == "--cached" || arg == "--staged");
+    let cached = args
+        .iter()
+        .any(|arg| arg == "--cached" || arg == "--staged");
     if cached {
         let head_tree = match repo.head_commit() {
             Ok(commit) => match commit.tree() {
@@ -370,24 +394,27 @@ fn diff(repo: &gix::Repository, args: &[String]) -> ToolResult {
         };
         let mut text = String::new();
         for change in changes {
-            text.push_str(&format!("{}
-", change.location()));
+            text.push_str(&format!(
+                "{}
+",
+                change.location()
+            ));
         }
         if text.is_empty() {
-            text.push_str("（已暂存区没有改动）
-");
+            text.push_str(
+                "（已暂存区没有改动）
+",
+            );
         }
         return ok_result(text);
     }
 
     // 工作区 vs 索引：用 status 的条目表达改动集合。
-    let entries = repo
-        .status(gix::progress::Discard)
-        .and_then(|platform| {
-            platform
-                .untracked_files(gix::status::UntrackedFiles::Files)
-                .into_index_worktree_iter(Vec::new())
-        });
+    let entries = repo.status(gix::progress::Discard).and_then(|platform| {
+        platform
+            .untracked_files(gix::status::UntrackedFiles::Files)
+            .into_index_worktree_iter(Vec::new())
+    });
     let iter = match entries {
         Ok(iter) => iter,
         Err(error) => return error_result(format!("git diff 读取工作区失败：{error}。")),
@@ -407,8 +434,10 @@ fn diff(repo: &gix::Repository, args: &[String]) -> ToolResult {
         }
     }
     if text.is_empty() {
-        text.push_str("（工作区没有改动）
-");
+        text.push_str(
+            "（工作区没有改动）
+",
+        );
     }
     ok_result(text)
 }
@@ -439,7 +468,10 @@ fn add(repo: &gix::Repository, root: &Path, args: &[String]) -> ToolResult {
     }
 
     // `index_or_empty` 给的是只读快照（`Rc`），写索引前必须取回独占所有权。
-    let mut index = match repo.index_or_load_from_head_or_empty().map(|index| index.into_owned()) {
+    let mut index = match repo
+        .index_or_load_from_head_or_empty()
+        .map(|index| index.into_owned())
+    {
         Ok(index) => index,
         Err(error) => return error_result(format!("git add 读取索引失败：{error}。")),
     };
@@ -520,7 +552,10 @@ fn commit(repo: &gix::Repository, args: &[String]) -> ToolResult {
         return ok_result("（--dry-run：未创建提交）\n".to_string());
     }
 
-    let index = match repo.index_or_load_from_head_or_empty().map(|index| index.into_owned()) {
+    let index = match repo
+        .index_or_load_from_head_or_empty()
+        .map(|index| index.into_owned())
+    {
         Ok(index) => index,
         Err(error) => return error_result(format!("git commit 读取索引失败：{error}。")),
     };
@@ -529,10 +564,15 @@ fn commit(repo: &gix::Repository, args: &[String]) -> ToolResult {
     // 判成「本该是 tree，却是 commit」。
     let parent = repo.head_id().ok().map(|id| id.detach());
     let base_tree = match &parent {
-        Some(id) => match repo.find_object(*id).and_then(|object| object.try_into_commit()) {
+        Some(id) => match repo
+            .find_object(*id)
+            .and_then(|object| object.try_into_commit())
+        {
             Ok(commit) => match commit.tree_id() {
                 Ok(tree) => Some(tree.detach()),
-                Err(error) => return error_result(format!("git commit 读取 HEAD 树失败：{error}。")),
+                Err(error) => {
+                    return error_result(format!("git commit 读取 HEAD 树失败：{error}。"))
+                }
             },
             Err(error) => return error_result(format!("git commit 读取 HEAD 提交失败：{error}。")),
         },
@@ -556,7 +596,9 @@ fn commit(repo: &gix::Repository, args: &[String]) -> ToolResult {
         };
         let kind = match entry.mode {
             gix::index::entry::Mode::FILE => gix::object::tree::EntryKind::Blob,
-            gix::index::entry::Mode::FILE_EXECUTABLE => gix::object::tree::EntryKind::BlobExecutable,
+            gix::index::entry::Mode::FILE_EXECUTABLE => {
+                gix::object::tree::EntryKind::BlobExecutable
+            }
             gix::index::entry::Mode::SYMLINK => gix::object::tree::EntryKind::Link,
             gix::index::entry::Mode::DIR => continue,
             _ => gix::object::tree::EntryKind::Blob,
@@ -577,9 +619,13 @@ fn commit(repo: &gix::Repository, args: &[String]) -> ToolResult {
 }
 
 /// 首个提交：以一个空树为起点。
-fn empty_tree_editor<'repo>(repo: &'repo gix::Repository) -> Result<gix::object::tree::Editor<'repo>, String> {
+fn empty_tree_editor<'repo>(
+    repo: &'repo gix::Repository,
+) -> Result<gix::object::tree::Editor<'repo>, String> {
     let empty = repo
-        .write_object(&gix::objs::Tree { entries: Vec::new() })
+        .write_object(&gix::objs::Tree {
+            entries: Vec::new(),
+        })
         .map_err(|error| format!("git commit 写空树失败：{error}。"))?;
     repo.edit_tree(empty.detach())
         .map_err(|error| format!("git commit 打开空树失败：{error}。"))
@@ -689,10 +735,7 @@ fn ls_files(repo: &gix::Repository, args: &[String]) -> ToolResult {
         Ok(paths) => paths,
         Err(message) => return error_result(message),
     };
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .cloned();
+    let filter = args.iter().find(|arg| !arg.starts_with('-')).cloned();
     let mut text = String::new();
     for path in paths {
         if let Some(prefix) = &filter {
@@ -915,10 +958,10 @@ fn tag(repo: &gix::Repository, args: &[String], scope: Scope) -> ToolResult {
     let positionals: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
     if scope == Scope::ReadOnly {
         let platform = match repo.references() {
-        Ok(platform) => platform,
-        Err(error) => return error_result(format!("读取引用失败：{error}。")),
-    };
-    let iter = match platform.all() {
+            Ok(platform) => platform,
+            Err(error) => return error_result(format!("读取引用失败：{error}。")),
+        };
+        let iter = match platform.all() {
             Ok(iter) => iter,
             Err(error) => return error_result(format!("git tag 读取标签失败：{error}。")),
         };
@@ -1150,7 +1193,11 @@ mod tests {
         for action in NETWORK_ACTIONS {
             let result = run_native(&argv(action, &[]), action, &root);
             assert!(!result.ok, "{action} 必须被拒");
-            assert!(result.output.contains("出网"), "{action}: {}", result.output);
+            assert!(
+                result.output.contains("出网"),
+                "{action}: {}",
+                result.output
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1163,7 +1210,11 @@ mod tests {
         let result = run_native(&argv("rebase", &[]), "rebase", &root);
         assert!(!result.ok);
         for action in NATIVE_ACTIONS {
-            assert!(result.output.contains(action), "应列出 {action}：{}", result.output);
+            assert!(
+                result.output.contains(action),
+                "应列出 {action}：{}",
+                result.output
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1176,7 +1227,10 @@ mod tests {
         assert_eq!(scope_of("diff", &[]), Some(Scope::ReadOnly));
         assert_eq!(scope_of("add", &[]), Some(Scope::Write));
         assert_eq!(scope_of("commit", &[]), Some(Scope::Write));
-        assert_eq!(scope_of("commit", &["--dry-run".to_string()]), Some(Scope::ReadOnly));
+        assert_eq!(
+            scope_of("commit", &["--dry-run".to_string()]),
+            Some(Scope::ReadOnly)
+        );
         assert_eq!(scope_of("push", &[]), None);
     }
 
@@ -1217,8 +1271,12 @@ mod tests {
     fn first_commit_in_a_fresh_repository() {
         let root = scratch("first-commit");
         init_repo(&root);
-        std::fs::write(root.join("f.txt"), "first
-").expect("写文件");
+        std::fs::write(
+            root.join("f.txt"),
+            "first
+",
+        )
+        .expect("写文件");
 
         let add = run_native(&argv("add", &["f.txt"]), "add", &root);
         assert!(add.ok, "{}", add.output);
@@ -1227,8 +1285,12 @@ mod tests {
         assert!(commit.ok, "{}", commit.output);
 
         // 第二次提交要基于已有 HEAD 树。
-        std::fs::write(root.join("g.txt"), "second
-").expect("写文件");
+        std::fs::write(
+            root.join("g.txt"),
+            "second
+",
+        )
+        .expect("写文件");
         let add2 = run_native(&argv("add", &["g.txt"]), "add", &root);
         assert!(add2.ok, "{}", add2.output);
         let commit2 = run_native(&argv("commit", &["-m", "second"]), "commit", &root);
@@ -1256,14 +1318,23 @@ mod tests {
     fn read_only_actions_answer_meaningfully() {
         let root = scratch("readonly");
         init_repo(&root);
-        std::fs::write(root.join("a.txt"), "hello
-").expect("写文件");
+        std::fs::write(
+            root.join("a.txt"),
+            "hello
+",
+        )
+        .expect("写文件");
         assert!(run_native(&argv("add", &["a.txt"]), "add", &root).ok);
         assert!(run_native(&argv("commit", &["-m", "base"]), "commit", &root).ok);
 
         let rev = run_native(&argv("rev-parse", &["HEAD"]), "rev-parse", &root);
         assert!(rev.ok, "{}", rev.output);
-        assert_eq!(rev.output.trim().len(), 40, "应给出 40 位提交 id：{}", rev.output);
+        assert_eq!(
+            rev.output.trim().len(),
+            40,
+            "应给出 40 位提交 id：{}",
+            rev.output
+        );
 
         let files = run_native(&argv("ls-files", &[]), "ls-files", &root);
         assert!(files.ok, "{}", files.output);
@@ -1278,7 +1349,11 @@ mod tests {
 
         let cat = run_native(&argv("cat-file", &["-t", "HEAD"]), "cat-file", &root);
         assert!(cat.ok, "{}", cat.output);
-        assert!(cat.output.to_lowercase().contains("commit"), "{}", cat.output);
+        assert!(
+            cat.output.to_lowercase().contains("commit"),
+            "{}",
+            cat.output
+        );
 
         let describe = run_native(&argv("describe", &[]), "describe", &root);
         assert!(describe.ok, "{}", describe.output);
@@ -1291,14 +1366,21 @@ mod tests {
     fn branch_and_tag_writes_are_visible_to_real_git() {
         let root = scratch("refs");
         init_repo(&root);
-        std::fs::write(root.join("a.txt"), "hello
-").expect("写文件");
+        std::fs::write(
+            root.join("a.txt"),
+            "hello
+",
+        )
+        .expect("写文件");
         assert!(run_native(&argv("add", &["a.txt"]), "add", &root).ok);
         assert!(run_native(&argv("commit", &["-m", "base"]), "commit", &root).ok);
 
         // 列举是只读，新建是可写。
         assert_eq!(scope_of("branch", &[]), Some(Scope::ReadOnly));
-        assert_eq!(scope_of("branch", &["topic".to_string()]), Some(Scope::Write));
+        assert_eq!(
+            scope_of("branch", &["topic".to_string()]),
+            Some(Scope::Write)
+        );
         assert_eq!(scope_of("tag", &[]), Some(Scope::ReadOnly));
         assert_eq!(scope_of("tag", &["v1".to_string()]), Some(Scope::Write));
 
@@ -1316,7 +1398,10 @@ mod tests {
             .output()
             .expect("跑真 git");
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("refs/heads/topic"), "真 git 看不到分支：{text}");
+        assert!(
+            text.contains("refs/heads/topic"),
+            "真 git 看不到分支：{text}"
+        );
         assert!(text.contains("refs/tags/v1"), "真 git 看不到标签：{text}");
 
         // 重复建同名分支必须失败，与真 git 一致。
@@ -1340,8 +1425,12 @@ mod tests {
     fn rm_cached_keeps_the_working_tree_file() {
         let root = scratch("rm-cached");
         init_repo(&root);
-        std::fs::write(root.join("a.txt"), "hello
-").expect("写文件");
+        std::fs::write(
+            root.join("a.txt"),
+            "hello
+",
+        )
+        .expect("写文件");
         assert!(run_native(&argv("add", &["a.txt"]), "add", &root).ok);
         assert!(run_native(&argv("commit", &["-m", "base"]), "commit", &root).ok);
 
@@ -1360,8 +1449,12 @@ mod tests {
     fn unsupported_writes_are_refused_explicitly() {
         let root = scratch("refuse");
         init_repo(&root);
-        std::fs::write(root.join("a.txt"), "hello
-").expect("写文件");
+        std::fs::write(
+            root.join("a.txt"),
+            "hello
+",
+        )
+        .expect("写文件");
         assert!(run_native(&argv("add", &["a.txt"]), "add", &root).ok);
         assert!(run_native(&argv("commit", &["-m", "base"]), "commit", &root).ok);
 

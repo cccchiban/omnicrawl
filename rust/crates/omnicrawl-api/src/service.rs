@@ -20,9 +20,7 @@ use omnicrawl_config::features::approval::{
     load_approval_mode, APPROVAL_MODE_AUTO, APPROVAL_MODE_MANUAL, APPROVAL_MODE_REVIEW,
 };
 use omnicrawl_config::features::context_compaction::load_context_compaction_config;
-use omnicrawl_config::features::decision_model::{
-    DECISION_SWITCH_KB_SEARCH, DECISION_SWITCH_MEMORY_SEARCH, DECISION_SWITCH_SKILL_SEARCH,
-};
+use omnicrawl_config::features::decision_model::DECISION_SWITCH_SKILL_SEARCH;
 use omnicrawl_config::features::tools::{load_disabled_tools, load_tool_switches};
 use omnicrawl_config::models::llm::{load_llm_config, LlmConfig};
 use omnicrawl_config::models::model_catalog::{
@@ -596,6 +594,8 @@ impl AgentService {
         }
         let escape = sandbox.escape();
         escape.set_interactive(interactive);
+        // 总是允许只限本工作区当前会话：把授权站对齐到服务当前会话（会话变化会清空）。
+        escape.set_session(self.current_session_id());
         if let Ok(mut slot) = self.escape_approval.lock() {
             *slot = Some(escape);
         }
@@ -634,7 +634,11 @@ impl AgentService {
     /// 已知会话 ID（内核新建会话后由 stderr 报出）。
     pub fn with_session_id(self, session_id: String) -> Self {
         if let Ok(mut guard) = self.session_id.lock() {
-            *guard = session_id;
+            *guard = session_id.clone();
+        }
+        if let Some(station) = self.escape_approval() {
+            station.set_session(session_id);
+            station.cancel_all();
         }
         self
     }

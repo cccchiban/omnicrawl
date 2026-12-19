@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-    NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
-    TRUSTEE_W,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
+    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     GetAce, InitializeSecurityDescriptor, MakeSelfRelativeSD, SetFileSecurityW,
@@ -36,7 +36,12 @@ static DACL_EDIT: Mutex<()> = Mutex::new(());
 ///
 /// 不可继承（`inherit == false`）的授予走 [`write_non_inherited_dacl`]（`SetFileSecurityW`），
 /// 耗时可忽略，见该函数的注释。
-pub(super) fn grant(path: &Path, sid: *mut c_void, access: u32, inherit: bool) -> Result<(), String> {
+pub(super) fn grant(
+    path: &Path,
+    sid: *mut c_void,
+    access: u32,
+    inherit: bool,
+) -> Result<(), String> {
     if crate::sandbox::elevation::is_elevated() {
         return apply_grant(path, sid, access, inherit);
     }
@@ -165,7 +170,9 @@ fn edit_ace(
     inherit: bool,
     mode: i32,
 ) -> Result<(), String> {
-    let _serial = DACL_EDIT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _serial = DACL_EDIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let wide_path = wide(&path.to_string_lossy());
     let mut old_dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
     let mut descriptor: *mut c_void = std::ptr::null_mut();
@@ -279,7 +286,14 @@ fn write_non_inherited_dacl(path: &Path, new_dacl: *mut windows_sys::Win32::Secu
     }
     let mut relative = vec![0u8; length as usize];
     // SAFETY: relative 的容量是刚查询到的 length，足够容纳转换结果。
-    if unsafe { MakeSelfRelativeSD(absolute_ptr, relative.as_mut_ptr() as *mut c_void, &mut length) } == 0 {
+    if unsafe {
+        MakeSelfRelativeSD(
+            absolute_ptr,
+            relative.as_mut_ptr() as *mut c_void,
+            &mut length,
+        )
+    } == 0
+    {
         return unsafe { GetLastError() };
     }
     let wide_path = wide(&path.to_string_lossy());
@@ -354,7 +368,10 @@ pub(super) fn grant_ancestors(target: &Path, sid: *mut c_void, granted: &mut Vec
 pub(super) fn system_drive_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for key in ["SystemDrive", "SystemRoot"] {
-        let Some(value) = std::env::var(key).ok().filter(|value| !value.trim().is_empty()) else {
+        let Some(value) = std::env::var(key)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
             continue;
         };
         let path = PathBuf::from(value);
@@ -368,9 +385,9 @@ pub(super) fn system_drive_roots() -> Vec<PathBuf> {
             }
         };
         if root.is_dir()
-            && !roots
-                .iter()
-                .any(|entry| normalize_path(&entry.to_string_lossy()) == normalize_path(&root.to_string_lossy()))
+            && !roots.iter().any(|entry| {
+                normalize_path(&entry.to_string_lossy()) == normalize_path(&root.to_string_lossy())
+            })
         {
             roots.push(root);
         }

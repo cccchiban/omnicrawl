@@ -20,10 +20,10 @@ use omnicrawl_controllers::turn::skill_command::{
 use omnicrawl_core::diagnostics;
 use omnicrawl_core::{AgentLoopObservation, ToolCall, ToolResult};
 use omnicrawl_ipc::bridge::{
-    Command, ContextPruneRequest, ContextPruneResult, HostEvent,
-    InitializeParams, KernelModelConfig, KernelSessionConfig, MessagePayload,
-    SessionModelSettings, SessionSettingsParams, SubagentQueryParams, TodoUpdatePayload, ToolBatch,
-    ToolEventPayload, ToolStartedPayload,
+    Command, ContextPruneRequest, ContextPruneResult, HostEvent, InitializeParams,
+    KernelModelConfig, KernelSessionConfig, MessagePayload, SessionModelSettings,
+    SessionSettingsParams, SubagentQueryParams, TodoUpdatePayload, ToolBatch, ToolEventPayload,
+    ToolStartedPayload,
 };
 use omnicrawl_ipc::{
     error_code, Frame, Id, ToolBatchResult, TurnCancelParams, TurnImageAttachment,
@@ -40,9 +40,7 @@ use crate::review::{needs_review, review_tool_call, ReviewContext, ReviewOptions
 use crate::tools::decision_choice::{chosen_option, CustodyContext, CustodyOptions};
 use crate::tools::decision_prune::{evicted_call_ids_for, PruneOptions};
 use crate::tools::suggestion::{insert_suggestions, suggestion_lines, SuggestOptions};
-use crate::tools::{
-    call_timeout_seconds, deadline_after_seconds, RegistryOptions, ToolRegistry,
-};
+use crate::tools::{call_timeout_seconds, deadline_after_seconds, RegistryOptions, ToolRegistry};
 
 /// 握手响应最多等这么久；内核启动即刻回帧，卡住说明进程有问题。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -179,7 +177,7 @@ pub struct TurnRunner {
     registry_options: RegistryOptions,
     options: RunnerOptions,
     next_turn: u64,
-    /// 审查载荷要的两条会话事实（最近用户消息 + 最近一次 ask_user 问答）。
+    /// 审查使用的用户意图、问答和当前批次的近期记录。
     review_context: ReviewContext,
     /// 提问托管的上下文：用户本回合的请求 + 本回合已有的顾问答复（每次提交回合时刷新）。
     custody_context: CustodyContext,
@@ -863,7 +861,11 @@ impl TurnRunner {
         on_event: &mut dyn FnMut(HostEvent),
     ) -> Vec<AgentLoopObservation> {
         let original = Arc::clone(&self.registry);
-        if let Some(root) = batch.workspace_root.as_deref().filter(|root| !root.trim().is_empty()) {
+        if let Some(root) = batch
+            .workspace_root
+            .as_deref()
+            .filter(|root| !root.trim().is_empty())
+        {
             // 隔离工作区的工具表必须继续挂在同一份取消令牌上，否则 Esc / 超时无法终止
             // 子进程树；工作区隔离不改变取消语义。
             let mut options = self.registry_options.clone();
@@ -894,6 +896,7 @@ impl TurnRunner {
         control: &TurnControl,
         on_event: &mut dyn FnMut(HostEvent),
     ) -> Vec<AgentLoopObservation> {
+        self.review_context.recent_context = batch.recent_context;
         let mut pending = PendingBatch::new(Id::Number(0), batch.calls.clone());
         // 后台唤醒回合无人值守：只允许协调面工具，且批内一律按 `auto` 判定；
         // 需要实际改动的调用在 `advance` 的硬闸里被拒，不会落到审批面板。
@@ -904,11 +907,6 @@ impl TurnRunner {
         } else {
             self.options.approval
         };
-        // 沙盒外自动审查只用于正常用户回合：后台唤醒、子代理与 Computer Use 子回合
-        // （`is_subagent_turn` 含 Computer Use 前缀）一律不自动批准，保持原闸门行为。
-        let escape_auto_review_allowed = self.options.approval == ApprovalMode::Review
-            && !background
-            && !host::is_subagent_turn(&batch.turn_id);
         let mut todos: Vec<TodoItem> = Vec::new();
         let mut paused = false;
         let (sender, completions) = mpsc::channel::<JobDone>();
@@ -1025,19 +1023,14 @@ impl TurnRunner {
                     step = next;
                 }
                 BatchStep::Execute(mut jobs) => {
-                    // 逐调用的闸只剩审查模型：判定为 Review 的调用（删除类、下载并执行类、
-                    // 高风险 Git）被拒就不进执行层，直接按拒绝结果回填。
+                    // 逐调用的闸只剩审查模型：判定为 Review 的调用（网络访问 / MCP 工具调用 /
+                    // 写文件 / 删除文件 / 请求扩大权限）被拒就不进执行层，直接按拒绝结果回填。
                     let mut blocked: Vec<usize> = Vec::new();
                     let mut cancelled = false;
                     for (index, call) in jobs.iter_mut() {
                         if control.is_cancelled() {
                             cancelled = true;
                             break;
-                        }
-                        // 正常用户回合里满足自动审查前提的沙盒外请求交给 run_jobs 的
-                        // 专用执行入口；这里不再走普通审查，避免同一调用被双审。
-                        if escape_auto_review_allowed && self.registry.auto_reviews_escape(call) {
-                            continue;
                         }
                         if let Err(reason) = self.review_gate(call, facts) {
                             // 审查拒绝与人工拒绝同属「未批准」：同样落 MCP 审计。
@@ -1081,7 +1074,6 @@ impl TurnRunner {
                             &mut pending,
                             control,
                             batch.step,
-                            escape_auto_review_allowed,
                             &mut started,
                             &mut finished,
                             on_event,
@@ -1120,7 +1112,6 @@ impl TurnRunner {
         pending: &mut PendingBatch,
         control: &TurnControl,
         batch_step: usize,
-        escape_auto_review_allowed: bool,
         started: &mut [bool],
         finished: &mut [bool],
         on_event: &mut dyn FnMut(HostEvent),
@@ -1151,16 +1142,12 @@ impl TurnRunner {
                 cancel: cancel.clone(),
                 resolved: false,
             });
-            let escape_review = (escape_auto_review_allowed
-                && self.registry.auto_reviews_escape(&call))
-                .then(|| (self.options.review.clone(), self.review_context.clone()));
             run_job(
                 Arc::clone(&self.registry),
                 sender.clone(),
                 index,
                 call,
                 cancel,
-                escape_review,
             );
         }
         loop {
@@ -1267,12 +1254,17 @@ impl TurnRunner {
         let (description, schema) = facts
             .and_then(|facts| facts.facts(&call.name))
             .unwrap_or_default();
+        let is_mcp_tool = facts.map_or_else(
+            || self.registry.is_mcp_tool(&call.name),
+            |facts| facts.is_mcp_tool(&call.name),
+        );
         if !needs_review(
             self.options.approval,
             &call.name,
             &description,
             &schema,
             &call.arguments,
+            is_mcp_tool,
         ) {
             return Ok(());
         }
@@ -1283,7 +1275,9 @@ impl TurnRunner {
                 ),
             );
         };
-        let workspace_root = self.options.workspace_root.to_string_lossy().to_string();
+        let workspace_root = self.registry.paths().root().to_string_lossy();
+        let mut context = self.review_context.clone();
+        context.load_workspace(&self.registry);
         review_tool_call(
             review,
             &ReviewRequest {
@@ -1291,7 +1285,7 @@ impl TurnRunner {
                 description: &description,
                 arguments: &call.arguments,
                 workspace_root: &workspace_root,
-                context: &self.review_context,
+                context: &context,
             },
         )
     }
@@ -1378,7 +1372,6 @@ fn run_job(
     index: usize,
     call: ToolCall,
     cancel: crate::tools::command::CancelToken,
-    escape_review: Option<(Option<ReviewOptions>, ReviewContext)>,
 ) {
     thread::spawn(move || {
         let tool_name = call.name.clone();
@@ -1394,12 +1387,7 @@ fn run_job(
             return;
         }
         let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match escape_review.as_ref() {
-                Some((review, context)) => {
-                    registry.execute_with_review(&call, &cancel, review.as_ref(), context)
-                }
-                None => registry.execute_with_vision_cancel(&call, &cancel),
-            }
+            registry.execute_with_vision_cancel(&call, &cancel)
         }));
         let (result, vision) = match executed {
             Ok(Some(execution)) => {

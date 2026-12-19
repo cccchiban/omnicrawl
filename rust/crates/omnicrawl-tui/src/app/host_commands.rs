@@ -118,14 +118,21 @@ impl App {
 
     /// 当前模型标识：命中 models.toml 的自定义模型时给 key，否则给真实 model_id
     /// （与 Python `current_model()` 同口径）。
+    ///
+    /// 同名模型跨渠道时不能只按 model_id 取第一条：优先用已解析出的 `catalog_key`，
+    /// 其次按 profile + model_id 匹配，避免提示/定位落到另一个渠道。
     pub(crate) fn command_current_model(&self) -> String {
+        let catalog_key = self.llm.catalog_key.trim();
+        if !catalog_key.is_empty() {
+            return catalog_key.to_string();
+        }
         let environment = ConfigEnvironment::from_process();
         if let Ok(store) = load_model_store(&environment, None) {
-            if let Some(record) = store
-                .models
-                .iter()
-                .find(|record| record.model_id == self.llm.model)
-            {
+            let profile = self.llm.profile_id.trim();
+            if let Some(record) = store.models.iter().find(|record| {
+                record.model_id == self.llm.model
+                    && (profile.is_empty() || record.profile == profile)
+            }) {
                 return record.key.clone();
             }
         }
@@ -147,6 +154,8 @@ impl App {
         self.suggest_keywords = Some(omnicrawl_host::tools::keyword_client(keyword_channel(
             &self.llm,
         )));
+        // 自动审查的 codex-auto-review 跟随当前渠道：模型视图换了就重建审查运行期。
+        self.rebuild_review(&ConfigEnvironment::from_process());
         // 视觉判定随模型一起下发：内核的能力回落读的是握手时那份，只换模型名会让
         // 带图观察继续按旧模型路由（看得见图的模型也拿不到图片）。
         let native_vision = self.native_vision_override();
@@ -279,15 +288,48 @@ impl App {
         self.state.open_sessions_menu(items);
     }
 
+    /// 提交 `/model`：读取已配置且启用的模型渠道，在输入框上方打开可选菜单。
+    ///
+    /// 菜单项的选择值直接使用渠道 key，确认后走 `/model <selection>` 现有链路
+    /// （解析、持久化与热更新都由命令层负责）；读取失败或空列表时给提示且不改模型。
+    pub(super) fn open_model_menu(&mut self) {
+        let environment = ConfigEnvironment::from_process();
+        let configuration = match load_channel_configuration(&environment, None, None) {
+            Ok(configuration) => configuration,
+            Err(error) => {
+                self.state
+                    .notice(format!("模型列表读取失败：{}", error.message()));
+                return;
+            }
+        };
+        let items = model_menu_items(
+            &configuration.channels,
+            &self.llm.catalog_key,
+            &self.llm.profile_id,
+            &self.llm.model,
+        );
+        if items.is_empty() {
+            self.state.notice(format!(
+                "当前模型：{}\n没有已配置的可选模型；用法：/model <key|profile/model_id|model_id>",
+                self.command_current_model()
+            ));
+            return;
+        }
+        self.state.open_model_menu(items);
+    }
+
     /// 会话 id 变了之后只更新工具表里的会话级记忆绑定。
     ///
     /// 保留旧任务的会话绑定，不重建 MCP 与执行环境。「不再过问」的工具名单属于上一个
     /// 会话，换会话即作废（授权只对说出口的那个会话有效）。
     pub(super) fn retarget_session_memory(&mut self) {
+        self.review_context = Default::default();
         self.state.clear_skip_approval();
-        // 跳出沙盒授权仅对单次调用有效，不存在跨会话保留的长期授权；
-        // 换会话时顺手撤销上一个会话遗留的待决请求（等待线程按拒绝返回）。
-        self.registry.sandbox().escape().cancel_all();
+        // 「总是允许」只限本工作区当前会话、同 Shell、精确命令组合；换会话即清空
+        // 全部长期授权并撤销上一个会话遗留的待决请求（等待线程按拒绝返回）。
+        let escape = self.registry.sandbox().escape();
+        escape.set_session(self.session_id.clone());
+        escape.cancel_all();
         self.state.escape_approval = None;
         self.sync_session_memory();
         self.registry = Arc::new(self.registry.for_session(self.registry_options.memory.session_id.clone()));
@@ -385,6 +427,7 @@ impl App {
         self.session_released = false;
         // 上一个会话的用量/速率不属于新会话：底部遥测跟着清零。
         self.state.reset_telemetry();
+        // 新会话直接显示静态首屏块字；旧版乱码入场已移除，启动转场也不在这里重播。
         self.state.replay_history(&[]);
         self.reset_background_wakes();
         self.retarget_session_memory();
@@ -513,7 +556,7 @@ impl App {
     pub(crate) fn session_events_result(&mut self) -> Option<Vec<Value>> {
         let result = self
             .session_request(Command::SessionEvents(SessionEventsParams {
-                limit: Some(SESSION_EVENTS_TAIL_LIMIT),
+                limit: None,
                 before_event_id: None,
             }))
             .ok()?;
@@ -547,7 +590,7 @@ impl App {
         }
         self.state.set_status(Some("正在重放会话…".to_string()));
         let id = self.send(Command::SessionEvents(SessionEventsParams {
-            limit: Some(SESSION_EVENTS_TAIL_LIMIT),
+            limit: None,
             before_event_id: None,
         }));
         self.pending_commands
@@ -599,5 +642,156 @@ impl App {
         let id = self.send(Command::SessionSettings(Box::new(params)));
         // 命令层不跟踪内生推包的拒绝：设置面板自己会记（见 `settings_request`）。
         let _ = id;
+    }
+}
+
+fn model_menu_items(
+    channels: &[ChannelConfig],
+    catalog_key: &str,
+    profile: &str,
+    model: &str,
+) -> Vec<ModelMenuItem> {
+    let available = channels.iter().filter(|c| {
+        c.enabled && !c.key.trim().is_empty() && !c.model_id.trim().is_empty()
+    });
+    let current = if catalog_key.is_empty() {
+        let mut matches = available.clone().filter(|c| {
+            c.model_id == model && (profile.is_empty() || c.profile_id == profile)
+        });
+        let first = matches.next();
+        first.filter(|_| matches.next().is_none()).map(|c| c.key.as_str())
+    } else {
+        Some(catalog_key)
+    };
+    available
+        .map(|channel| {
+            let mut detail = format!("{}/{}", channel.profile_id, channel.model_id);
+            if channel.key != channel.name {
+                detail = format!("{} · {detail}", channel.key);
+            }
+            ModelMenuItem {
+                selection: channel.key.clone(),
+                label: channel.name.clone(),
+                detail,
+                is_current: current == Some(channel.key.as_str()),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(
+        key: &str,
+        name: &str,
+        profile: &str,
+        model_id: &str,
+        enabled: bool,
+    ) -> ChannelConfig {
+        ChannelConfig {
+            key: key.to_string(),
+            name: name.to_string(),
+            profile_id: profile.to_string(),
+            provider: "openai".to_string(),
+            protocol: "openai_chat_completions".to_string(),
+            base_url: "https://example.invalid/v1".to_string(),
+            api_key: String::new(),
+            model_id: model_id.to_string(),
+            enabled,
+            user_agent: String::new(),
+        }
+    }
+
+    #[test]
+    fn menu_items_disambiguate_same_name_across_channels() {
+        let channels = vec![
+            channel(
+                "deepseek-a",
+                "DeepSeek",
+                "profile-a",
+                "deepseek-chat",
+                true,
+            ),
+            channel(
+                "deepseek-b",
+                "DeepSeek",
+                "profile-b",
+                "deepseek-chat",
+                true,
+            ),
+            channel(
+                "deepseek-off",
+                "DeepSeek",
+                "profile-c",
+                "deepseek-chat",
+                false,
+            ),
+        ];
+        let items = model_menu_items(&channels, "deepseek-b", "", "deepseek-chat");
+        assert_eq!(items.len(), 2, "只列出启用渠道");
+        assert_eq!(items[0].selection, "deepseek-a");
+        assert_eq!(items[1].selection, "deepseek-b");
+        assert!(items.iter().all(|item| item.label == "DeepSeek"));
+        assert_ne!(items[0].detail, items[1].detail, "同名跨渠道展示不同区分信息");
+        assert!(items[0].detail.contains("deepseek-a · profile-a/deepseek-chat"));
+        assert!(items[1].detail.contains("deepseek-b · profile-b/deepseek-chat"));
+        assert!(!items[0].is_current);
+        assert!(items[1].is_current, "按 catalog_key 精确定位当前项");
+    }
+
+    #[test]
+    fn current_item_falls_back_to_profile_and_model() {
+        let channels = vec![
+            channel(
+                "deepseek-a",
+                "DeepSeek",
+                "profile-a",
+                "deepseek-chat",
+                true,
+            ),
+            channel(
+                "deepseek-b",
+                "DeepSeek",
+                "profile-b",
+                "deepseek-chat",
+                true,
+            ),
+        ];
+
+        let items = model_menu_items(&channels, "", "profile-b", "deepseek-chat");
+        assert!(!items[0].is_current);
+        assert!(items[1].is_current, "无 catalog_key 时按 profile + model_id 定位");
+
+        let ambiguous = model_menu_items(&channels, "", "", "deepseek-chat");
+        assert!(
+            ambiguous.iter().all(|item| !item.is_current),
+            "没有 profile 且存在同名跨渠道时不能错误高亮某一条"
+        );
+
+        let single = vec![channel(
+            "alpha-main",
+            "alpha-main",
+            "profile-alpha",
+            "alpha-large",
+            true,
+        )];
+        let items = model_menu_items(&single, "", "", "alpha-large");
+        assert!(items[0].is_current, "唯一命中时仍可定位 legacy 当前模型");
+        assert_eq!(items[0].detail, "profile-alpha/alpha-large");
+    }
+
+    #[test]
+    fn disabled_or_missing_channels_produce_empty_menu_items() {
+        assert!(model_menu_items(&[], "", "", "m").is_empty());
+        let disabled = vec![channel(
+            "off",
+            "Off",
+            "profile-off",
+            "m",
+            false,
+        )];
+        assert!(model_menu_items(&disabled, "", "", "m").is_empty());
     }
 }

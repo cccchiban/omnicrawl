@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
-use omnicrawl_tui::tools::{worklog, WorklogBase, RerankOptions};
+use omnicrawl_tui::tools::{worklog, WorklogBase};
 
 const FIXTURE: &str = include_str!("fixtures/worklog_tools_parity.json");
 
@@ -52,14 +52,13 @@ fn worklog_tools_match_python() {
         let action = tool.strip_prefix("worklog_").expect("工作日志工具");
         let mut dispatched = args.clone();
         dispatched.insert("action".into(), Value::from(action));
-        let rerank = RerankOptions::default();
         let embedding = omnicrawl_host::embedding_client::EmbeddingOptions::default();
-        let outcome = worklog::worklog_dispatch(&base, &rerank, &embedding, &dispatched);
+        let outcome = worklog::worklog_dispatch(&base, &embedding, &dispatched);
         // 旧函数把超限数量收窄至 50，新入口须先拒绝，分别检查两份契约。
         let outcome =
             if action == "search" && args.get("max_results").and_then(Value::as_i64) == Some(99) {
                 assert!(outcome.unwrap_err().message.contains("1 到 50"));
-                worklog::worklog_search(&base, &rerank, &embedding, &args)
+                worklog::worklog_search(&base, &embedding, &args)
             } else {
                 outcome
             };

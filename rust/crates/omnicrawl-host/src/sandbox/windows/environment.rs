@@ -11,11 +11,7 @@ pub fn debug_environment(temp_dir: &Path, workspace: &Path) -> Vec<u16> {
     build_environment_with(temp_dir, workspace, &[], None)
 }
 
-pub fn build_environment(
-    temp_dir: &Path,
-    workspace: &Path,
-    runtimes: &[RuntimeRoot],
-) -> Vec<u16> {
+pub fn build_environment(temp_dir: &Path, workspace: &Path, runtimes: &[RuntimeRoot]) -> Vec<u16> {
     build_environment_with(temp_dir, workspace, runtimes, None)
 }
 

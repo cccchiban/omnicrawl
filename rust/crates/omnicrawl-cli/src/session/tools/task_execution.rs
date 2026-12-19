@@ -254,6 +254,7 @@ pub(crate) fn execute_tasks(
         )
     }
     .map_err(|error| {
+        super::subagent_tools::emit_batch_finished(conn, &batch_id);
         (
             "SUBAGENT_MODEL_ERROR".to_string(),
             error.message().to_string(),

@@ -110,9 +110,7 @@ impl ApprovalStation {
     /// 因此界面里改设置无需重启代理）。
     pub fn approver(self: &Arc<Self>, timeout: Duration) -> Approver {
         let station = Arc::clone(self);
-        Arc::new(move |request: &ApprovalRequest| {
-            station.ask_with_timeout(request, Some(timeout))
-        })
+        Arc::new(move |request: &ApprovalRequest| station.ask_with_timeout(request, Some(timeout)))
     }
 
     /// 由界面在启动时打开：打开之前 `ask` 一律立即拒绝。
@@ -171,11 +169,7 @@ impl ApprovalStation {
     /// 同 [`Self::ask`]，显式给出超时（来自 `[sandbox.net] approval_timeout_seconds`）。
     ///
     /// `None` 表示用默认值：配置没给时不该让一条连接无限等下去。
-    pub fn ask_with_timeout(
-        &self,
-        request: &ApprovalRequest,
-        timeout: Option<Duration>,
-    ) -> bool {
+    pub fn ask_with_timeout(&self, request: &ApprovalRequest, timeout: Option<Duration>) -> bool {
         let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT);
         if !self.is_interactive() {
             // 没有界面就别假装在等：立即拒绝，别把命令拖住一整个超时。

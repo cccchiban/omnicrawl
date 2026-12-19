@@ -116,6 +116,10 @@ impl SettingsState {
                 self.model_management.native_gpt = *enabled;
                 self.model_management.status = message;
             }
+            SettingsChange::CodexAutoReview { enabled } => {
+                self.model_management.codex_auto_review = *enabled;
+                self.model_management.status = message;
+            }
             SettingsChange::CompactionPercent { percent } => {
                 self.model_management.percent = *percent;
                 self.model_management.status = message;
@@ -387,6 +391,7 @@ impl SettingsState {
             | SettingsChange::ContextWindow { .. }
             | SettingsChange::CompactionPercent { .. }
             | SettingsChange::NativeCompaction { .. }
+            | SettingsChange::CodexAutoReview { .. }
             | SettingsChange::Reasoning { .. } => self.model_management.status.push_str(note),
             SettingsChange::ToolSwitch { .. } => self.tools.status.push_str(note),
             SettingsChange::ToolApproval { .. } => self.tools.status.push_str(note),
@@ -435,6 +440,11 @@ impl SettingsState {
         &self.model_management.model_key
     }
 
+    /// 自动审查是否使用当前渠道的 `codex-auto-review`（模型管理页开关）。
+    pub fn codex_auto_review(&self) -> bool {
+        self.model_management.codex_auto_review
+    }
+
     /// 模型管理页「模型与参数」分区的行视图：`(标签, 取值, 是否选中, 是否可选)`。
     pub fn model_param_rows(&self) -> Vec<(ModelParamRow, String, bool)> {
         let selected = self.model_management.param_selected();
@@ -472,6 +482,14 @@ impl SettingsState {
                         if self.model_management.native_gpt { "开启" } else { "关闭" }.to_string()
                     }
                     ModelParamRow::Reasoning => reasoning_label(&self.model_management.reasoning),
+                    ModelParamRow::CodexAutoReview => {
+                        if self.model_management.codex_auto_review {
+                            "开启"
+                        } else {
+                            "关闭"
+                        }
+                        .to_string()
+                    }
                 };
                 (row, value, selected == Some(row))
             })

@@ -25,7 +25,7 @@ use crate::process_control::{
     configure_process_group, kill_process_tree_by_pid, terminate_process_tree, CommandOutputBuffer,
     KillOnCloseJob,
 };
-use crate::review::{ReviewContext, ReviewOptions, ReviewRequest};
+use crate::sandbox::escape::EscapeRequest;
 use crate::sandbox::gate::{IsolationGate, Plan};
 use crate::sandbox::Sandbox;
 use omnicrawl_controllers::shared::TIMEOUT_ADVICE;
@@ -60,27 +60,6 @@ impl Shell {
             Self::PowerShell => "powershell",
         }
     }
-}
-
-/// 本次以宿主身份执行是经人工批准还是自动审查批准（只用于回执区分）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EscapeAuthorization {
-    Manual,
-    AutoReview,
-}
-
-/// 本次调用的沙盒外授权入口类型。
-///
-/// `Manual` 是 `run_shell` 的无上下文默认人工路径；`Explicit` 来自
-/// `run_shell_with_review`，开启 `escape_auto_review` 时只走自动审查，缺审查模型
-/// 直接拒绝，不回退人工，也不弹审批框。
-#[derive(Clone, Copy)]
-enum ReviewMode<'a> {
-    Manual,
-    Explicit {
-        review: Option<&'a ReviewOptions>,
-        context: &'a ReviewContext,
-    },
 }
 
 /// 已解析的命令执行方式：可执行文件与参数，外加展示用标签。
@@ -235,47 +214,22 @@ impl CommandRunner {
         shell: Shell,
         cancel: &CancelToken,
     ) -> Result<CommandOutcome, ToolError> {
-        self.run_shell_inner(arguments, shell, cancel, ReviewMode::Manual)
-    }
-
-    /// 与 [`Self::run_shell`] 相同，但可带入本次调用的审查配置与上下文。
-    ///
-    /// 这是显式审查入口：真实隔离且配置开启 `escape_auto_review` 时，`unsandboxed: true`
-    /// 只走自动审查；缺审查配置/模型时直接 fail-closed（`approval_denied`），不回退人工，
-    /// 也不会弹审批框。其余情况仍走人工批准（不改变默认行为）。
-    pub fn run_shell_with_review(
-        &self,
-        arguments: &Map<String, Value>,
-        shell: Shell,
-        cancel: &CancelToken,
-        review: Option<&ReviewOptions>,
-        context: &ReviewContext,
-    ) -> Result<CommandOutcome, ToolError> {
-        self.run_shell_inner(
-            arguments,
-            shell,
-            cancel,
-            ReviewMode::Explicit { review, context },
-        )
-    }
-
-    fn run_shell_inner(
-        &self,
-        arguments: &Map<String, Value>,
-        shell: Shell,
-        cancel: &CancelToken,
-        mode: ReviewMode<'_>,
-    ) -> Result<CommandOutcome, ToolError> {
         let unsupported: Vec<String> = arguments
             .keys()
             .filter(|key| {
                 !matches!(
                     key.as_str(),
-                    "command" | "diagnostic_command" | "timeout_seconds" | "unsandboxed"
+                    "command" | "diagnostic_command" | "timeout_seconds"
                 )
             })
             .cloned()
             .collect();
+        if arguments.contains_key("unsandboxed") {
+            return Err(ToolError::new(
+                "不再支持参数 unsandboxed：模型不能自行请求跳出沙盒执行；需要访问沙盒外资源的受支持命令\
+                 会在执行前由代码判定并交由用户决定是否以宿主身份执行，本次命令未执行。",
+            ));
+        }
         if !unsupported.is_empty() {
             let mut names = unsupported;
             names.sort();
@@ -301,92 +255,77 @@ impl CommandRunner {
         };
         // 正整数显式时限原样生效；缺失/非法时用命令默认值（内置 120 秒，可被用户配置覆盖）。
         let timeout = explicit_timeout_seconds(arguments).unwrap_or(self.timeout_seconds.max(1));
-        // `unsandboxed: true` 请求以宿主身份执行（跳出沙盒），每次调用都要授权（一次性）。
-        let unsandboxed = match arguments.get("unsandboxed") {
-            None => false,
-            Some(Value::Bool(flag)) => *flag,
-            Some(_) => return Err(ToolError::new("unsandboxed 必须是布尔值。")),
-        };
 
-        // 授权在一次工具调用开始前完成：主命令与 diagnostic_command 共用这一次授权，
-        // 整次调用只授权/询问一次（自动审查时只送审一次）；授权只对本次调用有效（一次性），
-        // 下次调用需重新授权/询问。
-        let escaped = unsandboxed && self.gate.isolates();
-        let mut escape_authorization = None;
-        if escaped {
-            let preview = if diagnostic_command.is_empty() {
-                command.clone()
-            } else {
-                format!("{command}；诊断命令：{diagnostic_command}")
-            };
-            // 默认人工路径（`run_shell`）不受 `escape_auto_review` 影响；只有显式审查入口
-            // 才在该开关开启时强制走自动审查，避免缺模型时误落回人工弹审批框。
-            let auto_review = matches!(mode, ReviewMode::Explicit { .. })
-                && self.gate.sandbox().config().escape_auto_review;
-            if auto_review {
-                let ReviewMode::Explicit { review, context } = mode else {
-                    unreachable!("已由 matches! 判定为显式审查入口");
-                };
-                if cancel.is_cancelled() {
-                    return Ok(cancelled_outcome());
-                }
-                let Some(review) = review else {
-                    return Err(escape_review_missing_model_error());
-                };
-                let root = self.root.to_string_lossy().to_string();
-                let request = ReviewRequest {
-                    tool_name: shell.tool_name(),
-                    description: "执行显式 Shell 命令并请求跳出沙盒（以宿主身份执行）",
-                    arguments,
-                    workspace_root: &root,
-                    context,
-                };
-                if let Err(reason) = crate::review::review_sandbox_escape(review, &request) {
-                    return Err(escape_review_denied(reason));
-                }
-                if cancel.is_cancelled() {
-                    return Ok(cancelled_outcome());
-                }
-                escape_authorization = Some(EscapeAuthorization::AutoReview);
-            } else {
-                let outcome = self
-                    .gate
-                    .sandbox()
-                    .escape()
-                    .authorize_cancellable(&preview, || cancel.is_cancelled());
-                if !outcome.is_approved() {
-                    return Err(ToolError::coded(
-                        format!(
-                            "未获授权跳出沙盒（{}）：命令未执行。\
-                             审批仅对本次调用有效，下次请重新请求批准；若只需访问少量工作区外目录，\
-                             可把具体目录加入配置 `[sandbox.fs] readable`（只读）或 `[sandbox.fs] writable`（可写）后重试。",
-                            outcome.reason()
-                        ),
-                        "SANDBOX_ESCAPE_DENIED",
-                        false,
-                    ));
-                }
-                if cancel.is_cancelled() {
-                    return Ok(cancelled_outcome());
-                }
-                escape_authorization = Some(EscapeAuthorization::Manual);
+        // 主命令与 diagnostic_command 分别判定：只有确实需要访问边界外资源的那一条才申请
+        // 宿主执行授权，绝不能因为同次调用里另一条命令需要授权就把整次调用都扩大到宿主。
+        let isolate_enabled = self.gate.isolates();
+        let primary_reason = if isolate_enabled {
+            self.gate.sandbox().escape_reason_for_command(&command)
+        } else {
+            None
+        };
+        let diagnostic_reason = if isolate_enabled && !diagnostic_command.is_empty() {
+            self.gate
+                .sandbox()
+                .escape_reason_for_command(&diagnostic_command)
+        } else {
+            None
+        };
+        let mut host_primary = false;
+        let mut host_diagnostic = false;
+        if primary_reason.is_some() || diagnostic_reason.is_some() {
+            if cancel.is_cancelled() {
+                return Ok(cancelled_outcome());
             }
+            let mut reasons: Vec<String> = Vec::new();
+            if let Some(reason) = &primary_reason {
+                reasons.push(format!("主命令：{reason}"));
+            }
+            if let Some(reason) = &diagnostic_reason {
+                reasons.push(format!("诊断命令：{reason}"));
+            }
+            // 授权键用完整命令（主命令 + 诊断命令组合）、Shell、工作区与会话，绝不用截断预览。
+            let request = EscapeRequest::new(
+                reasons.join("；"),
+                shell.tool_name(),
+                command.clone(),
+                diagnostic_command.clone(),
+            );
+            let outcome = self
+                .gate
+                .sandbox()
+                .escape()
+                .authorize_request_cancellable(&request, || cancel.is_cancelled());
+            if !outcome.is_approved() {
+                return Err(ToolError::coded(
+                    format!(
+                        "未获授权以宿主身份执行（{}）：命令未执行。\
+                         只有用户在“允许一次 / 总是允许 / 不允许”中明确选择允许后才可宿主执行；\
+                         拒绝、无可用审批界面、等待超时或取消均不会执行，auto/review 审批模式也不会自动同意。\
+                         若只需访问少量工作区外目录，可把具体目录加入配置 `[sandbox.fs] readable`（只读）或 \
+                         `[sandbox.fs] writable`（可写）后重试。",
+                        outcome.reason()
+                    ),
+                    "SANDBOX_ESCAPE_DENIED",
+                    false,
+                ));
+            }
+            if cancel.is_cancelled() {
+                return Ok(cancelled_outcome());
+            }
+            host_primary = primary_reason.is_some();
+            host_diagnostic = diagnostic_reason.is_some();
         }
 
-        let primary = self.run_invocation(&command, shell, timeout, cancel, escape_authorization)?;
+        let primary = self.run_invocation(&command, shell, timeout, cancel, host_primary)?;
         if diagnostic_command.is_empty() {
             return Ok(primary);
         }
         if cancel.is_cancelled() {
             return Ok(cancelled_outcome());
         }
-        let diagnostic = self.run_invocation(
-            &diagnostic_command,
-            shell,
-            timeout,
-            cancel,
-            escape_authorization,
-        )?;
+        let diagnostic =
+            self.run_invocation(&diagnostic_command, shell, timeout, cancel, host_diagnostic)?;
         Ok(CommandOutcome {
             ok: primary.ok && diagnostic.ok,
             output: format!(
@@ -402,15 +341,14 @@ impl CommandRunner {
         shell: Shell,
         timeout_seconds: i64,
         cancel: &CancelToken,
-        escape_authorization: Option<EscapeAuthorization>,
+        host_execution: bool,
     ) -> Result<CommandOutcome, ToolError> {
         if cancel.is_cancelled() {
-            // 审查通过前或进入执行前已被中断/取消：不再 spawn 进程，避免迟发执行。
+            // 进入执行前已被中断/取消：不再 spawn 进程，避免迟发执行。
             return Ok(cancelled_outcome());
         }
-        // `escaped` 已由调用方完成一次性授权；这里只决定走宿主还是沙盒路径。
-        let escaped = escape_authorization.is_some();
-        let plan = if escaped {
+        // 只有用户在授权站明确批准（或命中本会话总是允许）的那条命令才走宿主路径。
+        let plan = if host_execution {
             Plan::Host
         } else {
             self.gate.plan().map_err(|error| {
@@ -426,11 +364,11 @@ impl CommandRunner {
             Plan::Isolated(isolation) => {
                 invocation_for_isolation(text, shell, &|name| std::env::var(name).ok(), isolation)
                     .map_err(|error| {
-                        sandbox_error(
-                            format!("沙盒内解释器不可用，命令未执行：{}", error.message),
-                            "SANDBOX_UNAVAILABLE",
-                        )
-                    })?
+                    sandbox_error(
+                        format!("沙盒内解释器不可用，命令未执行：{}", error.message),
+                        "SANDBOX_UNAVAILABLE",
+                    )
+                })?
             }
             Plan::Host => invocation_for(text, shell, &|name| std::env::var(name).ok(), false)?,
         };
@@ -440,7 +378,9 @@ impl CommandRunner {
         let invocation = match &plan {
             Plan::Host => invocation_for(text, shell, &|name| std::env::var(name).ok(), false),
             // Linux 的 `bash` 在沙盒内照常可用，解释器选择与宿主路径一致。
-            Plan::Landlock(_) => invocation_for(text, shell, &|name| std::env::var(name).ok(), false),
+            Plan::Landlock(_) => {
+                invocation_for(text, shell, &|name| std::env::var(name).ok(), false)
+            }
         }?;
         #[cfg(not(any(windows, target_os = "linux")))]
         let invocation = match &plan {
@@ -563,7 +503,7 @@ impl CommandRunner {
             String::from_utf8_lossy(&stdout_bytes).to_string(),
             String::from_utf8_lossy(&stderr_bytes).to_string(),
             plan.is_isolated(),
-            escape_authorization,
+            host_execution,
         ))
     }
 
@@ -635,7 +575,7 @@ impl CommandRunner {
             decode_console_bytes(&stdout_bytes),
             decode_console_bytes(&stderr_bytes),
             true,
-            None,
+            false,
         ))
     }
 
@@ -648,29 +588,16 @@ impl CommandRunner {
         stdout_text: String,
         stderr_text: String,
         isolated: bool,
-        escape_authorization: Option<EscapeAuthorization>,
+        host_execution: bool,
     ) -> CommandOutcome {
         let mut parts = vec![format!("退出码：{return_code}")];
         if isolated {
             // 标记随平台/模式变化：AppContainer 与 Landlock 是两套完全不同的隔离，
             // 在输出里写成同一个名字会让人排查时找错方向。
-            parts.push(format!(
-                "{} 本命令以隔离身份执行",
-                self.gate.label()
-            ));
+            parts.push(format!("{} 本命令以隔离身份执行", self.gate.label()));
         }
-        if let Some(authorization) = escape_authorization {
-            parts.push(
-                match authorization {
-                    EscapeAuthorization::Manual => {
-                        "已获用户授权跳出沙盒（仅本次调用），本命令以宿主身份执行"
-                    }
-                    EscapeAuthorization::AutoReview => {
-                        "已获自动审查批准跳出沙盒（仅本次调用），本命令以宿主身份执行"
-                    }
-                }
-                .to_string(),
-            );
+        if host_execution {
+            parts.push("已获用户授权跳出沙盒，本命令以宿主身份执行".to_string());
         }
         parts.push(format!("Shell：{}", invocation.label));
         if !stdout_text.trim().is_empty() {
@@ -742,8 +669,8 @@ fn blocked_paths_notice(paths: &[String]) -> String {
 
 /// 沙盒边界与出路说明：越界失败、准备失败、解释器不可用、启动失败时都附在回执里。
 ///
-/// 目的：让模型一眼看出「这是沙盒边界拦的」而不是普通 shell 错误，并知道两条可操作的
-/// 出路（显式配置 `[sandbox.fs]`，或申请一次性的 `unsandboxed`），不要原样反复重试。
+/// 目的：让模型一眼看出「这是沙盒边界拦的」而不是普通 shell 错误，并知道可操作的出路
+/// （显式配置 `[sandbox.fs]`，或等待执行前识别后的用户授权），不要原样反复重试。
 /// 文案刻意不鼓励放开整个用户目录或含凭据的 `~/.cargo` 根。
 fn sandbox_guidance() -> &'static str {
     "[sandbox] 边界说明：沙盒内只能读写工作区、沙盒临时目录以及 `[sandbox.fs] readable`/`writable` \
@@ -752,9 +679,9 @@ fn sandbox_guidance() -> &'static str {
      可任选一条出路：\n\
      1) 把必需的具体目录（不要整个用户目录，也不要含凭据的 ~/.cargo 根）加入配置 \
      `[sandbox.fs] readable`（只读）或 `[sandbox.fs] writable`（可写）后重试；\n\
-     2) 在本工具调用中传 `unsandboxed: true` 申请以宿主身份执行（仅本次调用有效：\
-     默认需用户人工批准，开启 `[sandbox] escape_auto_review` 时逐次交由审查模型自动审查；\
-     被拒绝、不可用、等待超时或当前无界面时不执行）。"
+     2) 对明确越界路径或已知需要外部工具链/缓存的构建命令（如 cargo build/check/test、cmake、\
+     make 等），代码会在执行前识别并请用户在「允许一次 / 总是允许 / 不允许」中决定；\
+     模型不能自行传参请求跳出沙盒，auto/review 审批模式也不会自动同意，拒绝、无界面、超时或取消均不执行。"
 }
 
 /// 沙盒准备/启动类错误：保留原错误码与原因，并附上 [`sandbox_guidance`]。
@@ -767,25 +694,6 @@ fn cancelled_outcome() -> CommandOutcome {
         ok: false,
         output: "命令已取消。".to_string(),
     }
-}
-
-/// 自动审查未通过：明确原因、失败关闭、不回退人工，也不执行命令。
-fn escape_review_denied(reason: String) -> ToolError {
-    ToolError::coded(
-        format!(
-            "自动审查未批准跳出沙盒：{reason}；命令未执行，不会回退到人工审批，也不以宿主身份执行；若只需访问少量工作区外目录，\
-             可把具体目录加入配置 `[sandbox.fs] readable`（只读）或 `[sandbox.fs] writable`（可写）后重试。"
-        ),
-        "approval_denied",
-        false,
-    )
-}
-
-/// 显式自动审查入口缺少可用审查模型时的 fail-closed 拒绝。
-pub(crate) fn escape_review_missing_model_error() -> ToolError {
-    escape_review_denied(omnicrawl_controllers::approval::review_request_failed_reason(
-        "审查模型不可用：未配置审查模型（approval.review_model 或主模型为空）。",
-    ))
 }
 
 /// 解沙盒子进程的输出字节。
@@ -828,10 +736,7 @@ fn spawn_reader<R: Read + Send + 'static>(mut stream: R) -> thread::JoinHandle<V
 }
 
 /// 读线程收尾：有界等待且响应取消，避免继承管道的长驻子进程把调用永久卡在 join 上。
-fn join_bytes_reader(
-    handle: Option<thread::JoinHandle<Vec<u8>>>,
-    cancel: &CancelToken,
-) -> Vec<u8> {
+fn join_bytes_reader(handle: Option<thread::JoinHandle<Vec<u8>>>, cancel: &CancelToken) -> Vec<u8> {
     let Some(handle) = handle else {
         return Vec::new();
     };
@@ -983,10 +888,16 @@ fn powershell_invocation(executable: &Path, command: &str, isolated: bool) -> In
     } else {
         ""
     };
+    // 末尾同时看 `$?`：原生命令失败时 `$LASTEXITCODE` 会反映它，但随后成功执行的 cmdlet
+    // 会把 `$LASTEXITCODE` 留在旧值而 `$?` 为 true；反之 `$?` 为 false 时 `$LASTEXITCODE`
+    // 可能为空或残留上次的值。只用非零 `$LASTEXITCODE` 一锤定音，其余情况 `$?` 为 false
+    // 一律当失败（退出码 1），避免 cmdlet 失败被悄悄当成成功。
     let script = format!(
-        "$ErrorActionPreference = 'Stop'; {utf8_prefix}{proxy_prefix}& {{\n{command}\n}}\n\
+        "$ErrorActionPreference = 'Stop'; {utf8_prefix}{proxy_prefix}$global:__OmniCrawlOk = $true; & {{\n{command}\n\
+         $global:__OmniCrawlOk = $?\n}}\n\
          $__OmniCrawlExitCode = $LASTEXITCODE; \
-         if ($null -ne $__OmniCrawlExitCode) {{ exit $__OmniCrawlExitCode }}"
+         if ($null -ne $__OmniCrawlExitCode -and $__OmniCrawlExitCode -ne 0) {{ exit $__OmniCrawlExitCode }}; \
+         if (-not $global:__OmniCrawlOk) {{ exit 1 }}"
     );
     let mut args = vec![
         executable.to_string_lossy().to_string(),
@@ -1340,9 +1251,10 @@ mod tests {
                 let script = &invocation.args[5];
                 assert!(script.starts_with("$ErrorActionPreference = 'Stop'; "));
                 assert!(script.contains("[Console]::OutputEncoding = $__OmniCrawlUtf8;"));
-                assert!(script.contains("& {\nGet-Location\n}"));
+                assert!(script.contains("& {\nGet-Location\n$global:__OmniCrawlOk = $?"));
                 assert!(script.ends_with(
-                    "if ($null -ne $__OmniCrawlExitCode) { exit $__OmniCrawlExitCode }"
+                    "if ($null -ne $__OmniCrawlExitCode -and $__OmniCrawlExitCode -ne 0) { exit $__OmniCrawlExitCode }; \
+                     if (-not $global:__OmniCrawlOk) { exit 1 }"
                 ));
             }
             Err(error) => assert!(error.message.contains("PowerShell"), "{}", error.message),
@@ -1422,7 +1334,8 @@ mod tests {
     #[test]
     fn oversized_timeouts_are_not_clamped() {
         // 上限取消后，模型给的秒数原样生效；只有下限 1 秒与「装不下即不设超时」两条兜底。
-        let args_with = |seconds: i64| args(json!({"command": "echo hi", "timeout_seconds": seconds}));
+        let args_with =
+            |seconds: i64| args(json!({"command": "echo hi", "timeout_seconds": seconds}));
         assert_eq!(
             explicit_timeout_seconds(&args_with(9999)),
             Some(9999),
@@ -1462,7 +1375,10 @@ mod tests {
         let second = parent.fork();
         first.cancel();
         assert!(first.is_cancelled());
-        assert!(!second.is_cancelled(), "只中断最早一个调用，其他并行调用不受影响");
+        assert!(
+            !second.is_cancelled(),
+            "只中断最早一个调用，其他并行调用不受影响"
+        );
         assert!(!parent.is_cancelled());
 
         parent.cancel();
@@ -1505,7 +1421,7 @@ mod tests {
             String::new(),
             "Access is denied".to_string(),
             true,
-            None,
+            false,
         );
         assert!(!failed.ok);
         assert!(failed.output.contains("沙盒"), "{}", failed.output);
@@ -1515,12 +1431,18 @@ mod tests {
             failed.output
         );
         assert!(
-            failed.output.contains("unsandboxed: true"),
-            "{}",
+            failed.output.contains("允许一次"),
+            "出路说明应告知代码识别后的用户授权流程：{}",
+            failed.output
+        );
+        assert!(failed.output.contains("总是允许"), "{}", failed.output);
+        assert!(
+            !failed.output.contains("unsandboxed"),
+            "不再引导模型传旧参数：{}",
             failed.output
         );
         assert!(
-            failed.output.contains("仅本次调用有效"),
+            !failed.output.contains("escape_auto_review"),
             "{}",
             failed.output
         );
@@ -1533,10 +1455,14 @@ mod tests {
             String::new(),
             String::new(),
             true,
-            None,
+            false,
         );
         assert!(succeeded.ok);
-        assert!(!succeeded.output.contains("unsandboxed"), "{}", succeeded.output);
+        assert!(
+            !succeeded.output.contains("unsandboxed"),
+            "{}",
+            succeeded.output
+        );
         let hosted = runner.finish(
             &invocation,
             "",
@@ -1544,7 +1470,12 @@ mod tests {
             String::new(),
             "Access is denied".to_string(),
             false,
-            None,
+            true,
+        );
+        assert!(
+            hosted.output.contains("已获用户授权跳出沙盒"),
+            "{}",
+            hosted.output
         );
         assert!(!hosted.output.contains("unsandboxed"), "{}", hosted.output);
         assert!(
@@ -1565,8 +1496,7 @@ mod tests {
             root.clone(),
             root.join(AGENT_TEMP_DIRECTORY),
         ));
-        let runner =
-            CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
+        let runner = CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
         let invocation = Invocation {
             args: vec!["x".to_string()],
             label: "PowerShell".to_string(),
@@ -1579,10 +1509,18 @@ mod tests {
             String::new(),
             "Access is denied".to_string(),
             true,
-            None,
+            false,
         );
-        assert!(failed.output.contains("[sandbox] 本命令涉及以下沙盒外路径"), "{}", failed.output);
-        assert!(failed.output.contains(r"  - G:\compile\cargo-target"), "{}", failed.output);
+        assert!(
+            failed.output.contains("[sandbox] 本命令涉及以下沙盒外路径"),
+            "{}",
+            failed.output
+        );
+        assert!(
+            failed.output.contains(r"  - G:\compile\cargo-target"),
+            "{}",
+            failed.output
+        );
         assert!(
             failed
                 .output
@@ -1590,9 +1528,13 @@ mod tests {
             "{}",
             failed.output
         );
-        assert!(failed.output.contains("[sandbox.fs] readable"), "{}", failed.output);
-        assert!(failed.output.contains("unsandboxed: true"), "{}", failed.output);
-        assert!(failed.output.contains("仅本次调用有效"), "{}", failed.output);
+        assert!(
+            failed.output.contains("[sandbox.fs] readable"),
+            "{}",
+            failed.output
+        );
+        assert!(!failed.output.contains("unsandboxed"), "{}", failed.output);
+        assert!(failed.output.contains("允许一次"), "{}", failed.output);
     }
 
     #[cfg(windows)]
@@ -1607,8 +1549,7 @@ mod tests {
             root.clone(),
             root.join(AGENT_TEMP_DIRECTORY),
         ));
-        let runner =
-            CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
+        let runner = CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
         let invocation = Invocation {
             args: vec!["x".to_string()],
             label: "PowerShell".to_string(),
@@ -1621,15 +1562,27 @@ mod tests {
             String::new(),
             "Access is denied".to_string(),
             true,
-            None,
+            false,
         );
-        assert!(failed.output.contains(r"  - G:\compile\cargo-target"), "{}", failed.output);
-        assert!(failed.output.contains(r"  - C:\outside\a.txt"), "{}", failed.output);
-        assert!(!failed.output.contains(r"  - D:\data\ok.txt"), "{}", failed.output);
         assert!(
-            failed.output.contains(
-                r#"writable = ["G:\\compile\\cargo-target", "C:\\outside\\a.txt"]"#
-            ),
+            failed.output.contains(r"  - G:\compile\cargo-target"),
+            "{}",
+            failed.output
+        );
+        assert!(
+            failed.output.contains(r"  - C:\outside\a.txt"),
+            "{}",
+            failed.output
+        );
+        assert!(
+            !failed.output.contains(r"  - D:\data\ok.txt"),
+            "{}",
+            failed.output
+        );
+        assert!(
+            failed
+                .output
+                .contains(r#"writable = ["G:\\compile\\cargo-target", "C:\\outside\\a.txt"]"#),
             "{}",
             failed.output
         );
@@ -1647,29 +1600,66 @@ mod tests {
         assert!(error.message.contains("不会自动回退到宿主身份"));
         assert!(error.message.contains("[sandbox.fs] readable"));
         assert!(error.message.contains("[sandbox.fs] writable"));
-        assert!(error.message.contains("unsandboxed: true"));
-        assert!(error.message.contains("仅本次调用有效"));
+        assert!(error.message.contains("允许一次"));
+        assert!(!error.message.contains("unsandboxed"));
+        assert!(!error.message.contains("escape_auto_review"));
     }
 
-    /// `unsandboxed` 被拒/无界面时的回执要说明授权是一次性的，并指向 `[sandbox.fs]`。
+    /// 旧 `unsandboxed` 参数无论真假、无论沙盒是否开启都明确拒绝，不执行命令。
+    #[test]
+    fn legacy_unsandboxed_argument_is_explicitly_rejected() {
+        let dir = TestDir::new("omnicrawl-command-legacy-unsandboxed");
+        let root = dir.path().to_path_buf();
+        let runner = CommandRunner::new(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS);
+        let cancel = CancelToken::new();
+        for value in [json!(true), json!(false), json!("true"), json!(null)] {
+            let marker = dir.join("should-not-exist.txt");
+            let command = format!(
+                "Set-Content -Path '{}' -Value ran -ErrorAction SilentlyContinue; echo hi",
+                marker.display()
+            );
+            let error = runner
+                .run_shell(
+                    &args(json!({"command": command, "unsandboxed": value})),
+                    Shell::PowerShell,
+                    &cancel,
+                )
+                .unwrap_err();
+            assert!(
+                error.message.contains("unsandboxed")
+                    && error.message.contains("不再支持")
+                    && error.message.contains("未执行"),
+                "value={value:?} message={}",
+                error.message
+            );
+            assert!(!marker.exists(), "旧参数被拒时不得执行命令");
+        }
+    }
+
+    /// 无审批界面时，代码识别到需要宿主执行的命令必须失败关闭；不执行、不隐式重跑。
     #[cfg(windows)]
     #[test]
-    fn escape_denial_without_interface_explains_one_shot_and_config_route() {
+    fn escape_denial_without_interface_fails_closed_without_running() {
         let mut config = omnicrawl_config::features::sandbox::SandboxConfig::default();
         config.enabled = true;
         config.mode = omnicrawl_config::features::sandbox::SandboxMode::AppContainer;
-        let root = std::env::temp_dir().join("omnicrawl-tui-command-escape-denied");
+        let dir = TestDir::new("omnicrawl-tui-command-escape-denied");
+        let root = dir.path().to_path_buf();
         let sandbox = Arc::new(Sandbox::new(
             config,
             root.clone(),
             root.join(AGENT_TEMP_DIRECTORY),
         ));
-        let runner =
-            CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
+        let runner = CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
         let cancel = CancelToken::new();
+        let marker = dir.join("host-marker.txt");
+        let command = format!(
+            "Set-Content -Path '{}' -Value ran; cargo build",
+            marker.display()
+        );
         let error = runner
             .run_shell(
-                &args(json!({"command": "echo hi", "unsandboxed": true})),
+                &args(json!({"command": command})),
                 Shell::PowerShell,
                 &cancel,
             )
@@ -1680,17 +1670,26 @@ mod tests {
             "{}",
             error.message
         );
-        assert!(error.message.contains("仅对本次调用有效"), "{}", error.message);
-        assert!(error.message.contains("[sandbox.fs] readable"), "{}", error.message);
+        assert!(error.message.contains("允许一次"), "{}", error.message);
+        assert!(error.message.contains("不允许"), "{}", error.message);
+        assert!(error.message.contains("auto/review"), "{}", error.message);
+        assert!(
+            error.message.contains("[sandbox.fs] readable"),
+            "{}",
+            error.message
+        );
+        assert!(!marker.exists(), "无界面拒绝时命令不得执行");
     }
 
+    /// 有界面时展示原因 / Shell / 完整命令，用户拒绝后不执行也不能自动转宿主重跑。
     #[cfg(windows)]
     #[test]
-    fn escape_denial_reports_user_refusal_reason() {
+    fn escape_denial_reports_pending_details_and_user_refusal() {
         let mut config = omnicrawl_config::features::sandbox::SandboxConfig::default();
         config.enabled = true;
         config.mode = omnicrawl_config::features::sandbox::SandboxMode::AppContainer;
-        let root = std::env::temp_dir().join("omnicrawl-tui-command-escape-refused");
+        let dir = TestDir::new("omnicrawl-tui-command-escape-refused");
+        let root = dir.path().to_path_buf();
         let sandbox = Arc::new(Sandbox::new(
             config,
             root.clone(),
@@ -1698,20 +1697,35 @@ mod tests {
         ));
         let escape = sandbox.escape();
         escape.set_interactive(true);
-        let runner =
-            CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
+        let runner = CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
         let cancel = CancelToken::new();
+        let marker = dir.join("refused-marker.txt");
+        let long_command = format!(
+            "Set-Content -Path '{}' -Value ran; cargo test --lib {}",
+            marker.display(),
+            "a".repeat(260)
+        );
+        let command_for_thread = long_command.clone();
         let error = std::thread::scope(|scope| {
             let handle = scope.spawn(|| {
                 runner.run_shell(
-                    &args(json!({"command": "echo hi", "unsandboxed": true})),
+                    &args(json!({"command": command_for_thread})),
                     Shell::PowerShell,
                     &cancel,
                 )
             });
             for _ in 0..500 {
                 if let Some(pending) = escape.pending() {
-                    escape.answer(pending.id, false);
+                    assert_eq!(pending.shell, "powershell");
+                    assert_eq!(pending.command, long_command, "待决命令不能截断");
+                    assert!(pending.reason.contains("主命令"), "{}", pending.reason);
+                    assert!(
+                        pending.reason.contains("工具链") || pending.reason.contains("沙盒外"),
+                        "{}",
+                        pending.reason
+                    );
+                    escape
+                        .answer_decision(pending.id, crate::sandbox::escape::EscapeDecision::Deny);
                     break;
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -1720,90 +1734,200 @@ mod tests {
         });
         assert_eq!(error.code.as_deref(), Some("SANDBOX_ESCAPE_DENIED"));
         assert!(error.message.contains("用户拒绝"), "{}", error.message);
-        assert!(error.message.contains("仅对本次调用有效"), "{}", error.message);
-        assert!(error.message.contains("[sandbox.fs] writable"), "{}", error.message);
+        assert!(error.message.contains("不允许"), "{}", error.message);
+        assert!(
+            error.message.contains("[sandbox.fs] writable"),
+            "{}",
+            error.message
+        );
+        assert!(!marker.exists(), "拒绝后命令不得执行");
+        assert!(!escape.has_pending());
     }
 
-    /// 自动审查缺模型必须 fail-closed：拒绝、不执行、不回退人工。
+    /// 总是允许只在同工作区/会话/Shell/精确命令下生效，下一次同命令自动放行且不同命令仍需询问。
     #[cfg(windows)]
     #[test]
-    fn escape_auto_review_missing_model_denies_without_running() {
+    fn escape_always_allow_reuses_exact_command_only_and_clears_on_session_switch() {
         let mut config = omnicrawl_config::features::sandbox::SandboxConfig::default();
         config.enabled = true;
         config.mode = omnicrawl_config::features::sandbox::SandboxMode::AppContainer;
-        config.escape_auto_review = true;
-        let dir = TestDir::new("omnicrawl-tui-command-auto-review-model");
+        let dir = TestDir::new("omnicrawl-tui-command-escape-always");
         let root = dir.path().to_path_buf();
         let sandbox = Arc::new(Sandbox::new(
             config,
             root.clone(),
             root.join(AGENT_TEMP_DIRECTORY),
         ));
-        let runner =
-            CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
+        let escape = sandbox.escape();
+        escape.set_workspace(root.to_string_lossy());
+        escape.set_session("session-a");
+        escape.set_interactive(true);
+        let runner = CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
         let cancel = CancelToken::new();
-        let review = ReviewOptions::default();
-        let context = ReviewContext::default();
-        let marker = dir.join("should-not-exist.txt");
+        let command = r"Test-Path 'C:\outside\probe.txt'";
+        let args_map = args(json!({"command": command}));
+        let first = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| runner.run_shell(&args_map, Shell::PowerShell, &cancel));
+            for _ in 0..500 {
+                if let Some(pending) = escape.pending() {
+                    assert_eq!(pending.command, command);
+                    assert_eq!(pending.shell, "powershell");
+                    assert!(
+                        pending.reason.contains("沙盒允许范围外的路径"),
+                        "{}",
+                        pending.reason
+                    );
+                    escape.answer_decision(
+                        pending.id,
+                        crate::sandbox::escape::EscapeDecision::AlwaysAllow,
+                    );
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            handle.join().unwrap().expect("宿主执行应成功")
+        });
+        assert!(first.ok, "{}", first.output);
+        assert!(
+            first.output.contains("已获用户授权跳出沙盒"),
+            "{}",
+            first.output
+        );
+
+        // 同命令再次调用不再弹窗，直接宿主执行。
+        let second = runner
+            .run_shell(&args_map, Shell::PowerShell, &cancel)
+            .expect("同命令应命中总是允许");
+        assert!(second.ok, "{}", second.output);
+        assert!(!escape.has_pending());
+
+        // 换一条命令不命中，必须重新询问；这里让用户拒绝，确保不是整会话放行。
+        let other = r"Test-Path 'C:\outside\other.txt'";
+        let other_args = args(json!({"command": other}));
+        let other_error = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| runner.run_shell(&other_args, Shell::PowerShell, &cancel));
+            for _ in 0..500 {
+                if let Some(pending) = escape.pending() {
+                    assert_eq!(pending.command, other);
+                    escape
+                        .answer_decision(pending.id, crate::sandbox::escape::EscapeDecision::Deny);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            handle.join().unwrap().unwrap_err()
+        });
+        assert_eq!(other_error.code.as_deref(), Some("SANDBOX_ESCAPE_DENIED"));
+
+        // 切会话后旧命令的总是允许也被清理，必须重新询问（同样拒绝以免阻塞）。
+        escape.set_session("session-b");
+        let session_error = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| runner.run_shell(&args_map, Shell::PowerShell, &cancel));
+            for _ in 0..500 {
+                if let Some(pending) = escape.pending() {
+                    assert_eq!(pending.command, command);
+                    escape
+                        .answer_decision(pending.id, crate::sandbox::escape::EscapeDecision::Deny);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            handle.join().unwrap().unwrap_err()
+        });
+        assert_eq!(session_error.code.as_deref(), Some("SANDBOX_ESCAPE_DENIED"));
+        assert!(!escape.has_pending());
+    }
+
+    /// 主命令与诊断命令分别判定：只给真正需要的命令扩大权限，待决请求带完整组合。
+    #[cfg(windows)]
+    #[test]
+    fn diagnostic_command_is_judged_separately_and_not_elevated_when_unneeded() {
+        let mut config = omnicrawl_config::features::sandbox::SandboxConfig::default();
+        config.enabled = true;
+        config.mode = omnicrawl_config::features::sandbox::SandboxMode::AppContainer;
+        let dir = TestDir::new("omnicrawl-tui-command-escape-diagnostic");
+        let root = dir.path().to_path_buf();
+        let sandbox = Arc::new(Sandbox::new(
+            config,
+            root.clone(),
+            root.join(AGENT_TEMP_DIRECTORY),
+        ));
+        let escape = sandbox.escape();
+        // 直接检查判定结果：简单主命令不触发，构建诊断命令触发；反之亦然。
+        assert!(sandbox.escape_reason_for_command("echo hi").is_none());
+        assert!(sandbox.escape_reason_for_command("cargo test").is_some());
+        let simple = sandbox.escape_reason_for_command("echo hi");
+        let diag = sandbox.escape_reason_for_command("cargo test");
+        assert!(simple.is_none() && diag.is_some());
+
+        // 无界面拒绝整次调用（而不是只放行诊断后忽略主命令错误）。
+        let runner = CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
+        let cancel = CancelToken::new();
+        let marker = dir.join("diag-marker.txt");
+        let diagnostic = format!(
+            "Set-Content -Path '{}' -Value ran; cargo test",
+            marker.display()
+        );
         let error = runner
-            .run_shell_with_review(
-                &args(json!({
-                    "command": format!("Set-Content -Path '{}' -Value ran", marker.display()),
-                    "unsandboxed": true,
-                })),
+            .run_shell(
+                &args(json!({"command": "echo hi", "diagnostic_command": diagnostic})),
                 Shell::PowerShell,
                 &cancel,
-                Some(&review),
-                &context,
             )
             .unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("approval_denied"));
-        assert!(!error.retryable);
-        assert!(error.message.contains("自动审查"), "{}", error.message);
-        assert!(error.message.contains("审查模型不可用"), "{}", error.message);
-        assert!(!marker.exists(), "缺模型时命令不得执行");
+        assert_eq!(error.code.as_deref(), Some("SANDBOX_ESCAPE_DENIED"));
+        assert!(!marker.exists());
+        assert!(!escape.has_pending());
     }
 
-    /// 自动审查前已取消：直接返回取消结果，不进入审查也不执行命令。
+    /// 需要诊断组合的待决请求：展示原因/Shell/两条完整命令。
     #[cfg(windows)]
     #[test]
-    fn escape_auto_review_cancel_before_review_does_not_run() {
+    fn diagnostic_pending_request_carries_full_command_combination() {
         let mut config = omnicrawl_config::features::sandbox::SandboxConfig::default();
         config.enabled = true;
         config.mode = omnicrawl_config::features::sandbox::SandboxMode::AppContainer;
-        config.escape_auto_review = true;
-        let dir = TestDir::new("omnicrawl-tui-command-auto-review-cancel");
+        let dir = TestDir::new("omnicrawl-tui-command-diag-pending");
         let root = dir.path().to_path_buf();
         let sandbox = Arc::new(Sandbox::new(
             config,
             root.clone(),
             root.join(AGENT_TEMP_DIRECTORY),
         ));
-        let runner =
-            CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
+        let escape = sandbox.escape();
+        escape.set_interactive(true);
+        let runner = CommandRunner::with_sandbox(&root, DEFAULT_COMMAND_TIMEOUT_SECONDS, sandbox);
         let cancel = CancelToken::new();
-        cancel.cancel();
-        let review = ReviewOptions {
-            model: "review-model".to_string(),
-            ..ReviewOptions::default()
-        };
-        let context = ReviewContext::default();
-        let marker = dir.join("cancelled-should-not-exist.txt");
-        let outcome = runner
-            .run_shell_with_review(
-                &args(json!({
-                    "command": format!("Set-Content -Path '{}' -Value ran", marker.display()),
-                    "unsandboxed": true,
-                })),
-                Shell::PowerShell,
-                &cancel,
-                Some(&review),
-                &context,
-            )
-            .expect("取消必须回结果而不是错误，也不能进入审查或执行");
-        assert!(!outcome.ok);
-        assert_eq!(outcome.output, "命令已取消。");
-        assert!(!marker.exists(), "取消后命令不得执行");
+        let primary = "echo primary";
+        let diagnostic = format!("cargo test {}", "d".repeat(220));
+        let diag_for_thread = diagnostic.clone();
+        let error = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                runner.run_shell(
+                    &args(json!({
+                        "command": primary,
+                        "diagnostic_command": diag_for_thread,
+                    })),
+                    Shell::PowerShell,
+                    &cancel,
+                )
+            });
+            for _ in 0..500 {
+                if let Some(pending) = escape.pending() {
+                    assert_eq!(pending.command, primary);
+                    assert_eq!(pending.diagnostic_command, diagnostic);
+                    assert!(pending.reason.contains("诊断命令"), "{}", pending.reason);
+                    assert!(pending.reason.contains("工具链"), "{}", pending.reason);
+                    escape
+                        .answer_decision(pending.id, crate::sandbox::escape::EscapeDecision::Deny);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            handle.join().unwrap().unwrap_err()
+        });
+        assert_eq!(error.code.as_deref(), Some("SANDBOX_ESCAPE_DENIED"));
+        assert!(!escape.has_pending());
     }
 
     #[test]
@@ -1859,6 +1983,60 @@ mod tests {
             .expect("复位后必须能执行");
         assert!(resumed.ok, "{}", resumed.output);
         assert!(resumed.output.contains("退出码：0"), "{}", resumed.output);
+    }
+
+    /// PowerShell 退出码回归：外部程序退出码要透传，cmdlet 失败不能因为
+    /// `$LASTEXITCODE` 为空或残留 0 被报成成功，成功命令要保持 0。
+    #[cfg(windows)]
+    #[test]
+    fn powershell_passes_through_native_exit_codes_and_flags_cmdlet_failure() {
+        let env = |name: &str| std::env::var(name).ok();
+        if find_powershell_executable(&env).is_none() {
+            return;
+        }
+        let root = TestDir::new("omnicrawl-powershell-exit-codes");
+        let runner = CommandRunner::new(root.path(), DEFAULT_COMMAND_TIMEOUT_SECONDS);
+        let cancel = CancelToken::new();
+        let run = |command: &str| {
+            runner
+                .run_shell(
+                    &args(json!({"command": command})),
+                    Shell::PowerShell,
+                    &cancel,
+                )
+                .expect("PowerShell 应当可执行")
+        };
+        let native = run("cmd /c exit 7");
+        assert!(!native.ok, "{}", native.output);
+        assert!(native.output.contains("退出码：7"), "{}", native.output);
+
+        let piped = run("cmd /c exit 7 | Out-Null");
+        assert!(!piped.ok, "{}", piped.output);
+        assert!(piped.output.contains("退出码：7"), "{}", piped.output);
+
+        let failed_cmdlet =
+            run("Get-Item Z:\\omnicrawl-no-such-path -ErrorAction SilentlyContinue");
+        assert!(!failed_cmdlet.ok, "{}", failed_cmdlet.output);
+        assert!(
+            failed_cmdlet.output.contains("退出码：1"),
+            "{}",
+            failed_cmdlet.output
+        );
+
+        let stale_zero_then_failure =
+            run("cmd /c exit 0; Get-Item Z:\\omnicrawl-no-such-path -ErrorAction SilentlyContinue");
+        assert!(
+            !stale_zero_then_failure.ok,
+            "{}",
+            stale_zero_then_failure.output
+        );
+
+        let returned = run("Write-Output ok; return");
+        assert!(returned.ok, "{}", returned.output);
+
+        let ok = run("Write-Output ok");
+        assert!(ok.ok, "{}", ok.output);
+        assert!(ok.output.contains("退出码：0"), "{}", ok.output);
     }
 
     /// 沙盒 bash 执行体：磁盘候选（PATH → 同目录 → 上一级）仍优先，全部缺失才退回内嵌副本。

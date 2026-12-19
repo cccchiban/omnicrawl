@@ -5,13 +5,15 @@
 //! 版式：方框本体只画「上横线 + 组内各行 + 输入行 + 下横线」两条细灰横线（无左右竖线、
 //! 无四角圆角），对映截图的「无边框细线」样式。运行状态（`⠋ 正在调用 [ ESC ]`）画在
 //! 方框**上横线**上（左侧嵌入：`─ ⠋ 正在调用 [ ESC ]────`），不再作为会话流里的一行。
-//! **输入内容紧贴左边缘**（没有左右边框占位）。空输入时显示占位文案
-//! `› 输入消息或 / 命令`：`› ` 提示符单独用强调蓝色，其余文字保持灰色 DIM。
+//! **输入内容排在提示符 `› ` 之后**（提示符固定占左侧两列，输入中与空输入都在）。
+//! 空输入时提示符后面显示占位文案 `输入消息或 / 命令`：提示符用强调蓝色，
+//! 其余文字保持灰色 DIM；输入中则整个输入行左侧留出同样宽度的提示符列，
+//! 正文（含软折行、光标、鼠标点选）从提示符右边那一列开始排。
 //!
 //! 内容超过 5 行（[`COMPOSER_MAX_LINES`]）时框内随光标滚动，右侧画一条与消息区同款的
 //! 细线滚动条；鼠标滚轮落在正文上则按行翻看窗口（`Composer::scroll_rows`），此时插入点
-//! 可能落在窗口之外，那一帧不画粗光标。光标由我们自己画成白色粗块（`█` 风格的反白格），
-//! 不依赖终端那个会闪烁的细光标。
+//! 可能落在窗口之外，那一帧不画粗光标。光标由我们自己画成绿色粗块（`█` 风格的反白格），
+//! 按 [`crate::state::CARET_BLINK_INTERVAL`] 闪烁，空输入时停在占位提示符 `› ` 之后。
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -25,8 +27,11 @@ use ratatui::Frame;
 use super::fullscreen::terminal::theme;
 use crate::state::{AppState, ComposerRow, COMPOSER_MAX_LINES};
 
-/// 占位符里的提示符：单独染成蓝色强调（对映截图里的蓝 `›`）。
-const PLACEHOLDER_PROMPT: &str = "› ";
+/// 输入提示符：固定画在输入区最左侧（输入中与空输入都在），正文排在它后面。
+/// 单独染成蓝色强调（对映截图里的蓝 `›`）。
+const PROMPT: &str = "› ";
+/// 提示符占用的显示列数（`›` 一格 + 空格一格）。
+const PROMPT_WIDTH: u16 = 2;
 /// 占位正文：保持灰色 DIM。
 const PLACEHOLDER_TEXT: &str = "输入消息或 / 命令";
 /// 上下横线各占的行数（没有左右边框列，只扣上下两行）。
@@ -72,36 +77,57 @@ pub fn box_inner(area: Rect) -> Rect {
     }
 }
 
-/// 正文可用列宽：框内宽度扣掉右侧滚动条列（没有左右边框列，不再重复扣）。
+/// 正文可用列宽：框内宽度扣掉左侧提示符列与右侧滚动条列（没有左右边框列，不再重复扣）。
 pub fn body_width(inner_width: u16) -> u16 {
-    inner_width.saturating_sub(SCROLLBAR_WIDTH).max(1)
+    inner_width
+        .saturating_sub(SCROLLBAR_WIDTH + PROMPT_WIDTH)
+        .max(1)
 }
 
-/// 输入框正文的矩形：框内输入区扣掉右侧那一列滚动条。
+/// 输入框正文的矩形：框内输入区扣掉左侧 `› ` 提示符列和右侧那一列滚动条。
 ///
-/// 渲染与鼠标命中（点一下定位插入点、拖选）共用它：两处各算一遍就会错开一列，
+/// 渲染、光标坐标与鼠标命中（点一下定位插入点、拖选）共用它：几处各算一遍就会错开列，
 /// 变成一个「看到的行」与「点到的是哪一格」对不上的动画。
 pub fn text_rect(area: Rect) -> Rect {
+    let gutter = PROMPT_WIDTH.min(area.width);
     Rect {
-        width: area.width.saturating_sub(SCROLLBAR_WIDTH),
+        x: area.x.saturating_add(gutter),
+        width: area.width.saturating_sub(gutter + SCROLLBAR_WIDTH),
         ..area
     }
 }
 
-/// 输入框上方菜单占用的行数：`/sessions` 会话菜单优先，其次才是命令菜单。
+/// 画左侧提示符 `› `：占输入区最左两列、只画第一行；后续折行行留空对齐正文。
+fn render_prompt(frame: &mut Frame, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let gutter = Rect {
+        x: area.x,
+        y: area.y,
+        width: PROMPT_WIDTH.min(area.width),
+        height: 1,
+    };
+    let prompt = Line::from(Span::styled(PROMPT, theme::rich_style(theme::ACCENT_BLUE)));
+    frame.render_widget(Paragraph::new(prompt), gutter);
+}
+
+/// 输入框上方菜单占用的行数：`/sessions` 会话菜单、`/model` 模型菜单优先，其次才是命令菜单。
 ///
-/// 两套菜单不会同时打开（会话菜单由提交 `/sessions` 触发，此时命令菜单已收起），
-/// 每项一行，超出可见上限时随选择位滚动（对映 `_resize_composer_to_text`
-/// 的 `menu_rows = min(len(matches), COMMAND_MENU_VISIBLE_OPTIONS)`）。
+/// 几套菜单不会同时打开（打开其一会被宿主收起其它菜单），每项一行，超出可见上限时
+/// 随选择位滚动（对映 `_resize_composer_to_text` 的
+/// `menu_rows = min(len(matches), COMMAND_MENU_VISIBLE_OPTIONS)`）。
 pub fn menu_height(state: &AppState) -> u16 {
     if state.sessions_menu.is_open() {
         state.sessions_menu.visible_rows() as u16
+    } else if state.model_menu.is_open() {
+        state.model_menu.visible_rows() as u16
     } else {
         state.composer.menu().visible_rows() as u16
     }
 }
 
-/// 渲染输入框上方的菜单：`/sessions` 会话列表优先，否则是斜杠命令菜单。
+/// 渲染输入框上方的菜单：`/sessions` 会话列表、`/model` 模型列表优先，否则是斜杠命令菜单。
 ///
 /// 选中项 `› ` + 琥珀色，其余次级色，描述段弱化；菜单行与 Python 一样不软折行
 /// （超宽部分裁断，对应 Textual 的 `no_wrap` + `ellipsis`）。
@@ -111,6 +137,8 @@ pub fn render_menu(frame: &mut Frame, area: Rect, state: &AppState) {
     }
     let rendered = if state.sessions_menu.is_open() {
         state.sessions_menu.render()
+    } else if state.model_menu.is_open() {
+        state.model_menu.render()
     } else {
         state.composer.menu().render()
     };
@@ -184,7 +212,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
     // `area` 已经是方框**内部**的输入区（由 `ui::layout` 从方框里切出来），
-    // 没有左右边框列，正文紧贴左边缘。
+    // 没有左右边框列；左侧两列固定留给提示符 `› `，正文从它右边开始排。
     let body = body_width(area.width);
     let (rows, cursor_row, start, total) = state.composer.visible_rows(body);
     let text = text_rect(area);
@@ -192,25 +220,21 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         state.set_composer_caret(None);
         return;
     }
+    render_prompt(frame, area);
     render_scrollbar(frame, area, total, text.height as usize, start);
 
     if state.composer.is_empty() {
-        // 占位文案：`› ` 提示符单独用蓝色强调，其余正文保持灰色 DIM；
-        // 两段拼起来与原来的占位字符串完全一致，不改变列数与命中几何。
-        // **光标照样画**（空白时也看得到插入点，与 TextArea 的占位行为一致）。
-        let placeholder = Line::from(vec![
-            Span::styled(
-                PLACEHOLDER_PROMPT,
-                theme::rich_style(theme::ACCENT_BLUE),
-            ),
-            Span::styled(
-                PLACEHOLDER_TEXT,
-                theme::rich_style(theme::TEXT_MUTED).add_modifier(Modifier::DIM),
-            ),
-        ]);
+        // 占位文案：提示符 `› ` 单独画在左侧（[`render_prompt`]），正文保持灰色 DIM；
+        // 光标照样画（空白时也看得到插入点，与 TextArea 的占位行为一致），
+        // 落在正文区第 0 列，即提示符 `› ` 之后。
+        let placeholder = Line::from(Span::styled(
+            PLACEHOLDER_TEXT,
+            theme::rich_style(theme::TEXT_MUTED).add_modifier(Modifier::DIM),
+        ));
         frame.render_widget(Paragraph::new(placeholder), text);
-        let line = rows.first().map(|row| row.text.clone()).unwrap_or_default();
-        paint_block_cursor(frame.buffer_mut(), text, &line, 0, 0);
+        if state.caret_blink_visible() {
+            paint_block_cursor(frame.buffer_mut(), text, "", 0, 0);
+        }
         state.set_composer_caret(caret_position(text, 0, 0));
         return;
     }
@@ -230,13 +254,15 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         .get(cursor_row)
         .map(|row| row.text.as_str())
         .unwrap_or_default();
-    paint_block_cursor(
-        frame.buffer_mut(),
-        text,
-        cursor_line,
-        cursor_row as u16,
-        column,
-    );
+    if state.caret_blink_visible() {
+        paint_block_cursor(
+            frame.buffer_mut(),
+            text,
+            cursor_line,
+            cursor_row as u16,
+            column,
+        );
+    }
     state.set_composer_caret(caret_position(text, cursor_row as u16, column));
 }
 
@@ -311,9 +337,10 @@ fn render_scrollbar(frame: &mut Frame, inner: Rect, total: usize, height: usize,
     frame.render_stateful_widget(bar, column, &mut scrollbar);
 }
 
-/// 画白色粗光标：光标所在那一格反白（白底黑字），宽字符连着占位格一起填。
+/// 画绿色粗光标：光标所在那一格填成绿色（黑字），宽字符连着占位格一起填。
 ///
-/// 用自绘块替代终端光标，既够粗也不会闪（`Terminal::draw` 不设光标时终端光标保持隐藏）。
+/// 用自绘块替代终端光标（终端光标保持隐藏），可见性由闪烁相位控制（见 `render`）。
+/// 绿色取亮绿（`LightGreen`）：在深色与浅色终端上都与黑字对比清楚。
 fn paint_block_cursor(buffer: &mut Buffer, text: Rect, line: &str, row: u16, column: usize) {
     let y = text.y + row;
     if y >= text.y + text.height {
@@ -334,7 +361,7 @@ fn paint_block_cursor(buffer: &mut Buffer, text: Rect, line: &str, row: u16, col
         }
         walked += width;
     }
-    let style = Style::new().bg(Color::White).fg(Color::Black);
+    let style = Style::new().bg(Color::LightGreen).fg(Color::Black);
     for offset in 0..cells.max(1) {
         let cell_x = x + offset;
         if cell_x >= text.x + text.width {
@@ -364,9 +391,9 @@ mod tests {
         state.composer.insert("中文测试");
         assert_eq!(height(&state, 40), 1);
 
-        // 收窄到框内只剩 5 列（4 列正文 + 滚动条）：四个全角字折成两行，跟着长高。
-        assert_eq!(body_width(4 + SCROLLBAR_WIDTH), 4);
-        assert_eq!(height(&state, 4 + SCROLLBAR_WIDTH), 2);
+        // 收窄到正文只剩 4 列（框内 = 4 正文 + 2 提示符 + 1 滚动条）：四个全角字折成两行，跟着长高。
+        assert_eq!(body_width(4 + PROMPT_WIDTH + SCROLLBAR_WIDTH), 4);
+        assert_eq!(height(&state, 4 + PROMPT_WIDTH + SCROLLBAR_WIDTH), 2);
 
         // 超过上限后在编辑器内滚动：输入本体不再继续长高。
         for _ in 0..10 {
@@ -377,10 +404,35 @@ mod tests {
     }
 
     #[test]
+    fn model_menu_reserves_visible_rows_in_composer_group() {
+        let mut state = state();
+        state.model_menu.open(vec![
+            crate::ui::fullscreen::input::model_menu::ModelMenuItem {
+                selection: "model-a".to_string(),
+                label: "模型 A".to_string(),
+                detail: "profile-a/model-a".to_string(),
+                is_current: false,
+            },
+            crate::ui::fullscreen::input::model_menu::ModelMenuItem {
+                selection: "model-b".to_string(),
+                label: "模型 B".to_string(),
+                detail: "profile-b/model-b".to_string(),
+                is_current: true,
+            },
+        ]);
+        assert_eq!(menu_height(&state), 2);
+        assert_eq!(
+            group_height(&state, 80),
+            2 + 2 + height(&state, 80),
+            "模型菜单行数与输入本体一起计入输入区总高度"
+        );
+    }
+
+    #[test]
     fn body_uses_the_full_width_without_side_borders() {
-        // 无左右边框：框内宽度就是整组宽度，正文可用宽度 = 整组宽度 - 1 格滚动条。
+        // 无左右边框：正文可用宽度 = 整组宽度 - 左侧提示符 2 列 - 右侧 1 格滚动条。
         assert_eq!(inner_width(80), 80);
-        assert_eq!(body_width(40), 40 - SCROLLBAR_WIDTH);
+        assert_eq!(body_width(40), 40 - PROMPT_WIDTH - SCROLLBAR_WIDTH);
         // 整组高度 = 上下两条横线 + 组内各区间 + 输入本体。
         let state = state();
         assert_eq!(group_height(&state, 80), 2 + height(&state, 80));

@@ -267,7 +267,12 @@ impl AppState {
         let Some(Record::User(user)) = self.records.get(previous) else {
             return None;
         };
-        let text = user.text.clone();
+        // 界面记录存的是用户正文（不含文档注脚）；重试发给模型的文本要按 `documents`
+        // 重新补上那段「粘贴的文档：」注脚，模型才能继续按路径读文件。
+        let text = crate::document_note::append_document_paths(
+            user.text.clone(),
+            user.documents.clone(),
+        );
         // 旧的失败提示已经过时：标记成不可重试，避免连点重复重发。
         if let Some(Record::Failure { retryable, .. }) = self.records.get_mut(index) {
             *retryable = false;

@@ -46,6 +46,8 @@ pub(super) fn render_model_management(frame: &mut Frame, area: Rect, state: &Set
 ///     上下文长度：128K
 ///     上下文阈值：80%
 ///     推理强度：中
+///     codex-auto-review：关闭
+///     自动审查使用当前渠道的 codex-auto-review，默认关闭。
 /// ```
 pub(super) fn render_model_list(frame: &mut Frame, area: Rect, state: &SettingsState, focused: bool) {
     let rows = state.channel_rows();
@@ -104,7 +106,7 @@ pub(super) fn render_model_list(frame: &mut Frame, area: Rect, state: &SettingsS
         ));
     }
 
-    // 「模型与参数」分区：当前模型渠道 + 上下文长度/阈值 + 推理强度，选中即改。
+    // 「模型与参数」分区：当前模型渠道 + 上下文长度/阈值 + 推理强度 + codex-auto-review，选中即改。
     entries.push((
         Line::styled(
             fit(&format!(" {MODEL_PARAM_SECTION}"), area.width as usize),
@@ -134,6 +136,16 @@ pub(super) fn render_model_list(frame: &mut Frame, area: Rect, state: &SettingsS
             ),
             Some(absolute),
         ));
+        if row == ModelParamRow::CodexAutoReview {
+            let hint = "自动审查使用当前渠道的 codex-auto-review，默认关闭。";
+            entries.push((
+                Line::styled(
+                    fit(&format!("    {hint}"), area.width as usize),
+                    theme::rich_style(theme::TEXT_MUTED),
+                ),
+                Some(absolute),
+            ));
+        }
     }
 
     let owners: Vec<Option<usize>> = entries.iter().map(|(_, owner)| *owner).collect();
@@ -173,6 +185,11 @@ pub(super) fn model_owner_lines(state: &SettingsState) -> Vec<Option<usize>> {
         owners.push(None);
     }
     owners.push(None);
-    owners.extend((0..ModelParamRow::ORDER.len()).map(|offset| Some(rows + offset)));
+    for (offset, row) in ModelParamRow::ORDER.into_iter().enumerate() {
+        owners.push(Some(rows + offset));
+        if row == ModelParamRow::CodexAutoReview {
+            owners.push(Some(rows + offset));
+        }
+    }
     owners
 }

@@ -11,15 +11,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use omnicrawl_config::core::runtime::{ConfigEnvironment, global_agents_path};
+use omnicrawl_config::core::runtime::{global_agents_path, ConfigEnvironment};
 use omnicrawl_config::features::skills::load_skills_config;
 use omnicrawl_controllers::building::{
     advisor_guidelines_block, normalize_mode_name, system_prompt_with_mode,
 };
 use omnicrawl_controllers::shared::AGENTS_INSTRUCTIONS_FILE;
 use omnicrawl_controllers::turn::prompt_context::{
-    ActiveSkill, ContextMessageInputs, build_context_messages, build_system_prompt,
-    format_active_skills_for_context,
+    build_context_messages, build_system_prompt, format_active_skills_for_context, ActiveSkill,
+    ContextMessageInputs,
 };
 use omnicrawl_extensions::skill::{Skill, SkillManager, SkillMeta};
 use serde_json::Value;
@@ -152,7 +152,8 @@ impl PromptRuntime {
 
     /// 发现阶段的诊断（路径不存在、同名冲突、名称不合法等）。
     pub fn skill_diagnostics(&self) -> Vec<omnicrawl_extensions::skill::SkillDiagnostic> {
-        let mut diagnostics = self.skill_manager
+        let mut diagnostics = self
+            .skill_manager
             .as_ref()
             .map(|manager| manager.diagnostics())
             .unwrap_or_default();
@@ -254,7 +255,9 @@ impl PromptRuntime {
         name: &str,
     ) -> Result<Vec<Value>, String> {
         let name = name.trim();
-        let manual = self.load_skill(name).ok_or_else(|| format!("未找到 Skill：{name}。"))?;
+        let manual = self
+            .load_skill(name)
+            .ok_or_else(|| format!("未找到 Skill：{name}。"))?;
         // 常驻在前、手动在后；同名时手动那次顶掉常驻那一份，不重复注入。
         let mut loaded: Vec<Skill> = self
             .resident_skills
@@ -383,12 +386,16 @@ impl PromptRuntime {
     ///
     /// 读文件失败（非 UTF-8 或权限）按 Python 同文案报错，由调用方决定是否阻断启动。
     pub fn project_instructions(&self) -> Result<String, String> {
-        let paths: [(String, PathBuf); 2] = [
-            ("用户级".to_string(), global_agents_path(&self.env)),
-            (
-                "项目级".to_string(),
-                self.workspace_root.join(AGENTS_INSTRUCTIONS_FILE),
-            ),
+        Self::project_instructions_for(&self.env, &self.workspace_root)
+    }
+
+    pub(crate) fn project_instructions_for(
+        env: &ConfigEnvironment,
+        root: &Path,
+    ) -> Result<String, String> {
+        let paths = [
+            ("用户级", global_agents_path(env)),
+            ("项目级", root.join(AGENTS_INSTRUCTIONS_FILE)),
         ];
         let mut sections: Vec<String> = Vec::new();
         for (scope, path) in paths {
@@ -420,10 +427,13 @@ pub fn active_skill_context_for(skill: &Skill) -> String {
 }
 
 fn active_skill_context_for_all(skills: &[&Skill]) -> String {
-    let locations: Vec<String> = skills.iter()
+    let locations: Vec<String> = skills
+        .iter()
         .map(|skill| skill.meta.source_path.to_string_lossy().into_owned())
         .collect();
-    let inputs: Vec<ActiveSkill<'_>> = skills.iter().zip(&locations)
+    let inputs: Vec<ActiveSkill<'_>> = skills
+        .iter()
+        .zip(&locations)
         .map(|(skill, location)| ActiveSkill {
             name: &skill.meta.name,
             scope: &skill.meta.scope,
@@ -595,21 +605,17 @@ mod tests {
         let env = ConfigEnvironment::from_process();
         let mut inactive = options();
         inactive.advisor_active = false;
-        assert!(
-            !PromptRuntime::load(&env, inactive)
-                .expect("装配")
-                .system_prompt()
-                .contains("使用准则")
-        );
+        assert!(!PromptRuntime::load(&env, inactive)
+            .expect("装配")
+            .system_prompt()
+            .contains("使用准则"));
 
         let mut active = options();
         active.advisor_active = true;
-        assert!(
-            PromptRuntime::load(&env, active)
-                .expect("装配")
-                .system_prompt()
-                .contains("顾问策略（advisor）使用准则")
-        );
+        assert!(PromptRuntime::load(&env, active)
+            .expect("装配")
+            .system_prompt()
+            .contains("顾问策略（advisor）使用准则"));
     }
 
     #[test]
@@ -641,30 +647,40 @@ mod tests {
     }
 
     /// 常驻回归用的临时工作区；`tag` 区分各测试用例——测试并行跑，
-/// 共用一个目录时先结束的用例会把别处的 Skill 文件删掉。
+    /// 共用一个目录时先结束的用例会把别处的 Skill 文件删掉。
     fn resident_runtime(tag: &str) -> (PromptRuntime, PathBuf) {
-        let root = std::env::temp_dir()
-            .join(format!("oc-resident-prompt-{tag}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("oc-resident-prompt-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let env = ConfigEnvironment::new(&root, "test");
         omnicrawl_config::features::skills::save_resident_skills(&env, None, &[]).unwrap();
         let workspace = root.join("workspace");
         let mut runtime = PromptRuntime::load(&env, PromptOptions::new(&workspace)).unwrap();
-        for (name, body) in [("oc-resident-alpha", "ALPHA_INSTRUCTION"), ("oc-resident-beta", "BETA_INSTRUCTION")] {
+        for (name, body) in [
+            ("oc-resident-alpha", "ALPHA_INSTRUCTION"),
+            ("oc-resident-beta", "BETA_INSTRUCTION"),
+        ] {
             let directory = workspace.join(".omnicrawl/skills").join(name);
             std::fs::create_dir_all(&directory).unwrap();
-            std::fs::write(directory.join("SKILL.md"), format!(
-                "---\nname: {name}\ndescription: Resident skill regression test\n---\n{body}\n"
-            )).unwrap();
+            std::fs::write(
+                directory.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: Resident skill regression test\n---\n{body}\n"
+                ),
+            )
+            .unwrap();
         }
         runtime.discover_skills();
         (runtime, root)
     }
 
     fn skill_text(messages: Vec<Value>) -> String {
-        messages.iter().filter_map(|message| message["content"].as_str())
+        messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
             .filter(|content| content.starts_with("<active_skill_instructions"))
-            .collect::<Vec<_>>().join("\n")
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -676,16 +692,26 @@ mod tests {
         let (mut runtime, root) = resident_runtime("baseline");
         assert!(runtime.resident_skill_names().is_empty());
         assert!(skill_text(runtime.context_messages(true).unwrap()).is_empty());
-        runtime.set_resident_skills(&names(&["oc-resident-alpha"])).unwrap();
+        runtime
+            .set_resident_skills(&names(&["oc-resident-alpha"]))
+            .unwrap();
         for _ in 0..2 {
             let text = skill_text(runtime.context_messages(true).unwrap());
             assert_eq!(text.matches("ALPHA_INSTRUCTION").count(), 1);
             assert!(!text.contains("BETA_INSTRUCTION"));
             assert!(text.contains("<authority_boundary>"));
         }
-        let same = skill_text(runtime.active_skill_messages_for(true, "oc-resident-alpha").unwrap());
+        let same = skill_text(
+            runtime
+                .active_skill_messages_for(true, "oc-resident-alpha")
+                .unwrap(),
+        );
         assert_eq!(same.matches("ALPHA_INSTRUCTION").count(), 1);
-        let other = skill_text(runtime.active_skill_messages_for(true, "oc-resident-beta").unwrap());
+        let other = skill_text(
+            runtime
+                .active_skill_messages_for(true, "oc-resident-beta")
+                .unwrap(),
+        );
         assert_eq!(other.matches("ALPHA_INSTRUCTION").count(), 1);
         assert_eq!(other.matches("BETA_INSTRUCTION").count(), 1);
         runtime.activate_mode("programming").unwrap();
@@ -693,8 +719,13 @@ mod tests {
         assert!(baseline.contains("ALPHA_INSTRUCTION"));
         assert!(!baseline.contains("BETA_INSTRUCTION"));
         assert_eq!(runtime.resident_skill_matches().len(), 1);
-        assert!(runtime.set_resident_skills(&names(&["oc-missing-resident"])).is_err());
-        assert_eq!(runtime.resident_skill_names(), names(&["oc-resident-alpha"]).as_slice());
+        assert!(runtime
+            .set_resident_skills(&names(&["oc-missing-resident"]))
+            .is_err());
+        assert_eq!(
+            runtime.resident_skill_names(),
+            names(&["oc-resident-alpha"]).as_slice()
+        );
         runtime.set_resident_skills(&[]).unwrap();
         assert!(skill_text(runtime.context_messages(true).unwrap()).is_empty());
         assert!(runtime.resident_skill_matches().is_empty());
@@ -705,7 +736,11 @@ mod tests {
     fn multiple_resident_skills_are_injected_in_order_and_deduplicated() {
         let (mut runtime, root) = resident_runtime("multi");
         runtime
-            .set_resident_skills(&names(&[" oc-resident-beta ", "oc-resident-alpha", "oc-resident-beta"]))
+            .set_resident_skills(&names(&[
+                " oc-resident-beta ",
+                "oc-resident-alpha",
+                "oc-resident-beta",
+            ]))
             .unwrap();
         assert_eq!(
             runtime.resident_skill_names(),
@@ -721,7 +756,11 @@ mod tests {
         );
         assert_eq!(runtime.resident_skill_matches().len(), 2);
         // 手动调用其中一个：常驻那一份被顶掉，另一条常驻照旧跟着。
-        let manual = skill_text(runtime.active_skill_messages_for(true, "oc-resident-beta").unwrap());
+        let manual = skill_text(
+            runtime
+                .active_skill_messages_for(true, "oc-resident-beta")
+                .unwrap(),
+        );
         assert_eq!(manual.matches("BETA_INSTRUCTION").count(), 1);
         assert_eq!(manual.matches("ALPHA_INSTRUCTION").count(), 1);
         std::fs::remove_dir_all(root).unwrap();
@@ -737,10 +776,17 @@ mod tests {
             &["oc-missing-resident".to_string()],
         )
         .unwrap();
-        let runtime = PromptRuntime::load(&env, PromptOptions::new(root.join("workspace"))).unwrap();
-        assert_eq!(runtime.resident_skill_names(), names(&["oc-missing-resident"]).as_slice());
+        let runtime =
+            PromptRuntime::load(&env, PromptOptions::new(root.join("workspace"))).unwrap();
+        assert_eq!(
+            runtime.resident_skill_names(),
+            names(&["oc-missing-resident"]).as_slice()
+        );
         assert!(runtime.context_messages(true).is_ok());
-        assert!(runtime.skill_diagnostics().iter().any(|item| item.path == "skills.resident_skills"));
+        assert!(runtime
+            .skill_diagnostics()
+            .iter()
+            .any(|item| item.path == "skills.resident_skills"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

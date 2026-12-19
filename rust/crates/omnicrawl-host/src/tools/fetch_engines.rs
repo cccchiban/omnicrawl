@@ -131,10 +131,22 @@ pub(super) fn origin_of(url: &str) -> Option<String> {
 
 pub(super) fn raw_resource(url: &str) -> bool {
     let path = request_path(url);
-    let path = path.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-    [".txt", ".md", ".markdown", ".xml", ".json", ".jsonl", ".csv"]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+    let path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        ".txt",
+        ".md",
+        ".markdown",
+        ".xml",
+        ".json",
+        ".jsonl",
+        ".csv",
+    ]
+    .iter()
+    .any(|extension| path.ends_with(extension))
 }
 
 /// 从完整 URL 里取出路径部分（含查询串）。
@@ -172,13 +184,18 @@ pub fn fetch_remote(request: &RemoteRequest<'_>) -> Result<RemotePage, RemoteErr
     web.proxy = request.proxy.clone();
     web.insecure = request.insecure;
     web.impersonate = request.impersonate.clone();
-    let response = request
-        .transport
-        .send(&web)
-        .map_err(|error| RemoteError(format!("{} 接口请求失败：{}", label(request.engine), error.message)))?;
+    let response = request.transport.send(&web).map_err(|error| {
+        RemoteError(format!(
+            "{} 接口请求失败：{}",
+            label(request.engine),
+            error.message
+        ))
+    })?;
     let body = response.text();
     if request.engine == "anysearch" && response.status == 422 {
-        return Err(RemoteError("AnySearch 无法提取该网址的正文（HTTP 422），不代表服务不可用。".to_string()));
+        return Err(RemoteError(
+            "AnySearch 无法提取该网址的正文（HTTP 422），不代表服务不可用。".to_string(),
+        ));
     }
     if response.status >= 400 {
         return Err(RemoteError(format!(
@@ -441,7 +458,9 @@ fn parse_firecrawl(parsed: &Value) -> Result<RemotePage, RemoteError> {
     let data = parsed.get("data").unwrap_or(&Value::Null);
     let content = text_of(data.get("markdown"));
     if content.trim().is_empty() {
-        return Err(RemoteError("Firecrawl 未能取出内容：回包里没有正文".to_string()));
+        return Err(RemoteError(
+            "Firecrawl 未能取出内容：回包里没有正文".to_string(),
+        ));
     }
     let metadata = data.get("metadata").unwrap_or(&Value::Null);
     let title = text_of(metadata.get("title"));
@@ -468,7 +487,9 @@ fn parse_anysearch(parsed: &Value) -> Result<RemotePage, RemoteError> {
     let data = parsed.get("data").unwrap_or(&Value::Null);
     let content = text_of(data.get("content"));
     if content.trim().is_empty() {
-        return Err(RemoteError("AnySearch 未能取出内容：回包里没有正文".to_string()));
+        return Err(RemoteError(
+            "AnySearch 未能取出内容：回包里没有正文".to_string(),
+        ));
     }
     Ok(RemotePage {
         title: text_of(data.get("title")),
@@ -688,12 +709,14 @@ pub fn remote_fetch_options_from_config(
     };
     let api_keys = omnicrawl_config::features::fetcher::REMOTE_FETCH_ENGINES
         .iter()
-        .map(|engine| ((*engine).to_string(), search.api_key_for(engine).to_string()))
+        .map(|engine| {
+            (
+                (*engine).to_string(),
+                search.api_key_for(engine).to_string(),
+            )
+        })
         .collect();
-    let endpoints = vec![(
-        "deepseek".to_string(),
-        search.deepseek_fetch_endpoint(),
-    )];
+    let endpoints = vec![("deepseek".to_string(), search.deepseek_fetch_endpoint())];
     RemoteFetchOptions {
         engine: configuration.engine,
         api_keys,
@@ -844,7 +867,11 @@ mod tests {
             Ok(self.response.clone())
         }
 
-        fn navigation_headers(&self, user_agent: &str, _impersonate: Option<&str>) -> Vec<(String, String)> {
+        fn navigation_headers(
+            &self,
+            user_agent: &str,
+            _impersonate: Option<&str>,
+        ) -> Vec<(String, String)> {
             vec![("User-Agent".to_string(), user_agent.to_string())]
         }
     }
@@ -870,12 +897,32 @@ mod tests {
     #[test]
     fn each_engine_posts_its_own_request_shape() {
         let cases = [
-            ("tavily", TAVILY_ENDPOINT, "Authorization", "Bearer test-key"),
+            (
+                "tavily",
+                TAVILY_ENDPOINT,
+                "Authorization",
+                "Bearer test-key",
+            ),
             ("exa", EXA_ENDPOINT, "x-api-key", "test-key"),
-            ("firecrawl", FIRECRAWL_ENDPOINT, "Authorization", "Bearer test-key"),
-            ("anysearch", ANYSEARCH_ENDPOINT, "Authorization", "Bearer test-key"),
+            (
+                "firecrawl",
+                FIRECRAWL_ENDPOINT,
+                "Authorization",
+                "Bearer test-key",
+            ),
+            (
+                "anysearch",
+                ANYSEARCH_ENDPOINT,
+                "Authorization",
+                "Bearer test-key",
+            ),
             ("tinyfish", TINYFISH_ENDPOINT, "X-API-Key", "test-key"),
-            ("deepseek", DEEPSEEK_ENDPOINT, "Authorization", "Bearer test-key"),
+            (
+                "deepseek",
+                DEEPSEEK_ENDPOINT,
+                "Authorization",
+                "Bearer test-key",
+            ),
         ];
         for (engine, endpoint, header, value) in cases {
             let transport = StubTransport::new(500, "{}");
@@ -933,7 +980,11 @@ mod tests {
             .to_string(),
         );
         let error = fetch_remote(&request("tavily", &tavily)).expect_err("空结果应当报错");
-        assert!(error.0.contains("Failed to retrieve content"), "{}", error.0);
+        assert!(
+            error.0.contains("Failed to retrieve content"),
+            "{}",
+            error.0
+        );
 
         let tiny = StubTransport::new(
             200,
@@ -950,26 +1001,62 @@ mod tests {
     #[test]
     fn each_engine_reads_content_from_its_own_field() {
         let cases = [
-            ("tavily", json!({"results": [{"url": "https://example.com/article", "raw_content": "塔维正文"}]}), ""),
-            ("exa", json!({"results": [{"url": "https://example.com/article", "text": "Exa 正文"}], "statuses": []}), ""),
-            ("firecrawl", json!({"success": true, "data": {"markdown": "火爬正文", "metadata": {"title": "标题"}}}), "标题"),
-            ("anysearch", json!({"code": 0, "data": {"title": "任意标题", "content": "任意正文"}}), "任意标题"),
-            ("tinyfish", json!({"results": [{"url": "https://example.com/article", "text": "小鱼正文"}], "errors": []}), ""),
-            ("deepseek", json!({"title": "深寻标题", "content": "深寻正文"}), "深寻标题"),
-            ("keenable", json!({"url": "https://example.com/article", "title": "Keenable 标题", "content": "Keenable 正文", "truncated": false}), "Keenable 标题"),
+            (
+                "tavily",
+                json!({"results": [{"url": "https://example.com/article", "raw_content": "塔维正文"}]}),
+                "",
+            ),
+            (
+                "exa",
+                json!({"results": [{"url": "https://example.com/article", "text": "Exa 正文"}], "statuses": []}),
+                "",
+            ),
+            (
+                "firecrawl",
+                json!({"success": true, "data": {"markdown": "火爬正文", "metadata": {"title": "标题"}}}),
+                "标题",
+            ),
+            (
+                "anysearch",
+                json!({"code": 0, "data": {"title": "任意标题", "content": "任意正文"}}),
+                "任意标题",
+            ),
+            (
+                "tinyfish",
+                json!({"results": [{"url": "https://example.com/article", "text": "小鱼正文"}], "errors": []}),
+                "",
+            ),
+            (
+                "deepseek",
+                json!({"title": "深寻标题", "content": "深寻正文"}),
+                "深寻标题",
+            ),
+            (
+                "keenable",
+                json!({"url": "https://example.com/article", "title": "Keenable 标题", "content": "Keenable 正文", "truncated": false}),
+                "Keenable 标题",
+            ),
         ];
         for (engine, payload, expected_title) in cases {
             let transport = StubTransport::new(200, &payload.to_string());
             let page = fetch_remote(&request(engine, &transport)).expect("应当解析出正文");
-            assert!(page.content.contains("正文"), "{engine} 的正文：{}", page.content);
+            assert!(
+                page.content.contains("正文"),
+                "{engine} 的正文：{}",
+                page.content
+            );
             assert_eq!(page.title, expected_title, "{engine} 的标题");
         }
     }
 
     #[test]
     fn anysearch_422_is_a_url_extraction_failure() {
-        let transport = StubTransport::new(422, r#"{"code":-1,"message":"Unable to extract content from the URL."}"#);
-        let error = fetch_remote(&request("anysearch", &transport)).expect_err("应当报告单网址失败");
+        let transport = StubTransport::new(
+            422,
+            r#"{"code":-1,"message":"Unable to extract content from the URL."}"#,
+        );
+        let error =
+            fetch_remote(&request("anysearch", &transport)).expect_err("应当报告单网址失败");
         assert!(error.0.contains("无法提取该网址"), "{}", error.0);
         assert!(error.0.contains("HTTP 422"), "{}", error.0);
     }
@@ -1013,7 +1100,11 @@ mod tests {
             fetch_remote(&input).expect("应当解析出正文");
             let sent = transport.sent();
             let sent = sent.first().expect("应当发送一次请求");
-            let endpoint = if key.is_empty() { KEENABLE_PUBLIC_ENDPOINT } else { KEENABLE_ENDPOINT };
+            let endpoint = if key.is_empty() {
+                KEENABLE_PUBLIC_ENDPOINT
+            } else {
+                KEENABLE_ENDPOINT
+            };
             assert_eq!(sent.method, "GET");
             assert_eq!(sent.url, format!("{endpoint}?url=https%3A%2F%2Fexample.com%2F%E4%B8%AD%E6%96%87%3Fa%3D1%26b%3Dx%2By%23part&max_chars=200000&live=true"));
             assert!(sent.body.is_empty());
@@ -1036,12 +1127,21 @@ mod tests {
     fn keenable_rejects_errors_empty_and_invalid_content() {
         for (status, payload, expected) in [
             (403, json!({"error": "Upstream forbidden"}), "HTTP 403"),
-            (200, json!({"error": "Upstream forbidden", "content": "unexpected"}), "Upstream forbidden"),
+            (
+                200,
+                json!({"error": "Upstream forbidden", "content": "unexpected"}),
+                "Upstream forbidden",
+            ),
             (200, json!({"content": "  "}), "没有正文"),
-            (200, json!({"content": {"text": "not markdown"}}), "没有正文"),
+            (
+                200,
+                json!({"content": {"text": "not markdown"}}),
+                "没有正文",
+            ),
         ] {
             let transport = StubTransport::new(status, &payload.to_string());
-            let error = fetch_remote(&request("keenable", &transport)).expect_err("应当拒绝失败回包");
+            let error =
+                fetch_remote(&request("keenable", &transport)).expect_err("应当拒绝失败回包");
             assert!(error.0.contains("Keenable"), "{}", error.0);
             assert!(error.0.contains(expected), "{}", error.0);
         }
@@ -1051,8 +1151,13 @@ mod tests {
     fn keenable_joins_balancing_only_with_a_key() {
         let mut options = RemoteFetchOptions::default();
         assert_eq!(options.balanced_candidates(), vec!["anysearch".to_string()]);
-        options.api_keys.push(("keenable".to_string(), "test-key".to_string()));
-        assert_eq!(options.balanced_candidates(), vec!["anysearch".to_string(), "keenable".to_string()]);
+        options
+            .api_keys
+            .push(("keenable".to_string(), "test-key".to_string()));
+        assert_eq!(
+            options.balanced_candidates(),
+            vec!["anysearch".to_string(), "keenable".to_string()]
+        );
     }
 
     /// 轮转要真的均摊：连续四次调用应覆盖全部两家候选。
@@ -1093,7 +1198,10 @@ mod tests {
             "https://example.com/",
             "Our systems have detected unusual traffic from your computer network."
         ));
-        assert!(verification_page("https://example.com/", "请完成验证：检测到异常流量"));
+        assert!(verification_page(
+            "https://example.com/",
+            "请完成验证：检测到异常流量"
+        ));
         assert!(!verification_page(
             "https://example.com/",
             "<main><p>普通文章正文，没有验证提示。</p></main>"

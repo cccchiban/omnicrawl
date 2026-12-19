@@ -27,8 +27,8 @@ use scraper::{ElementRef, Html, Node, Selector};
 use serde_json::{Map, Value};
 
 use super::cookies::{CookieJar, SharedJar};
-use super::fetch_engines::RemoteFetchOptions;
 use super::error::{ToolError, ToolOutcome};
+use super::fetch_engines::RemoteFetchOptions;
 use super::web_search::{clamp_float, clamp_int, strip_tags, truncate};
 use super::web_transport::{
     detect_windows_proxy, host_of, is_private_host, resolve_url, WebErrorKind, WebRequest,
@@ -384,11 +384,27 @@ fn fetch_one_inner(
         final_url = response.final_url.clone();
         trace_hop(&current, status, &final_url, options.cookie_jar.as_deref());
 
-        let media_type = response.header("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        if status < 400 && !plan.max_html && (super::fetch_engines::raw_resource(url)
-            || (media_type.starts_with("text/") && media_type != "text/html")
-            || matches!(media_type.as_str(), "application/json" | "application/xml")) {
-            return Ok(FetchEntry::done(url, status, final_url, String::new(), truncate(&html_text, plan.max_chars)));
+        let media_type = response
+            .header("content-type")
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if status < 400
+            && !plan.max_html
+            && (super::fetch_engines::raw_resource(url)
+                || (media_type.starts_with("text/") && media_type != "text/html")
+                || matches!(media_type.as_str(), "application/json" | "application/xml"))
+        {
+            return Ok(FetchEntry::done(
+                url,
+                status,
+                final_url,
+                String::new(),
+                truncate(&html_text, plan.max_chars),
+            ));
         }
         // 页面脚本这一趟同时管两件事：把「写 cookie + 跳转」的挑战页走完，以及为
         // 外壳型页面重建正文。错误状态码只有在脚本确实喊了跳转时才值得跑一次脚本。
@@ -858,7 +874,12 @@ fn status_text(status: u16) -> &'static str {
 ///
 /// 抓取链现在会为闸门页、重定向、脚本跳转各发若干次请求，「为什么停在首页」「为什么
 /// 被限流」这类问题只能靠跳序回答；而它平时一行都不该出声，所以开关在环境变量上。
-fn trace_hop(requested: &str, status: u16, final_url: &str, jar: Option<&super::cookies::CookieJar>) {
+fn trace_hop(
+    requested: &str,
+    status: u16,
+    final_url: &str,
+    jar: Option<&super::cookies::CookieJar>,
+) {
     if std::env::var_os("OMNICRAWL_FETCH_TRACE").is_none() {
         return;
     }
@@ -1031,8 +1052,7 @@ fn meta_tag_pattern() -> &'static Regex {
 fn refresh_attr_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r#"(?i)http-equiv\s*=\s*["']?([a-z0-9_-]+)"#)
-            .expect("http-equiv 正则应当合法")
+        Regex::new(r#"(?i)http-equiv\s*=\s*["']?([a-z0-9_-]+)"#).expect("http-equiv 正则应当合法")
     })
 }
 
@@ -1422,7 +1442,10 @@ mod tests {
 </body></html>";
         assert_eq!(extract_main_text(html, 1000), "", "可见正文应为空");
         let fallback = extract_noscript_text(html, 1000);
-        assert!(fallback.contains("# 标题"), "兜底应取回 noscript 正文：{fallback}");
+        assert!(
+            fallback.contains("# 标题"),
+            "兜底应取回 noscript 正文：{fallback}"
+        );
         assert!(fallback.contains("正文段落。"));
         // 实体要被还原：`&gt;` 不该以转义串出现在正文里。
         assert!(fallback.contains("> 引用"), "{fallback}");
@@ -1523,7 +1546,9 @@ g()
         assert!(script_navigation_target(
             "<script>window.location.href = u</script>"
         ));
-        assert!(script_navigation_target("<script>top.location = u</script>"));
+        assert!(script_navigation_target(
+            "<script>top.location = u</script>"
+        ));
         assert!(script_navigation_target(
             "<script>setTimeout(function(){location.assign(u)},300)</script>"
         ));
@@ -1637,10 +1662,21 @@ g()
 
     #[test]
     fn anysearch_raw_resources_are_fetched_without_extraction() {
-        for (index, path) in ["/robots.txt", "/sitemap.xml", "/guide.md?lang=zh", "/data.json"].iter().enumerate() {
+        for (index, path) in [
+            "/robots.txt",
+            "/sitemap.xml",
+            "/guide.md?lang=zh",
+            "/data.json",
+        ]
+        .iter()
+        .enumerate()
+        {
             let url = format!("https://raw-{index}.example{path}");
             let transport = RecordingTransport::split(
-                (422, r#"{"code":-1,"message":"Unable to extract content from the URL."}"#),
+                (
+                    422,
+                    r#"{"code":-1,"message":"Unable to extract content from the URL."}"#,
+                ),
                 (200, "# 文档\n\n<model>gpt</model>\n"),
             );
             let options = FetcherOptions {
@@ -1651,7 +1687,10 @@ g()
             };
             let entry = fetch_one(&options, &url, &test_plan());
             assert!(entry.error.is_none(), "{path}: {:?}", entry.error);
-            assert!(!transport.urls().iter().any(|target| target.contains("api.anysearch.com")));
+            assert!(!transport
+                .urls()
+                .iter()
+                .any(|target| target.contains("api.anysearch.com")));
             if !path.ends_with("robots.txt") {
                 assert_eq!(entry.content, "# 文档\n\n<model>gpt</model>\n");
             }
@@ -1662,8 +1701,10 @@ g()
     fn raw_resource_routing_does_not_probe_robots() {
         let transport = RecordingTransport::new(200, "不应读取");
         let options = FetcherOptions {
-            transport: transport.clone(), proxy: Some(String::new()),
-            remote: remote_options("anysearch", "", true), ..FetcherOptions::default()
+            transport: transport.clone(),
+            proxy: Some(String::new()),
+            remote: remote_options("anysearch", "", true),
+            ..FetcherOptions::default()
         };
         let url = "https://raw-any.example/blocked/guide.md";
         let entry = fetch_one(&options, url, &test_plan());
@@ -1675,18 +1716,25 @@ g()
     fn anysearch_422_falls_back_only_when_enabled() {
         for fallback in [false, true] {
             let transport = RecordingTransport::split(
-                (422, r#"{"code":-1,"message":"Unable to extract content from the URL."}"#),
+                (
+                    422,
+                    r#"{"code":-1,"message":"Unable to extract content from the URL."}"#,
+                ),
                 (200, "<html><body><main>直连正文</main></body></html>"),
             );
             let options = FetcherOptions {
-                transport: transport.clone(), proxy: Some(String::new()),
-                remote: remote_options("anysearch", "", fallback), ..FetcherOptions::default()
+                transport: transport.clone(),
+                proxy: Some(String::new()),
+                remote: remote_options("anysearch", "", fallback),
+                ..FetcherOptions::default()
             };
             let url = format!("https://anysearch-422-{fallback}.example/page");
             let entry = fetch_one(&options, &url, &test_plan());
             assert_eq!(entry.error.is_none(), fallback);
             assert_eq!(transport.urls().contains(&url), fallback);
-            if fallback { assert!(entry.content.contains("直连正文")); }
+            if fallback {
+                assert!(entry.content.contains("直连正文"));
+            }
         }
     }
 
@@ -1694,7 +1742,8 @@ g()
     fn anysearch_raw_html_requests_keep_the_original_markup() {
         let html = "<html><body><main>原始正文</main></body></html>";
         let transport = RecordingTransport::split(
-            (200, r#"{"code":0,"data":{"content":"清洗后正文"}}"#), (200, html),
+            (200, r#"{"code":0,"data":{"content":"清洗后正文"}}"#),
+            (200, html),
         );
         let options = FetcherOptions {
             transport: transport.clone(),
@@ -1707,7 +1756,10 @@ g()
         let entry = fetch_one(&options, "https://raw-html.example/page", &plan);
         assert!(entry.error.is_none(), "{:?}", entry.error);
         assert_eq!(entry.content, html);
-        assert!(!transport.urls().iter().any(|target| target.contains("api.anysearch.com")));
+        assert!(!transport
+            .urls()
+            .iter()
+            .any(|target| target.contains("api.anysearch.com")));
     }
 
     /// 远程成功时，正文与标题都来自接口，且不再走本地 HTML 提取。
@@ -1732,14 +1784,18 @@ g()
         assert!(entry.error.is_none(), "{:?}", entry.error);
         assert_eq!(entry.content, "接口给的正文");
         assert_eq!(entry.status, 200);
-        assert_eq!(transport.urls(), vec![crate::tools::fetch_engines::TAVILY_ENDPOINT]);
+        assert_eq!(
+            transport.urls(),
+            vec![crate::tools::fetch_engines::TAVILY_ENDPOINT]
+        );
     }
 
     /// 远程失败且允许回落：改走本地直连，最终仍能拿到正文。
     #[test]
     fn a_remote_failure_falls_back_to_local_fetching() {
         let page = "<html><head><title>本地页</title></head><body><main><p>本地抓到的正文</p></main></body></html>";
-        let transport = RecordingTransport::split((401, r#"{"error":"Invalid API key"}"#), (200, page));
+        let transport =
+            RecordingTransport::split((401, r#"{"error":"Invalid API key"}"#), (200, page));
         let options = FetcherOptions {
             transport: transport.clone(),
             proxy: Some(String::new()),
@@ -1752,7 +1808,11 @@ g()
         assert_eq!(urls[0], crate::tools::fetch_engines::TAVILY_ENDPOINT);
         assert_eq!(urls[1], url, "失败后应回落本地：{urls:?}");
         assert!(entry.error.is_none(), "回落后不该报错：{:?}", entry.error);
-        assert!(entry.content.contains("本地抓到的正文"), "{}", entry.content);
+        assert!(
+            entry.content.contains("本地抓到的正文"),
+            "{}",
+            entry.content
+        );
         assert_eq!(entry.title, "本地页");
     }
 
@@ -1770,7 +1830,10 @@ g()
         let error = entry.error.expect("应当报错");
         assert!(error.contains("HTTP 401"), "{error}");
         assert!(
-            !transport.urls().iter().any(|url| url == "https://example.com/a"),
+            !transport
+                .urls()
+                .iter()
+                .any(|url| url == "https://example.com/a"),
             "不该回落本地：{:?}",
             transport.urls()
         );
@@ -1812,7 +1875,8 @@ g()
 
     #[test]
     fn keenable_public_fetch_calls_the_api_directly() {
-        let transport = RecordingTransport::new(200, r#"{"title":"页面标题","content":"公开正文"}"#);
+        let transport =
+            RecordingTransport::new(200, r#"{"title":"页面标题","content":"公开正文"}"#);
         let options = FetcherOptions {
             transport: transport.clone(),
             proxy: Some(String::new()),
@@ -1831,7 +1895,11 @@ g()
     #[test]
     fn a_blocked_page_still_reaches_the_api() {
         for fallback in [false, true] {
-            let host = if fallback { "remote-deny-fallback.example" } else { "remote-deny.example" };
+            let host = if fallback {
+                "remote-deny-fallback.example"
+            } else {
+                "remote-deny.example"
+            };
             let transport = RecordingTransport::new(200, r#"{"content":"不该被拦"}"#);
             let options = FetcherOptions {
                 transport: transport.clone(),
@@ -1839,7 +1907,11 @@ g()
                 remote: remote_options("keenable", "", fallback),
                 ..FetcherOptions::default()
             };
-            let entry = fetch_one(&options, &format!("https://{host}/blocked/page"), &test_plan());
+            let entry = fetch_one(
+                &options,
+                &format!("https://{host}/blocked/page"),
+                &test_plan(),
+            );
             assert!(entry.error.is_none(), "{:?}", entry.error);
             assert_eq!(entry.content, "不该被拦");
             assert_eq!(transport.urls().len(), 1, "{:?}", transport.urls());
@@ -1876,7 +1948,8 @@ g()
             entry.content
         );
         assert!(
-            !entry.content.contains("请开启 JavaScript") && !entry.content.contains("Enable JavaScript"),
+            !entry.content.contains("请开启 JavaScript")
+                && !entry.content.contains("Enable JavaScript"),
             "闸门页的安装说明不该被当成结果：{}",
             entry.content
         );
@@ -2082,7 +2155,10 @@ g()
                 status: 200,
                 final_url: request.url.clone(),
                 body: body.into_bytes(),
-                headers: vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())],
+                headers: vec![(
+                    "content-type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                )],
             })
         }
 
@@ -2117,7 +2193,10 @@ g()
         };
         let candidates = options.balanced_candidates();
         assert!(candidates.contains(&"tavily".to_string()), "{candidates:?}");
-        assert!(candidates.contains(&"anysearch".to_string()), "{candidates:?}");
+        assert!(
+            candidates.contains(&"anysearch".to_string()),
+            "{candidates:?}"
+        );
         assert!(!candidates.contains(&"exa".to_string()), "{candidates:?}");
     }
 
@@ -2131,7 +2210,13 @@ g()
             fallback_local: false,
         };
         let candidates = options.balanced_candidates();
-        assert!(candidates.contains(&"anysearch".to_string()), "{candidates:?}");
-        assert!(!candidates.contains(&"tavily".to_string()), "缺凭据的引擎不该参与");
+        assert!(
+            candidates.contains(&"anysearch".to_string()),
+            "{candidates:?}"
+        );
+        assert!(
+            !candidates.contains(&"tavily".to_string()),
+            "缺凭据的引擎不该参与"
+        );
     }
 }

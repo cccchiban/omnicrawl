@@ -450,15 +450,7 @@ mod tests {
     #[test]
     fn workspace_and_temp_are_read_write() {
         let (work, temp) = scratch();
-        let policy = Policy::build(
-            &config(),
-            &work,
-            &temp,
-            5,
-            None,
-            &no_env(),
-        )
-        .existing();
+        let policy = Policy::build(&config(), &work, &temp, 5, None, &no_env()).existing();
         let work_rule = policy
             .fs_rules
             .iter()
@@ -502,10 +494,22 @@ mod tests {
     #[test]
     fn refer_and_truncate_are_cropped_by_abi() {
         assert_eq!(Access::ReadWrite.bits(1) & FS_REFER, 0, "ABI 1 无 REFER");
-        assert_eq!(Access::ReadWrite.bits(1) & FS_TRUNCATE, 0, "ABI 1 无 TRUNCATE");
+        assert_eq!(
+            Access::ReadWrite.bits(1) & FS_TRUNCATE,
+            0,
+            "ABI 1 无 TRUNCATE"
+        );
         assert_ne!(Access::ReadWrite.bits(2) & FS_REFER, 0, "ABI 2 起有 REFER");
-        assert_eq!(Access::ReadWrite.bits(2) & FS_TRUNCATE, 0, "ABI 2 无 TRUNCATE");
-        assert_ne!(Access::ReadWrite.bits(3) & FS_TRUNCATE, 0, "ABI 3 起有 TRUNCATE");
+        assert_eq!(
+            Access::ReadWrite.bits(2) & FS_TRUNCATE,
+            0,
+            "ABI 2 无 TRUNCATE"
+        );
+        assert_ne!(
+            Access::ReadWrite.bits(3) & FS_TRUNCATE,
+            0,
+            "ABI 3 起有 TRUNCATE"
+        );
         // 只读档不该带执行位以外的写位。
         assert_eq!(Access::ReadOnly.bits(5) & FS_WRITE_FILE, 0);
         assert_eq!(Access::ReadOnly.bits(5) & FS_EXECUTE, 0);
@@ -613,8 +617,15 @@ mod tests {
     fn describe_reports_the_actual_strictness() {
         let mut offline = config();
         offline.net_policy = NetPolicy::Offline;
-        let text = Policy::build(&offline, Path::new("/work"), Path::new("/work/tmp"), 10, None, &no_env())
-            .describe(10);
+        let text = Policy::build(
+            &offline,
+            Path::new("/work"),
+            Path::new("/work/tmp"),
+            10,
+            None,
+            &no_env(),
+        )
+        .describe(10);
         // 端口规则不含地址，说"只允许回环"是错的：这里必须说清连回环也一起拒。
         assert!(text.contains("出站 TCP 端口全拒"), "{text}");
         assert!(text.contains("含回环"), "{text}");
@@ -632,7 +643,10 @@ mod tests {
         )
         .describe(5);
         assert!(text.contains("只放行端口"), "{text}");
-        assert!(text.contains("不含地址"), "端口规则不含地址必须写明：{text}");
+        assert!(
+            text.contains("不含地址"),
+            "端口规则不含地址必须写明：{text}"
+        );
         assert!(text.contains("应用层"), "必须说清这是应用层判定：{text}");
         assert!(text.contains("UDP 未受控"), "{text}");
         assert!(!text.contains("断网"), "应用层边界不能说成断网：{text}");
@@ -640,9 +654,15 @@ mod tests {
 
         let mut online = config();
         online.net_policy = NetPolicy::Online;
-        let text =
-            Policy::build(&online, Path::new("/work"), Path::new("/work/tmp"), 5, None, &no_env())
-                .describe(5);
+        let text = Policy::build(
+            &online,
+            Path::new("/work"),
+            Path::new("/work/tmp"),
+            5,
+            None,
+            &no_env(),
+        )
+        .describe(5);
         assert!(text.contains("网络不受约束"), "{text}");
     }
 
@@ -697,10 +717,8 @@ mod tests {
     /// "命令找不到"——完全不知道是沙盒挡的。
     #[test]
     fn discovered_interpreters_reach_the_policy() {
-        let base = std::env::temp_dir().join(format!(
-            "omnicrawl-policy-install-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("omnicrawl-policy-install-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let home = base.join("home");
         let version = home.join(".nvm/versions/node/v20.11.0");
@@ -749,10 +767,8 @@ mod tests {
     /// 绝不能授（里面有 `~/.ssh`、`~/.git-credentials`）。
     #[test]
     fn gitconfig_is_granted_readonly_without_opening_home() {
-        let base = std::env::temp_dir().join(format!(
-            "omnicrawl-policy-gitconfig-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("omnicrawl-policy-gitconfig-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let home = base.join("home");
         std::fs::create_dir_all(&home).expect("应能建");

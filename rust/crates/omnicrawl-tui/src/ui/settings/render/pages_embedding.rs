@@ -28,7 +28,11 @@ pub(super) fn render_embedding_models(frame: &mut Frame, area: Rect, state: &Set
     render_pane_tail(
         frame,
         tail,
-        state.status(),
+        if state.status().is_empty() && state.embedding_form().is_none() {
+            "开启嵌入后，记忆正文将分块发送至所选嵌入渠道。"
+        } else {
+            state.status()
+        },
         state.pane_hint(),
         theme::rich_style(theme::TEXT_MUTED),
     );

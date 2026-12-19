@@ -101,10 +101,7 @@ mod tests {
             120,
             "未显式指定时 shell 默认 120 秒"
         );
-        assert_eq!(
-            call_timeout_seconds("powershell", &empty, 120, 600),
-            120
-        );
+        assert_eq!(call_timeout_seconds("powershell", &empty, 120, 600), 120);
         assert_eq!(
             call_timeout_seconds("bash", &empty, 300, 600),
             300,
@@ -158,7 +155,11 @@ mod tests {
         ];
         for value in cases {
             let arguments = args(json!({"command": "x", "timeout_seconds": value}));
-            assert_eq!(explicit_timeout_seconds(&arguments), None, "应拒绝：{value}");
+            assert_eq!(
+                explicit_timeout_seconds(&arguments),
+                None,
+                "应拒绝：{value}"
+            );
             assert_eq!(
                 call_timeout_seconds("bash", &arguments, 120, 600),
                 120,

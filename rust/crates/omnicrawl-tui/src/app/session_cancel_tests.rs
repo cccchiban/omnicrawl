@@ -374,3 +374,28 @@ fn normal_submission_refreshes_review_user_intent() {
     assert_eq!(app.review_context.user_intent_summary, "清理临时文件");
     assert!(app.pending_turn_submit.is_some());
 }
+
+#[test]
+fn startup_transition_preserves_first_key_and_paste() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    for (event, expected) in [
+        (
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            "x",
+        ),
+        (Event::Paste("第一段文字".to_owned()), "第一段文字"),
+    ] {
+        let mut app = app();
+        app.set_viewport(Rect::new(0, 0, 120, 32));
+        let start = Instant::now();
+        assert!(app.start_startup_transition(start));
+        assert!(app.needs_redraw());
+        app.tick_startup_transition(start + Duration::from_millis(320));
+        assert!(app.needs_redraw());
+        app.handle_event(event);
+        assert!(!app.state.startup_transition_active());
+        assert!(app.needs_redraw());
+        assert_eq!(app.state.composer.text(), expected);
+    }
+}

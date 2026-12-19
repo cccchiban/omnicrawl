@@ -31,13 +31,15 @@ const RULE_WIDTH: usize = 16;
 const RULE_MIN_WIDTH: usize = 8;
 const RULE_MAX_WIDTH: usize = 200;
 const QUOTE_PREFIX: &str = "│ ";
-/// 表格列间竖线；表头下面铺一行横线。
-const TABLE_SEPARATOR: &str = " │ ";
-const TABLE_JOINT: &str = "─┼─";
-/// 单列最小宽度：收紧后仍要能看清是哪一列。
-const TABLE_MIN_COLUMN: usize = 5;
-/// 表格收紧的迭代上限：每轮按最宽列均摊，正常一两次就收敛。
-const TABLE_SHRINK_ROUNDS: usize = 32;
+/// 表格框线字形：单线框四角、接头与竖线；横线沿用 [`RULE_GLYPH`]。
+const TABLE_BAR: &str = "│";
+const TABLE_TOP: [char; 3] = ['┌', '┬', '┐'];
+const TABLE_MIDDLE: [char; 3] = ['├', '┼', '┤'];
+const TABLE_BOTTOM: [char; 3] = ['└', '┴', '┘'];
+/// 单元格左右各留的空白列数；窄屏连最小列宽都放不下时先去它。
+const TABLE_PADDING: usize = 1;
+/// 收紧后的单列最小内容宽度（不含内边距与框线）。
+const TABLE_MIN_COLUMN: usize = 2;
 const TASK_DONE: &str = "☑ ";
 const TASK_TODO: &str = "☐ ";
 
@@ -543,9 +545,11 @@ fn fence_language(kind: &CodeBlockKind<'_>) -> String {
     }
 }
 
-/// 表格：按内容定列宽，知道窗口宽度时按比例收紧，超宽单元格折行显示。
+/// 表格：按内容定列宽，知道窗口宽度时先收紧最长列，超宽单元格折行显示。
 ///
-/// 表格骨架（`│` 与表头下划线）用弱化色，单元格内容保留自己的样式（表头加粗）。
+/// 有空间时画完整单线框（每格左右各留 [`TABLE_PADDING`] 列空白），框线与内边距都计入
+/// 宽度预算，不把短列或小表硬拉满窗口。窄屏先去掉内边距，再放不下最小列宽与框线时
+/// 退化成逐格折行的纯文本（不丢内容）。框线用弱化色，单元格保留自己的样式。
 fn render_table(table: &TableState, width: usize) -> StyledText {
     let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut rendered = StyledText::new();
@@ -554,23 +558,25 @@ fn render_table(table: &TableState, width: usize) -> StyledText {
     }
     let mut widths = vec![1usize; columns];
     for row in &table.rows {
-        for (index, cell) in row.iter().enumerate() {
-            if index < columns {
-                widths[index] = widths[index].max(cell.display_width());
-            }
+        for (column, cell) in widths.iter_mut().zip(row) {
+            *column = (*column).max(cell.display_width());
         }
     }
-    if width != usize::MAX {
-        let separators = text_width(TABLE_SEPARATOR) * columns.saturating_sub(1);
-        let budget = width
-            .saturating_sub(separators)
-            .max(columns * TABLE_MIN_COLUMN);
-        shrink_columns(&mut widths, budget);
+    let budget = width.saturating_sub(columns + 1);
+    let minimum: usize = widths.iter().map(|&w| w.min(TABLE_MIN_COLUMN)).sum();
+    if budget < minimum {
+        return render_table_fallback(table, width);
     }
+    let padding = if budget >= minimum + 2 * columns * TABLE_PADDING {
+        TABLE_PADDING
+    } else {
+        0
+    };
+    shrink_columns(&mut widths, budget - 2 * columns * padding, TABLE_MIN_COLUMN);
+    rendered.push(&border_line(&widths, padding, TABLE_TOP), "dim");
+    let pad = " ".repeat(padding);
     for (row_index, row) in table.rows.iter().enumerate() {
-        if row_index > 0 {
-            rendered.push("\n", "");
-        }
+        rendered.push("\n", "");
         // 每个单元格先各自折成若干行，再按本行最高的一格逐行拼接：
         // 这样短单元格与长单元格在同一物理行上仍然对齐。
         let cells: Vec<Vec<StyledText>> = widths
@@ -590,51 +596,76 @@ fn render_table(table: &TableState, width: usize) -> StyledText {
                 rendered.push("\n", "");
             }
             for (index, column_lines) in cells.iter().enumerate() {
-                if index > 0 {
-                    rendered.push(TABLE_SEPARATOR, "dim");
-                }
+                rendered.push(TABLE_BAR, "dim");
+                rendered.push(&pad, "");
                 match column_lines.get(line_index) {
                     Some(line) => rendered.append_text(line),
                     None => rendered.push(&" ".repeat(widths[index]), ""),
                 }
+                rendered.push(&pad, "");
             }
+            rendered.push(TABLE_BAR, "dim");
         }
-        // 表头下面铺一行横线，把表头与数据行分开。
-        if row_index + 1 == table.header_rows {
+        if row_index + 1 == table.header_rows && row_index + 1 < table.rows.len() {
             rendered.push("\n", "");
-            for (index, column) in widths.iter().enumerate() {
-                if index > 0 {
-                    rendered.push(TABLE_JOINT, "dim");
+            rendered.push(&border_line(&widths, padding, TABLE_MIDDLE), "dim");
+        }
+    }
+    rendered.push("\n", "");
+    rendered.push(&border_line(&widths, padding, TABLE_BOTTOM), "dim");
+    rendered
+}
+
+/// 框线行：`[左端, 列间接头, 右端]` 配每列宽（加两侧内边距）铺横线。
+fn border_line(widths: &[usize], padding: usize, [left, joint, right]: [char; 3]) -> String {
+    let mut line = String::new();
+    line.push(left);
+    for (index, width) in widths.iter().enumerate() {
+        if index > 0 {
+            line.push(joint);
+        }
+        line.extend(std::iter::repeat_n(RULE_GLYPH, width + 2 * padding));
+    }
+    line.push(right);
+    line
+}
+
+fn render_table_fallback(table: &TableState, width: usize) -> StyledText {
+    let mut rendered = StyledText::new();
+    for cell in table.rows.iter().flatten() {
+        for source in cell.split_lines() {
+            for line in wrap_styled(&source, width.max(1)) {
+                if !rendered.is_empty() {
+                    rendered.push("\n", "");
                 }
-                rendered.push(&RULE_GLYPH.to_string().repeat(*column), "dim");
+                rendered.append_text(&line);
             }
         }
     }
     rendered
 }
 
-/// 列宽收紧：每轮把超出预算的部分均摊到还能再窄的列上，收敛一次就停。
-fn shrink_columns(widths: &mut [usize], budget: usize) {
-    for _ in 0..TABLE_SHRINK_ROUNDS {
-        let total: usize = widths.iter().sum();
-        if total <= budget {
-            return;
+/// 先保留能放下的短列，再将剩余预算均分给长列。
+fn shrink_columns(widths: &mut [usize], budget: usize, min_width: usize) {
+    if widths.iter().sum::<usize>() <= budget {
+        return;
+    }
+    let mut order: Vec<usize> = (0..widths.len()).collect();
+    order.sort_unstable_by_key(|&index| widths[index]);
+    let mut fixed = 0usize;
+    for (position, &index) in order.iter().enumerate() {
+        let remaining = order.len() - position;
+        let available = budget.saturating_sub(fixed);
+        let cap = available / remaining;
+        if widths[index] <= cap {
+            fixed += widths[index];
+            continue;
         }
-        let shrinkable: Vec<usize> = widths
-            .iter()
-            .enumerate()
-            .filter(|(_, width)| **width > TABLE_MIN_COLUMN)
-            .map(|(index, _)| index)
-            .collect();
-        if shrinkable.is_empty() {
-            return;
+        let extra = available % remaining;
+        for (offset, &capped) in order[position..].iter().enumerate() {
+            widths[capped] = (cap + usize::from(offset < extra)).max(min_width);
         }
-        let excess = total - budget;
-        let each = (excess / shrinkable.len()).max(1);
-        for index in shrinkable {
-            let next = widths[index].saturating_sub(each).max(TABLE_MIN_COLUMN);
-            widths[index] = next;
-        }
+        return;
     }
 }
 
@@ -700,8 +731,8 @@ fn wrap_styled(cell: &StyledText, width: usize) -> Vec<StyledText> {
         }
         let mut end = start;
         let mut used = 0usize;
-        // 行内最后一个空白之后的位置：在那里断行能保住词的完整。
-        let mut break_after: Option<usize> = None;
+        let mut break_after = None;
+        let mut overflow = false;
         while end < chars.len() {
             let (ch, _) = &chars[end];
             if *ch == '\n' {
@@ -709,11 +740,16 @@ fn wrap_styled(cell: &StyledText, width: usize) -> Vec<StyledText> {
             }
             let cells = char_width(*ch);
             if used + cells > width {
+                overflow = true;
                 break;
             }
             used += cells;
             end += 1;
-            if ch.is_whitespace() {
+            if ch.is_whitespace()
+                || (cells == 2
+                    && !"（《「『【“‘".contains(*ch)
+                    && !chars.get(end).is_some_and(|(next, _)| "，。！？、：；）》」』】”’".contains(*next)))
+            {
                 break_after = Some(end);
             }
         }
@@ -721,11 +757,7 @@ fn wrap_styled(cell: &StyledText, width: usize) -> Vec<StyledText> {
         if end == start {
             end = start + 1;
         }
-        // 只在行中间断开时回退到空白处；行尾的空白不必回退。
-        let cut = match break_after {
-            Some(at) if at > start && at < end => at,
-            _ => end,
-        };
+        let cut = if overflow { break_after.unwrap_or(end) } else { end };
         let mut piece = StyledText::new();
         for (ch, style) in &chars[start..cut] {
             piece.push(&ch.to_string(), style);
@@ -782,6 +814,41 @@ pub fn uniform_gray_with_width(markdown: &str, width: usize) -> StyledText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 表格输出的非空物理行（末尾换行切出的空行不算表格行）。
+    fn table_lines(text: &StyledText) -> Vec<String> {
+        text.plain()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn table_widest(text: &StyledText) -> usize {
+        text.plain().lines().map(text_width).max().unwrap_or(0)
+    }
+
+    /// 去掉空白与框线后剩下的单元格文本，用来校验内容一个字符都没丢。
+    fn table_content(text: &StyledText) -> String {
+        const FRAME: &str = "┌─┬┐├┼┤└┴┘│";
+        text.plain()
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && !FRAME.contains(*ch))
+            .collect()
+    }
+
+    /// 一行里所有竖线的显示列位置（按显示宽度算，中文不能按字节偏移）。
+    fn bar_positions(line: &str) -> Vec<usize> {
+        let mut column = 0usize;
+        let mut positions = Vec::new();
+        for ch in line.chars() {
+            if ch == '│' {
+                positions.push(column);
+            }
+            column += char_width(ch);
+        }
+        positions
+    }
 
     #[test]
     fn plain_paragraph_becomes_one_line() {
@@ -1014,22 +1081,37 @@ mod tests {
     }
 
     #[test]
-    fn tables_render_as_aligned_columns() {
+    fn table_uses_complete_box_frame_with_padding() {
         let rendered = render_markdown("| 名称 | 值 |\n| --- | --- |\n| a | 1 |\n| bb | 22 |");
-        let plain = rendered.plain();
-        let lines: Vec<&str> = plain.lines().filter(|line| !line.trim().is_empty()).collect();
-        assert_eq!(lines.len(), 4, "表头 + 分隔 + 两行数据：{plain:?}");
-        assert!(lines[0].contains("名称"), "{plain:?}");
-        assert!(lines[0].contains("值"), "{plain:?}");
-        assert!(lines[1].contains('─'), "表头下要有横线：{plain:?}");
-        // 同一列的内容要对齐到相同的起始列。
-        let column_of = |line: &str| line.find('│').map(|index| index);
+        let lines = table_lines(&rendered);
         assert_eq!(
-            column_of(lines[2]),
-            column_of(lines[3]),
-            "数据行的列位置应当一致：{plain:?}"
+            lines,
+            vec![
+                "┌──────┬────┐",
+                "│ 名称 │ 值 │",
+                "├──────┼────┤",
+                "│ a    │ 1  │",
+                "│ bb   │ 22 │",
+                "└──────┴────┘",
+            ],
+            "完整单线框、每格两侧各 1 空格、正文行之间无横线"
         );
-        assert!(lines[2].contains('a') && lines[2].contains('1'), "{plain:?}");
+        // 所有物理行（含框线行）显示宽度一致，且等于自然内容宽 + 内边距 + 框线。
+        let widths: Vec<usize> = lines.iter().map(|line| text_width(line)).collect();
+        assert!(widths.iter().all(|width| *width == 13), "各行等宽：{widths:?}");
+        // 框线用弱化色，不抢正文。
+        let border = rendered
+            .spans()
+            .iter()
+            .find(|span| span.text.contains('┌'))
+            .expect("上框线应被渲染");
+        assert!(border.style.contains("dim"), "框线应为弱化色：{border:?}");
+        let bar = rendered
+            .spans()
+            .iter()
+            .find(|span| span.text == TABLE_BAR)
+            .expect("竖线应被渲染");
+        assert!(bar.style.contains("dim"), "竖线应为弱化色：{bar:?}");
     }
 
     #[test]
@@ -1054,15 +1136,8 @@ mod tests {
         let markdown = "| 项目 | 说明 |\n| --- | --- |\n| 甲 | 一段非常长的说明文字 |";
         let wide = render_markdown_with_width(markdown, 80);
         let narrow = render_markdown_with_width(markdown, 24);
-        let widest = |text: &StyledText| {
-            text.plain()
-                .lines()
-                .map(text_width)
-                .max()
-                .unwrap_or(0)
-        };
-        assert!(widest(&wide) <= 80);
-        assert!(widest(&narrow) <= 24, "窄窗口下表格要收进来");
+        assert!(table_widest(&wide) <= 80);
+        assert!(table_widest(&narrow) <= 24, "窄窗口下表格要收进来");
         // 内容超出列宽要换行，而不是拿 `…` 省略掉。
         let plain = narrow.plain();
         assert!(
@@ -1116,57 +1191,49 @@ mod tests {
         for word in ["alpha", "beta", "gamma", "delta"] {
             assert!(plain.contains(word), "单词 {word} 不该被拆开：{plain:?}");
         }
+        // 尾行放得下剩余内容时不能回退到前面的空格再断一次。
+        assert!(
+            plain.lines().any(|line| line.contains("gamma delta")),
+            "尾行应把 gamma delta 留在同一行：{plain:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_styled_keeps_fitting_tail_on_one_line() {
+        let cell = StyledText::styled("aa bb cc dd", "");
+        let lines: Vec<String> = wrap_styled(&cell, 8)
+            .iter()
+            .map(StyledText::plain)
+            .collect();
+        assert_eq!(lines, vec!["aa bb ", "cc dd"], "尾行能放下时不该回退断词");
     }
 
     #[test]
     fn wrapped_cells_keep_rows_in_column() {
         // 一格折成两行时，同一行的其他格要跟着占两行，竖线才对得齐。
         let markdown = "| 名 | 说明 |\n| --- | --- |\n| 甲 | 一二三四五六七八九十 |\n| 乙 | 短 |";
-        let rendered = render_markdown_with_width(markdown, 20);
-        let plain = rendered.plain();
-        // 不能 trim_end：行尾空格是补齐列宽的一部分，去掉它就等于不校验对齐。
-        let lines: Vec<&str> = plain
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        // 表头 + 分隔线 + 数据行（第一行两物理行、第二行一行）至少 5 行。
-        assert!(lines.len() >= 5, "长内容应折成多行：{lines:?}");
-        let widths: Vec<usize> = lines.iter().map(|line| text_width(line)).collect();
-        assert!(
-            widths.windows(2).all(|pair| pair[0] == pair[1]),
-            "折行后每行仍应等宽：{widths:?} / {lines:?}"
-        );
+        let rows = table_lines(&render_markdown_with_width(markdown, 20));
+        assert_eq!(rows.len(), 7, "{rows:?}");
+        assert!(rows.iter().all(|row| text_width(row) == 20));
+        assert_eq!(bar_positions(&rows[4]), bar_positions(&rows[3]));
+        assert!(rows[4].contains("六七八九十"));
     }
 
     #[test]
     fn table_columns_are_padded_to_equal_width() {
         // 同列内容长短不同也要补齐成同一列宽，否则竖线会歪。
         let rendered = render_markdown("| a | b |\n| --- | --- |\n| 甲 | 1 |\n| 乙乙 | 22 |");
-        let rows: Vec<String> = rendered
-            .plain()
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::to_string)
-            .collect();
-        assert!(rows.len() >= 4, "{rows:?}");
+        let rows = table_lines(&rendered);
+        assert!(rows.len() >= 6, "{rows:?}");
         // 竖线所在列按**显示列**算，不能按字节偏移（中文是多字节）。
-        let separator_column = |row: &str| {
-            row.chars()
-                .take_while(|ch| *ch != '│')
-                .map(char_width)
-                .sum::<usize>()
-        };
-        let columns: Vec<usize> = rows
-            .iter()
-            .filter(|row| row.contains('│'))
-            .map(|row| separator_column(row))
-            .collect();
-        assert!(columns.len() >= 3, "{rows:?}");
-        assert!(
-            columns.windows(2).all(|pair| pair[0] == pair[1]),
-            "竖线应逐行对齐在同一列：{rows:?} -> {columns:?}"
-        );
-        // 各行显示宽度也必须一致（补齐到整列）。
+        let expected = bar_positions(&rows[1]);
+        assert_eq!(expected, vec![0, 7, 12], "自然列宽应为 4 与 2：{rows:?}");
+        let content_rows: Vec<&String> = rows.iter().filter(|row| row.contains('│')).collect();
+        assert_eq!(content_rows.len(), 3, "表头加两行数据：{rows:?}");
+        for row in content_rows {
+            assert_eq!(bar_positions(row), expected, "竖线应逐行对齐：{rows:?}");
+        }
+        // 各行显示宽度也必须一致（补齐到整列再加框线与内边距）。
         let widths: Vec<usize> = rows.iter().map(|row| text_width(row)).collect();
         assert!(
             widths.windows(2).all(|pair| pair[0] == pair[1]),
@@ -1178,13 +1245,119 @@ mod tests {
     fn table_respects_column_alignment() {
         // 左对齐列的补白在右、右对齐列的补白在左：同一行里能看出两列朝向不同。
         let rendered = render_markdown("| h1 | h2 |\n| :-- | --: |\n| a | b |");
+        let lines = table_lines(&rendered);
+        assert_eq!(lines[1], "│ h1 │ h2 │");
+        assert_eq!(
+            lines[3], "│ a  │  b │",
+            "左对齐贴左、右对齐贴右：{:?}",
+            rendered.plain()
+        );
+    }
+
+    #[test]
+    fn chinese_table_keeps_short_first_column_and_wraps_long_cells() {
+        let long = "手工纺纱是主要有偿职业。".repeat(10);
+        let markdown = format!(
+            "| 维度 | 变化 |\n| --- | --- |\n| 被替代的群体 | {long} |\n| 替代规模（棉纺） | 约 37,000 |"
+        );
+        for width in [40, 60, 100, 144] {
+            let rendered = render_markdown_with_width(&markdown, width);
+            let rows = table_lines(&rendered);
+            assert!(rows.iter().all(|row| text_width(row) == width));
+            for row in rows.iter().filter(|row| row.starts_with('│')) {
+                assert_eq!(bar_positions(row), [0, 19, width - 1], "{row}");
+            }
+            assert_eq!(
+                table_content(&rendered),
+                format!("维度变化被替代的群体{long}替代规模（棉纺）约37,000")
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_text_wraps_between_chinese_characters() {
+        let cell = StyledText::styled("15% 的妇女与儿童，靠纺纱为业。", "");
+        let lines = wrap_styled(&cell, 16);
+        assert_eq!(lines[0].plain(), "15% 的妇女与儿");
+        assert_eq!(lines[1].plain(), "童，靠纺纱为业。");
+    }
+
+    #[test]
+    fn small_table_keeps_natural_width_without_stretching() {
+        let rendered =
+            render_markdown_with_width("| a | b |\n| --- | --- |\n| 1 | 2 |", 100);
+        let lines = table_lines(&rendered);
+        let width = text_width(&lines[0]);
+        assert_eq!(width, 9, "内容 2 + 竖线 3 + 内边距 4：{lines:?}");
+        assert!(width < 100, "小表不该被硬拉满窗口：{lines:?}");
+        assert!(lines.iter().all(|line| text_width(line) == width), "{lines:?}");
+    }
+
+    #[test]
+    fn narrow_table_drops_padding_before_falling_back() {
+        let markdown = "| 甲 | 乙 |\n| --- | --- |\n| a | b |";
+        // 11 格刚好放得下内边距，保留每格两侧 1 空格。
+        let padded = render_markdown_with_width(markdown, 11);
+        let padded_lines = table_lines(&padded);
+        assert_eq!(padded_lines[1], "│ 甲 │ 乙 │");
+        assert!(padded_lines.iter().all(|line| text_width(line) == 11));
+
+        // 10 格放不下带内边距的最小表：先去内边距，仍不拉伸到窗口宽。
+        let bare = render_markdown_with_width(markdown, 10);
+        let bare_lines = table_lines(&bare);
+        assert_eq!(bare_lines[1], "│甲│乙│", "窄屏先去内边距：{bare_lines:?}");
+        assert_eq!(bare_lines[3], "│a │b │", "{bare_lines:?}");
+        assert!(
+            bare_lines.iter().all(|line| text_width(line) == 7),
+            "保留自然宽度：{bare_lines:?}"
+        );
+    }
+
+    #[test]
+    fn ultra_narrow_table_falls_back_to_plain_wrapped_lines() {
+        let description = "一段很长的说明文字用来验证退化展示不会丢失任何内容";
+        let markdown = format!(
+            "| 维度 | 变化 |\n| --- | --- |\n| 被替代的群体 | {description} |"
+        );
+        let width = 6;
+        let rendered = render_markdown_with_width(&markdown, width);
         let plain = rendered.plain();
-        let row = plain
-            .lines()
-            .find(|line| line.starts_with('a'))
-            .expect("数据行应被渲染");
-        assert!(row.starts_with('a'), "左对齐列内容贴左：{row:?}");
-        assert!(row.ends_with('b'), "右对齐列内容贴右：{row:?}");
+        assert!(
+            !plain.contains('┌') && !plain.contains('│') && !plain.contains('└'),
+            "退化展示不再画框：{plain:?}"
+        );
+        assert!(!plain.contains('…'), "退化展示也不省略：{plain:?}");
+        for line in plain.lines().filter(|line| !line.trim().is_empty()) {
+            assert!(text_width(line) <= width, "每行不超过窗口：{line:?}");
+        }
+        let content: String = plain.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for expected in ["维度", "变化", "被替代的群体", description] {
+            assert!(content.contains(expected), "内容 {expected} 不能丢：{plain:?}");
+        }
+    }
+
+    #[test]
+    fn shrink_columns_caps_longest_columns_first() {
+        let mut mixed = [5, 41, 39];
+        shrink_columns(&mut mixed, 50, TABLE_MIN_COLUMN);
+        assert_eq!(mixed, [5, 22, 23]);
+        let mut floor = [1, 10, 10];
+        shrink_columns(&mut floor, 5, TABLE_MIN_COLUMN);
+        assert_eq!(floor, [1, 2, 2]);
+    }
+
+    #[test]
+    fn wrapped_table_cells_keep_inline_styles() {
+        let markdown = "| 说明 |\n| --- |\n| 前面 `worklog` 后面还有很长的说明文字 |";
+        let rendered = render_markdown_with_width(markdown, 20);
+        let code: String = rendered
+            .spans()
+            .iter()
+            .filter(|span| span.style.contains("cyan"))
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(code, "worklog");
+        assert!(table_content(&rendered).contains("后面还有很长的说明文字"));
     }
 
     #[test]

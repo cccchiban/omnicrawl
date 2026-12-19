@@ -52,8 +52,8 @@ pub mod registry;
 pub mod sample;
 pub mod skills;
 pub mod suggestion;
-pub mod tls_transport;
 pub mod timing;
+pub mod tls_transport;
 pub mod tts;
 pub mod web_rank;
 pub mod web_search;
@@ -75,7 +75,6 @@ pub use error::{ToolError, ToolOutcome};
 pub use fetch_engines::{remote_fetch_options_from_config, RemoteFetchOptions};
 pub use fetcher::{fetch_batch, tls_session_cache_from_config, FetchBatch, FetcherOptions};
 pub use image_gen::{image_gen_options_from_config, ImageGenOptions};
-pub use worklog::WorklogBase;
 pub use memory::MemoryOptions;
 pub use monitor::MonitorManager;
 pub use paths::WorkspacePaths;
@@ -85,11 +84,12 @@ pub use suggestion::{
     suggest_options_from_config, suggestion_lines, KeywordChannel, KeywordClient, SkillSource,
     SuggestKeywords, SuggestOptions, SKILL_SUGGESTION_PREFIX,
 };
-pub use tls_transport::TlsWebTransport;
 pub use timing::{
     call_timeout_seconds, deadline_after_seconds, explicit_timeout_seconds, is_shell_tool,
     tool_interrupted_result, DEFAULT_SHELL_TIMEOUT_SECONDS,
 };
+pub use tls_transport::TlsWebTransport;
 pub use tts::{tts_backend, TtsOptions};
 pub use web_search::{web_search_options_from_config, WebSearchOptions};
 pub use web_transport::{WebError, WebErrorKind, WebRequest, WebResponse, WebTransport};
+pub use worklog::WorklogBase;

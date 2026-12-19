@@ -55,12 +55,19 @@ impl AppState {
             self.refresh.bump_conversation();
         }
 
+        /// 只让会话最上方的欢迎块失效：徽标悬停/复位不牵动下方记录块。
+        pub fn touch_welcome(&mut self) {
+            self.refresh.bump_conversation();
+            self.conversation_cache.get_mut().mark_welcome_dirty();
+        }
+
         /// 清空会话视图（`Ctrl+L` 一类命令）：记录、图片预览与计划清单一起丢掉。
         ///
         /// 预览必须同步清掉：记录没了以后没有任何记录引用那些锚点，留着只占内存。
         /// 计划清单同理：它画在输入框上方、属于这一屏的会话现场，视图空了还留着上一段的步骤
         /// 就是自相矛盾（`/new` 之后仍显示旧计划即此）。
         pub fn clear_conversation(&mut self) {
+            self.cancel_startup_transition();
             self.records.clear();
             self.image_previews.get_mut().clear();
             self.todos.clear();
@@ -169,12 +176,43 @@ impl AppState {
                 )
         }
 
-        /// 下一个动画帧的到期时刻距现在还有多久；没有动画在播时返回 `None`。
-        ///
-        /// 欢迎 Logo（含徽标的解密扫描）按固定帧长换帧：事件循环据此精确睡到下一帧，
-        /// 既不会早醒空转，也不会晚到掉帧。
+        /// 重置光标闪烁相位为可见：每次输入或移光标都重新起算。
+        pub fn reset_caret_blink(&mut self) {
+            self.caret_blink_epoch = Instant::now();
+            self.caret_blink_visible = true;
+            self.touch_composer();
+        }
+
+        /// 启动转场、输入光标和底栏取最近的下一帧。
         pub fn next_animation_frame(&self, now: Instant) -> Option<Duration> {
-            self.logo.next_frame_delay(now)
+            let transition = self.startup_transition.next_frame_delay(now);
+            let caret = self.caret_blink_due(now);
+            let mut next = transition.map_or(caret, |transition| transition.min(caret));
+            if self.hud_progress_active() {
+                let frame = Duration::from_millis(crate::ui::hud::PROGRESS_FRAME_MS);
+                let elapsed = now.saturating_duration_since(self.hud_progress_epoch);
+                let phase = elapsed.as_nanos() % frame.as_nanos();
+                next = next.min(Duration::from_nanos((frame.as_nanos() - phase) as u64));
+            }
+            Some(next)
+        }
+
+        fn hud_progress_active(&self) -> bool {
+            self.telemetry.context_window.is_some_and(|limit| self.telemetry.input_tokens < limit)
+        }
+
+        pub(super) fn tick_hud_progress(&mut self, now: Instant) -> bool {
+            if !self.hud_progress_active() {
+                return false;
+            }
+            let frame = now.saturating_duration_since(self.hud_progress_epoch).as_millis() as u64
+                / crate::ui::hud::PROGRESS_FRAME_MS;
+            if frame == self.hud_progress_frame {
+                return false;
+            }
+            self.hud_progress_frame = frame;
+            self.touch_bottom();
+            true
         }
 
         /// 底部单行 HUD 的数据源快照（遥测 + 工作区 + 版本号）。
@@ -203,17 +241,14 @@ impl AppState {
             self.refresh_hud();
         }
 
-        /// 按最新遥测重建底部单行 HUD。
-        ///
-        /// 文本没变时不写回、不标脏：空闲时底部块因此保持干净，事件循环可以整帧跳过绘制。
-        /// 悬停换色不经过这里：渲染层直接把工作区段改成淡黄，文本本身不变。
+        /// 遥测文字和星点动画独立触发底栏重绘。
         pub fn refresh_hud(&mut self) {
             let text = hud_line_text(&self.hud_source());
-            if self.hud_text == text {
-                return;
+            if self.hud_text != text {
+                self.hud_text = text;
+                self.touch_bottom();
             }
-            self.hud_text = text;
-            self.touch_bottom();
+            self.tick_hud_progress(Instant::now());
         }
 
         /// 换到一份空会话时清掉遥测：上下文占用、↑/↓/†与速率都是上一个会话的度量。
@@ -306,6 +341,14 @@ impl AppState {
             }
             // 滚动只换窗口、不动显示行：缓存不用重算，但画面要重画。
             self.touch_conversation_view();
+        }
+
+        /// 直接设定滚动偏移（0 = 贴底，`max_offset` = 最早）；拖动滚动条与跳顶共用。
+        pub(crate) fn set_scroll_from_bottom(&mut self, offset: usize) {
+            if self.scroll_from_bottom != offset {
+                self.scroll_from_bottom = offset;
+                self.touch_conversation_view();
+            }
         }
 
         pub fn scroll_to_bottom(&mut self) {

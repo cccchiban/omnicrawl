@@ -90,6 +90,12 @@ pub fn save_approval_mode(
     save_config_data(env, &data, config_path)
 }
 
+/// 自动审查是否使用当前渠道的 `codex-auto-review`；默认关闭。
+pub const DEFAULT_CODEX_AUTO_REVIEW: bool = false;
+
+/// 自动审查固定模型标识（走当前主渠道）。
+pub const CODEX_AUTO_REVIEW_MODEL: &str = "codex-auto-review";
+
 /// 自动审查使用的独立模型；空串表示沿用主对话模型。
 pub fn load_approval_review_model(
     env: &ConfigEnvironment,
@@ -104,4 +110,33 @@ pub fn load_approval_review_model(
             "配置项 approval.review_model 必须是字符串。",
         )),
     }
+}
+
+/// 从 `config.toml` 读取 `[approval] codex_auto_review`，缺项时默认关闭。
+pub fn load_codex_auto_review(
+    env: &ConfigEnvironment,
+    config_path: Option<&Path>,
+) -> Result<bool, ConfigError> {
+    let data = load_config_data(env, config_path)?;
+    let section = get_section(&data, "approval")?;
+    match section.get("codex_auto_review") {
+        None => Ok(DEFAULT_CODEX_AUTO_REVIEW),
+        Some(Value::Boolean(flag)) => Ok(*flag),
+        Some(_) => Err(ConfigError::new(
+            "配置项 approval.codex_auto_review 必须是布尔值。",
+        )),
+    }
+}
+
+/// 写入 `[approval] codex_auto_review`，只改目标键，保留审批模式与其他字段。
+pub fn save_codex_auto_review(
+    env: &ConfigEnvironment,
+    enabled: bool,
+    config_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    let mut data = load_config_data(env, config_path)?;
+    let mut section = get_section(&data, "approval")?;
+    section.insert("codex_auto_review".to_string(), Value::Boolean(enabled));
+    data.insert("approval".to_string(), Value::Table(section));
+    save_config_data(env, &data, config_path)
 }

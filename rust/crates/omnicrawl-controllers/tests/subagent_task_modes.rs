@@ -52,6 +52,58 @@ fn list_keeps_running_completed_failed_and_cancelled_tasks() {
 }
 
 #[test]
+fn cancel_mixed_batch_reports_cancelling_until_running_task_exits() {
+    let manager = SubAgentTaskManager::new(60.0, 1);
+    let (started, running) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    manager
+        .spawn(
+            "owner",
+            "session",
+            &[
+                SubAgentTaskSpec::new("run", "运行中", "review", "mix"),
+                SubAgentTaskSpec::new("queued", "排队中", "review", "mix"),
+            ],
+            Arc::new(move |spec, _| {
+                started.send(spec.task_id.clone()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(running.recv_timeout(Duration::from_secs(2)).unwrap(), "run");
+    let result = manager.cancel("owner", Some("session"), None, Some("mix"));
+    assert_eq!(result["status"], "cancelling");
+    assert_eq!(result["cancelled_count"], 1);
+    let terminal = |id| manager.target_is_terminal("owner", "session", id, Some("mix"));
+    assert_eq!(terminal(Some("queued")), Some(true));
+    assert_eq!(terminal(None), Some(false));
+    assert_eq!(
+        manager.target_is_terminal("other", "session", None, Some("mix")),
+        None
+    );
+    assert_eq!(
+        manager.target_is_terminal("owner", "other", Some("run"), None),
+        None
+    );
+    release.send(()).unwrap();
+    assert!(manager.wait_for_idle("owner", Some("session"), 2.0));
+    assert_eq!(terminal(None), Some(true));
+    let notices = manager.drain_notifications("owner", Some("session"));
+    assert_eq!(notices.len(), 2);
+    assert!(notices.iter().all(|item| item["status"] == "cancelled"));
+    assert_eq!(
+        manager.cancel("owner", Some("session"), None, Some("mix"))["status"],
+        "already_terminal"
+    );
+}
+
+#[test]
 fn background_arguments_have_types_and_respect_the_permission_gate() {
     let registry = AgentDefinitionRegistry::with_located_builtin(None);
     let config = SubAgentConfig { allow_background: false, ..SubAgentConfig::default() };

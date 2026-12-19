@@ -36,12 +36,19 @@ pub fn panel_height(state: &AppState, width: u16) -> u16 {
         .max(escape_panel_height(state))
 }
 
-/// 跳出沙盒授权面板高度：标题 + 命令 + 倒计时 + 按键提示。
+/// 跳出沙盒授权面板高度：标题 + 原因 + Shell + 待执行命令（含诊断命令）+ 倒计时 + 三选项。
 fn escape_panel_height(state: &AppState) -> u16 {
-    if state.escape_approval.is_some() {
-        5
-    } else {
-        0
+    match state.escape_approval.as_ref() {
+        Some(panel) => {
+            let diagnostic = if panel.diagnostic_command.is_empty() {
+                0
+            } else {
+                1
+            };
+            // 原因、Shell、主命令、可选诊断命令、倒计时、按键提示、上下边框。
+            9 + diagnostic
+        }
+        None => 0,
     }
 }
 
@@ -121,7 +128,7 @@ pub fn render_panel(frame: &mut Frame, area: Rect, state: &AppState, width: u16)
         return;
     }
     if let Some(panel) = &state.escape_approval {
-        render_escape_approval(frame, area, panel, width);
+        render_escape_approval(frame, area, panel, state.escape_scroll);
         return;
     }
     render_tool_panel(frame, area, state, width);
@@ -131,28 +138,28 @@ fn render_escape_approval(
     frame: &mut Frame,
     area: Rect,
     panel: &crate::state::EscapeApprovalPanel,
-    width: u16,
+    scroll: usize,
 ) {
-    let inner = width.saturating_sub(4).max(1) as usize;
-    let lines = vec![
-        Line::from(vec![
-            Span::raw("模型请求跳出沙盒执行 "),
-            Span::styled(fit(&panel.command, inner), Style::new().fg(Color::Yellow)),
-        ]),
-        Line::raw(format!("{} 秒后按超时拒绝", panel.remaining_seconds)),
-        Line::styled(
-            "[Y] 批准（仅本次命令，下次需重新授权）    [N] 拒绝",
-            Style::new()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        ),
-    ];
+    let width = area.width.saturating_sub(2).max(1) as usize;
+    let height = area.height.saturating_sub(5) as usize;
+    let mut text = format!(
+        "原因：{}\nShell：{}\n待执行命令：{}",
+        panel.reason, panel.shell, panel.command
+    );
+    if !panel.diagnostic_command.is_empty() {
+        text.push_str(&format!("\n诊断命令：{}", panel.diagnostic_command));
+    }
+    let rows = wrap_display(&text, width);
+    let start = scroll.min(rows.len().saturating_sub(height));
+    let mut lines: Vec<_> = rows.iter().skip(start).take(height)
+        .map(|line| Line::styled(line.as_str(), Style::new().fg(Color::Yellow))).collect();
+    if rows.len() > height {
+        lines.push(Line::raw(format!("↑↓ 查看  {}–{} / {}    Home 回顶部", start + 1, start + height, rows.len())));
+    }
+    lines.push(Line::raw(format!("总是允许仅限本工作区当前会话、同 Shell、精确命令组合 · {} 秒后拒绝", panel.remaining_seconds)));
+    lines.push(Line::styled("[Y] 允许一次  [A] 总是允许  [N] 不允许", Style::new().add_modifier(Modifier::BOLD)));
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .title("跳出沙盒授权")
-                .border_style(Style::new().fg(Color::Yellow)),
-        ),
+        Paragraph::new(lines).block(Block::bordered().title("沙盒外执行").border_style(Style::new().fg(Color::Yellow))),
         area,
     );
 }
@@ -366,6 +373,26 @@ mod tests {
         // 两者可能同时存在（沙盒里的命令在跑，回合又推进到一个需确认的调用），
         // 取较高者，不能因为其中一块更矮就把另一块挤掉。
         assert_eq!(panel_height(&state, 60), tool_only.max(5));
+    }
+
+    /// 跳出沙盒授权面板要同时装下原因、Shell、主命令、可选诊断命令、倒计时与三选项。
+    #[test]
+    fn escape_approval_panel_height_reserves_reason_shell_and_commands() {
+        let mut state = new_state();
+        let mut panel = crate::state::EscapeApprovalPanel {
+            id: 9,
+            reason: "命令 cargo build 需要访问沙盒外的工具链或缓存目录".to_string(),
+            shell: "bash".to_string(),
+            command: "cargo build --release".to_string(),
+            diagnostic_command: String::new(),
+            remaining_seconds: 45,
+        };
+        state.escape_approval = Some(panel.clone());
+        let without_diagnostic = panel_height(&state, 80);
+        assert_eq!(without_diagnostic, 9);
+        panel.diagnostic_command = "cargo --version".to_string();
+        state.escape_approval = Some(panel);
+        assert_eq!(panel_height(&state, 80), without_diagnostic + 1);
     }
 
     #[test]

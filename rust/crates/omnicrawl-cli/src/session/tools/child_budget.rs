@@ -19,7 +19,7 @@ use omnicrawl_controllers::context_compaction::estimate_value_tokens;
 /// 请求前触发裁剪的窗口占比：与 `[context_compaction].trigger_context_percent` 的默认档一致。
 pub const DEFAULT_TRIGGER_PERCENT: f64 = 80.0;
 
-/// 至少保留的最近消息条数（按「一轮 = 一条 assistant + 其后的 tool 结果」计）。
+/// 至少保留的最近消息条数，边界落在工具结果中时保留整批。
 pub const DEFAULT_KEEP_RECENT_TURNS: usize = 4;
 
 /// 裁剪结果：新消息列表与本轮裁掉的条数。
@@ -79,31 +79,29 @@ pub fn trim_to_budget(
     target_tokens: i64,
     keep_recent_turns: usize,
 ) -> TrimOutcome {
-    let unchanged = |dropped| TrimOutcome {
-        messages: messages.to_vec(),
-        dropped,
-    };
-    if target_tokens <= 0 {
-        return unchanged(0);
-    }
-    let keep = keep_recent_turns.max(1);
-    let protected = protected_indexes(messages, keep);
-
     let mut current = messages.to_vec();
-    let mut dropped = 0;
-    while request_tokens(system_prompt, context_messages, tools, &current) > target_tokens {
-        let Some(index) = first_droppable(&current, &protected) else {
+    let keep = keep_recent_turns.max(1);
+    while target_tokens > 0
+        && request_tokens(system_prompt, context_messages, tools, &current) > target_tokens
+    {
+        let start = usize::from(current.first().and_then(role_of) == Some("user"));
+        let Some(first) = current.get(start) else {
             break;
         };
-        current.remove(index);
-        dropped += 1;
-    }
-    if dropped == 0 {
-        return unchanged(0);
+        let mut end = start + 1;
+        if role_of(first) == Some("assistant") {
+            while current.get(end).and_then(role_of) == Some("tool") {
+                end += 1;
+            }
+        }
+        if current.len() - end < keep {
+            break;
+        }
+        current.drain(start..end);
     }
     TrimOutcome {
+        dropped: messages.len() - current.len(),
         messages: current,
-        dropped,
     }
 }
 
@@ -133,49 +131,8 @@ pub fn reduce_after_overflow<'a>(
         return relaxed;
     }
 
-    // 常规口径腾不出空间：只剩「任务指令 + 最后一条」。工具配对由出站前的
-    // `repair_tool_pairing` 收尾，因此这里允许切在批次中间。
-    let protected = protected_indexes(messages, 0);
-    let mut current = messages.to_vec();
-    let mut dropped = 0;
-    while current.len() > protected.len().max(1) {
-        let Some(index) = first_droppable(&current, &protected) else {
-            break;
-        };
-        current.remove(index);
-        dropped += 1;
-    }
-    let _ = tools;
-    TrimOutcome {
-        messages: current,
-        dropped,
-    }
-}
-
-/// 不可裁剪的下标集合：子任务指令与最近若干轮。
-fn protected_indexes(messages: &[Value], keep_recent_turns: usize) -> Vec<usize> {
-    let mut protected: Vec<usize> = Vec::new();
-    // 任务指令：第一条 user 消息。子回合的 `messages` 以后者开头，但 fork 上下文
-    // 可能是父会话快照，因此按「第一条 user」而不是固定下标取。
-    if let Some(index) = messages
-        .iter()
-        .position(|message| role_of(message) == Some("user"))
-    {
-        protected.push(index);
-    }
-    // 最近 `keep_recent_turns` 条消息原样保留：它们是子代理此刻正在用的观察。
-    if keep_recent_turns > 0 {
-        let start = messages.len().saturating_sub(keep_recent_turns);
-        protected.extend(start..messages.len());
-    }
-    protected.sort_unstable();
-    protected.dedup();
-    protected
-}
-
-/// 第一条可裁的消息下标：跳过受保护项，且始终从最旧的一端取。
-fn first_droppable(messages: &[Value], protected: &[usize]) -> Option<usize> {
-    (0..messages.len()).find(|index| !protected.contains(index))
+    // 出站配对会移除孤立结果，最后一次工具调用必须和观察一起保留。
+    trim_to_budget(messages, system_prompt, context_messages, tools, 1, 1)
 }
 
 fn role_of(message: &Value) -> Option<&str> {
@@ -251,14 +208,44 @@ mod tests {
     }
 
     #[test]
-    fn overflow_reduction_always_frees_space() {
-        // 常规口径腾不开（只有任务 + 最近两条，keep_recent_turns 把它们全保护住），
-        // 超限降载必须退到「只保任务 + 最后一条」，不能原样返回。
+    fn overflow_reduction_preserves_the_latest_tool_exchange() {
         let messages = conversation(2);
         let outcome = reduce_after_overflow(&messages, "sys", &[], &[]);
         assert!(outcome.trimmed(), "超限后必须真的少掉内容");
-        assert_eq!(outcome.messages.first(), Some(&messages[0]));
-        assert!(outcome.messages.len() < messages.len());
+        let mut wire = outcome.messages;
+        omnicrawl_protocol::repair_tool_pairing(&mut wire);
+        assert_eq!(
+            wire,
+            [
+                messages[0].clone(),
+                messages[3].clone(),
+                messages[4].clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn tight_budget_keeps_task_and_recent_messages_after_prefix_removal() {
+        let mut messages = conversation(5);
+        messages.insert(0, json!({"role":"assistant", "content":"父会话"}));
+        let outcome = trim_to_budget(&messages, "sys", &[], &[], 1, 4);
+        assert_eq!(outcome.messages[0], messages[1]);
+        assert_eq!(&outcome.messages[1..], &messages[messages.len() - 4..]);
+        assert_eq!(outcome.dropped, messages.len() - 5);
+    }
+
+    #[test]
+    fn trimming_never_splits_parallel_tool_results() {
+        let mut messages = conversation(2);
+        messages[3]["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(assistant_call("second", "")["tool_calls"][0].clone());
+        messages.push(tool_result("second", "第二份结果"));
+        let outcome = trim_to_budget(&messages, "sys", &[], &[], 1, 1);
+        assert_eq!(outcome.dropped, 2);
+        assert_eq!(&outcome.messages[1..], &messages[3..]);
+        assert!(!reduce_after_overflow(&outcome.messages, "sys", &[], &[]).trimmed());
     }
 
     #[test]

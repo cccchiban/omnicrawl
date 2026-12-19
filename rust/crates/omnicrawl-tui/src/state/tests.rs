@@ -40,6 +40,36 @@ mod tests {
     }
 
     #[test]
+    fn opening_model_menu_closes_sessions_menu_and_locates_current() {
+        let mut state = state();
+        state.open_sessions_menu(vec![SessionMenuItem {
+            session_id: "s1".to_string(),
+            updated_at: "09-25 14:30".to_string(),
+            message_count: 1,
+            title: "会话".to_string(),
+            is_current: true,
+        }]);
+        assert!(state.sessions_menu.is_open());
+        state.open_model_menu(vec![
+            ModelMenuItem {
+                selection: "m1".to_string(),
+                label: "模型 1".to_string(),
+                detail: "p1/m1".to_string(),
+                is_current: false,
+            },
+            ModelMenuItem {
+                selection: "m2".to_string(),
+                label: "模型 2".to_string(),
+                detail: "p2/m2".to_string(),
+                is_current: true,
+            },
+        ]);
+        assert!(state.model_menu.is_open());
+        assert!(!state.sessions_menu.is_open(), "打开模型菜单会收起会话菜单");
+        assert_eq!(state.model_menu.selection(), 1, "默认定位当前模型项");
+    }
+
+    #[test]
     fn deltas_merge_into_one_record_per_segment() {
         let mut state = state();
         let now = Instant::now();
@@ -3777,5 +3807,26 @@ mod interrupt_and_stop_tests {
         assert!(state.is_tool_stoppable("c1"));
         assert!(state.fill_tool_timeout(600));
         assert!(!state.has_stoppable_tools());
+    }
+
+    #[test]
+    fn idle_context_progress_animates_until_full() {
+        let frame = Duration::from_millis(crate::ui::hud::PROGRESS_FRAME_MS);
+        let mut state = AppState::new("demo".into(), "test-model".into(), ApprovalMode::Manual);
+        state.telemetry.context_window = Some(128_000);
+        let start = state.hud_progress_epoch;
+        assert!(state.next_animation_frame(start).unwrap() <= frame);
+        let before = state.refresh_versions().bottom;
+        let later = start + frame * 3;
+        assert!(state.tick_hud_progress(later));
+        assert_ne!(state.refresh_versions().bottom, before);
+        assert!(!state.tick_hud_progress(later));
+        let before = state.refresh_versions().bottom;
+        for limit in [None, Some(0), Some(100), Some(99)] {
+            state.telemetry.context_window = limit;
+            state.telemetry.input_tokens = 100;
+            assert!(!state.tick_hud_progress(later + frame));
+            assert_eq!(state.refresh_versions().bottom, before);
+        }
     }
 }

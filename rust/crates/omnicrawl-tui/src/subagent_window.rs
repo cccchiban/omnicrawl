@@ -58,9 +58,16 @@ impl TaskLine {
 /// 一条已经落进窗口正文的流水事件（窗口进程按到达顺序渲染）。
 #[derive(Debug, Clone, PartialEq)]
 enum Entry {
-    Text(String),
-    Reasoning(String),
+    Text {
+        task_id: String,
+        text: String,
+    },
+    Reasoning {
+        task_id: String,
+        text: String,
+    },
     ToolStarted {
+        task_id: String,
         call_id: String,
         tool: String,
         arguments: serde_json::Value,
@@ -80,7 +87,9 @@ enum Entry {
     /// 重试进度提示（`subagent.retry`）：写进窗口正文，不占主会话状态行。
     Retry(String),
     /// 重试前撤销已经显示的半截正文（`subagent.turn.rollback`）。
-    Rollback,
+    Rollback {
+        task_id: String,
+    },
     /// 论坛 Thread 概览（批次收尾载荷里的 `threads`）；窗口据此决定要不要开左分栏。
     Threads(serde_json::Value),
     /// 论坛 Post 流（批次收尾载荷里的 `posts`）；窗口右栏按时间顺序铺开。
@@ -287,21 +296,24 @@ fn payload_text(payload: &serde_json::Value, key: &str) -> Option<String> {
 fn entry_from_event(name: &str, payload: &serde_json::Value) -> Option<Entry> {
     let text = |key: &str| payload_text(payload, key).unwrap_or_default();
     match name {
-        "subagent.turn.text" => {
-            let body = text("text");
-            (!body.trim().is_empty()).then_some(Entry::Text(body))
-        }
-        "subagent.turn.reasoning" => {
-            let body = text("text");
-            (!body.trim().is_empty()).then_some(Entry::Reasoning(body))
-        }
+        "subagent.turn.text" => Some(Entry::Text {
+            task_id: text("task_id"),
+            text: payload_text(payload, "text")?,
+        }),
+        "subagent.turn.reasoning" => Some(Entry::Reasoning {
+            task_id: text("task_id"),
+            text: payload_text(payload, "text")?,
+        }),
         "subagent.batch.finished" => Some(Entry::BatchFinished),
-        "subagent.turn.rollback" => Some(Entry::Rollback),
+        "subagent.turn.rollback" => Some(Entry::Rollback {
+            task_id: text("task_id"),
+        }),
         "subagent.retry" => {
             let message = text("message");
             (!message.trim().is_empty()).then_some(Entry::Retry(message))
         }
         "subagent.tool.started" => Some(Entry::ToolStarted {
+            task_id: text("task_id"),
             call_id: text("call_id"),
             tool: text("tool"),
             arguments: payload
@@ -383,19 +395,27 @@ fn append_entry(path: &Path, entry: &Entry) -> std::io::Result<()> {
 /// 条目 → 一行 JSON（窗口进程按 `kind` 分支）。
 fn entry_to_json(entry: &Entry) -> serde_json::Value {
     match entry {
-        Entry::Text(text) => serde_json::json!({ "kind": "text", "text": text }),
-        Entry::Reasoning(text) => serde_json::json!({ "kind": "reasoning", "text": text }),
+        Entry::Text { task_id, text } => {
+            serde_json::json!({ "kind": "text", "task_id": task_id, "text": text })
+        }
+        Entry::Reasoning { task_id, text } => {
+            serde_json::json!({ "kind": "reasoning", "task_id": task_id, "text": text })
+        }
         Entry::Retry(message) => serde_json::json!({ "kind": "retry", "text": message }),
-        Entry::Rollback => serde_json::json!({ "kind": "rollback" }),
+        Entry::Rollback { task_id } => {
+            serde_json::json!({ "kind": "rollback", "task_id": task_id })
+        }
         Entry::Threads(threads) => serde_json::json!({ "kind": "threads", "threads": threads }),
         Entry::Posts(posts) => serde_json::json!({ "kind": "posts", "posts": posts }),
         Entry::BatchFinished => serde_json::json!({ "kind": "batch.finished" }),
         Entry::ToolStarted {
+            task_id,
             call_id,
             tool,
             arguments,
         } => serde_json::json!({
             "kind": "tool.started",
+            "task_id": task_id,
             "call_id": call_id,
             "tool": tool,
             "arguments": arguments,
@@ -438,10 +458,18 @@ fn entry_from_json(line: &str) -> Option<Entry> {
             .to_string()
     };
     match text("kind").as_str() {
-        "text" => Some(Entry::Text(text("text"))),
-        "reasoning" => Some(Entry::Reasoning(text("text"))),
+        "text" => Some(Entry::Text {
+            task_id: text("task_id"),
+            text: text("text"),
+        }),
+        "reasoning" => Some(Entry::Reasoning {
+            task_id: text("task_id"),
+            text: text("text"),
+        }),
         "retry" => Some(Entry::Retry(text("text"))),
-        "rollback" => Some(Entry::Rollback),
+        "rollback" => Some(Entry::Rollback {
+            task_id: text("task_id"),
+        }),
         "threads" => Some(Entry::Threads(
             value
                 .get("threads")
@@ -456,6 +484,7 @@ fn entry_from_json(line: &str) -> Option<Entry> {
         )),
         "batch.finished" => Some(Entry::BatchFinished),
         "tool.started" => Some(Entry::ToolStarted {
+            task_id: text("task_id"),
             call_id: text("call_id"),
             tool: text("tool"),
             arguments: value
@@ -607,6 +636,7 @@ pub fn run_window(stream: PathBuf, keep_open: bool) -> Result<(), String> {
         let _ = state.tick_image_previews();
         state.refresh_hud();
         state.tick_notice_line(now);
+        state.tick_caret_blink(now);
 
         let versions = state.refresh_versions();
         if dirty || versions != drawn_versions {
@@ -624,10 +654,10 @@ pub fn run_window(stream: PathBuf, keep_open: bool) -> Result<(), String> {
             continue;
         }
         let event = event::read().map_err(|error| format!("读取终端事件失败：{error}"))?;
-        if handle_event(&mut state, &mut terminal, event)? {
+        dirty = matches!(event, Event::Resize(..));
+        if handle_event(&mut state, &mut terminal, event) {
             return Ok(());
         }
-        dirty = true;
     }
 }
 
@@ -638,7 +668,8 @@ fn window_state() -> crate::state::AppState {
         String::new(),
         crate::args::ApprovalMode::Auto,
     );
-    // 首帧先占一条记录：空记录会画主代理的欢迎 Logo（窗口里那是错的内容）。
+    // 子代理窗口只画会话记录：欢迎块属于主代理首屏，窗口里不显示。
+    state.set_welcome_logo_visible(false);
     state.notice("等待子代理事件".to_string());
     state
 }
@@ -648,18 +679,18 @@ fn handle_event(
     state: &mut crate::state::AppState,
     terminal: &mut WindowTerminal,
     event: Event,
-) -> Result<bool, String> {
+) -> bool {
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
-                KeyCode::Esc => return Ok(true),
-                KeyCode::Char('q') | KeyCode::Char('Q') if ctrl => return Ok(true),
+                KeyCode::Esc => return true,
+                KeyCode::Char('q') | KeyCode::Char('Q') if ctrl => return true,
                 KeyCode::Up => state.scroll_by(-SCROLL_STEP),
                 KeyCode::Down => state.scroll_by(SCROLL_STEP),
                 KeyCode::PageUp => state.scroll_by(-PAGE_STEP),
                 KeyCode::PageDown => state.scroll_by(PAGE_STEP),
-                KeyCode::Home => scroll_to_top(state, terminal)?,
+                KeyCode::Home => scroll_to_top(state, terminal.viewport),
                 KeyCode::End => state.scroll_to_bottom(),
                 // 其余按键一律吞掉：窗口只读，不接受输入，不该把按键变成草稿文本。
                 _ => {}
@@ -667,15 +698,14 @@ fn handle_event(
         }
         Event::Mouse(mouse) => {
             // 右缘滚动条拖动优先：按住后上下移动就是滚会话，与主代理同一条路径。
-            if drag_scrollbar(state, terminal, &mouse)? {
-                return Ok(false);
+            if terminal.scrollbar_drag.handle(state, terminal.viewport, &mouse) {
+                return false;
             }
             match mouse.kind {
                 MouseEventKind::ScrollUp => state.scroll_by(-WHEEL_STEP),
                 MouseEventKind::ScrollDown => state.scroll_by(WHEEL_STEP),
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let viewport = terminal.viewport()?;
-                    click(state, viewport, mouse.column, mouse.row);
+                    click(state, terminal.viewport, mouse.column, mouse.row);
                 }
                 _ => {}
             }
@@ -684,67 +714,17 @@ fn handle_event(
         Event::Resize(..) => {}
         _ => {}
     }
-    Ok(false)
+    false
 }
 
-/// 滚动条拖动：命中返回 `true`（这一下不再当点选处理）。
-///
-/// 拖动状态存在 [`WindowTerminal`] 上：窗口只渲染一块会话区，没有别的交互需要它与
-/// 主代理的 `scrollbar_drag` 一样的生命周期。
-fn drag_scrollbar(
-    state: &mut crate::state::AppState,
-    terminal: &mut WindowTerminal,
-    mouse: &crossterm::event::MouseEvent,
-) -> Result<bool, String> {
-    let dragging = terminal.scrollbar_drag;
-    match mouse.kind {
-        MouseEventKind::Down(MouseButton::Left) => {
-            let viewport = terminal.viewport()?;
-            let area = crate::ui::layout(viewport, state).conversation;
-            if crate::ui::conversation::scrollbar_column(area) != Some(mouse.column) {
-                return Ok(false);
-            }
-            terminal.scrollbar_drag = true;
-            drag_to(state, area, mouse.row);
-            Ok(true)
-        }
-        MouseEventKind::Drag(MouseButton::Left) if dragging => {
-            let viewport = terminal.viewport()?;
-            let area = crate::ui::layout(viewport, state).conversation;
-            drag_to(state, area, mouse.row);
-            Ok(true)
-        }
-        MouseEventKind::Up(MouseButton::Left) if dragging => {
-            terminal.scrollbar_drag = false;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
-}
-
-/// 把会话区滚动到鼠标所在行对应的偏移。
-fn drag_to(state: &mut crate::state::AppState, area: ratatui::layout::Rect, row: u16) {
-    let Some(offset) = crate::ui::conversation::scroll_offset_for_row(state, area, row) else {
+fn scroll_to_top(state: &mut crate::state::AppState, viewport: ratatui::layout::Rect) {
+    if viewport.is_empty() {
         return;
-    };
-    // 走 `scroll_by` 的差值而不是直接写字段：会话块要置脏，否则拖动后画面不跟着动。
-    let delta = offset as isize - state.scroll_from_bottom as isize;
-    state.scroll_by(delta);
-}
-
-/// 跳到最顶：`scroll_from_bottom` 的上限是「总行数 − 可见行数」。
-///
-/// 会话区的显示行数只有这里需要（渲染与命中测试各自按需算），因此按当前宽度数一次。
-fn scroll_to_top(
-    state: &mut crate::state::AppState,
-    terminal: &WindowTerminal,
-) -> Result<(), String> {
-    let viewport = terminal.viewport()?;
+    }
     let area = crate::ui::layout(viewport, state).conversation;
     let text = crate::ui::conversation::text_area(area);
     let total = crate::ui::conversation::display_line_count(state, text.width);
-    state.scroll_by(-(total as isize));
-    Ok(())
+    state.set_scroll_from_bottom(total.saturating_sub(text.height as usize));
 }
 
 /// 左键点击会话区：与主代理同一套命中测试，展开/收起思考段与工具卡。
@@ -788,12 +768,12 @@ fn wait_for_stream(stream: &Path) -> Result<File, String> {
 #[derive(Default)]
 struct Rendered {
     tasks: Vec<TaskLine>,
+    // 每个任务当前请求写入的记录下标，工具调用开始后固定为历史。
+    streams: HashMap<String, Vec<usize>>,
     /// 批次收尾时带来的 Thread 概览；非空时窗口开左分栏。
     threads: Vec<serde_json::Value>,
     /// 批次收尾时带来的 Post 流；非空时右栏从会话记录切换成帖子列表。
     posts: Vec<serde_json::Value>,
-    /// 已经写过终态提示的任务，避免同一终态被重复上报时刷屏。
-    settled: std::collections::HashSet<String>,
     /// 批次已经收尾：窗口画完最后一帧后自动关闭。
     finished: bool,
 }
@@ -810,66 +790,75 @@ fn consume(rendered: &mut Rendered, state: &mut crate::state::AppState, line: &s
             description,
             status,
         } => {
-            let task_key = if description.is_empty() {
-                task_id.clone()
-            } else {
-                description.clone()
-            };
-            let line = TaskLine {
-                agent_type: if agent_type.is_empty() {
-                    "subagent".to_string()
-                } else {
-                    agent_type
-                },
-                description: task_key,
-                task_id: task_id.clone(),
-                status,
-            };
-            match rendered
+            let task = match rendered
                 .tasks
                 .iter_mut()
-                .find(|task| task.task_id == line.task_id)
+                .find(|task| task.task_id == task_id)
             {
-                // 终态不被迟到的活动事件回退（与旧进度树同一条规则）。
-                Some(existing) if !existing.is_terminal() => *existing = line,
-                Some(_) => {}
-                None => rendered.tasks.push(line),
-            }
-            // 任务条目与主代理的消息流提示同一措辞（`· ` 灰行）。只在任务落定时补一条：
-            // 运行中的每一步都补会让窗口被状态噪声刷满，进度已经写在状态行里。
-            let settled = rendered
-                .tasks
-                .iter()
-                .find(|task| task.task_id == task_id && task.is_terminal())
-                .map(|task| {
-                    (
-                        task.task_id.clone(),
-                        task.agent_type.clone(),
-                        task.status.clone(),
-                    )
-                });
-            if let Some((task_id, agent_type, status)) = settled {
-                if rendered.settled.insert(task_id.clone()) {
-                    state.notice(format!(
-                        "子任务 {task_id} · {agent_type} · {}",
-                        status_label(&status)
-                    ));
+                Some(task) if task.is_terminal() => return,
+                Some(task) => {
+                    task.status = status;
+                    if !description.trim().is_empty() {
+                        task.description = description;
+                    }
+                    if !agent_type.is_empty() {
+                        task.agent_type = agent_type;
+                    }
+                    task
                 }
+                None => {
+                    rendered.tasks.push(TaskLine {
+                        task_id,
+                        agent_type,
+                        description,
+                        status,
+                    });
+                    rendered.tasks.last_mut().unwrap()
+                }
+            };
+            if task.is_terminal() {
+                rendered.streams.remove(&task.task_id);
+                let label = task
+                    .description
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut notice = format!("子任务{}", status_label(&task.status));
+                if !label.is_empty() {
+                    notice.push_str(&format!(" · {}", crate::ui::fit(&label, 40)));
+                }
+                if !task.agent_type.is_empty() {
+                    notice.push_str(&format!(" · {}", task.agent_type));
+                }
+                state.notice(format!("{notice} · {}", task.task_id));
             }
-            state.set_subagent_running(!rendered.tasks.iter().all(TaskLine::is_terminal));
+            state.set_subagent_running(
+                !rendered.finished && rendered.tasks.iter().any(|task| !task.is_terminal()),
+            );
         }
-        Entry::Text(text) => {
-            state.subagent_text(text);
+        Entry::Text { task_id, text } => {
+            state.subagent_delta(rendered.streams.entry(task_id).or_default(), text, false);
         }
-        Entry::Reasoning(text) => {
-            state.subagent_reasoning(text);
+        Entry::Reasoning { task_id, text } => {
+            state.subagent_delta(rendered.streams.entry(task_id).or_default(), text, true);
         }
         Entry::Retry(message) => {
             // 重试进度写在窗口的首行提示区：与「子任务已落定」同一处，不抢过程正文。
             state.notice(message);
         }
-        Entry::Rollback => {
-            state.subagent_rollback();
+        Entry::Rollback { task_id } => {
+            if let Some(indices) = rendered.streams.remove(&task_id) {
+                for index in indices.into_iter().rev() {
+                    state.records.remove(index);
+                    for other in rendered.streams.values_mut().flatten() {
+                        if *other > index {
+                            *other -= 1;
+                        }
+                    }
+                }
+                state.settle_reasoning_reveal();
+                state.touch_conversation();
+            }
         }
         Entry::Threads(threads) => {
             rendered.threads = threads.as_array().cloned().unwrap_or_default();
@@ -879,12 +868,15 @@ fn consume(rendered: &mut Rendered, state: &mut crate::state::AppState, line: &s
         }
         Entry::BatchFinished => {
             rendered.finished = true;
+            state.set_subagent_running(false);
         }
         Entry::ToolStarted {
+            task_id,
             call_id,
             tool,
             arguments,
         } => {
+            rendered.streams.remove(&task_id);
             state.subagent_tool_started(call_id, tool, arguments);
         }
         Entry::ToolCompleted {
@@ -912,11 +904,13 @@ fn draw(
     if state.status.as_deref() != Some(title.as_str()) {
         state.set_status(Some(title));
     }
+    let mut viewport = ratatui::layout::Rect::default();
     terminal
         .draw(|frame| {
             // Thread 概览非空才开左分栏：默认批次没有论坛内容，界面保持原样。
             let area = frame.area();
             if rendered.threads.is_empty() || area.width < 90 {
+                viewport = area;
                 crate::ui::render(frame, state, None);
             } else {
                 let [left, right] = ratatui::layout::Layout::horizontal([
@@ -926,6 +920,7 @@ fn draw(
                 .areas(area);
                 render_threads(frame, left, &rendered.threads);
                 if rendered.posts.is_empty() {
+                    viewport = right;
                     crate::ui::render_in(frame, right, state, None);
                 } else {
                     render_posts(frame, right, &rendered.posts);
@@ -933,6 +928,7 @@ fn draw(
             }
         })
         .map_err(|error| format!("写窗口内容失败：{error}"))?;
+    terminal.viewport = viewport;
     // 窗口不接输入，但页面上有个空输入框：把隐藏的终端光标挪到它的插入点，
     // 免得停在会话区末尾（与主窗口同一处理，见 `main::settle_terminal_cursor`）。
     if let Some(caret) = state.composer_caret() {
@@ -1072,13 +1068,14 @@ fn window_title(stream: &Path, rendered: &Rendered, keep_open: bool) -> String {
         .iter()
         .filter(|task| task.is_terminal())
         .count();
-    if total == 0 {
-        return format!("子代理 · {name}");
+    let mut title = format!("子代理 · {name}");
+    if total > 0 {
+        title.push_str(&format!(" · {done}/{total}"));
     }
     if keep_open && rendered.finished {
-        return format!("子代理 · {name} · {done}/{total} · 已结束（Esc 关闭）");
+        title.push_str(" · 已结束 · Esc 关闭");
     }
-    format!("子代理 · {name} · {done}/{total}")
+    title
 }
 
 /// 状态 → 中文状态词（窗口里的任务提示行用它）。
@@ -1101,8 +1098,8 @@ fn status_label(status: &str) -> &'static str {
 /// `EnableMouseCapture` 只设 winapi 模式，不发 `?1003h`，滚轮之外的鼠标事件收不到）。
 struct WindowTerminal {
     terminal: ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
-    /// 右缘滚动条是否正被按住拖动。
-    scrollbar_drag: bool,
+    viewport: ratatui::layout::Rect,
+    scrollbar_drag: crate::ui::conversation::ScrollbarDrag,
 }
 
 impl WindowTerminal {
@@ -1126,7 +1123,8 @@ impl WindowTerminal {
         match ratatui::Terminal::new(backend) {
             Ok(terminal) => Ok(Self {
                 terminal,
-                scrollbar_drag: false,
+                viewport: ratatui::layout::Rect::default(),
+                scrollbar_drag: crate::ui::conversation::ScrollbarDrag::default(),
             }),
             Err(error) => {
                 let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
@@ -1141,15 +1139,6 @@ impl WindowTerminal {
         F: FnOnce(&mut ratatui::Frame),
     {
         self.terminal.draw(render).map(|_| ())
-    }
-
-    /// 当前视口（鼠标命中测试用）。尺寸只在这里读：终端尺寸是一次控制台往返。
-    fn viewport(&self) -> Result<ratatui::layout::Rect, String> {
-        let size = self
-            .terminal
-            .size()
-            .map_err(|error| format!("读取终端尺寸失败：{error}"))?;
-        Ok(ratatui::layout::Rect::new(0, 0, size.width, size.height))
     }
 }
 
@@ -1340,6 +1329,24 @@ mod tests {
     }
 
     #[test]
+    fn terminal_notice_keeps_task_details_and_appears_once() {
+        let mut rendered = Rendered::default();
+        let mut state = window_state();
+        for event in [
+            serde_json::json!({"kind":"task", "task_id":"t1", "status":"running",
+                "description":"检查\n  队列", "agent_type":"review"}),
+            serde_json::json!({"kind":"task", "task_id":"t1", "status":"failed"}),
+            serde_json::json!({"kind":"task", "task_id":"t1", "status":"failed"}),
+        ] {
+            consume(&mut rendered, &mut state, &event.to_string());
+        }
+        assert_eq!(state.records.len(), 2);
+        assert!(matches!(&state.records[1], Record::Notice(text)
+            if text == "子任务失败 · 检查 队列 · review · t1"));
+        assert!(!state.turn.is_running());
+    }
+
+    #[test]
     fn terminal_status_wins_over_late_activity() {
         let mut rendered = Rendered::default();
         let mut state = window_state();
@@ -1384,6 +1391,67 @@ mod tests {
         assert_eq!(card.body, "ok");
         // 还有任务在跑：状态行会显示运行态（主代理据此画 spinner 与 `[ ESC ]`）。
         assert!(state.turn.is_running());
+    }
+
+    #[test]
+    fn interleaved_streams_only_roll_back_the_interrupted_request() {
+        let mut rendered = Rendered::default();
+        let mut state = window_state();
+        for (name, task, text) in [
+            ("subagent.turn.text", "a", "保留"),
+            ("subagent.tool.started", "a", ""),
+            ("subagent.turn.reasoning", "a", "中断的思考"),
+            ("subagent.turn.text", "b", "另一个"),
+            ("subagent.turn.text", "a", "半截"),
+            ("subagent.task.completed", "c", ""),
+            ("subagent.turn.rollback", "a", ""),
+            ("subagent.turn.text", "b", "任务"),
+            ("subagent.turn.text", "a", "重试完成"),
+        ] {
+            let payload =
+                serde_json::json!({"task_id":task, "text":text, "call_id":"call", "tool":"read"});
+            let entry = entry_from_event(name, &payload).unwrap();
+            consume(
+                &mut rendered,
+                &mut state,
+                &entry_to_json(&entry).to_string(),
+            );
+        }
+        assert_eq!(state.records.len(), 6, "{:?}", state.records);
+        assert!(matches!(&state.records[1], Record::Assistant(text) if text == "保留"));
+        assert!(matches!(&state.records[2], Record::Tool(_)));
+        assert!(matches!(&state.records[3], Record::Assistant(text) if text == "另一个任务"));
+        assert!(matches!(&state.records[4], Record::Notice(text) if text.contains('c')));
+        assert!(matches!(&state.records[5], Record::Assistant(text) if text == "重试完成"));
+    }
+
+    #[test]
+    fn finished_window_without_task_events_shows_close_hint() {
+        let mut rendered = Rendered::default();
+        let mut state = window_state();
+        consume(&mut rendered, &mut state, r#"{"kind":"batch.finished"}"#);
+        let title = window_title(Path::new("batch.jsonl"), &rendered, true);
+        assert!(title.contains("已结束") && title.contains("Esc") && !title.contains("0/0"));
+    }
+
+    #[test]
+    fn stream_keeps_whitespace_between_deltas() {
+        let mut rendered = Rendered::default();
+        let mut state = window_state();
+        for name in ["subagent.turn.reasoning", "subagent.turn.text"] {
+            for part in ["cargo", " ", "test", "\n    ", "下一行"] {
+                let entry = entry_from_event(name, &serde_json::json!({"text": part})).unwrap();
+                consume(
+                    &mut rendered,
+                    &mut state,
+                    &entry_to_json(&entry).to_string(),
+                );
+            }
+            assert!(entry_from_event(name, &serde_json::json!({"text": ""})).is_none());
+        }
+        let expected = "cargo test\n    下一行";
+        assert!(matches!(&state.records[1], Record::Reasoning(text) if text == expected));
+        assert!(matches!(&state.records[2], Record::Assistant(text) if text == expected));
     }
 
     #[test]
@@ -1467,6 +1535,13 @@ mod tests {
             consume(&mut rendered, &mut state, line);
         }
         assert!(rendered.finished, "收尾事件应让窗口准备退出");
+        assert!(!state.turn.is_running());
+        consume(
+            &mut rendered,
+            &mut state,
+            r#"{"kind":"task","task_id":"t1","status":"running"}"#,
+        );
+        assert!(!state.turn.is_running());
         let _ = std::fs::remove_dir_all(&root);
     }
 

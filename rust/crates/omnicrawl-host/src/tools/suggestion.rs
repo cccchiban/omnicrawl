@@ -585,11 +585,7 @@ mod tests {
     #[test]
     fn without_a_keyword_client_the_whole_prompt_is_the_query() {
         let keywords = resolve_keywords(None, "把这份 pdf 转成 word");
-        assert_eq!(
-            keywords.query(),
-            "把这份 pdf 转成 word",
-            "整句就是检索词"
-        );
+        assert_eq!(keywords.query(), "把这份 pdf 转成 word", "整句就是检索词");
     }
 
     /// 建议行必须能被展示层原样拆回去（实时提交与回放共用同一口径）。
@@ -622,8 +618,7 @@ mod tests {
     /// 回复可能带围栏与前后解释：只取首个 `{` 到末个 `}`。
     #[test]
     fn a_fenced_reply_is_parsed() {
-        let keywords =
-            parse_keywords_reply("结果如下：\n```json\n{\"skills\": [\"pdf\"]}\n```\n");
+        let keywords = parse_keywords_reply("结果如下：\n```json\n{\"skills\": [\"pdf\"]}\n```\n");
         assert_eq!(keywords.query(), "pdf");
     }
 

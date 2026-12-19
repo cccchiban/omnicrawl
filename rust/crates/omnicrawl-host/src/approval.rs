@@ -7,9 +7,9 @@
 //! 三种模式的差别（与 Python 一致）：
 //! - `auto`：全部放行；
 //! - `manual`：shell 命令工具与“非只读 git 操作”弹确认，其余放行；
-//! - `review`：删除类与下载并执行类调用、高风险 Git 操作交给审查模型（见 [`crate::review`]），
-//!   其余放行；只有人工确认那一档才弹面板。`memory_delete` 免审（见
-//!   `omnicrawl_controllers::approval::REVIEW_EXEMPT_TOOLS`）。
+//! - `review`：只把五类审批对象交给审查模型（见 [`crate::review`]）——网络访问（shell 联网
+//!   命令，不含联网搜索与爬取专用工具）、MCP 工具调用、写文件、删除文件、请求扩大权限
+//!   （执行层授权站单独把关）；其余放行，只有人工确认那一档才弹面板。
 
 /// 审批模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

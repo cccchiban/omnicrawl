@@ -17,13 +17,14 @@ pub use crate::document_path::PendingDocument;
 use crate::host::{self, BatchContext, TodoItem, Waiting};
 use crate::ui::conversation::ConversationCache;
 use crate::ui::fullscreen::input::menu::{CommandMenu, MenuAction, MenuKey};
+use crate::ui::fullscreen::input::model_menu::{ModelMenuItem, ModelMenu};
 use crate::ui::fullscreen::input::sessions_menu::{SessionMenuItem, SessionsMenu};
-use crate::ui::fullscreen::rendering::logo_anim::LogoAnimation;
-use crate::ui::fullscreen::rendering::welcome_logo::BADGE_SEGMENT_COUNT;
+use crate::ui::fullscreen::rendering::welcome_logo::{WelcomeLogo, BADGE_SEGMENT_COUNT};
 use crate::ui::fullscreen::status::indicators as queue;
 use crate::ui::fullscreen::status::indicators::{hud_line_text, HudSource};
 use crate::ui::fullscreen::text::StyledText;
 use crate::ui::image_preview::ImagePreviews;
+use crate::ui::startup_transition::StartupTransition;
 use crate::ui::RefreshVersions;
 use omnicrawl_config::core::runtime::{user_config_dir, ConfigEnvironment};
 use omnicrawl_controllers::types::ToolImageAttachment;
@@ -66,6 +67,9 @@ pub const COMPOSER_MAX_LINES: usize = 5;
 
 /// 输入框上方那行瞬时提示（拖选复制等）的存活时长。
 pub const NOTICE_LINE_LINGER: Duration = Duration::from_secs(3);
+
+/// 输入框光标闪烁的半周期：可见与隐藏各占这么久。
+pub const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
 const REASONING_REVEAL_CHARS_PER_SECOND: f64 = 200.0;
 // 积压越大显现越快，避免高速模型被固定打字速度拖住。
@@ -128,9 +132,11 @@ pub struct AppState {
     pub show_thinking: bool,
     /// 思考段是否默认折叠（`ui.thinking_collapsed`，由 `/thinking_collapsed` 更新）。
     pub thinking_collapsed: bool,
-    /// 空会话首屏的欢迎 Logo：未收到任何记录时展示（对映 Python 的 `#welcome-logo`
-    /// 静态块，以及只在首次挂载播放一次的入场动画）。
-    pub logo: LogoAnimation,
+    /// 空会话首屏的欢迎 Logo：未收到任何记录时展示（静态块字与徽标；入场遮罩在
+    /// `ui::startup_transition` 渲染层完成，不改动这里的字形）。
+    pub logo: WelcomeLogo,
+    /// 启动进入空会话时的一次性转场状态；纯渲染遮罩，不改会话布局与字标字形。
+    pub(crate) startup_transition: StartupTransition,
     /// 生成期间按 Enter 排队的消息（FIFO）。回合结束后按顺序自动提交，
     /// 避免同一进程里出现重叠的回合 worker（对映 Python 的 `_pending_inputs`）。
     pub pending_inputs: VecDeque<PendingSubmission>,
@@ -171,8 +177,9 @@ pub struct AppState {
     /// 与工具审批面板（`Waiting::Approval`）是两回事——那个随工具批次出现，
     /// 这个由沙盒内某条命令的一次连接产生，可能在批次之外单独发生。
     pub net_approval: Option<NetApprovalPanel>,
-    /// 跳出沙盒授权：模型请求以宿主身份执行命令，每次请求都需用户在这里点 Y 批准（仅本次有效）。
+    /// 跳出沙盒授权：代码识别到需要宿主执行的命令，等待用户选择允许一次/总是允许/不允许。
     pub escape_approval: Option<EscapeApprovalPanel>,
+    pub escape_scroll: usize,
     /// 鼠标拖选的文本区间（`None` = 没有选区）：渲染层按它加反显高亮，
     /// 松手时由宿主抽出文本写入剪切板。坐标是「`display_lines` 行下标 + 行内显示列」。
     selection: Option<TextSelection>,
@@ -185,6 +192,8 @@ pub struct AppState {
     welcome_badge_areas: std::cell::Cell<[Option<ratatui::layout::Rect>; BADGE_SEGMENT_COUNT]>,
     /// 正在被悬停的徽标段下标（悬停段染成淡黄色，点击跳到对应设置页）。
     welcome_badge_hover: Option<usize>,
+    /// 是否显示会话最上方的欢迎块（Logo + 徽标）；主会话恒为真，子代理窗口关掉它。
+    welcome_logo_visible: bool,
     /// 正在被悬停的后台任务卡「立即结束」按钮所属的 `call_id`（悬停时染成淡黄色）。
     ///
     /// 同一时刻只可能悬停一个按钮，用「命中的卡片」而不是布尔值，卡片重排后也不会串色。
@@ -204,8 +213,16 @@ pub struct AppState {
     /// 位置，不让位就会停在最后一处写屏位置（通常是会话区末尾），打字时前摄文字飘在别处。
     /// 与 [`Self::runtime_esc_area`] 同样由渲染路径写入。
     composer_caret: std::cell::Cell<Option<ratatui::layout::Position>>,
+    /// 输入框光标闪烁的计时起点：可见/隐藏按 [`CARET_BLINK_INTERVAL`] 交替。
+    caret_blink_epoch: Instant,
+    /// 光标当前是否处于可见相位（由 [`Self::tick_caret_blink`] 推进，渲染只读）。
+    caret_blink_visible: bool,
+    hud_progress_epoch: Instant,
+    pub(crate) hud_progress_frame: u64,
     /// `/sessions` 在输入框上方打开的可选列表。
     pub sessions_menu: SessionsMenu,
+    /// `/model` 在输入框上方打开的可选模型列表。
+    pub model_menu: ModelMenu,
     /// 三块刷新的内容版本号（会话 / 输入框 / 底部）。
     ///
     /// 事件循环用它决定要不要重画：三块都没变就整帧跳过（见 `App::needs_redraw`）。
@@ -254,11 +271,13 @@ impl AppState {
             turn_started: None,
             net_approval: None,
             escape_approval: None,
+            escape_scroll: 0,
             // 缺省显示思考（与 Python 的 `ui.show_thinking` 缺省一致），启动期由宿主按配置覆盖。
             show_thinking: true,
             // 缺省折叠（与 `ui.thinking_collapsed` 的缺省一致），启动期由宿主按配置覆盖。
             thinking_collapsed: true,
-            logo: LogoAnimation::new(),
+            logo: WelcomeLogo::new(),
+            startup_transition: StartupTransition::new(),
             pending_inputs: VecDeque::new(),
             pending_queue_expanded: false,
             expanded_tools: HashSet::new(),
@@ -278,12 +297,18 @@ impl AppState {
             runtime_esc_hover: false,
             welcome_badge_areas: std::cell::Cell::new([None; BADGE_SEGMENT_COUNT]),
             welcome_badge_hover: None,
+            welcome_logo_visible: true,
             stop_button_hover: None,
             retry_button_hover: None,
             subagent_view_hover: None,
             runtime_esc_area: std::cell::Cell::new(None),
             composer_caret: std::cell::Cell::new(None),
+            caret_blink_epoch: Instant::now(),
+            caret_blink_visible: true,
+            hud_progress_epoch: Instant::now(),
+            hud_progress_frame: 0,
             sessions_menu: SessionsMenu::new(),
+            model_menu: ModelMenu::new(),
             refresh: RefreshVersions::default(),
             conversation_cache: std::cell::RefCell::new(ConversationCache::default()),
             image_previews: std::cell::RefCell::new(ImagePreviews::default()),

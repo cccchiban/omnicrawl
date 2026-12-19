@@ -124,6 +124,10 @@ impl App {
             tool_switch_rows(&self.registry),
         )
         .with_native_gpt(compaction.native_gpt)
+        .with_codex_auto_review(
+            omnicrawl_config::features::approval::load_codex_auto_review(&environment, None)
+                .unwrap_or(omnicrawl_config::features::approval::DEFAULT_CODEX_AUTO_REVIEW),
+        )
         .with_model(&model_key)
         .with_channels(channel_rows, &default_channel_key, channel_template)
         .with_decision_models(decision_rows, &default_decision_key, decision_template)

@@ -191,6 +191,7 @@ pub(crate) fn run_computer_use_loop(
         batch_id: batch_id.to_string(),
         agent_type: crate::computer_use::COMPUTER_USE_ROLE.to_string(),
         stream: true,
+        review_history: super::review::ReviewHistory::from_history(&messages),
         tool_calls: 0,
     };
     let runner = AgentLoopRunner::new(Box::new(SystemClock::new()));
@@ -1038,19 +1039,30 @@ fn run_subagent_wait(conn: &Rc<RefCell<Conn>>, arguments: &Map<String, Value>) -
                     )),
                 );
             };
-            (
-                manager.is_idle(SUBAGENT_OWNER_ID, Some(&session_id)),
-                borrowed.exit_requested,
-            )
+            let Some(terminal) = manager.target_is_terminal(
+                SUBAGENT_OWNER_ID,
+                &session_id,
+                (!task_id.is_empty()).then_some(task_id.as_str()),
+                (!batch_id.is_empty()).then_some(batch_id.as_str()),
+            ) else {
+                return (
+                    false,
+                    json_result_text(&top_level_error(
+                        "SUBAGENT_NOT_FOUND",
+                        "当前会话中未找到匹配的任务或批次，请用 subagent_list 核对。",
+                    )),
+                );
+            };
+            (terminal, borrowed.exit_requested)
         };
-        if is_idle || exiting {
-            break is_idle;
+        if is_idle {
+            break true;
         }
-        // 用户按 Esc 取消当前回合：不要死等到超时，把快照原样交回去由循环层收口。
-        if conn
-            .borrow()
-            .cancel
-            .load(std::sync::atomic::Ordering::SeqCst)
+        if exiting
+            || conn
+                .borrow()
+                .cancel
+                .load(std::sync::atomic::Ordering::SeqCst)
         {
             cancelled = true;
             break false;
@@ -1128,7 +1140,13 @@ pub(crate) fn run_subagent_query(
     match request {
         QueryRequest::List => {
             let notifications = manager
-                .map(|manager| manager.drain_notifications(SUBAGENT_OWNER_ID, Some(session_id)))
+                .map(|manager| {
+                    manager.drain_notifications_for_batch(
+                        SUBAGENT_OWNER_ID,
+                        Some(session_id),
+                        (!batch_id.is_empty()).then_some(batch_id),
+                    )
+                })
                 .unwrap_or_default();
             (
                 true,
@@ -1673,6 +1691,103 @@ pub(crate) fn subagent_failure_code(summary: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("SUBAGENT_TASK_FAILED")
         .to_string()
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use omnicrawl_controllers::subagents::tasks::{SubAgentTaskManager, SubAgentTaskSpec};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    fn busy_connection() -> Rc<RefCell<Conn>> {
+        let (sender, inbound) = mpsc::channel();
+        let mut conn = Conn::new(sender, inbound, Box::new(std::io::sink()));
+        let manager = SubAgentTaskManager::new(60.0, 1);
+        let (started, running) = mpsc::channel();
+        manager
+            .spawn(
+                SUBAGENT_OWNER_ID,
+                "",
+                &[
+                    SubAgentTaskSpec::new("active", "运行中", "review", "first"),
+                    SubAgentTaskSpec::new("done", "已取消", "review", "first"),
+                ],
+                Arc::new(move |_, cancel| {
+                    started.send(()).unwrap();
+                    while !cancel.is_set() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Map::new()
+                }),
+                None,
+            )
+            .unwrap();
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        manager
+            .spawn(
+                SUBAGENT_OWNER_ID,
+                "",
+                &[SubAgentTaskSpec::new("other", "另一批", "review", "second")],
+                Arc::new(|_, _| Map::new()),
+                None,
+            )
+            .unwrap();
+        for id in ["done", "other"] {
+            manager.cancel(SUBAGENT_OWNER_ID, Some(""), Some(id), None);
+        }
+        conn.tasks = Some(manager);
+        Rc::new(RefCell::new(conn))
+    }
+
+    #[test]
+    fn wait_only_blocks_for_selected_tasks() {
+        let conn = busy_connection();
+        for mut args in [json!({"task_id":"done"}), json!({"batch_id":"second"})] {
+            args["timeout_seconds"] = json!(1);
+            let (ok, body) = run_subagent_wait(&conn, args.as_object().unwrap());
+            assert!(ok && !body.contains("timed_out"), "{body}");
+        }
+        for args in [
+            json!({"batch_id":"absent", "timeout_seconds":1}),
+            json!({"batch_id":"second", "task_id":"done", "timeout_seconds":1}),
+        ] {
+            let (ok, body) = run_subagent_wait(&conn, args.as_object().unwrap());
+            assert!(
+                !ok && body.contains("SUBAGENT_NOT_FOUND") && !body.contains("timed_out"),
+                "{body}"
+            );
+        }
+        let args = json!({"batch_id":"first", "timeout_seconds":1});
+        let (ok, body) = run_subagent_wait(&conn, args.as_object().unwrap());
+        let result: Value = serde_json::from_str(&body).unwrap();
+        assert!(ok && result["timed_out"] == true, "{body}");
+        assert_eq!(result["tasks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn host_exit_interrupts_wait_without_reporting_timeout() {
+        let conn = busy_connection();
+        conn.borrow_mut().exit_requested = true;
+        let args = json!({"task_id":"active", "timeout_seconds":1});
+        let (ok, body) = run_subagent_wait(&conn, args.as_object().unwrap());
+        let result: Value = serde_json::from_str(&body).unwrap();
+        assert!(ok && result["cancelled"] == true && result.get("timed_out").is_none());
+        assert_eq!(result["task"]["task_id"], "active");
+    }
+
+    #[test]
+    fn listing_one_batch_preserves_unrelated_notifications() {
+        let conn = busy_connection();
+        for (args, expected) in [(json!({"batch_id":"second"}), "other"), (json!({}), "done")] {
+            let (ok, body) = run_subagent_query("subagent_list", &conn, args.as_object().unwrap());
+            assert!(ok, "{body}");
+            let result: Value = serde_json::from_str(&body).unwrap();
+            let notices = result["notifications"].as_array().unwrap();
+            assert_eq!(notices.len(), 1, "{body}");
+            assert_eq!(notices[0]["task_id"], expected);
+        }
+    }
 }
 
 #[cfg(test)]

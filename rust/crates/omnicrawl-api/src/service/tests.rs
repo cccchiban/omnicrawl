@@ -15,6 +15,26 @@ mod tests {
         ConfigEnvironment::new(home, std::env::consts::OS.to_string())
     }
 
+    #[test]
+    fn memory_and_tool_search_share_rerank_cooldown() {
+        let env = isolated_environment("rerank-cooldown");
+        let dir = env.home().join(".OmniCrawl");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[llm]\nmodel = 'test-model'\napi_key = 'stub'\nbase_url = 'https://example.invalid/v1'\n",
+        )
+        .unwrap();
+        let options = connector_options_from_process(&env).unwrap();
+        let registry = &options.registry_options;
+        registry.memory.embedding.record_rerank_failure();
+        assert!(registry.search_embedding.rerank_cooling_down());
+        assert!(!registry.search_embedding.cooling_down());
+        registry.search_embedding.clear_rerank_failure();
+        assert!(!registry.memory.embedding.rerank_cooling_down());
+        let _ = std::fs::remove_dir_all(env.home());
+    }
+
     /// 连接器宿主必须拿到**真实工具表**：内核自带的 `--connector` 只自持三个工具，
     /// 其余一律 `tool_unavailable`，远程用户看到的就是「我无法访问你的项目仓库」。
     /// 这条断言钉住修复本身——工具表非空，且文件/命令类工具真的在表里。

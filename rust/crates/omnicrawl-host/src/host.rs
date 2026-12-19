@@ -4,7 +4,7 @@
 //! 逐个确认、提问工具等用户作答），审批全部完成后把待执行调用一次性交给执行层并发执行，
 //! 最后按模型顺序回观察——顺序与数量都不能变（内核会校验）。
 
-use omnicrawl_controllers::approval::{decide, user_cancelled_reason, ApprovalDecision};
+use omnicrawl_controllers::approval::{decide_for_tool, user_cancelled_reason, ApprovalDecision};
 use omnicrawl_controllers::output::vision_observation_messages;
 use omnicrawl_controllers::shared::{tool_timeout_result, TIMEOUT_ADVICE};
 use omnicrawl_controllers::types::ToolImageAttachment;
@@ -31,12 +31,17 @@ pub const COMPUTER_USE_TURN_PREFIX: &str = "computer-use-";
 pub const TOOL_UNAVAILABLE: &str = "tool_unavailable";
 pub const DENIED: &str = omnicrawl_ipc::DENIED_ERROR_CODE;
 
-/// 审批判定需要的工具事实来源（工具说明 + 参数 schema 文本）。
+/// 审批判定需要的工具事实来源（工具说明 + 参数 schema 文本 + 是否 MCP 工具）。
 ///
-/// 删除意图判定要用到工具说明与参数 schema（`is_delete_behavior_tool_call`），
+/// 删除/写文件类别判定要用到工具说明与参数 schema（`is_delete_behavior_tool_call` 等），
 /// 而批次本身只拿到调用名与参数，因此由调用方（宿主 / TUI）把工具表的事实注进来。
 pub trait ToolFacts: Send + Sync {
     fn facts(&self, tool: &str) -> Option<(String, String)>;
+
+    /// 该工具是否为 MCP Server 提供的 Tool（MCP 工具调用一律进入自动审查）。
+    fn is_mcp_tool(&self, _tool: &str) -> bool {
+        false
+    }
 }
 
 /// 调用方上下文：审批模式与需要就地更新的宿主状态。
@@ -484,11 +489,15 @@ pub fn approval_decision(ctx: &BatchContext<'_>, call: &ToolCall) -> ApprovalDec
         Some((description, schema)) => (description, schema),
         None => (String::new(), String::new()),
     };
-    decide(
+    let is_mcp_tool = ctx
+        .tools
+        .is_some_and(|facts| facts.is_mcp_tool(&call.name));
+    decide_for_tool(
         &call.name,
         &description,
         &schema,
         &call.arguments,
+        is_mcp_tool,
         ctx.approval.decision_mode(),
     )
 }
@@ -740,7 +749,10 @@ mod tests {
             Id::Number(41),
             vec![
                 call("write_file", json!({"path": "a.txt", "content": "x"})),
-                call("ask_user", json!({"kind": "question", "question": "?", "options": ["a"]})),
+                call(
+                    "ask_user",
+                    json!({"kind": "question", "question": "?", "options": ["a"]}),
+                ),
                 call("forum", json!({"action": "read", "thread_id": "t1"})),
             ],
         );
@@ -758,10 +770,7 @@ mod tests {
             Some(DENIED)
         );
         assert_eq!(results[1].as_ref().map(|r| r.ok), Some(false));
-        assert!(
-            !paused,
-            "后台回合的 ask_user 不能把批次挂在等待面板上"
-        );
+        assert!(!paused, "后台回合的 ask_user 不能把批次挂在等待面板上");
         assert!(
             results[2].is_none(),
             "forum 是协调面，应进入执行而不是被本地拒绝"
@@ -786,7 +795,10 @@ mod tests {
         let shell = call("bash", json!({"command": "pytest -q"}));
         assert!(!needs_confirmation(&ctx, &shell));
         let mut batch = PendingBatch::new(Id::Number(40), vec![shell.clone()]);
-        assert_eq!(batch.advance(&mut ctx), BatchStep::Execute(vec![(0, shell)]));
+        assert_eq!(
+            batch.advance(&mut ctx),
+            BatchStep::Execute(vec![(0, shell)])
+        );
 
         // 名单只覆盖同名工具：别的 shell 工具照旧要确认。
         let other = call("powershell", json!({"command": "Get-ChildItem"}));
@@ -1123,14 +1135,20 @@ mod tests {
 
         let cancelled = batch.fill_cancelled();
         assert_eq!(
-            cancelled.iter().map(|(index, _)| *index).collect::<Vec<usize>>(),
+            cancelled
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<usize>>(),
             vec![jobs[1].0],
             "只回填还没结果的调用"
         );
         // 批次必须齐备：否则回合线程会一直等执行层回填，活动名额不释放。
         assert!(batch.is_ready(), "取消后整批必须立刻齐备");
         let observations = batch.observations(false);
-        assert_eq!(observations[0].result.output, "已有结果", "已有结果不被覆盖");
+        assert_eq!(
+            observations[0].result.output, "已有结果",
+            "已有结果不被覆盖"
+        );
         assert!(!observations[1].result.ok);
         assert_eq!(
             observations[1].result.output,

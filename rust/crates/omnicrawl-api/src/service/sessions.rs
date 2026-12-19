@@ -320,6 +320,11 @@ impl AgentService {
             if let Ok(mut guard) = self.session_id.lock() {
                 *guard = resolved.clone();
             }
+            // 切会话后「总是允许」不再有效：重绑授权站会话并清空既有的精确命令授权。
+            if let Some(station) = self.escape_approval() {
+                station.set_session(resolved.clone());
+                station.cancel_all();
+            }
             // 旧会话的后台批次完成事件不能把新会话的主代理唤醒。
             self.reset_background_wakes();
             if workspace_root.is_some() {

@@ -30,12 +30,10 @@ mod network;
 mod process;
 mod toolchain;
 
-pub use broker::{
-    dispatch_broker, request_grant, request_loopback, request_revoke, start_broker,
-};
+pub use broker::{dispatch_broker, request_grant, request_loopback, request_revoke, start_broker};
 
-pub use process::{append_quoted, build_command_line};
 pub use environment::{build_environment, debug_environment};
 pub use isolation::{Container, Isolation};
 pub use network::LoopbackExemption;
+pub use process::{append_quoted, build_command_line};
 pub use process::{SandboxChild, Spawned, Streamed, Terminator};

@@ -107,8 +107,8 @@ use omnicrawl_config::features::decision_model::{
     load_local_deployment, save_decision_model_configuration, save_decision_switch,
     save_local_deployment, DecisionChannelConfig, DecisionModelConfiguration, DecisionSwitches,
     LocalDeploymentConfig, SwitchPage, DECISION_MODE_ONEJEV, DECISION_SWITCHES,
-    DECISION_SWITCH_KB_SEARCH, DECISION_SWITCH_MEMORY_SEARCH, DECISION_SWITCH_SKILL_SEARCH,
-    DEFAULT_DECISION_RETRY_COUNT, DEFAULT_LOCAL_DECISION_BASE_URL, DEFAULT_LOCAL_DECISION_CHANNEL_KEY,
+    DECISION_SWITCH_SKILL_SEARCH, DEFAULT_DECISION_RETRY_COUNT, DEFAULT_LOCAL_DECISION_BASE_URL,
+    DEFAULT_LOCAL_DECISION_CHANNEL_KEY,
 };
 use omnicrawl_config::features::embedding::{
     load_embedding_model_configuration, save_embedding_model_configuration, EmbeddingChannelConfig,
@@ -166,6 +166,7 @@ use crate::tools::{
 use crate::ui;
 use crate::ui::conversation::{self, LineHit};
 use crate::ui::fullscreen::input::menu::{MenuAction, MenuKey};
+use crate::ui::fullscreen::input::model_menu::ModelMenuItem;
 use crate::ui::fullscreen::input::sessions_menu::SessionMenuItem;
 use crate::ui::queue::{self, QueueHit};
 use crate::ui::settings::{
@@ -372,26 +373,15 @@ fn same_directory(left: &Path, right: &Path) -> bool {
 /// 拆成两步：批次线程先判定哪些调用需要审查，再在后台线程完成模型调用，结果经
 /// [`ToolCompletion`] 通道回填。
 ///
-/// 构建审查运行期（含脱敏工厂）：模型取 `approval.review_model`，为空时回落主模型；
-/// 基地址与凭据沿用主渠道。
+/// 构建审查运行期（含脱敏工厂）。
+///
+/// 审查通道与模型（对话模型 / 结构化决策模型 / `codex-auto-review`）由 host 侧按配置统一
+/// 判定，TUI 只做装配入口的转发，避免两侧各判一次；`codex-auto-review` 开启时使用传入的
+/// 当前主渠道视图（`llm`）。
 fn build_review_options(
     llm: &LlmConfig,
     environment: &ConfigEnvironment,
 ) -> Option<omnicrawl_host::review::ReviewOptions> {
-    let review_model =
-        omnicrawl_config::features::approval::load_approval_review_model(environment, None)
-            .unwrap_or_default();
-    let model = if review_model.trim().is_empty() {
-        llm.model.clone()
-    } else {
-        review_model
-    };
-    if model.trim().is_empty() {
-        return None;
-    }
-    let _ = model;
-    // 审查通道的选择（对话模型 / 结构化决策模型）由 host 侧按 `[decision_models.features]`
-    // 统一判定，TUI 只做装配入口的转发，避免两侧各判一次。
     omnicrawl_host::review::review_options_from_config(llm, environment)
 }
 
@@ -533,7 +523,7 @@ pub struct App {
     /// 上一帧实际画出去的「三块刷新版本号」与终端尺寸。
     ///
     /// `None` 表示还没画过任何一帧：首帧必须画，不能用「没变化」把自己跳过。
-    drawn: Option<(ui::RefreshVersions, Rect)>,
+    drawn: Option<(ui::RefreshVersions, Rect, u64)>,
     /// 审查运行期（`approval.mode = review` 时用）：与 Python `_review_tool_call` 同源。
     ///
     /// 审查模型不可用（未配模型或凭据）时为 `None`，此时需审查的调用按 fail-closed 拒绝。
@@ -563,7 +553,7 @@ pub struct App {
     pub suggest_skills: Option<Vec<(String, String)>>,
     /// 提问托管的上下文：用户本回合的请求 + 本回合已有的顾问答复。
     custody_context: omnicrawl_host::tools::CustodyContext,
-    /// 审查载荷里的两条会话事实（最近一条用户消息 + 最近一次 ask_user 问答）。
+    /// 审查使用的用户意图、问答和当前批次的近期记录。
     review_context: omnicrawl_host::review::ReviewContext,
     /// 审查相关配置的变更探测器：外部改 `config.toml` / `decision_models.toml` 后，
     /// 主循环按文件修改时间发现并即时重建 [`App::review`] 与审批模式，不必重启。
@@ -613,7 +603,7 @@ pub struct App {
     /// 慢命令的宿主侧后台任务（`/workspace`、`/mcp`），每帧轮询取回结果。
     slow_task: Option<SlowTask>,
     /// 会话区右缘滚动条正在被按住拖动（松手才结束）。
-    scrollbar_drag: bool,
+    scrollbar_drag: conversation::ScrollbarDrag,
     /// 输入框里正在拖选（左键按在输入框正文上才算）：松手时复制并清掉高亮。
     ///
     /// 不能只看「当前有没有选区」——只按一下不拖是**空选区**，那一下的作用是定位插入点，
@@ -769,7 +759,7 @@ impl App {
             let slot = Arc::clone(&advisor_tools);
             Arc::new(move || slot.lock().map(|guard| guard.clone()).unwrap_or_default())
         };
-        // 启动期只读一次环境：记忆开关、以及决策模型的三处检索重排都从这里取配置。
+        // 启动期只读一次环境：记忆开关、以及决策模型的两处检索重排都从这里取配置。
         let environment = ConfigEnvironment::from_process();
         // 记忆开关与 Python 侧同源：`entry.py` 读 `load_feature_enabled("memory", default=True)`，
         // 即缺省开启。此前这里直接走 `RegistryOptions::default()`（`memory_enabled: false`），
@@ -830,6 +820,15 @@ impl App {
             .as_ref()
             .map(|installation| installation.display_path())
             .unwrap_or_else(|| omnicrawl_host::prompt::DEFAULT_AGENT_TEMP_DIR.to_string());
+        let embedding = Arc::new(
+            omnicrawl_host::embedding_client::embedding_options_from_config(
+                &environment,
+                load_feature_enabled(&environment, "memory_embedding", false, None, None)
+                    .unwrap_or(false),
+                load_feature_enabled(&environment, "memory_rerank", false, None, None)
+                    .unwrap_or(false),
+            ),
+        );
         let registry_options = RegistryOptions {
             session_held_by_kernel: options.session_root.is_some(),
             // 记忆整组工具进表，作用域与 Python 的 `_create_memory_stores` 对齐：项目级与
@@ -843,44 +842,18 @@ impl App {
                 // 会话级由 `sync_session_memory` 按内核回执的 session id 打开：
                 // 建表发生在握手之前，此处拿不到 id，先关着，握手后与每次切会话时再补。
                 session_enabled: false,
-                // 记忆检索重排：开关在 `[decision_models.features]`，默认关闭。
-                rerank: Arc::new(omnicrawl_host::tools::rerank_options_from_config(
-                    &environment,
-                    DECISION_SWITCH_MEMORY_SEARCH,
-                )),
                 // 向量召回：`[memory_embedding] enabled` 是嵌入模型，`[memory_rerank] enabled`
                 // 是重排序模型；两个开关各自独立，都在「向量模型」页顶部。
-                embedding: Arc::new(
-                    omnicrawl_host::embedding_client::embedding_options_from_config(
-                        &environment,
-                        load_feature_enabled(&environment, "memory_embedding", false, None, None)
-                            .unwrap_or(false),
-                        load_feature_enabled(&environment, "memory_rerank", false, None, None)
-                            .unwrap_or(false),
-                    ),
-                ),
+                embedding: Arc::clone(&embedding),
                 ..MemoryOptions::default()
             },
-            // 工作日志检索重排：与记忆搜索同一套装配口径。
-            worklog_rerank: Arc::new(omnicrawl_host::tools::rerank_options_from_config(
-                &environment,
-                DECISION_SWITCH_KB_SEARCH,
-            )),
-            // Skill 检索重排：同样一套装配口径（无关键词时按作用域列出，不送审）。
+            // Skill 检索重排：同一套装配口径（无关键词时按作用域列出，不送审）。
             skill_rerank: Arc::new(omnicrawl_host::tools::rerank_options_from_config(
                 &environment,
                 DECISION_SWITCH_SKILL_SEARCH,
             )),
-            // 工作日志与 Skill 检索的第二阶段精排：与记忆召回共用同一份向量模型配置。
-            search_embedding: Arc::new(
-                omnicrawl_host::embedding_client::embedding_options_from_config(
-                    &environment,
-                    load_feature_enabled(&environment, "memory_embedding", false, None, None)
-                        .unwrap_or(false),
-                    load_feature_enabled(&environment, "memory_rerank", false, None, None)
-                        .unwrap_or(false),
-                ),
-            ),
+            // 同一重排服务失败时，记忆、工作日志和 Skill 检索共用冷却期。
+            search_embedding: embedding,
             subagent_roles: subagent_roles(),
             disabled_tools,
             // 联网搜索：默认引擎与 Tavily/Exa/Firecrawl 凭据来自 `[web_search]` 段。
@@ -1069,7 +1042,7 @@ impl App {
             session_title: String::new(),
             session_has_messages: false,
             slow_task: None,
-            scrollbar_drag: false,
+            scrollbar_drag: conversation::ScrollbarDrag::default(),
             composer_drag: false,
             agent_temp,
             startup_service_lines: Vec::new(),
@@ -1106,8 +1079,6 @@ const SUBAGENT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// 设置面板「会话管理」页一次读多少条：与内核 `list_sessions` 的收敛上限一致。
 const SESSION_ROWS_LIMIT: usize = 100;
-/// 会话回放只取尾部窗口：显示区本身只有 2000 行，整份事件流没有意义。
-const SESSION_EVENTS_TAIL_LIMIT: u32 = 2000;
 
 /// 命令层给的会话条数 → 协议里的 `u32`（内核会自己再收敛到 1..=100）。
 fn session_limit(limit: usize) -> u32 {
@@ -1148,7 +1119,7 @@ fn session_summary(result: &Value) -> Result<SessionSummary, String> {
 /// `/review` 期间工具批次还要回到宿主执行（同步等待会死锁）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KernelCommand {
-    New { previous: String },
+    New,
     /// `/undo`：整轮回退由内核执行（会改会话与工作区）。
     Undo,
     /// `/compact`：压缩要调用摘要模型，不能让界面等。
@@ -1170,7 +1141,7 @@ impl KernelCommand {
     /// 已解析的命令 → 宿主命令；不需要内核往返的返回 `None`，照旧交命令层。
     fn from_parsed(parsed: &ParsedCommand) -> Option<Self> {
         match parsed.command.name.as_str() {
-            "new" => Some(Self::New { previous: String::new() }),
+            "new" => Some(Self::New),
             "undo" => Some(Self::Undo),
             "compact" => Some(Self::Compact),
             "review" => Some(Self::Review {
@@ -1183,7 +1154,7 @@ impl KernelCommand {
     /// 这条命令要下发的协议方法；内部后继命令（[`Self::ReviewInject`]）没有入口。
     fn to_command(&self, text: &str) -> Result<Option<Command>, String> {
         Ok(match self {
-            Self::New { .. } => Some(Command::SessionNew),
+            Self::New => Some(Command::SessionNew),
             Self::Undo => Some(Command::TurnUndo),
             Self::Compact => {
                 if !text.trim().trim_start_matches("/compact").trim().is_empty() {
@@ -1199,7 +1170,7 @@ impl KernelCommand {
             Self::ReviewInject => None,
             // 回放没有用户输入（不入命令层），只需一条协议请求。
             Self::Replay { .. } => Some(Command::SessionEvents(SessionEventsParams {
-                limit: Some(SESSION_EVENTS_TAIL_LIMIT),
+                limit: None,
                 before_event_id: None,
             })),
         })
@@ -1207,7 +1178,7 @@ impl KernelCommand {
 
     fn label(&self) -> &'static str {
         match self {
-            Self::New { .. } => "新建会话",
+            Self::New => "新建会话",
             Self::Undo => "撤销",
             Self::Compact => "压缩",
             Self::Review { .. } => "评审",
@@ -1218,7 +1189,7 @@ impl KernelCommand {
     /// 执行期间的运行状态文案（对映命令层 `working_status`）。
     fn working_status(&self) -> &'static str {
         match self {
-            Self::New { .. } => "正在新建会话…",
+            Self::New => "正在新建会话…",
             Self::Undo => "正在撤销上一轮…",
             Self::Compact => "上下文压缩中…",
             Self::Review { .. } => "正在评审",
@@ -1230,8 +1201,8 @@ impl KernelCommand {
     /// 成功回执 → 界面消息。
     fn success_message(&self, result: &Value) -> String {
         match self {
-            Self::New { previous } if previous.is_empty() => "已新开会话。".to_string(),
-            Self::New { previous } => format!("已新开会话，旧会话：{previous}"),
+            // `/new` 成功后不再提示（原先的「已新开会话，旧会话：…」已按用户要求移除）。
+            Self::New => String::new(),
             Self::Undo => undo_message(result),
             Self::Compact => compact_message(result),
             Self::Review { .. } => format_review_report(result_text(result, "output").as_str()),
@@ -1464,6 +1435,23 @@ mod tests {
                 .expect("不是参数错误"),
             None
         );
+    }
+
+    #[test]
+    fn replay_requests_the_full_event_stream() {
+        let command = KernelCommand::Replay {
+            fallback: Vec::new(),
+            notice: None,
+        }
+        .to_command("")
+        .expect("回放无参数校验");
+        match command {
+            Some(Command::SessionEvents(params)) => {
+                assert_eq!(params.limit, None, "回放必须不设事件条数上限");
+                assert_eq!(params.before_event_id, None);
+            }
+            other => panic!("回放应当下发 session.events：{other:?}"),
+        }
     }
 
     #[test]

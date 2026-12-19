@@ -3,50 +3,6 @@
 use super::*;
 
 impl AppState {
-        /// 把 `records` 裁到显示缓存仍然覆盖得到的尾部窗口。
-        ///
-        /// 显示缓存只保留最后 [`crate::ui::conversation::CONVERSATION_MAX_LINES`] 行，
-        /// 被它丢掉前缀块的那些记录再也不会被渲染；但 `records` 本身原来没有上限，
-        /// 长会话会一路把正文、工具卡与历史消息留在内存里。这里按缓存的
-        /// `retained_from_record()` 精确裁剪，并把依赖记录下标的 UI 状态一起左移。
-        ///
-        /// 由事件循环在每帧绘制之后调用：缓存只在绘制时推进 `first_index`。
-        pub fn prune_records_to_cache(&mut self) {
-            let keep_from = self.conversation_cache.borrow().retained_from_record();
-            if keep_from == 0 || keep_from > self.records.len() {
-                return;
-            }
-            self.records.drain(..keep_from);
-            self.conversation_cache
-                .get_mut()
-                .rebase_after_records_pruned(keep_from);
-            // 「继续」入口以失败记录下标为锚点：被裁到前缀外就作废，否则跟着左移。
-            let mut lost_interrupt = false;
-            if let Some(entry) = self.interrupted_turn.as_mut() {
-                match entry.slot.checked_sub(keep_from) {
-                    Some(slot) => entry.slot = slot,
-                    None => lost_interrupt = true,
-                }
-            }
-            if lost_interrupt {
-                self.interrupted_turn = None;
-                self.continue_button_hover = false;
-                if self.status.as_deref() == Some(TURN_INTERRUPTED_STATUS) {
-                    self.status = None;
-                    self.touch_composer();
-                }
-            }
-            // 展开态按记录下标索引：能保留的条目左移，落在被裁前缀里的直接丢弃。
-            self.expanded_reasoning = self
-                .expanded_reasoning
-                .iter()
-                .filter_map(|index| index.checked_sub(keep_from))
-                .collect();
-            self.retry_button_hover = self
-                .retry_button_hover
-                .and_then(|index| index.checked_sub(keep_from));
-        }
-
         // ---- 工具卡图片预览 -----------------------------------------------------------
 
         /// 收下后台解码完的图片；返回是否出现了新的预览（会话区据此重画）。
@@ -59,7 +15,7 @@ impl AppState {
                 return false;
             }
             // 只重算那几张卡的显示行：图片从「正在准备」换成整块，或者（解码失败时）换回载荷正文。
-            // 整块失效在这里太贵——一张 2000 行的会话每来一张图就要从头渲染一遍。
+            // 整块失效在这里太贵——长会话每来一张图就要从头渲染一遍。
             for key in &ready {
                 if let Some(slot) = self.image_block_slot(key) {
                     self.touch_record(slot);
@@ -248,6 +204,31 @@ impl AppState {
             self.composer_caret.get()
         }
 
+        /// 光标当前是否应可见（闪烁相位；渲染只读）。
+        pub fn caret_blink_visible(&self) -> bool {
+            self.caret_blink_visible
+        }
+
+        /// 推进光标闪烁；相位切换时置脏输入块并返回是否切换。
+        pub fn tick_caret_blink(&mut self, now: Instant) -> bool {
+            let elapsed = now.saturating_duration_since(self.caret_blink_epoch);
+            let visible = (elapsed.as_millis() / CARET_BLINK_INTERVAL.as_millis()) % 2 == 0;
+            if visible != self.caret_blink_visible {
+                self.caret_blink_visible = visible;
+                self.touch_composer();
+                true
+            } else {
+                false
+            }
+        }
+
+        /// 距下一次光标闪烁切换还有多久。
+        pub fn caret_blink_due(&self, now: Instant) -> Duration {
+            let elapsed = now.saturating_duration_since(self.caret_blink_epoch);
+            let phase = elapsed.as_nanos() % CARET_BLINK_INTERVAL.as_nanos();
+            Duration::from_nanos((CARET_BLINK_INTERVAL.as_nanos() - phase) as u64)
+        }
+
         /// 渲染路径登记输入框插入点位置（同 [`Self::set_runtime_esc_area`]，`Cell` 写入）。
         pub fn set_composer_caret(&self, position: Option<ratatui::layout::Position>) {
             self.composer_caret.set(position);
@@ -289,13 +270,30 @@ impl AppState {
                 .map(|segment| segment.link)
         }
 
-        /// 记录徽标悬停段：颜色随显示行一起烘焙，变化时要让会话块重算。
+        /// 会话最上方是否显示欢迎块（主会话为真；子代理窗口这类宿主关掉它）。
+        pub fn welcome_logo_visible(&self) -> bool {
+            self.welcome_logo_visible
+        }
+
+        /// 开关欢迎块；变化时只让欢迎块重算并重画会话区。
+        pub fn set_welcome_logo_visible(&mut self, visible: bool) {
+            if self.welcome_logo_visible == visible {
+                return;
+            }
+            if !visible {
+                self.cancel_startup_transition();
+            }
+            self.welcome_logo_visible = visible;
+            self.touch_welcome();
+        }
+
+        /// 记录徽标悬停段：颜色随显示行一起烘焙，变化时只需重算欢迎块。
         pub fn set_welcome_badge_hover(&mut self, hover: Option<usize>) {
             if self.welcome_badge_hover == hover {
                 return;
             }
             self.welcome_badge_hover = hover;
-            self.touch_conversation();
+            self.touch_welcome();
         }
 
         /// 正在被悬停的「立即结束」按钮属于哪张卡（渲染层据此把它染成淡黄色）。

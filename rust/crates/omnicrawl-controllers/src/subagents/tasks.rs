@@ -560,12 +560,18 @@ impl SubAgentTaskManager {
             }
         }
         for id in &immediate {
-            self.finish(id, "cancelled", None, Some(cancelled_error("任务已取消。")));
+            finish_via_inner(
+                &self.inner,
+                id,
+                "cancelled",
+                None,
+                Some(cancelled_error("任务已取消。")),
+            );
         }
-        let status = if changed > 0 {
-            "cancelled"
-        } else if active_count > 0 {
+        let status = if active_count > changed {
             "cancelling"
+        } else if changed > 0 {
+            "cancelled"
         } else {
             "already_terminal"
         };
@@ -596,6 +602,15 @@ impl SubAgentTaskManager {
 
     /// 消费未过期终态通知；消费后不会再次返回。
     pub fn drain_notifications(&self, owner_id: &str, session_id: Option<&str>) -> Vec<Value> {
+        self.drain_notifications_for_batch(owner_id, session_id, None)
+    }
+
+    pub fn drain_notifications_for_batch(
+        &self,
+        owner_id: &str,
+        session_id: Option<&str>,
+        batch_id: Option<&str>,
+    ) -> Vec<Value> {
         self.cleanup_now();
         let mut state = self.inner.lock();
         let keys: Vec<String> = state
@@ -611,11 +626,41 @@ impl SubAgentTaskManager {
             .collect();
         let mut events = Vec::new();
         for key in keys {
-            if let Some(items) = state.notifications.remove(&key) {
-                events.extend(items);
+            if let Some(items) = state.notifications.get_mut(&key) {
+                events.extend(items.extract_if(.., |event| {
+                    batch_id.is_none_or(|id| event["batch_id"].as_str() == Some(id))
+                }));
+                if items.is_empty() {
+                    state.notifications.remove(&key);
+                }
             }
         }
         events
+    }
+
+    pub fn target_is_terminal(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        task_id: Option<&str>,
+        batch_id: Option<&str>,
+    ) -> Option<bool> {
+        let state = self.inner.lock();
+        let visible = |task: &Task| task.owner_id == owner_id && task.session_id == session_id;
+        if let Some(id) = task_id {
+            let task = state.tasks.get(id)?;
+            return (visible(task) && batch_id.is_none_or(|batch| task.spec.batch_id == batch))
+                .then(|| is_terminal(&task.status));
+        }
+        let mut tasks = state
+            .batch_tasks
+            .get(batch_id?)?
+            .iter()
+            .filter_map(|id| state.tasks.get(id))
+            .filter(|task| visible(task))
+            .peekable();
+        tasks.peek()?;
+        Some(tasks.all(|task| is_terminal(&task.status)))
     }
 
     pub fn is_idle(&self, owner_id: &str, session_id: Option<&str>) -> bool {
@@ -801,36 +846,6 @@ impl SubAgentTaskManager {
             observer(&format!("subagent.task.{status}"), payload);
         }
     }
-
-    fn finish(
-        &self,
-        task_id: &str,
-        status: &str,
-        result: Option<Map<String, Value>>,
-        error: Option<Map<String, Value>>,
-    ) {
-        let callbacks = {
-            let mut state = self.inner.lock();
-            let Some(task) = state.tasks.get_mut(task_id) else {
-                return;
-            };
-            if is_terminal(&task.status) {
-                return;
-            }
-            task.status = status.to_string();
-            task.runner = Arc::new(|_, _| Map::new());
-            task.result = bound_result(result.as_ref());
-            task.error = bound_error(error.as_ref());
-            task.updated_at = now_seconds();
-            state.take_idle_callbacks()
-        };
-        self.publish(task_id, status);
-        if let Some(task) = self.inner.lock().tasks.get_mut(task_id) { task.observer = None; }
-        for callback in callbacks {
-            callback();
-        }
-        self.inner.signal.notify_all();
-    }
 }
 
 impl Drop for SubAgentTaskManager {
@@ -871,7 +886,7 @@ fn maintenance_loop(inner: Arc<Inner>) {
                 let Some(task) = state.tasks.get_mut(&task_id) else {
                     continue;
                 };
-                if task.status != "queued" {
+                if task.status != "queued" || task.cancel.is_set() {
                     continue;
                 }
                 task.status = "running".to_string();
@@ -1003,7 +1018,7 @@ fn finish_via_inner(
     result: Option<Map<String, Value>>,
     error: Option<Map<String, Value>>,
 ) {
-    let callbacks = {
+    let (published, callbacks) = {
         let mut state = inner.lock();
         let Some(task) = state.tasks.get_mut(task_id) else {
             return;
@@ -1016,10 +1031,15 @@ fn finish_via_inner(
         task.result = bound_result(result.as_ref());
         task.error = bound_error(error.as_ref());
         task.updated_at = now_seconds();
-        state.take_idle_callbacks()
+        let published = state.publish_payload(task_id, status);
+        if let Some(task) = state.tasks.get_mut(task_id) {
+            task.observer = None;
+        }
+        (published, state.take_idle_callbacks())
     };
-    publish_via_inner(inner, task_id, status);
-    if let Some(task) = inner.lock().tasks.get_mut(task_id) { task.observer = None; }
+    if let Some((payload, Some(observer))) = published {
+        observer(&format!("subagent.task.{status}"), payload);
+    }
     for callback in callbacks {
         callback();
     }

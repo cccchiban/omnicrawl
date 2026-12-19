@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::path::Path;
-use windows_sys::Win32::Foundation::PSID;
 use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::PSID;
 use windows_sys::Win32::Security::DeriveCapabilitySidsFromName;
 
 use super::base::*;

@@ -185,6 +185,10 @@ impl App {
                 if let Err(error) = self.rebuild_registry() {
                     report_startup_log(LogLevel::Warning, &format!("会话级记忆未接上：{error}"));
                 }
+                self.registry
+                    .sandbox()
+                    .escape()
+                    .set_session(self.session_id.clone());
                 let declared = self.registry.declarations().len();
                 report_startup_log(LogLevel::Info, &format!("已向内核声明 {declared} 个工具。"));
                 return Ok(());
@@ -240,7 +244,7 @@ impl App {
                 && !self
                     .pending_commands
                     .values()
-                    .any(|command| matches!(command, KernelCommand::New { .. }))
+                    .any(|command| matches!(command, KernelCommand::New))
             {
                 self.consume_pending_continue();
             }

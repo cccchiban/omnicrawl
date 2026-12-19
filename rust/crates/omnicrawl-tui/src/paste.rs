@@ -96,6 +96,33 @@ fn is_lone_attachment_path(text: &str) -> bool {
     crate::image_path::is_lone_image_path(text) || crate::document_path::is_lone_document_path(text)
 }
 
+/// 按键流当前是不是一段「附件路径前缀」，值得先挂起等后续批次拼完。
+///
+/// 用于剪贴板里**没有文本**的场景：Pebrel 等终端粘贴截图时，会把位图落成临时 PNG、
+/// 再把临时文件路径敲进会话；此时剪贴板里只有位图，没法逐字比对，路径还可能被控制台
+/// 切成多批投递。只看形状：Windows 盘符开头（第一个字符可能就是刚落下的盘符字母）、
+/// UNC/根目录/家目录/相对路径前缀；含换行或控制字符、或已经不像路径时立刻放行。
+fn looks_like_attachment_path_prefix(text: &str) -> bool {
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    // Windows 盘符：首字符是 ASCII 字母（单字符先挂起，等下一个 `:` 确认或放行），
+    // 第二个字符必须是 `:`，否则就是普通文字。
+    if bytes[0].is_ascii_alphabetic() {
+        return bytes.len() == 1 || bytes[1] == b':';
+    }
+    text.starts_with("\\\\")
+        || text.starts_with('/')
+        || text.starts_with('~')
+        || text == "."
+        || text == ".."
+        || text.starts_with("./")
+        || text.starts_with("../")
+        || text.starts_with(".\\")
+        || text.starts_with("..\\")
+}
+
 /// 按键流是否为多行剪贴板的**严格前缀**（等后续批次，不能立刻当普通输入）。
 ///
 /// 判定要点与 Python `_is_pending_clipboard_prefix` 一致：
@@ -258,6 +285,26 @@ impl PasteTracker {
                 return PasteOutcome::Pending;
             }
         }
+        // 剪贴板对不上（或读不到）：先看是不是「没有文本的剪贴板 + 被敲进来的附件路径」。
+        // 典型是终端粘贴剪贴板位图：路径由终端直接敲进会话，剪贴板里只有位图（读不到文本），
+        // 无法逐字比对；不按路径前缀挂起的话，被切开的批次会各自当普通按键落成文本。
+        if clipboard.is_none_or(str::is_empty) {
+            // 整段已经是单独一条附件路径（无换行、无首尾空白）→ 直接按粘贴交付。
+            if text.trim() == text && !text.is_empty() && is_lone_attachment_path(&text) {
+                self.pending.clear();
+                self.pending_since = None;
+                self.pending_length = 0;
+                return PasteOutcome::Paste(text);
+            }
+            if looks_like_attachment_path_prefix(&text) {
+                let length = text.chars().count();
+                if self.pending_since.is_none() || length > self.pending_length {
+                    self.pending_since = Some(now);
+                    self.pending_length = length;
+                }
+                return PasteOutcome::Pending;
+            }
+        }
         // 剪贴板对不上（或读不到）：留下形状兜底。
         let outcome = if looks_like_paste_shape(&self.pending) {
             match burst_text(&self.pending) {
@@ -341,6 +388,63 @@ mod tests {
     fn single_line_stream_never_matches_clipboard() {
         // 单行文本粘贴不读剪贴板：直接走普通按键路径插入。
         assert!(clipboard_paste("hello", "hello").is_none());
+    }
+
+    #[test]
+    fn image_only_clipboard_path_stream_is_pasted_across_batches() {
+        // Pebrel 这类终端粘贴截图：把图片落成临时文件，再把（8.3 短名）路径当按键敲进来；
+        // 剪贴板里只有位图没有文本（读到空串），路径还可能被切成多批。
+        let now = Instant::now();
+        let path = r"C:\Users\ADMINI~1\AppData\Local\Temp\pebrel-paste-QaBbSj.png";
+        let chunks = ["C", r":\Users\ADMINI~1\AppData\Local\Temp\peb", "rel-paste-QaBbSj.png"];
+        let mut tracker = PasteTracker::new();
+        assert_eq!(
+            tracker.feed(&text(chunks[0]), Some(""), now),
+            PasteOutcome::Pending,
+            "单字符盘符先挂起，等后续批次确认"
+        );
+        assert_eq!(
+            tracker.feed(&text(chunks[1]), Some(""), now),
+            PasteOutcome::Pending,
+            "路径还没拼完，继续挂起"
+        );
+        assert_eq!(
+            tracker.feed(&text(chunks[2]), Some(""), now),
+            PasteOutcome::Paste(path.to_string()),
+            "拼完整的路径应作为一次粘贴交付（进而转成图片块）"
+        );
+        assert!(!tracker.is_pending());
+    }
+
+    #[test]
+    fn normal_typing_is_not_held_as_an_attachment_path() {
+        let now = Instant::now();
+        let mut tracker = PasteTracker::new();
+        // 剪贴板没有文本时，普通文字（中文或英文）不能被当成路径前缀挂住。
+        assert_eq!(
+            tracker.feed(&text("你好"), Some(""), now),
+            PasteOutcome::Bypass(text("你好"))
+        );
+        assert_eq!(
+            tracker.feed(&text("hello"), Some(""), now),
+            PasteOutcome::Bypass(text("hello"))
+        );
+        // 单独的盘符字母先挂起；用户接着敲出的不是 `:` 时，整段立刻放行。
+        assert_eq!(tracker.feed(&text("C"), Some(""), now), PasteOutcome::Pending);
+        let outcome = tracker.feed(&text("h"), Some(""), now);
+        assert_eq!(outcome, PasteOutcome::Bypass(text("Ch")));
+        assert!(!tracker.is_pending());
+    }
+
+    #[test]
+    fn a_complete_path_batch_pastes_immediately_without_clipboard_text() {
+        let now = Instant::now();
+        let path = r"D:\下载\1991\trace-2134x3200.png";
+        let mut tracker = PasteTracker::new();
+        assert_eq!(
+            tracker.feed(&text(path), Some(""), now),
+            PasteOutcome::Paste(path.to_string())
+        );
     }
 
     #[test]

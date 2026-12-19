@@ -193,11 +193,9 @@ pub struct RegistryOptions {
     ///
     /// 沙盒关闭（`enabled = false`）时它是空操作，不改变任何执行行为。
     pub sandbox: Option<Arc<crate::sandbox::Sandbox>>,
-    /// 工作日志检索重排（`decision_models.toml` 的 `worklog_search_rerank` 开关）。
-    pub worklog_rerank: Arc<RerankOptions>,
     /// Skill 检索重排（`decision_models.toml` 的 `skill_search_rerank` 开关）。
     pub skill_rerank: Arc<RerankOptions>,
-    /// Skill 与工作日志检索的第二阶段精排（`[memory_rerank] enabled` 的重排序模型）。
+    /// 记忆搜索、工作日志检索与 Skill 检索的第二阶段精排（`[memory_rerank] enabled` 的重排序模型）。
     pub search_embedding: Arc<crate::embedding_client::EmbeddingOptions>,
     /// 联网工具的运行期配置（传输可注入，测试用桩替换）。
     pub web_search: WebSearchOptions,
@@ -231,6 +229,10 @@ impl crate::host::ToolFacts for ToolRegistry {
     fn facts(&self, tool: &str) -> Option<(String, String)> {
         self.approval_facts(tool)
     }
+
+    fn is_mcp_tool(&self, tool: &str) -> bool {
+        ToolRegistry::is_mcp_tool(self, tool)
+    }
 }
 
 impl Default for RegistryOptions {
@@ -248,7 +250,6 @@ impl Default for RegistryOptions {
             worklog_enabled: true,
             config_env: None,
             sandbox: None,
-            worklog_rerank: Arc::default(),
             skill_rerank: Arc::default(),
             search_embedding: Arc::default(),
             web_search: WebSearchOptions::default(),
@@ -266,37 +267,12 @@ impl Default for RegistryOptions {
     }
 }
 
-/// 本次调用的审查入口：区分无上下文默认人工路径与显式审查入口。
-#[derive(Clone, Copy)]
-enum ReviewDispatch<'a> {
-    /// `execute_with_vision_cancel` 等默认路径：保持人工批准。
-    Manual,
-    /// `execute_with_review`：显式携带审查配置与上下文。
-    Explicit {
-        review: Option<&'a crate::review::ReviewOptions>,
-        context: &'a crate::review::ReviewContext,
-    },
-}
-
-/// 显式自动审查入口是否缺少可用审查模型（对话通道缺模型或决策渠道缺失）。
-fn review_model_unavailable(review: Option<&crate::review::ReviewOptions>) -> bool {
-    match review {
-        None => true,
-        Some(options) => match &options.channel {
-            crate::review::ReviewChannel::Chat => !options.active(),
-            crate::review::ReviewChannel::Decision(_) => false,
-            crate::review::ReviewChannel::DecisionMissing => true,
-        },
-    }
-}
-
 #[derive(Clone)]
 pub struct ToolRegistry {
     paths: WorkspacePaths,
     commands: Arc<CommandRunner>,
     monitors: MonitorManager,
     worklog: Arc<WorklogBase>,
-    worklog_rerank: Arc<RerankOptions>,
     skill_rerank: Arc<RerankOptions>,
     search_embedding: Arc<crate::embedding_client::EmbeddingOptions>,
     memory: MemoryOptions,
@@ -578,6 +554,9 @@ impl ToolRegistry {
             workspace_root: paths.root().to_path_buf(),
             ..options.memory.clone()
         };
+        if options.memory_enabled {
+            memory.prepare_vectors(false);
+        }
         let image_gen = ImageGenOptions {
             workspace_root: paths.root().to_path_buf(),
             ..options.image_gen.clone()
@@ -591,7 +570,6 @@ impl ToolRegistry {
             commands: Arc::new(commands),
             monitors,
             worklog: Arc::new(worklog),
-            worklog_rerank: options.worklog_rerank.clone(),
             skill_rerank: options.skill_rerank.clone(),
             search_embedding: options.search_embedding.clone(),
             memory,
@@ -617,6 +595,9 @@ impl ToolRegistry {
         let mut registry = self.clone();
         registry.memory.session_enabled = session_id.is_some();
         registry.memory.session_id = session_id;
+        if registry.memory.session_enabled && registry.specs.iter().any(|spec| spec.name == "memory_search") {
+            registry.memory.prepare_vectors(true);
+        }
         registry
     }
 
@@ -769,58 +750,17 @@ impl ToolRegistry {
     /// 与 [`Self::execute_with_vision`] 相同，但使用按调用分配的取消令牌。
     ///
     /// 调用方通常传入 `registry.cancel_token().fork()`：超时/用户中断只取消这一次调用的
-    /// 子进程树，整回合取消仍通过父令牌级联。无审查上下文，跳出沙盒保持默认人工批准路径
-    /// （与直接调用 `run_shell` 一致）。
+    /// 子进程树，整回合取消仍通过父令牌级联。宿主执行申请在命令执行前按代码判定与用户
+    /// 授权处理，与直接调用 `run_shell` 一致。
     pub fn execute_with_vision_cancel(
         &self,
         call: &ToolCall,
         cancel: &CancelToken,
     ) -> Option<ToolExecution> {
-        self.execute_inner(call, cancel, ReviewDispatch::Manual)
+        self.execute_inner(call, cancel)
     }
 
-    /// 该调用是否满足「沙盒外自动审查」的前提，供上层避免人工与自动双审。
-    ///
-    /// 仅在当前沙盒真隔离、`[sandbox] escape_auto_review = true`、工具为
-    /// bash/powershell 且显式传入 `unsandboxed: true` 时为真。
-    pub fn auto_reviews_escape(&self, call: &ToolCall) -> bool {
-        let pairs = self.tool_pairs();
-        let (name, arguments) = normalize_tool_call(&call.name, &call.arguments, &pairs);
-        self.auto_review_target(&name, &arguments)
-    }
-
-    fn auto_review_target(&self, name: &str, arguments: &Map<String, Value>) -> bool {
-        self.sandbox.isolates()
-            && self.sandbox.config().escape_auto_review
-            && matches!(name, "bash" | "powershell")
-            && matches!(arguments.get("unsandboxed"), Some(Value::Bool(true)))
-    }
-
-    /// 与 [`Self::execute_with_vision_cancel`] 相同，并携带本次调用的审查配置与上下文。
-    ///
-    /// 仅真实隔离下请求 `unsandboxed: true` 的 bash/powershell 且配置开启
-    /// `escape_auto_review` 时会使用自动审查；缺审查模型时在入口直接
-    /// `approval_denied`，不回退人工、不弹审批框；其余工具与调用行为不变。
-    pub fn execute_with_review(
-        &self,
-        call: &ToolCall,
-        cancel: &CancelToken,
-        review: Option<&crate::review::ReviewOptions>,
-        context: &crate::review::ReviewContext,
-    ) -> Option<ToolExecution> {
-        self.execute_inner(
-            call,
-            cancel,
-            ReviewDispatch::Explicit { review, context },
-        )
-    }
-
-    fn execute_inner(
-        &self,
-        call: &ToolCall,
-        cancel: &CancelToken,
-        dispatch: ReviewDispatch<'_>,
-    ) -> Option<ToolExecution> {
+    fn execute_inner(&self, call: &ToolCall, cancel: &CancelToken) -> Option<ToolExecution> {
         let pairs = self.tool_pairs();
         let (name, arguments) = normalize_tool_call(&call.name, &call.arguments, &pairs);
         let Some(spec) = self.specs.iter().find(|spec| spec.name == name) else {
@@ -835,6 +775,17 @@ impl ToolRegistry {
         if !self.is_implemented(&name) {
             return None;
         }
+        // 旧 `unsandboxed` 参数在 schema 验证之前就明确拒绝：模型不能自行请求跳出
+        // 沙盒，也不该得到易被误解成普通参数错误的提示。
+        if matches!(name.as_str(), "bash" | "powershell") && arguments.contains_key("unsandboxed") {
+            return Some(ToolExecution {
+                result: text_failure(&ToolError::new(
+                    "不再支持参数 unsandboxed：模型不能自行请求跳出沙盒执行；需要访问沙盒外资源的受支持命令\
+                     会在执行前由代码判定并交由用户决定是否以宿主身份执行，本次命令未执行。",
+                )),
+                ..ToolExecution::default()
+            });
+        }
         let issues =
             validate_tool_arguments(&spec.argument_schema, &Value::Object(arguments.clone()));
         if !issues.is_empty() {
@@ -844,15 +795,6 @@ impl ToolRegistry {
                 ..ToolExecution::default()
             });
         }
-        // 显式自动审查但缺模型：在入口直接拒绝，绝不回退人工或触发审批弹窗。
-        if let ReviewDispatch::Explicit { review, .. } = dispatch {
-            if self.auto_review_target(&name, &arguments) && review_model_unavailable(review) {
-                return Some(ToolExecution {
-                    result: text_failure(&super::command::escape_review_missing_model_error()),
-                    ..ToolExecution::default()
-                });
-            }
-        }
         if matches!(
             name.as_str(),
             "windows_screenshot"
@@ -861,6 +803,19 @@ impl ToolRegistry {
                 | "windows_window"
                 | "windows_batch"
         ) {
+            #[cfg(windows)]
+            if matches!(
+                name.as_str(),
+                "windows_control" | "windows_batch" | "windows_window"
+            ) {
+                let enabled = omnicrawl_config::features::computer_use::load_computer_use_config(
+                    &self.config_env,
+                    None,
+                )
+                .map(|config| config.uia_worker)
+                .unwrap_or(false);
+                windows::configure_worker(enabled);
+            }
             let outcome = match name.as_str() {
                 "windows_screenshot" => windows::windows_screenshot(&self.paths, &arguments),
                 "windows_input" => windows::windows_input(&self.paths, &arguments),
@@ -917,8 +872,8 @@ impl ToolRegistry {
             "read" => outcome_result(read::read(&self.paths, &arguments)),
             "write_file" => outcome_result(write::write_file(&self.paths, &arguments)),
             "Edit_file" => outcome_result(edit::edit_file(&self.paths, &arguments)),
-            "bash" => self.run_command(&arguments, Shell::Bash, cancel, dispatch),
-            "powershell" => self.run_command(&arguments, Shell::PowerShell, cancel, dispatch),
+            "bash" => self.run_command(&arguments, Shell::Bash, cancel),
+            "powershell" => self.run_command(&arguments, Shell::PowerShell, cancel),
             "skill_search" => outcome_result(skills::skill_search(
                 self.paths.root(),
                 &self.config_env,
@@ -926,10 +881,9 @@ impl ToolRegistry {
                 &self.search_embedding,
                 &arguments,
             )),
-            "monitor" => self.run_monitor(&arguments),
+            "monitor" => self.run_monitor(&arguments, cancel),
             "worklog" => outcome_result(worklog::worklog_dispatch(
                 &self.worklog,
-                &self.worklog_rerank,
                 &self.search_embedding,
                 &arguments,
             )),
@@ -1041,7 +995,6 @@ impl ToolRegistry {
         arguments: &Map<String, Value>,
         shell: Shell,
         cancel: &CancelToken,
-        dispatch: ReviewDispatch<'_>,
     ) -> ToolResult {
         // 真隔离下 `bash` 曾经一律拒绝：Git Bash 是 MSYS/Cygwin 程序，启动时要打开
         // `/dev/null`（映射到 `NUL` 设备），而 AppContainer 身份对这个设备拿不到任何访问权
@@ -1056,20 +1009,15 @@ impl ToolRegistry {
         } else {
             String::new()
         };
-        let outcome = match dispatch {
-            ReviewDispatch::Manual => self.commands.run_shell(arguments, shell, cancel),
-            ReviewDispatch::Explicit { review, context } => self.commands.run_shell_with_review(
-                arguments, shell, cancel, review, context,
-            ),
-        };
+        let outcome = self.commands.run_shell(arguments, shell, cancel);
         match outcome {
             Ok(outcome) => command_result(outcome.ok, attach_notice(outcome.output, &notice)),
             Err(error) => text_failure(&error),
         }
     }
 
-    fn run_monitor(&self, arguments: &Map<String, Value>) -> ToolResult {
-        match self.monitors.run(arguments) {
+    fn run_monitor(&self, arguments: &Map<String, Value>, cancel: &CancelToken) -> ToolResult {
+        match self.monitors.run_cancellable(arguments, cancel) {
             Ok(outcome) => command_result(outcome.ok, outcome.output),
             Err(error) => text_failure(&error),
         }
@@ -1122,16 +1070,9 @@ pub fn declared_names(registry: &ToolRegistry) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::{ReviewContext, ReviewOptions};
-    use crate::tools::command::TestDir;
     use crate::tools::web_transport::{WebError, WebRequest, WebResponse, WebTransport};
     use serde_json::json;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
     use std::sync::Arc;
-    use std::time::Duration;
 
     fn registry(name: &str) -> (ToolRegistry, PathBuf) {
         let root = std::env::temp_dir().join(format!("omnicrawl-tui-registry-{name}"));
@@ -1421,7 +1362,10 @@ mode = \"review\"
         let old_id = registry.memory.session_id.clone();
         let next = registry.for_session(Some("20260102-000000-abcdef".to_string()));
         assert_eq!(registry.memory.session_id, old_id);
-        assert_eq!(next.memory.session_id.as_deref(), Some("20260102-000000-abcdef"));
+        assert_eq!(
+            next.memory.session_id.as_deref(),
+            Some("20260102-000000-abcdef")
+        );
         assert!(next.memory.session_enabled);
         assert!(Arc::ptr_eq(&registry.commands, &next.commands));
         assert!(Arc::ptr_eq(&registry.worklog, &next.worklog));
@@ -1776,7 +1720,8 @@ mode = \"review\"
             worklog_root: Some(root.join("kb-on")),
             ..RegistryOptions::default()
         };
-        let names = declared_names(&ToolRegistry::new(&root, &on, 360).expect("工具表应当构建成功"));
+        let names =
+            declared_names(&ToolRegistry::new(&root, &on, 360).expect("工具表应当构建成功"));
         for expected in WORKLOG_RUNNERS {
             assert!(names.contains(expected), "开关开启时缺少 {expected}");
         }
@@ -1787,7 +1732,8 @@ mode = \"review\"
             worklog_root: Some(root.join("kb-off")),
             ..RegistryOptions::default()
         };
-        let names = declared_names(&ToolRegistry::new(&root, &off, 360).expect("工具表应当构建成功"));
+        let names =
+            declared_names(&ToolRegistry::new(&root, &off, 360).expect("工具表应当构建成功"));
         for gone in WORKLOG_RUNNERS {
             assert!(!names.contains(gone), "开关关闭时不该出现 {gone}");
         }
@@ -1987,7 +1933,11 @@ mode = \"review\"
         let registry = ToolRegistry::new(&root, &options, 360).expect("工具表应当构建成功");
 
         // 进执行表：`specs` 里有，`execute` 才找得到执行体（否则回 None 变成「不可用」）。
-        let specs: Vec<&str> = registry.specs().iter().map(|spec| spec.name.as_str()).collect();
+        let specs: Vec<&str> = registry
+            .specs()
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect();
         for tool in WINDOWS_RUNNERS {
             assert!(specs.contains(&tool), "{tool} 应当进执行表：{specs:?}");
         }
@@ -2030,8 +1980,34 @@ mode = \"review\"
         };
         let registry = ToolRegistry::new(&root, &options, 360).expect("工具表应当构建成功");
         // release 未按下时幂等：不产生任何输入事件，却能覆盖「操作后截图」这条通路。
+        for (args, status) in [
+            (json!({"action": "release", "settle_ms": 0}), true),
+            (json!({"action": "release", "observe": "none"}), false),
+        ] {
+            let result = registry
+                .execute_with_vision(&call("windows_input", args))
+                .unwrap();
+            assert!(result.result.ok, "{}", result.result.output);
+            assert!(result.images.is_empty() && result.vision_prompt.is_empty());
+            let payload: Value = serde_json::from_str(&result.result.output).unwrap();
+            assert_eq!(payload["frame_bound"], false);
+            for key in [
+                "settled",
+                "waited_ms",
+                "verified",
+                "screen_changed",
+                "changed_region",
+                "elapsed_ms",
+                "foreground_changed",
+            ] {
+                assert_eq!(payload.get(key).is_some(), status, "{key}");
+            }
+        }
         let execution = registry
-            .execute_with_vision(&call("windows_input", json!({"action": "release"})))
+            .execute_with_vision(&call(
+                "windows_input",
+                json!({"action": "release", "observe": "image"}),
+            ))
             .expect("windows_input 应当被本宿主处理");
         assert!(execution.result.ok, "{}", execution.result.output);
         assert!(
@@ -2397,7 +2373,11 @@ mode = \"review\"
         let env = |name: &str| std::env::var(name).ok();
         let has_pwsh = crate::sandbox::runtime::powershell_candidates(&env)
             .iter()
-            .any(|path| path.to_string_lossy().to_ascii_lowercase().ends_with("pwsh.exe"));
+            .any(|path| {
+                path.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with("pwsh.exe")
+            });
         if !has_pwsh {
             // 没装 pwsh 的机器上这条无从验证，交给回退用例。
             return;
@@ -2438,7 +2418,10 @@ mode = \"review\"
         assert!(
             selected
                 .as_ref()
-                .map(|path| path.to_string_lossy().to_ascii_lowercase().ends_with("pwsh.exe"))
+                .map(|path| path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with("pwsh.exe"))
                 .unwrap_or(false),
             "装了 pwsh 就必须选中它，实际：{selected:?}"
         );
@@ -2505,7 +2488,8 @@ mode = \"review\"
             ))),
             ..RegistryOptions::default()
         };
-        let registry = ToolRegistry::new(std::env::temp_dir(), &options, 60).expect("工具表应当构建成功");
+        let registry =
+            ToolRegistry::new(std::env::temp_dir(), &options, 60).expect("工具表应当构建成功");
         let names = declared_names(&registry);
         assert!(
             names.contains("bash"),
@@ -2637,7 +2621,10 @@ mode = \"review\"
         );
         assert!(result.ok, "沙盒内 bash 应当执行成功：{text}");
         assert!(text.contains('2'), "wc -l 应给出 2 行：{text}");
-        assert!(text.contains('a') && text.contains('b'), "cat 应读回内容：{text}");
+        assert!(
+            text.contains('a') && text.contains('b'),
+            "cat 应读回内容：{text}"
+        );
 
         // 退出码必须如实透传，否则调用方无法判断成败。
         let status = registry
@@ -2919,364 +2906,5 @@ mode = \"review\"
             std::env::temp_dir().join(".omnicrawl").join(".agent_tmp"),
         );
         assert!(sandbox.discard_container().is_none());
-    }
-
-    /// 自动审查前提只在真隔离 + 配置开启 + 显式 bash/powershell + unsandboxed=true 时成立。
-    #[test]
-    fn auto_reviews_escape_requires_isolation_config_tool_and_bool_flag() {
-        let dir = TestDir::new("omnicrawl-registry-auto-review-gate");
-        let root = dir.path().to_path_buf();
-        let make = |mode, escape_auto_review| {
-            let config = omnicrawl_config::features::sandbox::SandboxConfig {
-                enabled: true,
-                mode,
-                escape_auto_review,
-                ..Default::default()
-            };
-            let sandbox = Arc::new(crate::sandbox::Sandbox::new(
-                config,
-                root.clone(),
-                root.join(".omnicrawl").join(".agent_tmp"),
-            ));
-            let options = RegistryOptions {
-                sandbox: Some(sandbox),
-                ..RegistryOptions::default()
-            };
-            ToolRegistry::new(&root, &options, 60).expect("工具表应当构建成功")
-        };
-
-        let isolated = make(
-            omnicrawl_config::features::sandbox::SandboxMode::AppContainer,
-            true,
-        );
-        assert!(isolated.auto_reviews_escape(&call(
-            "bash",
-            json!({"command": "echo hi", "unsandboxed": true})
-        )));
-        assert!(isolated.auto_reviews_escape(&call(
-            "powershell",
-            json!({"command": "echo hi", "unsandboxed": true})
-        )));
-        assert!(!isolated.auto_reviews_escape(&call("bash", json!({"command": "echo hi"}))));
-        assert!(!isolated.auto_reviews_escape(&call(
-            "bash",
-            json!({"command": "echo hi", "unsandboxed": "true"})
-        )));
-        assert!(!isolated.auto_reviews_escape(&call(
-            "read",
-            json!({"path": "a", "unsandboxed": true})
-        )));
-
-        let config_off = make(
-            omnicrawl_config::features::sandbox::SandboxMode::AppContainer,
-            false,
-        );
-        assert!(!config_off.auto_reviews_escape(&call(
-            "bash",
-            json!({"command": "echo hi", "unsandboxed": true})
-        )));
-
-        let sandbox_off = ToolRegistry::new(
-            &root,
-            &RegistryOptions {
-                sandbox: Some(Arc::new(crate::sandbox::Sandbox::new(
-                    omnicrawl_config::features::sandbox::SandboxConfig {
-                        enabled: false,
-                        mode: omnicrawl_config::features::sandbox::SandboxMode::AppContainer,
-                        escape_auto_review: true,
-                        ..Default::default()
-                    },
-                    root.clone(),
-                    root.join(".omnicrawl").join(".agent_tmp"),
-                ))),
-                ..RegistryOptions::default()
-            },
-            60,
-        )
-        .expect("工具表应当构建成功");
-        assert!(!sandbox_off.auto_reviews_escape(&call(
-            "bash",
-            json!({"command": "echo hi", "unsandboxed": true})
-        )));
-    }
-
-    fn escape_auto_registry(root: &std::path::Path) -> ToolRegistry {
-        let config = omnicrawl_config::features::sandbox::SandboxConfig {
-            enabled: true,
-            mode: omnicrawl_config::features::sandbox::SandboxMode::AppContainer,
-            escape_auto_review: true,
-            ..Default::default()
-        };
-        let sandbox = Arc::new(crate::sandbox::Sandbox::new(
-            config,
-            root.to_path_buf(),
-            root.join(".omnicrawl").join(".agent_tmp"),
-        ));
-        let options = RegistryOptions {
-            sandbox: Some(sandbox),
-            ..RegistryOptions::default()
-        };
-        ToolRegistry::new(root, &options, 60).expect("工具表应当构建成功")
-    }
-
-    fn review_options(base_url: &str) -> ReviewOptions {
-        ReviewOptions {
-            model: "review-model".to_string(),
-            base_url: base_url.to_string(),
-            api_key: "sk-test".to_string(),
-            request_timeout_seconds: 5,
-            channel: crate::review::ReviewChannel::Chat,
-            ..ReviewOptions::default()
-        }
-    }
-
-    fn read_review_request(stream: &std::net::TcpStream) -> Option<Vec<u8>> {
-        let mut reader = BufReader::new(stream.try_clone().ok()?);
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        let mut length = 0usize;
-        loop {
-            let mut header = String::new();
-            if reader.read_line(&mut header).ok()? == 0 {
-                break;
-            }
-            let trimmed = header.trim_end();
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some((key, value)) = trimmed.split_once(':') {
-                if key.eq_ignore_ascii_case("content-length") {
-                    length = value.trim().parse().unwrap_or(0);
-                }
-            }
-        }
-        let mut body = vec![0u8; length];
-        reader.read_exact(&mut body).ok()?;
-        Some(body)
-    }
-
-    fn write_review_reply(stream: &mut std::net::TcpStream, content: &str) {
-        let chunk = json!({"choices": [{"delta": {"content": content}}]});
-        let finish = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
-        let payload = format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-            payload.len()
-        );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
-    }
-
-    /// 紧凑本地回环审查桩：按顺序回放预设结论并记录收到的审查请求数。
-    fn serve_review_replies(replies: &[&'static str]) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地回环");
-        let port = listener.local_addr().expect("本地地址").port();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&requests);
-        let replies: Vec<&'static str> = replies.to_vec();
-        let limit = replies.len().max(1) * 2;
-        std::thread::spawn(move || {
-            for _ in 0..limit {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                if read_review_request(&stream).is_none() {
-                    continue;
-                }
-                let index = counter.fetch_add(1, Ordering::SeqCst);
-                let reply = replies
-                    .get(index)
-                    .or_else(|| replies.last())
-                    .copied()
-                    .unwrap_or("{\"approve\": false, \"reason\": \"no reply\"}");
-                write_review_reply(&mut stream, reply);
-            }
-        });
-        (format!("http://127.0.0.1:{port}"), requests)
-    }
-
-    fn serve_delayed_review(reply: &'static str) -> (String, mpsc::Receiver<()>, mpsc::Sender<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地回环");
-        let port = listener.local_addr().expect("本地地址").port();
-        let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            if read_review_request(&stream).is_none() {
-                return;
-            }
-            let _ = arrived_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
-            write_review_reply(&mut stream, reply);
-        });
-        (format!("http://127.0.0.1:{port}"), arrived_rx, release_tx)
-    }
-
-    /// 显式审查入口缺审查模型：立即 approval_denied，不得落回人工或弹审批框。
-    #[test]
-    fn execute_with_review_without_model_denies_escape_without_manual_prompt() {
-        let dir = TestDir::new("omnicrawl-registry-escape-no-model");
-        let root = dir.path().to_path_buf();
-        let registry = escape_auto_registry(&root);
-        registry.sandbox().escape().set_interactive(true);
-        let marker = dir.join("not-created.txt");
-        let execution = registry
-            .execute_with_review(
-                &call(
-                    "powershell",
-                    json!({
-                        "command": format!("Set-Content -Path '{}' -Value ran", marker.display()),
-                        "unsandboxed": true,
-                    }),
-                ),
-                &CancelToken::new(),
-                None,
-                &ReviewContext::default(),
-            )
-            .expect("powershell 应当被本宿主处理");
-        assert!(!execution.result.ok);
-        assert_eq!(
-            execution.result.error_code.as_deref(),
-            Some("approval_denied")
-        );
-        assert!(
-            execution.result.output.contains("自动审查"),
-            "{}",
-            execution.result.output
-        );
-        assert!(
-            execution.result.output.contains("审查模型不可用"),
-            "{}",
-            execution.result.output
-        );
-        assert!(
-            !registry.sandbox().escape().has_pending(),
-            "不得产生人工审批弹窗请求"
-        );
-        assert_eq!(
-            registry.sandbox().escape().denials(),
-            0,
-            "不得走人工审批分支"
-        );
-        assert!(!marker.exists(), "缺模型时不得执行命令");
-    }
-
-    /// 自动明确同意只放行当次；两次调用分别送审，第二次拒绝不得写标记。
-    #[cfg(windows)]
-    #[test]
-    fn auto_review_runs_approved_call_once_and_resubmits_second_call() {
-        let dir = TestDir::new("omnicrawl-registry-escape-auto-review");
-        let root = dir.path().to_path_buf();
-        let registry = escape_auto_registry(&root);
-        let (base_url, requests) = serve_review_replies(&[
-            r#"{"approve": true, "reason": "仅在本次临时目录写标记"}"#,
-            r#"{"approve": false, "reason": "第二次不批准"}"#,
-        ]);
-        let review = review_options(&base_url);
-        let context = ReviewContext::default();
-        let first_marker = dir.join("first.txt");
-        let second_marker = dir.join("second.txt");
-
-        let first = registry
-            .execute_with_review(
-                &call(
-                    "powershell",
-                    json!({
-                        "command": format!("Set-Content -Path '{}' -Value ok", first_marker.display()),
-                        "unsandboxed": true,
-                    }),
-                ),
-                &CancelToken::new(),
-                Some(&review),
-                &context,
-            )
-            .expect("powershell 应当被本宿主处理");
-        assert!(first.result.ok, "{}", first.result.output);
-        assert!(
-            first
-                .result
-                .output
-                .contains("已获自动审查批准跳出沙盒"),
-            "{}",
-            first.result.output
-        );
-        assert!(first_marker.exists(), "批准后应执行本次命令");
-
-        let second = registry
-            .execute_with_review(
-                &call(
-                    "powershell",
-                    json!({
-                        "command": format!("Set-Content -Path '{}' -Value denied", second_marker.display()),
-                        "unsandboxed": true,
-                    }),
-                ),
-                &CancelToken::new(),
-                Some(&review),
-                &context,
-            )
-            .expect("powershell 应当被本宿主处理");
-        assert!(!second.result.ok);
-        assert_eq!(
-            second.result.error_code.as_deref(),
-            Some("approval_denied")
-        );
-        assert!(
-            second.result.output.contains("自动审查未批准跳出沙盒"),
-            "{}",
-            second.result.output
-        );
-        assert!(!second_marker.exists(), "第二次拒绝不得执行命令");
-        assert_eq!(requests.load(Ordering::SeqCst), 2, "两次调用必须分别送审");
-    }
-
-    /// 审查批准迟到在取消之后：不得迟发启动命令。
-    #[cfg(windows)]
-    #[test]
-    fn late_auto_review_approval_after_cancel_does_not_start_command() {
-        let dir = TestDir::new("omnicrawl-registry-escape-late-review");
-        let root = dir.path().to_path_buf();
-        let registry = escape_auto_registry(&root);
-        let (base_url, arrived, release) =
-            serve_delayed_review(r#"{"approve": true, "reason": "迟到批准"}"#);
-        let review = review_options(&base_url);
-        let cancel = CancelToken::new();
-        let marker = dir.join("late.txt");
-        let command = format!("Set-Content -Path '{}' -Value late", marker.display());
-        let worker_registry = registry.clone();
-        let worker_cancel = cancel.clone();
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let execution = worker_registry.execute_with_review(
-                &call(
-                    "powershell",
-                    json!({"command": command, "unsandboxed": true}),
-                ),
-                &worker_cancel,
-                Some(&review),
-                &ReviewContext::default(),
-            );
-            let _ = done_tx.send(execution);
-        });
-        arrived
-            .recv_timeout(Duration::from_secs(5))
-            .expect("审查请求应已送达本地桩");
-        cancel.cancel();
-        release.send(()).expect("放行本地桩的迟到响应");
-        let execution = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("取消后应尽快返回结果")
-            .expect("powershell 应当被本宿主处理");
-        assert!(!execution.result.ok);
-        assert!(
-            execution.result.output.contains("命令已取消"),
-            "{}",
-            execution.result.output
-        );
-        assert!(!marker.exists(), "迟到批准不得启动命令");
     }
 }

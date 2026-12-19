@@ -3,48 +3,51 @@
 use super::*;
 
 impl AppState {
-        /// 重试前的回滚：撤掉重试之前已经显示的那段半截正文与思考。
-        ///
-        /// 与主会话的 `StreamRollback` 同义，但作用域只在这条子代理流水里：撤销的是
-        /// 「最近一条还在流式写入的正文」，已经落定的工具卡与更早的回合都不动。
+        pub(crate) fn subagent_delta(&mut self, indices: &mut Vec<usize>, text: String, reasoning: bool) {
+            if text.is_empty() {
+                return;
+            }
+            let appended = if reasoning { text.chars().count() } else { 0 };
+            let existing = indices.last().copied().filter(|&index| {
+                matches!((&self.records[index], reasoning),
+                    (Record::Assistant(_), false) | (Record::Reasoning(_), true))
+            });
+            let index = if let Some(index) = existing {
+                if let Record::Assistant(body) | Record::Reasoning(body) = &mut self.records[index] {
+                    body.push_str(&text);
+                }
+                index
+            } else {
+                let index = self.records.len();
+                indices.push(index);
+                self.records.push(if reasoning {
+                    Record::Reasoning(text)
+                } else {
+                    Record::Assistant(text)
+                });
+                index
+            };
+            if reasoning {
+                self.start_reasoning_reveal(index, appended);
+            } else {
+                self.touch_record(index);
+            }
+        }
+
+        pub fn subagent_text(&mut self, text: String) {
+            self.append_streamed(&text, false);
+        }
+
+        pub fn subagent_reasoning(&mut self, text: String) {
+            self.append_streamed(&text, true);
+        }
+
         pub fn subagent_rollback(&mut self) {
             if matches!(self.records.last(), Some(Record::Assistant(_))) {
                 self.records.pop();
                 self.touch_conversation();
             }
-            // 思考段也被截断：显现游标按新长度收敛，免得停在旧位置。
             self.settle_reasoning_reveal();
-        }
-
-        /// 追加一段子代理过程文本（子代理窗口内的 `assistant` 记录）。
-        ///
-        /// 正文是逐片到达的：合并进末尾那条正文记录，否则每一片都会单开一条消息。
-        pub fn subagent_text(&mut self, text: String) {
-            if let Some(Record::Assistant(body)) = self.records.last_mut() {
-                body.push_str(&text);
-            } else {
-                self.records.push(Record::Assistant(text));
-                return self.touch_appended();
-            }
-            let index = self.records.len() - 1;
-            self.touch_record(index);
-        }
-
-        /// 追加一段子代理思考（子代理窗口内的 `reasoning` 记录）。
-        ///
-        /// 思考增量是逐片到达的：合并进末尾那条思考记录，否则每一片都会单开一个折叠块。
-        /// 同时挂上逐帧显现游标，与主代理的思考段同速铺开。
-        pub fn subagent_reasoning(&mut self, text: String) {
-            let appended = text.chars().count();
-            let index = self.records.len().saturating_sub(1);
-            match self.records.last_mut() {
-                Some(Record::Reasoning(body)) => body.push_str(&text),
-                _ => {
-                    self.records.push(Record::Reasoning(text));
-                    return self.start_reasoning_reveal(self.records.len() - 1, appended);
-                }
-            }
-            self.start_reasoning_reveal(index, appended);
         }
 
         /// 子代理工具开始：挂一张运行中的工具卡（与主代理的卡片同形）。
@@ -183,7 +186,15 @@ impl AppState {
 
         /// 打开 `/sessions` 的会话选择菜单（输入框上方）。
         pub fn open_sessions_menu(&mut self, items: Vec<SessionMenuItem>) {
+            self.model_menu.close();
             self.sessions_menu.open(items);
+            self.touch_composer();
+        }
+
+        /// 打开 `/model` 的模型选择菜单（输入框上方），默认定位当前模型项。
+        pub fn open_model_menu(&mut self, items: Vec<ModelMenuItem>) {
+            self.sessions_menu.close();
+            self.model_menu.open(items);
             self.touch_composer();
         }
 

@@ -7,8 +7,9 @@
 //! 与 TUI 的分工：这里没有任何终端渲染与按键处理，界面状态留在 TUI。
 //! 语义基准是 Python 侧的 `omnicrawl/agent/toolkit/` 与 `omnicrawl/workspace/`。
 //!
-//! [`review`] 是审查模型（`approval.mode = review`）的运行期：把删除类、下载并执行类与
-//! 高风险 Git 调用交给独立审查模型，失败一律 fail-closed。
+//! [`review`] 是审查模型（`approval.mode = review`）的运行期：只把五类审批对象——网络访问
+//! （shell 联网命令，不含联网搜索与爬取专用工具）、MCP 工具调用、写文件、删除文件、请求
+//! 扩大权限——交给独立审查模型，其余调用不触发审查；失败一律 fail-closed。
 
 pub mod approval;
 pub mod decision_pipe;
@@ -17,6 +18,7 @@ pub mod embedding_client;
 pub mod embedding_wire;
 pub mod host;
 pub mod kernel;
+mod memory_embedding;
 pub mod process_control;
 pub mod sandbox;
 pub mod prompt;

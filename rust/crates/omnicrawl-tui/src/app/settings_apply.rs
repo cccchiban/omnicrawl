@@ -55,6 +55,8 @@ impl App {
         self.suggest_keywords = Some(omnicrawl_host::tools::keyword_client(keyword_channel(
             &self.llm,
         )));
+        // 自动审查的 codex-auto-review 也走当前渠道：渠道换完立刻按新模型视图重建审查运行期。
+        self.rebuild_review(&environment);
         Ok(format!(
             "模型已切到 {}（{}），已保存到 {}。",
             channel.name,
@@ -107,6 +109,7 @@ impl App {
         self.suggest_keywords = Some(omnicrawl_host::tools::keyword_client(keyword_channel(
             &self.llm,
         )));
+        self.rebuild_review(&environment);
         let (reloaded, reloaded_default) = self.channel_views(&environment);
         if let Some(settings) = self.settings.as_mut() {
             settings.sync_channels(reloaded, &reloaded_default);
@@ -456,6 +459,24 @@ impl App {
             configuration.engine,
             path.display()
         ))
+    }
+
+    /// 写回 `codex-auto-review` 开关（`[approval] codex_auto_review`），并立刻重建当前审批运行期。
+    ///
+    /// 该开关控制自动审查是否使用当前渠道的 `codex-auto-review`；其他 `[approval]` 字段、
+    /// 审批模式与决策开关都不动。
+    pub(super) fn apply_codex_auto_review(&mut self, enabled: bool) -> Result<String, String> {
+        let environment = ConfigEnvironment::from_process();
+        let path = omnicrawl_config::features::approval::save_codex_auto_review(
+            &environment,
+            enabled,
+            None,
+        )
+        .map_err(|error| format!("设置未完成：{}", error.message()))?;
+        // 审查运行期用的是当前 `self.llm`（刚切过主渠道就是新渠道），写盘后立即重建。
+        self.rebuild_review(&environment);
+        let status = if enabled { "开启" } else { "关闭" };
+        Ok(format!("codex-auto-review 已{status}，已保存到 {}。", path.display()))
     }
 
     /// 写回工具调用审查模式（`[approval] mode`），并同步本会话的审批模式。
@@ -932,8 +953,6 @@ impl App {
         configuration.limits.max_memory_mb = positive_int(values, 10, "内存上限")? as u64;
         configuration.limits.cpu_rate_percent =
             non_negative_int(values, 11, "CPU 速率上限")? as u32;
-        // 新增字段追加在末尾（下标 12），不挪动前面的字段。
-        configuration.escape_auto_review = field_flag(values, 12);
         let path = save_sandbox_config(&environment, &configuration, None)
             .map_err(|error| format!("设置未完成：{}", error.message()))?;
         // 配置已落盘，但生效要换掉运行期的沙盒：重建失败时磁盘与运行期不一致，
@@ -1154,6 +1173,8 @@ impl App {
         self.suggest_keywords = Some(omnicrawl_host::tools::keyword_client(keyword_channel(
             &self.llm,
         )));
+        // 审查运行期同样绑定当前主渠道（codex-auto-review 直接走这条连接），视图刷新后同步重建。
+        self.rebuild_review(&environment);
     }
 
     /// 把当前会话 id 写进记忆选项，会话级作用域才有目录可解析。
@@ -1174,8 +1195,8 @@ impl App {
     /// 会把 `monitor` 启动的后台进程从宿主的账上抹掉。
     pub(super) fn rebuild_registry(&mut self) -> Result<(), String> {
         self.sync_session_memory();
-        // 设置变更会重建工具表与新 Sandbox。跳出沙盒授权按次有效（一次性），
-        // 不存在需要跨重建保留的会话级授权，因此这里不再搬运任何授权状态。
+        // 设置变更会重建工具表与新 Sandbox。总是允许仅限当前会话，重建后从空授权站开始，
+        // 旧授权不跨设置变更保留。
         let mut options = self.registry_options.clone();
         options.monitors = Some(self.registry.monitors().clone());
         options.cancel = Some(self.registry.cancel_token());
@@ -1186,6 +1207,11 @@ impl App {
         )
         .map_err(|error| format!("设置未完成：{}", error.message))?;
         self.registry = Arc::new(registry);
+        // 新授权站按当前工作区与会话初始化；此前的总是允许状态已随旧站安全丢弃。
+        self.registry
+            .sandbox()
+            .escape()
+            .set_session(self.session_id.clone());
         Ok(())
     }
 }

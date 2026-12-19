@@ -233,6 +233,14 @@ impl LogoAnimation {
         self.tick(now);
     }
 
+    /// 新会话复位：按 `now` 从第一帧重新播放入场动画，看起来和第一次打开一样。
+    pub fn restart(&mut self, now: Instant) {
+        self.started = false;
+        self.frame = None;
+        self.started_at = None;
+        self.start(now);
+    }
+
     /// 推进到 `now` 对应的一帧；返回动画是否仍在播放（落定静态 Logo 后为 `false`）。
     pub fn tick(&mut self, now: Instant) -> bool {
         let Some(started_at) = self.started_at else {

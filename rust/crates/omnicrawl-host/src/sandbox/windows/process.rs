@@ -4,24 +4,21 @@ use std::mem::size_of;
 use std::sync::{Arc, Weak};
 use std::thread;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, SetHandleInformation,
-    DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Security::{
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
-};
+use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, FILE_ATTRIBUTE_NORMAL,
-    FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
 };
 
 use super::base::*;
@@ -320,7 +317,10 @@ impl Terminator {
         }
         let process = OwnedHandle::new(duplicate)
             .ok_or_else(|| other("复制进程句柄失败：句柄无效".to_string()))?;
-        Ok(Self { process, job: Arc::downgrade(&child.job) })
+        Ok(Self {
+            process,
+            job: Arc::downgrade(&child.job),
+        })
     }
 
     /// 终止整棵进程树：优先经仍存活的 Job 递归终止，Job 已释放或终止失败时回退进程。
@@ -427,8 +427,8 @@ impl Drop for AttributeList {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::Isolation;
+    use super::*;
     use omnicrawl_config::features::sandbox::SandboxLimits;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::JobObjects::{
@@ -462,22 +462,38 @@ mod tests {
     fn suspended_helper() -> (OwnedHandle, OwnedHandle, u32) {
         let exe = std::env::current_exe().unwrap();
         let mut line = build_command_line(&[
-            exe.to_str().unwrap().into(), "--exact".into(), HELPER.into(),
+            exe.to_str().unwrap().into(),
+            "--exact".into(),
+            HELPER.into(),
         ]);
-        let env = format!("OMNICRAWL_JOB_TEST_ROLE=parent\0SystemRoot={}\0\0", std::env::var("SystemRoot").unwrap());
+        let env = format!(
+            "OMNICRAWL_JOB_TEST_ROLE=parent\0SystemRoot={}\0\0",
+            std::env::var("SystemRoot").unwrap()
+        );
         let mut env: Vec<u16> = env.encode_utf16().collect();
         let mut info: STARTUPINFOW = unsafe { std::mem::zeroed() };
         info.cb = size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let ok = unsafe {
             CreateProcessW(
-                std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0,
+                std::ptr::null(),
+                line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
                 CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                env.as_mut_ptr().cast(), std::ptr::null(), &info, &mut pi,
+                env.as_mut_ptr().cast(),
+                std::ptr::null(),
+                &info,
+                &mut pi,
             )
         };
         assert_ne!(ok, 0, "{}", io::Error::last_os_error());
-        (OwnedHandle::new(pi.hProcess).unwrap(), OwnedHandle::new(pi.hThread).unwrap(), pi.dwProcessId)
+        (
+            OwnedHandle::new(pi.hProcess).unwrap(),
+            OwnedHandle::new(pi.hThread).unwrap(),
+            pi.dwProcessId,
+        )
     }
 
     fn wait_for_count(job: &OwnedHandle, expected: u32) {
@@ -486,8 +502,10 @@ mod tests {
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
             let ok = unsafe {
                 QueryInformationJobObject(
-                    job.get(), JobObjectBasicAccountingInformation,
-                    std::ptr::addr_of_mut!(info).cast(), size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    job.get(),
+                    JobObjectBasicAccountingInformation,
+                    std::ptr::addr_of_mut!(info).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
                     std::ptr::null_mut(),
                 )
             };
@@ -495,7 +513,11 @@ mod tests {
             if info.ActiveProcesses == expected {
                 return;
             }
-            assert!(Instant::now() < deadline, "Job 进程数 {}，预期 {expected}", info.ActiveProcesses);
+            assert!(
+                Instant::now() < deadline,
+                "Job 进程数 {}，预期 {expected}",
+                info.ActiveProcesses
+            );
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -528,7 +550,10 @@ mod tests {
         let stop = Terminator::duplicate(&child).unwrap();
         drop(child);
         assert!(stop.job.upgrade().is_none());
-        assert_eq!(unsafe { WaitForSingleObject(stop.process.get(), 5000) }, WAIT_OBJECT_0);
+        assert_eq!(
+            unsafe { WaitForSingleObject(stop.process.get(), 5000) },
+            WAIT_OBJECT_0
+        );
     }
 
     #[test]
@@ -537,12 +562,23 @@ mod tests {
         let (process, thread, pid) = suspended_helper();
         let mut copy = 0;
         let ok = unsafe {
-            DuplicateHandle(GetCurrentProcess(), process.get(), GetCurrentProcess(), &mut copy, 0, 0, DUPLICATE_SAME_ACCESS)
+            DuplicateHandle(
+                GetCurrentProcess(),
+                process.get(),
+                GetCurrentProcess(),
+                &mut copy,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
         };
         assert_ne!(ok, 0);
         let copy = OwnedHandle::new(copy).unwrap();
         let result = attach_and_resume(process, thread, Arc::new(read), pid);
         assert!(result.err().unwrap().to_string().contains("纳入 Job"));
-        assert_eq!(unsafe { WaitForSingleObject(copy.get(), 5000) }, WAIT_OBJECT_0);
+        assert_eq!(
+            unsafe { WaitForSingleObject(copy.get(), 5000) },
+            WAIT_OBJECT_0
+        );
     }
 }

@@ -139,9 +139,9 @@
         "arguments": {
           "query": "rust"
         },
-        "html": "{\"success\":true,\"data\":[\n{\"title\":\"火一\",\"url\":\"https://fc.example/1\",\"description\":\"火摘要一\"},\n{\"url\":\"https://fc.example/2\"},\n{\"title\":\"没 url\",\"url\":\"\"}\n]}",
+        "html": "{\"success\":true,\"data\":{\"web\":[\n{\"title\":\"火一\",\"url\":\"https://fc.example/1\",\"description\":\"火摘要一\"},\n{\"url\":\"https://fc.example/2\"},\n{\"title\":\"没 url\",\"url\":\"\"}\n]}}",
         "requests": [
-          "https://api.firecrawl.dev/v1/search"
+          "https://api.firecrawl.dev/v2/search"
         ],
         "ok": true,
         "output": "来源：firecrawl｜查询：rust｜用时：{ELAPSED}s｜共 2 条\n1. 火一\n   https://fc.example/1\n   火摘要一\n2. https://fc.example/2",
@@ -152,9 +152,9 @@
           "query": "rust",
           "max_results": 1
         },
-        "html": "{\"success\":true,\"data\":[\n{\"title\":\"火一\",\"url\":\"https://fc.example/1\",\"description\":\"火摘要一\"},\n{\"url\":\"https://fc.example/2\"}\n]}",
+        "html": "{\"success\":true,\"data\":{\"web\":[\n{\"title\":\"火一\",\"url\":\"https://fc.example/1\",\"description\":\"火摘要一\"},\n{\"url\":\"https://fc.example/2\"}\n]}}",
         "requests": [
-          "https://api.firecrawl.dev/v1/search"
+          "https://api.firecrawl.dev/v2/search"
         ],
         "ok": true,
         "output": "来源：firecrawl｜查询：rust｜用时：{ELAPSED}s｜共 1 条\n1. 火一\n   https://fc.example/1\n   火摘要一",
@@ -213,7 +213,7 @@
           },
           {
             "match": "api.firecrawl.dev",
-            "html": "{\"success\":true,\"data\":[{\"title\":\"戊\",\"url\":\"https://e.example\",\"description\":\"摘要戊\"}]}"
+            "html": "{\"success\":true,\"data\":{\"web\":[{\"title\":\"戊\",\"url\":\"https://e.example\",\"description\":\"摘要戊\"}]}}"
           },
           {
             "match": "api.anysearch.com",
@@ -227,7 +227,7 @@
         "requests": [
           "https://html.duckduckgo.com/html/?q=rust&kl=cn-zh",
           "https://api.tavily.com/search",
-          "https://api.firecrawl.dev/v1/search",
+          "https://api.firecrawl.dev/v2/search",
           "https://api.anysearch.com/v1/search",
           "https://api.search.tinyfish.ai/?query=rust"
         ],

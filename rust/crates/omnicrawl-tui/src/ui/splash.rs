@@ -287,12 +287,7 @@ fn render_splash<T, E>(
 ) -> Result<T, E> {
     let (width, height) = terminal_size();
     let logo_lines = logo_render_lines();
-    let logo_width = logo_lines
-        .iter()
-        .map(|line| logo_visible_width(line))
-        .max()
-        .unwrap_or(0);
-    let layout = Layout::new(width, height, logo_width, logo_lines.len());
+    let layout = splash_layout(width, height);
 
     // 写失败（管道已关闭等）不阻断启动：画面只是显示不出来，后续终端初始化会给出
     // 更明确的错误。
@@ -350,9 +345,15 @@ fn render_splash<T, E>(
         thread::sleep(FRAME_INTERVAL);
     }
 
-    // 复位：显示光标并清屏，避免残留
-    let _ = write!(out, "{SHOW_CURSOR}{RESET}{CLEAR}{HOME}");
-    let _ = out.flush();
+    // 收尾：成功交给工作台前只留下原色 Braille 薯片，且坐标与原 Layout 完全一致；
+    // 失败路径仍复位光标并清屏，让错误信息留在普通终端上清楚可见。
+    match &finished {
+        Some(Ok(Ok(_))) => clear_loading_details(out, &layout),
+        _ => {
+            let _ = write!(out, "{SHOW_CURSOR}{RESET}{CLEAR}{HOME}");
+            let _ = out.flush();
+        }
+    }
 
     // 循环只在拿到准备结果后退出；准备线程 panic 时先复位终端，再把 panic 原样抛出。
     match finished {
@@ -371,10 +372,44 @@ fn terminal_size() -> (usize, usize) {
     }
 }
 
+/// Braille 薯片在终端里的原始落点（0 起屏幕坐标），与启动页首帧同一套 Layout。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LogoGeometry {
+    pub left: usize,
+    pub top: usize,
+    pub rows: usize,
+}
+
+fn splash_layout(width: usize, height: usize) -> Layout {
+    static LOGO_WIDTH: OnceLock<usize> = OnceLock::new();
+    let logo_width = LOGO_WIDTH.get_or_init(|| {
+        logo_render_lines().iter().map(|line| logo_visible_width(line)).max().unwrap_or(0)
+    });
+    Layout::new(width, height, *logo_width, LOGO_LINES.len())
+}
+
+pub(crate) fn logo_geometry(terminal_width: u16, terminal_height: u16) -> LogoGeometry {
+    let layout = splash_layout(usize::from(terminal_width), usize::from(terminal_height));
+    LogoGeometry {
+        left: layout.left,
+        top: layout.top,
+        rows: LOGO_LINES.len(),
+    }
+}
+
+fn clear_loading_details(out: &mut impl Write, layout: &Layout) {
+    let _ = write!(out, "{RESET}");
+    for row in layout.box_top + 1..=layout.box_top + layout.box_inner_rows + 2 {
+        let _ = write!(out, "\x1b[{row};{}H\x1b[K", layout.box_left + 1);
+    }
+    let _ = write!(out, "\x1b[{};1H\x1b[2K{HOME}{SHOW_CURSOR}", layout.bar_row);
+    let _ = out.flush();
+}
+
 /// 返回实际渲染的 Logo 行：去掉所有行共有的前导空格并清掉行尾空白。
 ///
 /// 每行可带 24 位真彩 ANSI 转义序列；前导空白仍是纯空格，按字节切片即按列切片。
-fn logo_render_lines() -> Vec<String> {
+pub(crate) fn logo_render_lines() -> Vec<String> {
     let indent = LOGO_LINES
         .iter()
         .map(|line| line.len() - line.trim_start_matches(' ').len())

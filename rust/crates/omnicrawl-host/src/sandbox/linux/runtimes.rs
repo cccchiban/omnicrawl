@@ -222,10 +222,8 @@ mod tests {
     }
 
     fn scratch(label: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
-            "omnicrawl-runtimes-{label}-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("omnicrawl-runtimes-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("应能建临时目录");
         base
@@ -315,10 +313,7 @@ mod tests {
             ("HOME", home.display().to_string()),
             ("PATH", home.join("bin").display().to_string()),
         ]));
-        assert!(
-            found.is_empty(),
-            "把 $HOME 当安装根必须放弃：{found:?}"
-        );
+        assert!(found.is_empty(), "把 $HOME 当安装根必须放弃：{found:?}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -336,8 +331,11 @@ mod tests {
             .expect("应能写");
         let rustup_home = home.join(".rustup");
         std::fs::create_dir_all(rustup_home.join("toolchains/stable/bin")).expect("应能建");
-        std::fs::write(rustup_home.join("settings.toml"), "default_toolchain = \"stable\"\n")
-            .expect("应能写");
+        std::fs::write(
+            rustup_home.join("settings.toml"),
+            "default_toolchain = \"stable\"\n",
+        )
+        .expect("应能写");
 
         let found = discover(&env_of(vec![
             ("HOME", home.display().to_string()),

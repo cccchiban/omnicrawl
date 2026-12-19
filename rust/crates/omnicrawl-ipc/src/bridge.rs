@@ -973,6 +973,13 @@ pub struct PendingCommand {
     pub command: Command,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewRecentEntry {
+    Assistant { text: String },
+    ToolCall { tool: String, arguments: Value },
+}
+
 /// 内核请求宿主执行一整批工具调用。
 ///
 /// 批次是不可分割的余为本：宿主必须先完成整批规范化与审批，再按模型调用顺序
@@ -982,6 +989,8 @@ pub struct ToolBatch {
     pub turn_id: String,
     pub step: usize,
     pub calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_context: Vec<ReviewRecentEntry>,
     /// 隔离根：子任务的工具批次要在这个目录下执行（`None` 表示用宿主自己的工作区）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,

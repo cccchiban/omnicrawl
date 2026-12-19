@@ -23,11 +23,10 @@ use omnicrawl_session::memory_store::{
 };
 use serde_json::{json, Map, Value};
 
-use super::decision_search::{apply_order, reranked_order, RerankOptions, RERANK_POOL_LIMIT};
+use super::decision_search::{apply_order, RERANK_POOL_LIMIT};
 use super::error::{ToolError, ToolOutcome};
-use crate::embedding_client::{
-    fuse_rankings, rerank_scores, semantic_scores, EmbeddingOptions, EmbeddingRequest,
-};
+use crate::embedding_client::{rerank_scores, EmbeddingOptions};
+use crate::memory_embedding::StoreMemoryEmbedder;
 
 /// 三个作用域各自的开关与目录；会话级还需要当前会话 ID。
 #[derive(Debug, Clone, Default)]
@@ -40,13 +39,27 @@ pub struct MemoryOptions {
     pub user_enabled: bool,
     pub session_id: Option<String>,
     pub session_enabled: bool,
-    /// 搜索重排（`decision_models.toml` 的 `memory_search_rerank` 开关）；未开启时走本地排序。
-    pub rerank: Arc<RerankOptions>,
     /// 向量召回（`config.toml` 的 `[memory_embedding]`）；未启用时只用本地规则打分。
     pub embedding: Arc<EmbeddingOptions>,
 }
 
 impl MemoryOptions {
+    pub(super) fn prepare_vectors(&self, session_only: bool) {
+        if !self.embedding.active() || self.embedding.cooling_down() {
+            return;
+        }
+        let options = self.clone();
+        let _ = std::thread::Builder::new().name("memory-index".into()).spawn(move || {
+            for scope in [MemoryScope::Project, MemoryScope::User, MemoryScope::Session] {
+                if session_only && !matches!(scope, MemoryScope::Session) {
+                    continue;
+                }
+                if let Ok(store) = options.store(scope) {
+                    store.prepare_vectors();
+                }
+            }
+        });
+    }
     /// 解析某个作用域的存储；该作用域未启用时返回「未启用」错误。
     pub fn store(&self, scope: MemoryScope) -> Result<MemoryStore, ToolError> {
         let root = match scope {
@@ -77,7 +90,16 @@ impl MemoryOptions {
                     .map_err(|error| ToolError::new(error.message().to_string()))?
             }
         };
-        Ok(MemoryStore::open(root))
+        let mut store = MemoryStore::open(root);
+        if self.embedding.active() {
+            if let Some(channel) = self.embedding.channel.clone() {
+                store = store.with_embedder(Arc::new(StoreMemoryEmbedder::new(
+                    Arc::clone(&self.embedding),
+                    channel,
+                )));
+            }
+        }
+        Ok(store)
     }
 
     fn home_path(&self) -> PathBuf {
@@ -172,11 +194,6 @@ fn record_value(record: &MemoryRecord) -> Value {
     })
 }
 
-/// 重排指令：只要求按相关度排序，不做其他判断。
-const RERANK_INSTRUCTIONS: &str =
-    "给定 state 里的检索查询与调用意图，判断每个候选项与查询的相关程度；\
-state 是事实来源，不要根据候选项自身措辞推测查询。";
-
 pub fn memory_search(options: &MemoryOptions, arguments: &Map<String, Value>) -> ToolOutcome {
     let scope = scope_for(arguments)?;
     let store = options.store(scope)?;
@@ -184,77 +201,24 @@ pub fn memory_search(options: &MemoryOptions, arguments: &Map<String, Value>) ->
     if query.is_empty() {
         return Err(ToolError::new("query 不能为空。"));
     }
-    // 重排开启时 reason 才参与判断：关掉重排就不该为它设门槛。
-    let reason = argument_text(arguments, "reason");
-    if reason.is_empty() && options.rerank.active() {
-        return Err(ToolError::new("reason 不能为空。"));
-    }
     let candidates: Vec<Value> = read_optional_string_list(arguments, "candidate_directories")
         .unwrap_or_default()
         .into_iter()
         .map(Value::String)
         .collect();
     let max_results = read_limited_int(arguments, "max_results", 5, 20) as u32;
-    // 重排或向量召回开启时先取更宽的一池候选：本地排序只用于挑池子，最终顺序由
-    // 向量相似度与规则分（或重排序模型 / 决策模型）决定。
-    let wide_pool = options.rerank.active() || options.embedding.any_active();
-    let pool = if wide_pool {
+    let pool = if options.embedding.rerank_active() {
         max_results.max(RERANK_POOL_LIMIT as u32)
     } else {
         max_results
     };
-    let results = store
-        .search(&query, &candidates, pool)
-        .map_err(store_error)?;
-
-    // 第一阶段：嵌入模型做语义粗筛，给出语义序并与规则序按倒数排名融合。
-    // 向量不可用（未配置、无凭据、失败、候选不足）时 kept 初序不变，退化成纯粹规则排序。
-    let mut ranked: Vec<MemorySearchResult> = results;
-    if options.embedding.active() && !options.embedding.cooling_down() {
-        let texts: Vec<String> = ranked.iter().map(rerank_candidate_text).collect();
-        if let Some(channel) = options.embedding.channel.as_ref() {
-            if let Some(scored) = semantic_scores(
-                options.embedding.as_ref(),
-                EmbeddingRequest {
-                    channel,
-                    cache: &options.embedding.cache,
-                    client: options.embedding.client.as_ref(),
-                    query: &query,
-                    candidates: &texts,
-                },
-            ) {
-                let rule_order: Vec<usize> = (0..ranked.len()).collect();
-                let semantic_order: Vec<usize> =
-                    scored.into_iter().map(|(index, _)| index).collect();
-                ranked = apply_order(ranked, &fuse_rankings(&rule_order, &semantic_order));
-            }
-        }
-    }
+    let mut ranked = store.search(&query, &candidates, pool).map_err(store_error)?;
 
     // 第二阶段：重排序模型对召回出的候选逐条打分，把最相关的排到最前面。
     if options.embedding.rerank_active() && !options.embedding.rerank_cooling_down() {
         let texts: Vec<String> = ranked.iter().map(rerank_candidate_text).collect();
         if let Some(scored) = rerank_scores(options.embedding.as_ref(), &query, &texts) {
             let order: Vec<usize> = scored.into_iter().map(|(index, _)| index).collect();
-            ranked = apply_order(ranked, &order);
-        }
-    }
-
-    if options.rerank.active() {
-        let state = json!({
-            "scope": scope.as_str(),
-            "query": query,
-            "reason": reason,
-            "candidate_directories": candidates,
-        });
-        let texts: Vec<String> = ranked.iter().map(rerank_candidate_text).collect();
-        if let Some(order) = reranked_order(
-            options.rerank.as_ref(),
-            state,
-            RERANK_INSTRUCTIONS,
-            &query,
-            &texts,
-        ) {
             ranked = apply_order(ranked, &order);
         }
     }
@@ -482,35 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn reason_is_only_required_when_rerank_is_active() {
-        let (options, _root) = options("reason-optional");
-        memory_write(
-            &options,
-            &arguments(json!({"memories": [{"content": "检索不需要写明意图"}]})),
-        )
-        .expect("写入应当成功");
-
-        // 重排关闭：reason 既不参与判断，也不该拦住检索。
-        let found = memory_search(&options, &arguments(json!({"query": "检索不需要写明意图"})))
-            .expect("重排关闭时缺 reason 应当照常检索");
-        let results: Value = serde_json::from_str(&found).expect("结果是 JSON");
-        assert_eq!(results.as_array().map(Vec::len), Some(1), "{found}");
-
-        // 重排开启：reason 会进 state 供排序判断，缺它就仍是参数错误。
-        let mut reranked = options;
-        reranked.rerank = Arc::new(rerank_options(
-            vec![0],
-            Arc::new(std::sync::Mutex::new(Vec::new())),
-        ));
-        let error = memory_search(
-            &reranked,
-            &arguments(json!({"query": "检索不需要写明意图"})),
-        )
-        .expect_err("重排开启时缺 reason 应当报错");
-        assert_eq!(error.message, "reason 不能为空。");
-    }
-
-    #[test]
     fn write_then_search_round_trips_through_the_store() {
         let (options, _root) = options("round-trip");
         let written = memory_write(
@@ -581,129 +516,6 @@ mod tests {
         );
     }
 
-    /// 重排桩：按给定顺序返回下标，并记录收到的候选文本（不起网络）。
-    struct StubRerank {
-        order: Vec<usize>,
-        seen: Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    impl super::super::decision_search::RerankClient for StubRerank {
-        fn rank(
-            &self,
-            request: &super::super::decision_search::RerankRequest<'_>,
-        ) -> Result<Vec<usize>, String> {
-            *self.seen.lock().expect("记录未被毒化") = request.candidates.to_vec();
-            Ok(self.order.clone())
-        }
-    }
-
-    fn rerank_options(
-        order: Vec<usize>,
-        seen: Arc<std::sync::Mutex<Vec<String>>>,
-    ) -> RerankOptions {
-        use super::super::decision_search::RerankChannel;
-        RerankOptions {
-            enabled: true,
-            channel: Some(RerankChannel {
-                mode: omnicrawl_config::features::decision_model::DECISION_MODE_JEV.to_string(),
-                model: "jev-latest".to_string(),
-                base_url: "http://127.0.0.1:1".to_string(),
-                api_key: "jv_test".to_string(),
-                retry_count: 0,
-            }),
-            client: Arc::new(StubRerank { order, seen }),
-            ..RerankOptions::default()
-        }
-    }
-
-    #[test]
-    fn rerank_reorders_results_and_keeps_max_results() {
-        let (mut options, _root) = options("rerank");
-        let mut written: Vec<String> = Vec::new();
-        for content in [
-            "内核重写：工具表装配完成",
-            "内核重写：记忆中检索排序",
-            "内核重写：工作日志索引计划",
-        ] {
-            let record = memory_write(
-                &options,
-                &arguments(json!({"memories": [{"content": content}]})),
-            )
-            .expect("写入应当成功");
-            let records: Value = serde_json::from_str(&record).expect("写入结果是 JSON");
-            written.push(records[0]["id"].as_str().unwrap_or_default().to_string());
-        }
-
-        // 先取一次本地顺序作为基准。
-        let baseline = memory_search(
-            &options,
-            &arguments(json!({"query": "内核重写", "reason": "取基准顺序", "max_results": 3})),
-        )
-        .expect("搜索应当成功");
-        let baseline: Value = serde_json::from_str(&baseline).expect("结果是 JSON");
-        let local_ids: Vec<String> = baseline
-            .as_array()
-            .expect("结果是数组")
-            .iter()
-            .map(|item| item["id"].as_str().unwrap_or_default().to_string())
-            .collect();
-        assert_eq!(local_ids.len(), 3, "{baseline}");
-        assert!(
-            local_ids.iter().all(|id| written.contains(id)),
-            "基准顺序里应当包含全部三条"
-        );
-
-        // 倒序重排：结果顺序应当是本地顺序的反向，条数仍按 max_results。
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        options.rerank = Arc::new(rerank_options(vec![2, 1, 0], Arc::clone(&seen)));
-        let found = memory_search(
-            &options,
-            &arguments(json!({"query": "内核重写", "reason": "确认重排", "max_results": 2})),
-        )
-        .expect("搜索应当成功");
-        let results: Value = serde_json::from_str(&found).expect("结果是 JSON");
-        let items = results.as_array().expect("结果是数组");
-        assert_eq!(items.len(), 2, "返回条数仍按 max_results：{found}");
-
-        let mut expected: Vec<String> = local_ids.clone();
-        expected.reverse();
-        let actual: Vec<String> = items
-            .iter()
-            .map(|item| item["id"].as_str().unwrap_or_default().to_string())
-            .collect();
-        assert_eq!(actual, expected[..2].to_vec(), "按重排顺序返回：{found}");
-
-        let recorded = seen.lock().expect("记录未被毒化").clone();
-        assert_eq!(recorded.len(), 3, "候选池比 max_results 宽：{recorded:?}");
-        assert!(
-            recorded.iter().any(|text| text.contains("存储目录")),
-            "候选描述应带判断相关度所需的字段：{recorded:?}"
-        );
-    }
-
-    #[test]
-    fn rerank_failure_falls_back_to_local_order() {
-        let (mut options, _root) = options("rerank-fail");
-        // 渠道缺失：重排不可用，检索照旧返回本地排序结果。
-        options.rerank = Arc::new(RerankOptions {
-            enabled: true,
-            channel: None,
-            ..RerankOptions::default()
-        });
-        memory_write(
-            &options,
-            &arguments(json!({"memories": [{"content": "内核检索回退"}]})),
-        )
-        .expect("写入应当成功");
-        let found = memory_search(
-            &options,
-            &arguments(json!({"query": "内核检索回退", "reason": "回归 fail-open"})),
-        )
-        .expect("检索不该因为重排不可用而失败");
-        let results: Value = serde_json::from_str(&found).expect("结果是 JSON");
-        assert_eq!(results.as_array().map(Vec::len), Some(1), "{found}");
-    }
-
     /// 删除记忆：文件与索引一起消失，之后 search / read 都不再命中。
     #[test]
     fn deleting_a_memory_removes_it_from_the_index() {
@@ -771,5 +583,291 @@ mod tests {
         let error = memory_delete(&enabled, &arguments(json!({"memory_ids": []})))
             .expect_err("空列表应当被拒绝");
         assert_eq!(error.message, "memory_ids 不能为空。");
+    }
+
+    struct StubEmbeddingClient {
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl StubEmbeddingClient {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn clear_calls(&self) {
+            self.calls.lock().expect("调用记录未毒化").clear();
+        }
+
+        fn embedded_texts(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .expect("调用记录未毒化")
+                .iter()
+                .flatten()
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn stub_vector_for(text: &str) -> Vec<f32> {
+        let lower = text.to_lowercase();
+        let mut vector = vec![0.0_f32; 4];
+        if lower.contains("postgres") || lower.contains("relational") {
+            vector[0] = 1.0;
+        }
+        if lower.contains("css") || lower.contains("flexbox") {
+            vector[1] = 1.0;
+        }
+        if lower.contains("rust") || lower.contains("cargo") {
+            vector[2] = 1.0;
+        }
+        if lower.contains("memory") || lower.contains("记忆") {
+            vector[3] = 1.0;
+        }
+        if vector.iter().all(|value| *value == 0.0) {
+            vector[0] = 0.25;
+            vector[3] = 0.25;
+        }
+        vector
+    }
+
+    impl crate::embedding_client::EmbeddingClient for StubEmbeddingClient {
+        fn embed(
+            &self,
+            _channel: &crate::embedding_client::EmbeddingChannel,
+            inputs: &[String],
+        ) -> Result<Vec<Vec<f32>>, String> {
+            self.calls
+                .lock()
+                .expect("调用记录未毒化")
+                .push(inputs.to_vec());
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("桩：向量服务不可用".to_string());
+            }
+            Ok(inputs.iter().map(|text| stub_vector_for(text)).collect())
+        }
+    }
+
+    fn embedding_options(name: &str) -> (MemoryOptions, PathBuf, Arc<StubEmbeddingClient>) {
+        let (mut options, root) = options(name);
+        let client = Arc::new(StubEmbeddingClient::new());
+        options.embedding = Arc::new(EmbeddingOptions {
+            enabled: true,
+            channel: Some(crate::embedding_client::EmbeddingChannel {
+                model: "stub-embedding".to_string(),
+                base_url: "https://example.invalid/v1".to_string(),
+                api_key: "stub-key".to_string(),
+                dimensions: 4,
+                batch_size: 4,
+                timeout_seconds: 5,
+            }),
+            client: client.clone(),
+            ..EmbeddingOptions::default()
+        });
+        (options, root, client)
+    }
+
+    #[test]
+    fn enabling_embeddings_indexes_existing_scopes_before_search() {
+        let (options, root, client) = embedding_options("vector-prewarm");
+        let plain = MemoryOptions { embedding: Arc::default(), ..options.clone() };
+        let mut paths = Vec::new();
+        for scope in [MemoryScope::Project, MemoryScope::User, MemoryScope::Session] {
+            memory_write(&plain, &arguments(json!({
+                "scope": scope.as_str(), "memories": [{"content": format!("postgres {}", scope.as_str())}]
+            }))).unwrap();
+            let path = plain.store(scope).unwrap().vector_index_path();
+            assert!(!path.exists());
+            paths.push(path);
+        }
+        options.prepare_vectors(false);
+        let start = std::time::Instant::now();
+        while !paths.iter().all(|path| path.is_file()) {
+            assert!(start.elapsed().as_secs() < 5, "未完成后台建库");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(client.embedded_texts().len(), 3);
+        client.clear_calls();
+        let found = memory_search(&options, &arguments(json!({"query": "relational"}))).unwrap();
+        let results: Value = serde_json::from_str(&found).unwrap();
+        assert_eq!(results.as_array().unwrap().len(), 1);
+        assert_eq!(results[0]["summary"], "postgres project");
+        assert_eq!(client.embedded_texts(), ["relational"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vector_search_recalls_semantic_body_hit_and_reuses_persisted_chunks() {
+        let (options, _root, client) = embedding_options("vector-search");
+        let target = memory_write(
+            &options,
+            &arguments(json!({
+                "memories": [{
+                    "content": "PostgreSQL schema migration uses foreign keys.",
+                    "related_directories": ["project-context/general"],
+                }],
+            })),
+        )
+        .expect("写目标记忆");
+        let target: Value = serde_json::from_str(&target).expect("JSON");
+        let target_id = target[0]["id"].as_str().expect("id").to_string();
+        memory_write(
+            &options,
+            &arguments(json!({
+                "memories": [{
+                    "content": "数据仓库验收：CSS flexbox 布局检查。",
+                    "related_directories": ["project-context/general"],
+                }],
+            })),
+        )
+        .expect("写干扰记忆");
+
+        // 写入阶段已同步分块向量；搜索阶段只应嵌入查询本身，不为候选摘要重新嵌入。
+        client.clear_calls();
+        let found = memory_search(
+            &options,
+            &arguments(json!({
+                "query": "relational 数据仓库",
+                "max_results": 1,
+            })),
+        )
+        .expect("语义搜索");
+        let results: Value = serde_json::from_str(&found).expect("JSON");
+        assert_eq!(results.as_array().map(Vec::len), Some(1), "{found}");
+        assert_eq!(
+            results[0]["id"].as_str(),
+            Some(target_id.as_str()),
+            "{found}"
+        );
+        assert_eq!(
+            client.embedded_texts(),
+            vec!["relational 数据仓库".to_string()],
+            "搜索只能嵌入查询，不能重嵌已存分块或候选摘要"
+        );
+
+        // 读取优先向量库正文且不重新嵌入。
+        client.clear_calls();
+        let read = memory_read(&options, &arguments(json!({"memory_ids": [target_id]})))
+            .expect("读取记忆");
+        let records: Value = serde_json::from_str(&read).expect("JSON");
+        assert_eq!(
+            records[0]["content"],
+            "PostgreSQL schema migration uses foreign keys."
+        );
+        assert!(
+            client.embedded_texts().is_empty(),
+            "读取不应重新嵌入：{:?}",
+            client.embedded_texts()
+        );
+    }
+
+    /// 重排桩（[memory_rerank]）：倒序返回下标，并记录收到的文档数。
+    struct StubEmbeddingRerank {
+        seen: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl crate::embedding_client::RerankClient for StubEmbeddingRerank {
+        fn rerank(
+            &self,
+            _channel: &crate::embedding_client::RerankChannel,
+            _query: &str,
+            documents: &[String],
+        ) -> Result<Vec<(usize, f32)>, String> {
+            self.seen.lock().expect("记录未毒化").push(documents.len());
+            Ok((0..documents.len())
+                .rev()
+                .map(|index| (index, index as f32 * 0.1))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn vector_search_preserves_rerank_and_max_results() {
+        let (mut options, _root, _client) = embedding_options("vector-rerank");
+        for content in [
+            "postgres alpha design notes",
+            "postgres beta rollout checklist",
+        ] {
+            memory_write(
+                &options,
+                &arguments(json!({"memories": [{"content": content}]})),
+            )
+            .expect("写入");
+        }
+        let baseline = memory_search(
+            &options,
+            &arguments(json!({"query": "relational plan", "max_results": 2})),
+        )
+        .expect("基准语义搜索");
+        let baseline: Value = serde_json::from_str(&baseline).expect("JSON");
+        let baseline_ids: Vec<String> = baseline
+            .as_array()
+            .expect("数组")
+            .iter()
+            .map(|item| item["id"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(baseline_ids.len(), 2, "{baseline}");
+
+        let stub = Arc::new(StubEmbeddingRerank {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        options.embedding = Arc::new(EmbeddingOptions {
+            rerank_enabled: true,
+            rerank_channel: Some(crate::embedding_client::RerankChannel {
+                model: "stub-rerank".to_string(),
+                base_url: "https://example.invalid/v1".to_string(),
+                api_key: "stub-key".to_string(),
+                timeout_seconds: 5,
+            }),
+            rerank_client: stub.clone(),
+            ..options.embedding.as_ref().clone()
+        });
+        let found = memory_search(
+            &options,
+            &arguments(json!({
+                "query": "relational plan",
+                "max_results": 1,
+            })),
+        )
+        .expect("重排后的语义搜索");
+        let results: Value = serde_json::from_str(&found).expect("JSON");
+        assert_eq!(results.as_array().map(Vec::len), Some(1), "{found}");
+        assert_eq!(
+            results[0]["id"].as_str(),
+            Some(baseline_ids[1].as_str()),
+            "重排顺序应当覆盖语义默认顺序，且条数受 max_results 限制：{found}"
+        );
+        assert_eq!(stub.seen.lock().expect("记录未毒化").as_slice(), [2]);
+    }
+
+    #[test]
+    fn vector_failure_falls_back_to_local_search_and_read() {
+        let (options, _root, client) = embedding_options("vector-failure");
+        client.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let written = memory_write(
+            &options,
+            &arguments(json!({
+                "memories": [{"content": "postgres 本地回退记忆"}],
+            })),
+        )
+        .expect("向量服务不可用时写入仍应成功");
+        let written: Value = serde_json::from_str(&written).expect("JSON");
+        let id = written[0]["id"].as_str().expect("id").to_string();
+        let found = memory_search(
+            &options,
+            &arguments(json!({"query": "本地回退", "max_results": 3})),
+        )
+        .expect("回退本地检索");
+        let results: Value = serde_json::from_str(&found).expect("JSON");
+        assert_eq!(results.as_array().map(Vec::len), Some(1), "{found}");
+        assert_eq!(results[0]["id"].as_str(), Some(id.as_str()));
+        let read =
+            memory_read(&options, &arguments(json!({"memory_ids": [id]}))).expect("回退读取文件");
+        let records: Value = serde_json::from_str(&read).expect("JSON");
+        assert_eq!(records[0]["content"], "postgres 本地回退记忆");
     }
 }

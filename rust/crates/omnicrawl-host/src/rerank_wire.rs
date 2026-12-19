@@ -108,7 +108,10 @@ mod tests {
     #[test]
     fn skips_entries_without_a_score_and_rejects_empty_payloads() {
         let text = r#"{"results":[{"index":0},{"index":1,"relevance_score":0.3}]}"#;
-        assert_eq!(parse_rerank(text).expect("应保留有分数的条目"), vec![(1, 0.3)]);
+        assert_eq!(
+            parse_rerank(text).expect("应保留有分数的条目"),
+            vec![(1, 0.3)]
+        );
         assert!(parse_rerank(r#"{"results":[]}"#).is_err());
         assert!(parse_rerank(r#"{"data":[]}"#).is_err());
         assert!(parse_rerank("not json").is_err());

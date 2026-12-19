@@ -190,6 +190,11 @@ fn model_management_panel_shows_channels_and_params() {
     assert!(screen.contains("上下文长度：128K"), "{screen}");
     assert!(screen.contains("上下文阈值：80%"), "{screen}");
     assert!(screen.contains("推理强度：关闭"), "{screen}");
+    assert!(screen.contains("codex-auto-review：关闭"), "布尔开关默认关闭：{screen}");
+    assert!(
+        screen.contains("自动审查使用当前渠道的 codex-auto-review，默认关闭。"),
+        "开关说明：{screen}"
+    );
     assert!(screen.contains("N 新建"), "列表提示：{screen}");
 }
 
@@ -1310,7 +1315,7 @@ fn sandbox_page_renders_its_fields() {
     assert!(left.contains("沙盒"), "左栏应有一级项「沙盒」");
     assert_eq!(state.pane(), Pane::Form(FormKind::Sandbox));
 
-    // 13 个字段要同时在右侧可见：字段表与渲染共用同一份 `specs()`，漏接会在这里暴露。
+    // 12 个字段要同时在右侧可见：字段表与渲染共用同一份 `specs()`，漏接会在这里暴露。
     let buffer = draw(&state, WIDTH, HEIGHT);
     let right = text_of(&buffer, LEFT_COLUMN_WIDTH, WIDTH);
     for label in [
@@ -1326,13 +1331,16 @@ fn sandbox_page_renders_its_fields() {
         "进程上限",
         "内存上限（MB）",
         "CPU 速率上限（%）",
-        "沙盒外自动审查",
     ] {
         assert!(
             right.contains(label),
             "沙盒页缺少字段「{label}」：\n{right}"
         );
     }
+    assert!(
+        !right.contains("沙盒外自动审查"),
+        "已移除的沙盒外自动审查不应再出现在沙盒设置页：\n{right}"
+    );
 }
 
 

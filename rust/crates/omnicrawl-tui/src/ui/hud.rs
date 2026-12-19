@@ -13,9 +13,6 @@
 //!
 //! [`AppState::hud_text`]: crate::state::AppState::hud_text
 
-#[path = "../../fonts/wave_bitmap.rs"]
-mod wave_bitmap;
-
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
@@ -31,8 +28,7 @@ use crate::ui::fullscreen::text::StyledText;
 /// 底部 HUD 的左内边距：内容与输入框卡片内的文字同列（对映 CSS `padding: 0 1 0 0`
 /// 与 `#composer-wrap` 的左边框/内边距）。
 const LEFT_PAD: usize = 1;
-const WAVE_TRACK: Color = Color::Rgb(69, 91, 116);
-const WAVE_EDGE: Color = Color::Rgb(131, 228, 224);
+pub const PROGRESS_FRAME_MS: u64 = 75;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     if area.height == 0 || area.width == 0 {
@@ -51,51 +47,86 @@ fn context_line(state: &AppState, width: usize) -> Line<'static> {
     let Some(limit) = state.telemetry.context_window.filter(|&limit| limit > 0) else {
         return line;
     };
-    let cells = match width.saturating_sub(line.width()) {
-        13.. => 12,
-        7.. => 6,
-        _ => return line,
-    };
-    let phase = state
-        .turn_started
-        .filter(|_| state.turn.is_running() && !state.paused)
-        .map_or(0, |start| (start.elapsed().as_millis() / 240 % 12) as usize);
-    let used = state.telemetry.input_tokens;
-    let filled = if used == 0 {
-        0
-    } else if used >= limit {
-        cells
-    } else {
-        ((used as u128 * cells as u128 + u128::from(limit / 2)) / u128::from(limit))
-            .clamp(1, cells as u128 - 1) as usize
-    };
-    static VECTOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let vector = *VECTOR
-        .get_or_init(|| std::env::var("OMNICRAWL_WAVE_FONT").as_deref() == Ok("OmniCrawl Wave"));
-    let wave = wave_spans(cells, filled, phase, vector);
-    line.spans.splice(1..1, wave);
+    let cells = width.saturating_sub(line.width() + 1).min(15);
+    if cells < 6 {
+        return line;
+    }
+    let bar = progress_spans(
+        cells,
+        state.telemetry.input_tokens,
+        limit,
+        state.hud_progress_frame,
+    );
+    line.spans.splice(1..1, bar);
     line
 }
 
-fn wave_spans(cells: usize, filled: usize, phase: usize, vector: bool) -> Vec<Span<'static>> {
+fn progress_spans(cells: usize, used: u64, limit: u64, frame: u64) -> Vec<Span<'static>> {
+    let columns = cells * 2 - 2;
+    let filled = if used >= limit {
+        columns
+    } else if used == 0 {
+        0
+    } else {
+        let scaled = u128::from(used) * columns as u128 + u128::from(limit / 2);
+        (scaled / u128::from(limit)).clamp(1, columns as u128 - 1) as usize
+    };
+    let period = (columns + 16) as u64;
+    let front = (frame % period) as usize;
     let mut spans = Vec::with_capacity(cells + 1);
-    for column in 0..cells {
-        let p = (column * 2 + 12 - phase) % 12;
-        let active = column < filled;
-        let glyph = if vector {
-            char::from_u32(0xECA0 + p as u32 + if active { 0 } else { 12 }).unwrap()
+    for cell in 0..cells {
+        // 两端最外侧只保留中间两点，内侧上下两行连成胶囊轮廓。
+        let mut dots = if cell == 0 {
+            0x8e
+        } else if cell == cells - 1 {
+            0x71
         } else {
-            wave_bitmap::WAVE[p]
+            0xc9
         };
-        let color = if !active {
-            WAVE_TRACK
-        } else if column + 1 == filled {
-            WAVE_EDGE
+        let mut glow = 0;
+        for (side, middle) in [(0, 0x06), (1, 0x30)] {
+            let column = cell * 2 + side;
+            if column == 0 || column > columns {
+                continue;
+            }
+            let x = column - 1;
+            if x < filled {
+                dots |= middle;
+            }
+            if filled == columns || x > front {
+                continue;
+            }
+            let age = front - x;
+            let light = match age {
+                0 => 3,
+                1..=2 => 2,
+                3..=7 if (age + x * 3) % 5 < 2 => 1,
+                _ => 0,
+            };
+            glow = glow.max(light);
+            if light > 0 && age != 1 {
+                let upper = (x * 7 + age + (frame / period % 5) as usize) % 5 < 2;
+                dots |= middle & if upper { 0x12 } else { 0x24 };
+            }
+        }
+        let rgb = if filled > 0 && cell * 2 <= filled {
+            [
+                (59, 191, 181),
+                (90, 214, 198),
+                (145, 242, 220),
+                (222, 255, 239),
+            ]
         } else {
-            let t = (column * 76 / (cells - 1)) as u8;
-            Color::Rgb(78, 145 + t, 224 - t / 6)
+            [
+                (64, 85, 111),
+                (81, 113, 152),
+                (109, 161, 213),
+                (165, 210, 255),
+            ]
         };
-        spans.push(Span::styled(glyph.to_string(), color));
+        let (r, g, b) = rgb[glow];
+        let ch = char::from_u32(0x2800 | dots).unwrap();
+        spans.push(Span::styled(ch.to_string(), Color::Rgb(r, g, b)));
     }
     spans.push(Span::raw(" "));
     spans
@@ -214,30 +245,66 @@ mod tests {
     }
 
     #[test]
-    fn wave_phases_keep_both_fonts_single_width_and_aligned() {
-        for vector in [false, true] {
-            for phase in 0..12 {
-                let line = Line::from(wave_spans(12, 6, phase, vector));
-                assert_eq!(line.width(), 13);
-                assert_eq!(line.spans[5].style.fg, Some(WAVE_EDGE));
-                assert_eq!(line.spans[6].style.fg, Some(WAVE_TRACK));
-                let chars: Vec<_> = line_text(&line).chars().collect();
-                let next = wave_spans(12, 6, (phase + 2) % 12, vector);
-                for col in 0..6 {
-                    if vector {
-                        assert_eq!(chars[col + 6] as u32, chars[col] as u32 + 12);
-                    } else {
-                        assert_eq!(chars[col], chars[col + 6]);
-                        assert!(matches!(chars[col], '▂'..='▆'));
+    fn capsule_keeps_its_outline_and_fill_during_every_pulse() {
+        for cells in 6..=15 {
+            let columns = cells * 2 - 2;
+            for used in 0..=columns + 1 {
+                for frame in 0..columns + 16 {
+                    let bar = progress_spans(cells, used as u64, columns as u64, frame as u64);
+                    assert_eq!(bar.len(), cells + 1);
+                    assert_eq!(bar[cells].content, " ");
+                    let mut count = 0;
+                    for (i, span) in bar[..cells].iter().enumerate() {
+                        assert_eq!(span.width(), 1);
+                        let ch = span.content.chars().next().unwrap();
+                        assert!(('⠀'..='⣿').contains(&ch));
+                        let bits = ch as u8;
+                        let outline = if i == 0 {
+                            0x8e
+                        } else if i == cells - 1 {
+                            0x71
+                        } else {
+                            0xc9
+                        };
+                        assert_eq!(bits & outline, outline);
+                        for mask in [0x06, 0x30] {
+                            if outline & mask == 0 {
+                                assert_eq!(bits & mask == mask, count < used);
+                                count += 1;
+                            }
+                        }
                     }
-                    assert_eq!(next[(col + 1) % 6].content, line.spans[col].content);
+                    assert_eq!(count, columns);
                 }
             }
         }
+        assert_eq!(
+            progress_spans(15, u64::MAX, u64::MAX, 7),
+            progress_spans(15, 100, 100, 0)
+        );
     }
 
     #[test]
-    fn context_wave_keeps_usage_and_workspace_at_every_width() {
+    fn stars_sweep_right_then_pause_and_repeat() {
+        let render = |frame| progress_spans(15, 0, 100, frame);
+        let rest = render(37);
+        let text = |bar: &[Span<'_>]| bar.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert_eq!(text(&rest), "⢎⣉⣉⣉⣉⣉⣉⣉⣉⣉⣉⣉⣉⣉⡱ ");
+        assert_eq!(text(&progress_spans(15, 50, 100, 37)), "⢾⣿⣿⣿⣿⣿⣿⣏⣉⣉⣉⣉⣉⣉⡱ ");
+        for frame in 0..28 {
+            let bar = render(frame);
+            let head = (frame as usize + 1) / 2;
+            assert_eq!(bar[head].style.fg, Some(Color::Rgb(165, 210, 255)));
+            assert_ne!(bar[head].content, rest[head].content);
+            assert_eq!(bar[head + 1..], rest[head + 1..]);
+        }
+        assert_eq!(render(43), rest);
+        assert_ne!(render(44), rest);
+        assert_eq!(render(220), render(0));
+    }
+
+    #[test]
+    fn context_progress_keeps_usage_and_workspace_at_every_width() {
         let mut state = AppState::new(
             "工作区".into(),
             "m".into(),
@@ -245,21 +312,21 @@ mod tests {
         );
         for limit in [None, Some(0), Some(100)] {
             state.telemetry.context_window = limit;
-            for (used, filled) in [(0, 0), (1, 1), (50, 6), (99, 11), (100, 12), (150, 12)] {
+            for used in [0u64, 1, 50, 99, 100, 150] {
                 state.telemetry.input_tokens = used;
                 state.refresh_hud();
                 let base = line_of(&state.hud_text, 200).width();
-                for (extra, added) in [(0, 0), (6, 0), (7, 7), (12, 7), (13, 13)] {
+                for (extra, added) in [(0, 0), (6, 0), (7, 7), (9, 9), (13, 13), (16, 16), (21, 16)]
+                {
                     let width = base + extra;
                     let line = context_line(&state, width);
                     let added = if limit == Some(100) { added } else { 0 };
                     assert_eq!(line.width(), base + added);
                     assert!(line_text(&line).ends_with(&state.hud_text.plain()));
-                    if added == 13 {
-                        let track = Some(WAVE_TRACK);
+                    if added > 0 {
                         assert_eq!(
-                            line.spans.iter().filter(|s| s.style.fg == track).count(),
-                            12 - filled
+                            line.spans[1..=added],
+                            progress_spans(added - 1, used, 100, state.hud_progress_frame)
                         );
                     }
                     let area = Rect::new(0, 2, width as u16, 1);

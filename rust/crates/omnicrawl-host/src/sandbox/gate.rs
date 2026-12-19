@@ -236,10 +236,7 @@ mod tests {
         let gate = IsolationGate::new(sandbox_with(SandboxMode::Off, NetPolicy::Ask));
         assert!(!gate.isolates());
         assert!(matches!(gate.plan(), Ok(Plan::Host)));
-        assert!(
-            gate.label().is_empty(),
-            "dry-run 没真隔离，不该打沙盒标记"
-        );
+        assert!(gate.label().is_empty(), "dry-run 没真隔离，不该打沙盒标记");
     }
 
     /// 配置要求隔离但平台不支持时，必须**报错**而不是退回宿主身份。
@@ -292,7 +289,11 @@ mod tests {
             Ok(Plan::Host) => panic!("landlock 档绝不能悄悄退回宿主"),
             Ok(Plan::Landlock(isolation)) => {
                 assert!(isolation.abi() >= 1, "ABI 至少为 1");
-                assert!(isolation.summary().contains("ABI"), "{}", isolation.summary());
+                assert!(
+                    isolation.summary().contains("ABI"),
+                    "{}",
+                    isolation.summary()
+                );
                 // 相对路径会按工作区根解析；这里只要求策略能被 wrap 出一层 launcher。
                 let wrapped = isolation.wrap(&["/bin/true".to_string()]);
                 assert_eq!(wrapped[1], crate::sandbox::linux::LAUNCHER_COMMAND);

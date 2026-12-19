@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use crate::agentview;
 use crate::attach::{self, Attachment};
-use crate::backend::{Backend, Command, HistoryItem, ModelList, SessionRow, TaskRow, Update};
+use crate::backend::{
+    Backend, Command, EscapeApprovalData, HistoryItem, ModelList, SessionRow, TaskRow, Update,
+};
 use crate::chat::Chat;
 use crate::chatview;
 use crate::chrome::TitleAction;
@@ -420,7 +422,7 @@ pub struct Desktop {
     /// 沙盒网络审批的待决请求：(编号, 目标, 剩余秒数)。
     net: Option<(u64, String, u64)>,
     /// 跳出沙盒授权的待决请求：(编号, 命令摘要, 剩余秒数)。
-    escape: Option<(u64, String, u64)>,
+    escape: Option<EscapeApprovalData>,
     /// 正在等第二次点击的删除目标（会话 id）。
     pending_delete: Option<String>,
     /// 输入框的历史快照，Ctrl+Z 用。
@@ -2374,37 +2376,50 @@ impl Desktop {
             ui.close_dialog("net");
         }
         // 跳出沙盒授权：工具线程正卡在等这一句回答，同样优先于工具审批。
-        if let Some((id, command, remaining)) = self.escape.clone() {
+        if let Some(pending) = self.escape.clone() {
+            let EscapeApprovalData {
+                id,
+                reason,
+                shell,
+                command,
+                diagnostic_command,
+                remaining_seconds: remaining,
+            } = pending;
             if !ui.is_dialog_open("escape") {
                 ui.open_dialog("escape");
             }
-            let mut answer = None;
-            let _ = ui.dialog("escape").title("模型请求跳出沙盒").children(|ui| {
-                ui.text(command.as_str()).mono().text_sm();
-                ui.text(format_args!("还有 {remaining} 秒，超时按拒绝处理。"))
+            let mut decision = None;
+            let _ = ui.dialog("escape").title("跳出沙盒授权").children(|ui| {
+                ui.text(format!("原因：{reason}")).text_sm();
+                ui.text(format!("Shell：{shell}")).text_sm();
+                ui.text(format!("待执行命令：{command}")).mono().text_sm();
+                if !diagnostic_command.is_empty() {
+                    ui.text(format!("诊断命令：{diagnostic_command}")).mono().text_sm();
+                }
+                ui.text(format!("还有 {remaining} 秒，超时按不允许处理。"))
                     .text_sm()
                     .muted();
-                ui.text("批准后仅这条命令以宿主身份执行；后续跳出沙盒请求会重新询问。")
+                ui.text("“总是允许”仅限当前工作区和会话，Shell、命令组合与判定原因均须相同。")
                     .text_sm()
                     .muted();
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("拒绝").clicked() {
-                        answer = Some(false);
+                    if ui.button("不允许").clicked() {
+                        decision = Some(omnicrawl_host::sandbox::escape::EscapeDecision::Deny);
                     }
-                    if ui.button("批准").primary().clicked() {
-                        answer = Some(true);
+                    if ui.button("总是允许").clicked() {
+                        decision =
+                            Some(omnicrawl_host::sandbox::escape::EscapeDecision::AlwaysAllow);
+                    }
+                    if ui.button("允许一次").primary().clicked() {
+                        decision =
+                            Some(omnicrawl_host::sandbox::escape::EscapeDecision::AllowOnce);
                     }
                 });
             });
-            if let Some(approved) = answer {
-                self.backend.send(Command::AnswerEscape { id, approved });
+            if let Some(decision) = decision {
+                self.backend.send(Command::AnswerEscape { id, decision });
                 self.escape = None;
                 ui.close_dialog("escape");
-                self.chat.push_notice(&if approved {
-                    "已授权模型跳出沙盒执行本次命令（仅本次有效，后续调用需重新批准）".to_string()
-                } else {
-                    "已拒绝模型跳出沙盒执行命令".to_string()
-                });
             }
             return;
         }

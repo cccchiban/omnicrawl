@@ -1,12 +1,12 @@
-//! 检索重排：把记忆搜索与工作日志检索的候选交给结构化决策模型按相关度排序。
+//! 检索重排：把 Skill 检索的候选交给结构化决策模型按相关度排序。
 //!
-//! 可选项、默认关闭（`decision_models.toml` 的 `[features]` 里两个工具各一个开关）。开启后本地
+//! 可选项、默认关闭（`decision_models.toml` 的 `[features] skill_search_rerank`）。开启后本地
 //! 检索先按关键词取一份更宽的候选池，再**按命中的不同关键词种类**挑出
 //! [`RERANK_CANDIDATE_LIMIT`] 条送模型：只数种类不数次数，命中面越宽的候选越靠前。
 //!
 //! 送审的候选按 [`RERANK_BATCH_SIZE`] 拆成若干份**串行**请求（本地小模型单批耗时随候选数近似
-//! 线性增长，拆批让每份都落进单次超时预算内），再按各批内归一化置信度交错合并，最后按调用方
-//! 要求的 `max_results` 截断——排序更准，返回条数仍由调用方决定。
+//! 线性增长，拆批让每份都落进单次超时预算内），再按各批内归一化置信度交错合并。
+//! `skill_search` 最多返回 10 条。
 //!
 //! **失败一律 fail-open**：开关没开、没有可用决策渠道、缺凭据、请求失败、响应不可解析都退回
 //! 本地排序结果，检索工具不会因为决策服务不可用而失败（与审查通道的 fail-closed 语义相反，
@@ -96,7 +96,7 @@ pub trait RerankClient: Send + Sync {
     fn rank(&self, request: &RerankRequest<'_>) -> Result<Vec<usize>, String>;
 }
 
-/// 检索重排的运行期：一个工具一份（记忆搜索、工作日志检索各一个开关）。
+/// 检索重排的运行期：Skill 检索一份（`skill_search_rerank` 开关）。
 #[derive(Clone)]
 pub struct RerankOptions {
     /// 该工具的开关状态。

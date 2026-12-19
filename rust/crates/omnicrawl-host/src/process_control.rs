@@ -618,9 +618,17 @@ mod tests {
         let expected_head: Vec<u8> = (0..OUTPUT_HEAD_BYTES).map(|i| i as u8).collect();
         assert_eq!(&out[..OUTPUT_HEAD_BYTES], &expected_head[..]);
         let marker_end = OUTPUT_HEAD_BYTES + OUTPUT_TRUNCATION_MARKER.len();
-        assert_eq!(&out[OUTPUT_HEAD_BYTES..marker_end], OUTPUT_TRUNCATION_MARKER);
+        assert_eq!(
+            &out[OUTPUT_HEAD_BYTES..marker_end],
+            OUTPUT_TRUNCATION_MARKER
+        );
         assert!(OUTPUT_TRUNCATION_MARKER.is_ascii());
-        let expected_tail: Vec<u8> = (total - OUTPUT_TAIL_BYTES..total).map(|i| i as u8).collect();
-        assert_eq!(&out[OUTPUT_BUFFER_LIMIT - OUTPUT_TAIL_BYTES..], &expected_tail[..]);
+        let expected_tail: Vec<u8> = (total - OUTPUT_TAIL_BYTES..total)
+            .map(|i| i as u8)
+            .collect();
+        assert_eq!(
+            &out[OUTPUT_BUFFER_LIMIT - OUTPUT_TAIL_BYTES..],
+            &expected_tail[..]
+        );
     }
 }

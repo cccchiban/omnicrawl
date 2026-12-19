@@ -248,16 +248,19 @@ pub enum ModelParamRow {
     NativeCompaction,
     /// 推理强度档位。
     Reasoning,
+    /// 自动审查使用当前渠道的 `codex-auto-review`（布尔开关）。
+    CodexAutoReview,
 }
 
 impl ModelParamRow {
     /// 分区里的行序。
-    pub const ORDER: [ModelParamRow; 5] = [
+    pub const ORDER: [ModelParamRow; 6] = [
         ModelParamRow::Channel,
         ModelParamRow::Window,
         ModelParamRow::Compaction,
         ModelParamRow::Reasoning,
         ModelParamRow::NativeCompaction,
+        ModelParamRow::CodexAutoReview,
     ];
 
     pub fn label(self) -> &'static str {
@@ -267,6 +270,7 @@ impl ModelParamRow {
             Self::Compaction => "上下文阈值",
             Self::NativeCompaction => "GPT 原生压缩",
             Self::Reasoning => "推理强度",
+            Self::CodexAutoReview => "codex-auto-review",
         }
     }
 }
@@ -584,6 +588,8 @@ pub struct SettingsValues {
     pub context_window_tokens: i64,
     pub compaction_percent: i64,
     pub native_gpt: bool,
+    /// 自动审查是否使用当前渠道的 `codex-auto-review`（`[approval] codex_auto_review`）。
+    pub codex_auto_review: bool,
     /// 当前模型渠道 key（取值来自 channel 列表的 key）。
     pub model_key: String,
     /// 推理强度档位（归一化后），显示在模型管理页的参数分区里。
@@ -668,6 +674,12 @@ impl SettingsValues {
         self
     }
 
+    /// 模型管理页 `codex-auto-review` 开关初值（`[approval] codex_auto_review`）。
+    pub fn with_codex_auto_review(mut self, enabled: bool) -> Self {
+        self.codex_auto_review = enabled;
+        self
+    }
+
     /// 上下文长度与压缩比例都折算到候选档位后再进界面。
     ///
     /// 推理档位取与 Python 侧一致的缺省值（`none`、记忆关闭），由
@@ -681,6 +693,8 @@ impl SettingsValues {
             context_window_tokens: nearest_context_window_tokens(context_window_tokens),
             compaction_percent: nearest_compaction_percent(compaction_percent),
             native_gpt: true,
+            codex_auto_review:
+                omnicrawl_config::features::approval::DEFAULT_CODEX_AUTO_REVIEW,
             model_key: String::new(),
             reasoning_effort: "none".to_string(),
             channels: Vec::new(),
@@ -970,6 +984,8 @@ pub enum SettingsChange {
     /// 压缩阈值百分比；按当前上下文长度换算 Token。
     CompactionPercent { percent: i64 },
     NativeCompaction { enabled: bool },
+    /// 自动审查使用当前渠道的 `codex-auto-review`（`[approval] codex_auto_review`）。
+    CodexAutoReview { enabled: bool },
     /// 单个内置工具开关。
     ToolSwitch { name: String, enabled: bool },
     /// 工具调用审查模式（`manual` / `review` / `auto`）。
@@ -1072,7 +1088,8 @@ const SUGGESTION_DETAIL_HINT: &str = "↑↓/滚轮 滚动  Esc 返回列表";
 pub const SUGGESTION_DETAIL_ROWS: usize = 4;
 const VISION_HINT: &str =
     "↑↓ 选择  空格 启用/停用  A 添加  D 删除  N 原生视觉  Ctrl+↑↓ 排序  Ctrl+S 保存  Esc 返回";
-const MODEL_LIST_HINT: &str = "↑↓ 选择渠道或参数  Enter 编辑或选择  N 新建  D 删除  Esc 返回";
+const MODEL_LIST_HINT: &str =
+    "↑↓ 选择渠道或参数  Enter/→/空格 选择或切换  N 新建  D 删除  Esc 返回";
 const MODEL_FORM_HINT: &str = "↑↓/Tab 换字段  Enter 编辑或展开候选  Ctrl+S 保存  Esc 返回列表";
 const TTS_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换  Enter 执行  Ctrl+S 保存  Esc 返回";
 const FORM_HINT: &str = "↑↓/Tab 换字段  Enter 编辑或展开候选  Ctrl+S 保存  Esc 返回";
@@ -1188,7 +1205,7 @@ impl ChannelForm {
 /// 模型管理页的界面状态：渠道列表 + 可选的渠道表单 + 「模型与参数」分区。
 ///
 /// 分区里的行与渠道列表共用一套选中逻辑：前 `rows.len()` 行是渠道，之后依次是
-/// [`ModelParamRow::ORDER`] 的四行（`MODEL_PARAM_SECTION` 标题行不参与选中）。
+/// [`ModelParamRow::ORDER`] 的参数行（`MODEL_PARAM_SECTION` 标题行不参与选中）。
 #[derive(Debug, Clone)]
 struct ModelManagementState {
     rows: Vec<ChannelRow>,
@@ -1202,6 +1219,7 @@ struct ModelManagementState {
     window_tokens: i64,
     percent: i64,
     native_gpt: bool,
+    codex_auto_review: bool,
     reasoning: String,
     status: String,
 }
@@ -1327,6 +1345,7 @@ impl SettingsState {
                 window_tokens: values.context_window_tokens,
                 percent: values.compaction_percent,
                 native_gpt: values.native_gpt,
+                codex_auto_review: values.codex_auto_review,
                 reasoning: values.reasoning_effort,
                 status: String::new(),
             },

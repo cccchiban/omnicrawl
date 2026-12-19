@@ -29,11 +29,15 @@ impl App {
         // 留下的「继续」入口立即作废，不能等这条消息跑完后还能点「继续」串台。
         self.state.clear_interrupt_continuation();
         let text = submission.text;
+        if text.trim() == "/model" {
+            self.open_model_menu();
+            return;
+        }
         // `/sessions` 特殊处理（对映 Python `_handle_command`）：不把列表追加进对话区，
         // 而是在输入框上方弹可导航的会话菜单。放在这里而不是命令派发层，是为了让它
         // 在生成中（立即命令分支）与空闲时走同一条路径。
         if (self.pending_turn_submit.is_some() && !self.state.turn.is_running())
-            || self.pending_commands.values().any(|command| matches!(command, KernelCommand::New { .. })) {
+            || self.pending_commands.values().any(|command| matches!(command, KernelCommand::New)) {
             self.state.queue_pending(text, submission.images, submission.documents);
             return;
         }
@@ -277,11 +281,16 @@ impl App {
         self.next_turn += 1;
         // 归档先于发送：本轮真发得出去，才不至于为一次失败的提交留废文件。
         // 复制失败不阻断发送（见 `image_archive`），正文里只列真正落盘成功的那几张。
-        let text = match crate::image_archive::archive_pasted_images(&self.workspace, &images) {
-            Some(note) => format!("{text}\n\n{note}"),
-            None => text,
+        // `display_text` 是界面用户消息显示的正文，`text` 是发给模型的正文；两者只差文档注脚。
+        let (display_text, text) = match crate::image_archive::archive_pasted_images(&self.workspace, &images) {
+            Some(note) => (
+                format!("{text}\n\n{note}"),
+                format!("{text}\n\n{note}"),
+            ),
+            None => (text.clone(), text),
         };
-        // 文档路径只在正文里留一段注脚：模型按路径自己读文件，界面另在消息下方逐行显示。
+        // 文档路径注脚只给模型按路径读文件用：界面已在用户消息下方逐行显示同一批路径
+        // （见 `ui::conversation::push_user_documents`），显示正文若也带注脚，同一条路径会出现两遍。
         let documents_paths: Vec<String> = documents.into_iter().map(|doc| doc.path).collect();
         let text = crate::document_note::append_document_paths(text, documents_paths.clone());
         let images = images
@@ -309,7 +318,7 @@ impl App {
             self.background_wake_streak = 0;
             self.state.begin_turn(
                 turn_id.clone(),
-                text.clone(),
+                display_text,
                 images.clone(),
                 documents_paths,
             );
@@ -540,7 +549,7 @@ impl App {
         // 状态变更类命令在回合进行中等回合结束（与排队语义一致）。
         // 斜杠命令不接受图片（`dispatch_submission` 已拦下并提示），排队项里不带图。
         if self.state.turn.is_running() || self.pending_turn_submit.is_some() || self.suggest_in_flight > 0
-            || (matches!(&kind, KernelCommand::New { .. }) && !self.pending_commands.is_empty()) {
+            || (matches!(&kind, KernelCommand::New) && !self.pending_commands.is_empty()) {
             self.state.queue_pending(text, Vec::new(), Vec::new());
             return;
         }
@@ -579,10 +588,6 @@ impl App {
         }
         self.state
             .set_status(Some(kind.working_status().to_string()));
-        let kind = match kind {
-            KernelCommand::New { .. } => KernelCommand::New { previous: self.session_id.clone() },
-            other => other,
-        };
         let id = self.kernel.next_id();
         if let Err(error) = self.kernel.send_frame(&command.to_frame(id.clone())) {
             self.state.set_status(None);
@@ -607,7 +612,7 @@ impl App {
     pub(super) fn drain_pending_inputs(&mut self) {
         loop {
             if self.settings.is_some() || self.state.turn.is_running() || self.pending_turn_submit.is_some() || self.suggest_in_flight > 0
-                || self.pending_commands.values().any(|command| matches!(command, KernelCommand::New { .. })) {
+                || self.pending_commands.values().any(|command| matches!(command, KernelCommand::New)) {
                 return;
             }
             let queued = self.state.pending_len();
@@ -646,9 +651,10 @@ impl App {
                 self.state.notice(format!("{label}失败：{}", error.message));
             }
             (None, Some(result)) => {
-                if matches!(&command, KernelCommand::New { .. }) {
+                if matches!(&command, KernelCommand::New) {
                     match self.apply_new_session(result) {
-                        Ok(_) => self.state.notice(command.success_message(result)),
+                        // 新会话静默切换：不再往会话流里追加提示。
+                        Ok(_) => {}
                         Err(error) => self.state.notice(error),
                     }
                     return;

@@ -94,7 +94,7 @@
         "type": "function",
         "function": {
           "name": "bash",
-          "description": "是什么：在工作区用 Git Bash 执行 POSIX Shell 命令。怎么做：需要运行测试、构建、Unix 命令，或列目录、按名找文件、搜内容与 Git 操作时使用；PowerShell 语法用 powershell；优先写法：rg --files 列文件、rg -n 搜内容、git status/diff/log/commit；主命令可自行裁剪输出；长服务用 monitor。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；默认超时 120 秒，可传正整数 timeout_seconds（示例 1800）覆盖默认和统一工具超时，按调用独立计时；每条输出流最多暂存 8 MiB，超长保留首尾并给出日志路径，失败或超时返回错误。建议：裁剪输出便于快速定位，需要完整验证过程时可保留全量输出或读取日志；pipefail 保证管道上游失败不被掩盖；调用超时或停止后先核查副作用，不要自动重试。沙盒真隔离时若命令确需访问沙盒外资源或执行系统管理操作，可传 unsandboxed=true 请求以宿主身份执行；仅本次调用有效，默认由用户人工批准；在设置→沙盒开启“沙盒外自动审查”（[sandbox] escape_auto_review=true）并使用 approval.mode=review 时，主命令与诊断命令一并逐次送审，拒绝、不可用或响应异常不执行；auto 模式不等于自动同意沙盒外执行。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
+          "description": "是什么：在工作区用 Git Bash 执行 POSIX Shell 命令。怎么做：需要运行测试、构建、Unix 命令，或列目录、按名找文件、搜内容与 Git 操作时使用；PowerShell 语法用 powershell；优先写法：rg --files 列文件、rg -n 搜内容、git status/diff/log/commit；主命令可自行裁剪输出；长服务用 monitor。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；默认超时 120 秒，可传正整数 timeout_seconds（示例 1800）覆盖默认和统一工具超时，按调用独立计时；每条输出流最多暂存 8 MiB，超长保留首尾并给出日志路径，失败或超时返回错误。建议：裁剪输出便于快速定位，需要完整验证过程时可保留全量输出或读取日志；pipefail 保证管道上游失败不被掩盖；调用超时或停止后先核查副作用，不要自动重试。真隔离下，宿主分别判断主命令和诊断命令是否需要访问沙盒外资源。仅用户授权后才可在沙盒外执行，拒绝后不要重试。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
           "parameters": {
             "type": "object",
             "properties": {
@@ -109,9 +109,6 @@
               "timeout_seconds": {
                 "type": "integer",
                 "minimum": 1
-              },
-              "unsandboxed": {
-                "type": "boolean"
               }
             },
             "required": [
@@ -128,7 +125,7 @@
         "type": "function",
         "function": {
           "name": "powershell",
-          "description": "是什么：在工作区用 PowerShell 执行命令。怎么做：需要 Windows 命令、测试或构建，或列目录、按名找文件、搜内容与 Git 操作时使用；POSIX Shell 用 bash；等价写法：Get-ChildItem -Recurse -File、Select-String -Pattern、git；主命令可自行裁剪输出；长服务用 monitor。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；默认超时 120 秒，可传正整数 timeout_seconds（示例 1800）覆盖默认和统一工具超时，按调用独立计时；每条输出流最多暂存 8 MiB，超长保留首尾并给出日志路径，失败或超时返回错误。建议：只传 PowerShell 语法并保留真实退出码；可自行裁剪输出快速定位，诊断筛选也可放独立 diagnostic_command；调用超时或停止后先核查副作用，不要自动重试。沙盒真隔离时若命令确需访问沙盒外资源或执行系统管理操作，可传 unsandboxed=true 请求以宿主身份执行；仅本次调用有效，默认由用户人工批准；在设置→沙盒开启“沙盒外自动审查”（[sandbox] escape_auto_review=true）并使用 approval.mode=review 时，主命令与诊断命令一并逐次送审，拒绝、不可用或响应异常不执行；auto 模式不等于自动同意沙盒外执行。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
+          "description": "是什么：在工作区用 PowerShell 执行命令。怎么做：需要 Windows 命令、测试或构建，或列目录、按名找文件、搜内容与 Git 操作时使用；POSIX Shell 用 bash；等价写法：Get-ChildItem -Recurse -File、Select-String -Pattern、git；主命令可自行裁剪输出；长服务用 monitor。怎样做：返回退出码、Shell、stdout/stderr；可附 diagnostic_command 的独立结果；默认超时 120 秒，可传正整数 timeout_seconds（示例 1800）覆盖默认和统一工具超时，按调用独立计时；每条输出流最多暂存 8 MiB，超长保留首尾并给出日志路径，失败或超时返回错误。退出码：成功为 0；有非零 $LASTEXITCODE 原样透传，否则 $? 为 false 时报 1；建议：只传 PowerShell 语法并保留真实退出码；可自行裁剪输出快速定位，诊断筛选也可放独立 diagnostic_command；调用超时或停止后先核查副作用，不要自动重试。真隔离下，宿主分别判断主命令和诊断命令是否需要访问沙盒外资源。仅用户授权后才可在沙盒外执行，拒绝后不要重试。沙盒内只能访问工作区、沙盒临时目录与 `[sandbox.fs]` 显式配置的目录，失败回执会说明边界与出路。",
           "parameters": {
             "type": "object",
             "properties": {
@@ -143,9 +140,6 @@
               "timeout_seconds": {
                 "type": "integer",
                 "minimum": 1
-              },
-              "unsandboxed": {
-                "type": "boolean"
               }
             },
             "required": [

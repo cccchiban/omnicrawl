@@ -33,9 +33,7 @@ mcpServers: []
   自动进入后台；`mode: "foreground"` 只在后台确实无效时用。
 - 后台坐标默认 `coord: "client"`（客户区），因为窗口消息里的坐标就是客户区坐标；只有明确
   要用屏幕点位时才写 `coord: "screen"`。
-- 后台动作之后看 `verified`：它表示目标窗口的画面指纹确实变了。`verified: false` 不是网络
-  抖动，而是这个窗口不吃消息（自绘控件、DirectInput 游戏、Unity 全屏）——换 `windows_control`
-  的 UIA，或停下来回报需要前台。
+- `verified` 只说明目标画面是否发生变化。`false` 表示未观察到变化，`null` 表示无法验证。先读控件状态再决定后续动作，避免重复提交。
 - 权限不对等会失败：目标进程完整性级别更高时 `PostMessage` 会被 UIPI 拒绝，报
   `ERROR_ACCESS_DENIED`；跨会话（另一个登录会话/服务桌面）也发不进去。这种时候不要反复重试。
 - 不要为了「先确认一下」去 `activate`：`get` 已经把 `capabilities.background_input` /
@@ -70,8 +68,9 @@ foreground 各自的 `available`、`reason`、`detail`）、`order` 与 `recomme
 ## 一、先读控件树，不要先截图
 
 - 拿到目标窗口后，第一步永远是 `windows_control` 的 `action=tree`（`window_handle` 必填）。
-  它一次返回整窗的语义结构：缩进文本 `tree` 里每行是
-  `control_type "名称" #自动化ID [可用的操作] =值 checked=状态 disabled offscreen focused`。
+  首次返回全量树，行如 `  [e12] button "保存" #btnSave [invoke]`。优先用 `element_id: "e12"` 和最新 `tree_rev` 调用动作。
+- `rev` 每次读树都会更新。默认 `diff: true`，`changed` 为 `full`、`diff` 或 `none`。`+` 新增，`-` 删除，`~` 修改。未列出的控件可继续使用原 ID。用 `diff: false` 取全量树。
+- 遇到 `STALE_ELEMENT` 或 `STALE_TREE_REV` 先重新读树。一次性 UIA 模式用 `name` 或 `automation_id` 定位。
 - `focused` 标的是持有键盘焦点的控件：多标签浏览器里每个标签页的 document
   会同时出现在树里且都 `offscreen=false`，只有带 `focused` 的那个是当前画面；
   读页面内容、点页面元素都按它走。
@@ -83,9 +82,7 @@ foreground 各自的 `available`、`reason`、`detail`）、`order` 与 `recomme
 
 ## 二、批量动作写脚本，不要逐个回合做
 
-每次单动作调用都要附一张截图并进入下一轮推理。固定页面上的重复动作（连续绘制、批量点击、
-刷同一组表单）会把这个成本乘以次数，几十步就把上下文吃光。因此：
-
+- 已知步骤可直接传给批处理，例如 `{"window_handle":"0x1234","steps":[{"op":"invoke","element_id":"e12","tree_rev":"0:3"}]}`。元素失效后按 `stopped_at` 和 `rev` 核对，只补未执行的步骤。
 - **一次成批的动作一律写成 `windows_batch` 脚本**，一次调用跑完整段序列。判断标准很简单：
   如果你已经知道接下来要做的五步以上是什么，就不该分五轮做。
 - 顺序：`windows_window` 的 `action=list` 拿标题与句柄 → `windows_batch` 带 `dry_run: true`
@@ -106,15 +103,14 @@ foreground 各自的 `available`、`reason`、`detail`）、`order` 与 `recomme
 
 ## 三、动作与校验
 
-- 语义定位优先：`name` / `automation_id` / `control_type`（`list` 先探匹配数与 `index`）。
+- 优先按 `element_id` 操作。未取得 ID 时用 `list` 核对 `name`、`automation_id`、`control_type` 和 `index`。
 - 每次操作的结果里带 `state`（`value` 值、`checked` 勾选态、`patterns` 可用操作），
   以及 `target` 的完整信息。核对效果**读这些字段**，不要截图。
 - `set_value` 写入后回读 `state.value` 即可确认；密码框不会回显值，这是预期行为。
 - 连着几步同类操作（切标签 → 填输入框 → 点击）连着发，不要每步都截图。
-- `windows_input` 仍会在结果里带回一张画面；除非你要看的就是这张图，否则不要主动调
-  `windows_screenshot`。
-- `windows_input` 带 `window_handle` 时结果里有 `input: "message"`、`verified`、
-  `foreground_changed`；`verified` 为 false 时按第〇节处理，别当成成功。
+- `windows_input`、`windows_window activate` 和 `windows_batch` 默认 `observe: "status"`，只回状态。核对 `screen_changed`、`changed_region`、`verified` 和 `foreground_changed`。变化区域为客户区物理像素 `[左, 上, 右, 下]`，右下边界不含在内。
+- `observe: "image"` 附确认图，批处理附首尾两图。`observe: "none"` 跳过自动观察，显式 `shot` 仍保留。`windows_control` 仅在 `screenshot: true` 时请求确认图。
+- `settle_ms` 控制等待上限，默认 2000，范围 0–5000。检查 `settled` 和 `waited_ms`，超时先核对界面再继续。
 
 ## 四、什么时候才截图
 
@@ -128,26 +124,12 @@ foreground 各自的 `available`、`reason`、`detail`）、`order` 与 `recomme
 
 ## 五、坐标（只在必须点视觉位置时用）
 
-- 截图返回 `source_bounds` 与 `image.width/height`；后台输入要的是**客户区坐标**，前台输入要的是**桌面坐标**。
-- 窗口截图（`target=window`）另带 `mapping`：`origin` 是这帧左上角的屏幕坐标，
-  `client_offset` 是客户区原点相对帧左上角的偏移，`scale` 是帧像素相对窗口物理像素的比例。
-  未缩放时 `client_x = client_offset[0] + 截图像素 x`，`client_y = client_offset[1] + 截图像素 y`
-  正好就是 `windows_input`（`coord=client`）要的坐标。
-- 要桌面坐标（`coord=screen`）时用 `source_bounds`：
-  未缩放（`scaled: false`）：`x = source_bounds.left + 截图像素 x`，`y = source_bounds.top + 截图像素 y`；
-  已缩放（`scaled: true`）：先按比例还原——
-  `x = source_bounds.left + 截图像素 x * source_bounds.width / image.width`，
-  `y = source_bounds.top + 截图像素 y * source_bounds.height / image.height`。
-- 一律用返回的真实 `image.width/height` 计算，不要用请求的 `max_dimension` 反推。
-- 本机进程是 DPI-unaware，截图与鼠标输入共用同一套虚拟化坐标，**不要**再乘任何缩放或 DPI 系数；
-  `mapping.dpi` 只用于判断目标是否在高 DPI 下自绘。`mapping.scale` 才是这帧自己的缩放。
+- 坐标统一为物理像素。将截图点逐轴除以 `mapping.scale`，加上 `mapping.origin` 得屏幕坐标。窗口的客户区坐标为 `client_x = image_x / scale[0] - client_offset[0]`，纵轴同理。结果取整，不再乘 DPI 系数。
+- `windows_input` 和 `windows_batch` 在顶层传最近的 `frame_id`，包括 `actions` 数组。`frame_bound: false` 表示未校验帧。遇到 `STALE_FRAME` 重新截图并重算坐标。
 
 ## 五之二、后台取帧怎么读
 
-- `target=window` + `window_handle` 才是后台帧：`source: "printwindow"`、`background: true`
-  表示这帧直接问窗口要的，用户屏幕上是别的东西也不影响。
-- `fallbacks` 非空说明 PrintWindow 给的是空白帧（常见于硬件加速自绘），退回读了屏幕：
-  这种帧要求窗口确实在最前，后台场景下不可信，别拿它做判定。
+- `target=window` 配合 `window_handle`。`method: "auto"` 依次尝试 PrintWindow、WGC 和屏幕 BitBlt。检查 `source` 和 `fallbacks`。仅 `background: true` 的帧可用于后台核对。
 - 最小化窗口取不到帧，会明确报错；恢复窗口不需要切前台，`ShowWindow` 由用户或 `activate` 处理。
 - 整屏截图（`target=desktop`）读到的是用户当前屏幕，可能全是他的游戏画面，后台核对一律不用它。
 

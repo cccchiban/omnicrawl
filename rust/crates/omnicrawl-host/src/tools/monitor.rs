@@ -22,7 +22,7 @@ use omnicrawl_controllers::shared::MAX_TOOL_TIMEOUT_SECONDS;
 use super::arguments::{limited_int, optional_text};
 #[cfg(windows)]
 use super::command::invocation_for_isolation;
-use super::command::{invocation_for, CommandOutcome, Shell};
+use super::command::{invocation_for, CancelToken, CommandOutcome, Shell};
 use super::error::ToolError;
 use crate::process_control::{
     configure_process_group, kill_process_tree_by_pid, terminate_process_tree, KillOnCloseJob,
@@ -327,8 +327,16 @@ impl MonitorManager {
 
     /// 执行一次 Monitor 调用：`start`、`poll`、`stop` 或 `list`。
     pub fn run(&self, arguments: &Map<String, Value>) -> Result<CommandOutcome, ToolError> {
+        self.run_cancellable(arguments, &CancelToken::new())
+    }
+
+    pub(super) fn run_cancellable(
+        &self,
+        arguments: &Map<String, Value>,
+        cancel: &CancelToken,
+    ) -> Result<CommandOutcome, ToolError> {
         match optional_text(arguments, "action").to_lowercase().as_str() {
-            "" | "start" => self.start(arguments),
+            "" | "start" => self.start(arguments, cancel),
             "status" | "log" | "logs" | "read" | "poll" => self.poll(arguments),
             "stop" => self.stop(arguments),
             "list" => Ok(self.list()),
@@ -476,7 +484,16 @@ impl MonitorManager {
         self.state().interrupted.remove(monitor_id)
     }
 
-    fn start(&self, arguments: &Map<String, Value>) -> Result<CommandOutcome, ToolError> {
+    fn start(
+        &self,
+        arguments: &Map<String, Value>,
+        cancel: &CancelToken,
+    ) -> Result<CommandOutcome, ToolError> {
+        if arguments.contains_key("unsandboxed") {
+            return Err(ToolError::new(
+                "后台命令不支持参数 unsandboxed：模型不能自行请求跳出沙盒执行。",
+            ));
+        }
         let command = optional_text(arguments, "command");
         if command.is_empty() {
             return Err(ToolError::new("启动监控时 command 不能为空。"));
@@ -493,13 +510,45 @@ impl MonitorManager {
             _ => return Err(ToolError::new("shell 仅支持 bash 或 powershell。")),
         };
 
-        // 先占名额再起进程：并发 start 不能同时通过容量检查。
+        let sandbox = self.sandbox();
+        let mut host_approved = false;
+        if let Some(sandbox) = &sandbox {
+            let gate = crate::sandbox::gate::IsolationGate::new(sandbox.clone());
+            if gate.isolates() {
+                if let Some(reason) = sandbox.escape_reason_for_command(&command) {
+                    let request = crate::sandbox::escape::EscapeRequest::new(
+                        reason,
+                        format!("monitor / {shell_text}"),
+                        &command,
+                        "",
+                    );
+                    let decision = sandbox
+                        .escape()
+                        .authorize_request_cancellable(&request, || {
+                            cancel.is_cancelled() || self.state().closed
+                        });
+                    if !decision.is_approved() {
+                        return Err(ToolError::coded(
+                            format!(
+                                "未获沙盒外执行授权（{}），后台命令未启动。",
+                                decision.reason()
+                            ),
+                            "SANDBOX_ESCAPE_DENIED",
+                            false,
+                        ));
+                    }
+                    host_approved = true;
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(ToolError::new(CANCEL_REASON));
+        }
         let scope = self.reserve_slot()?;
-        // 沙盒真隔离：与 `bash`/`powershell` 工具同一套规则。`bash` 在容器里执行的是自带的
-        // `omnicrawl-brush`（解释器选择在 `invocation_for_isolation` 里），因此这里不再拒绝。
-        let plan = match self.sandbox() {
+        let plan = match sandbox {
+            Some(_) if host_approved => Some(crate::sandbox::gate::Plan::Host),
             Some(sandbox) => {
-                let gate = crate::sandbox::gate::IsolationGate::new(sandbox.clone());
+                let gate = crate::sandbox::gate::IsolationGate::new(sandbox);
                 match gate.plan() {
                     Ok(plan) => Some(plan),
                     Err(error) => {
@@ -518,14 +567,12 @@ impl MonitorManager {
         let isolated = plan.as_ref().is_some_and(|plan| plan.is_isolated());
         let invocation = match plan.as_ref() {
             #[cfg(windows)]
-            Some(crate::sandbox::gate::Plan::Isolated(isolation)) => {
-                invocation_for_isolation(
-                    &command,
-                    shell,
-                    &|name| std::env::var(name).ok(),
-                    isolation,
-                )
-            }
+            Some(crate::sandbox::gate::Plan::Isolated(isolation)) => invocation_for_isolation(
+                &command,
+                shell,
+                &|name| std::env::var(name).ok(),
+                isolation,
+            ),
             _ => invocation_for(&command, shell, &|name| std::env::var(name).ok(), false),
         };
         let invocation = match invocation {
@@ -655,7 +702,11 @@ impl MonitorManager {
                 "system",
                 &format!(
                     "已启动，shell={shell_text}{}。",
-                    if isolated { "，[sandbox:appcontainer]" } else { "" }
+                    if isolated {
+                        "，[sandbox:appcontainer]"
+                    } else {
+                        ""
+                    }
                 ),
                 buffer_limit,
             );
@@ -1309,6 +1360,48 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn monitor_escape_checks_before_spawn_and_respects_cancellation() {
+        use omnicrawl_config::features::sandbox::{SandboxConfig, SandboxMode};
+        let dir = root("escape-decision");
+        let manager = MonitorManager::new(dir.clone());
+        let config = SandboxConfig {
+            enabled: true,
+            #[cfg(windows)]
+            mode: SandboxMode::AppContainer,
+            #[cfg(target_os = "linux")]
+            mode: SandboxMode::Landlock,
+            ..Default::default()
+        };
+        let sandbox = Arc::new(crate::sandbox::Sandbox::new(
+            config,
+            dir.clone(),
+            dir.join("tmp"),
+        ));
+        manager.use_sandbox(sandbox.clone());
+        let call = args(json!({"command":"cargo check", "shell":"bash"}));
+        let denied = manager.run(&call).unwrap_err();
+        assert_eq!(denied.code.as_deref(), Some("SANDBOX_ESCAPE_DENIED"));
+        let station = sandbox.escape();
+        station.set_interactive(true);
+        let cancel = CancelToken::new();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| manager.run_cancellable(&call, &cancel));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !station.has_pending() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let pending = station.pending();
+            cancel.cancel();
+            assert_eq!(pending.unwrap().shell, "monitor / bash");
+            assert!(worker.join().unwrap().is_err());
+        });
+        assert!(!station.has_pending());
+        assert_eq!(manager.state().pending_starts, 0);
+        assert!(manager.state().tasks.is_empty());
     }
 
     #[test]

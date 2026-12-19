@@ -18,6 +18,7 @@ pub mod panels;
 pub mod queue;
 pub mod settings;
 pub mod splash;
+pub mod startup_transition;
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Span;
@@ -44,7 +45,7 @@ pub const NOTICE_LINE_HEIGHT: u16 = 1;
 ///
 /// | 块 | 内容 | 脏源 |
 /// | --- | --- | --- |
-/// | `conversation` | 消息流（含欢迎 Logo 与选区高亮） | 记录增删改、展开态、思考显示、Logo 动画 |
+/// | `conversation` | 消息流（含欢迎 Logo 与选区高亮） | 记录增删改、展开态、思考显示 |
 /// | `composer` | 输入区整组（任务清单 / 排队预览 / 瞬时提示 / 命令菜单 / 输入本体 / 方框上的状态行）与待决面板 | 键盘鼠标输入、清单/队列/面板变化、状态行 spinner |
 /// | `bottom` | 底部单行 HUD | 遥测刷新 |
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -164,6 +165,14 @@ pub fn render_in(
     conversation::render(frame, regions.conversation, state);
     render_composer_block(frame, regions, state, width);
     hud::render(frame, regions.hud, state);
+
+    // 启动转场：先按正常最终布局画好整帧，再在缓冲上做字标遮罩与逐段淡入；
+    // 坐标、字形与样式全部复用最终帧，不产生第二套布局。子代理分栏不走这里。
+    if area == frame.area() {
+        if let Some(transition) = state.startup_transition_frame() {
+            startup_transition::apply(frame.buffer_mut(), area, regions, state, transition);
+        }
+    }
 }
 
 /// 输入块：待决面板 + 输入区整组（任务清单 → 排队预览 → 瞬时提示 → 命令菜单 → 输入本体，

@@ -13,7 +13,7 @@ impl App {
         let environment = ConfigEnvironment::from_process();
         let path = save_feature_enabled(&environment, "memory_embedding", enabled, None, None)
             .map_err(|error| format!("设置未完成：{}", error.message()))?;
-        self.rebuild_memory_embedding(&environment);
+        self.rebuild_memory_embedding(&environment)?;
         if let Some(settings) = self.settings.as_mut() {
             settings.set_embedding_enabled(enabled);
         }
@@ -29,7 +29,7 @@ impl App {
         let environment = ConfigEnvironment::from_process();
         let path = save_feature_enabled(&environment, "memory_rerank", enabled, None, None)
             .map_err(|error| format!("设置未完成：{}", error.message()))?;
-        self.rebuild_memory_embedding(&environment);
+        self.rebuild_memory_embedding(&environment)?;
         if let Some(settings) = self.settings.as_mut() {
             settings.set_rerank_enabled(enabled);
         }
@@ -89,7 +89,7 @@ impl App {
         };
         let path = save_embedding_model_configuration(&environment, &configuration, None)
             .map_err(|error| format!("设置未完成：{}", error.message()))?;
-        self.rebuild_memory_embedding(&environment);
+        self.rebuild_memory_embedding(&environment)?;
         let reloaded =
             load_embedding_model_configuration(&environment, None).unwrap_or(configuration);
         let embedding_enabled =
@@ -123,7 +123,10 @@ impl App {
     }
 
     /// 按当前配置重建记忆的向量召回与重排运行期（保存后本会话即刻生效）。
-    pub(super) fn rebuild_memory_embedding(&mut self, environment: &ConfigEnvironment) {
+    pub(super) fn rebuild_memory_embedding(
+        &mut self,
+        environment: &ConfigEnvironment,
+    ) -> Result<(), String> {
         let enabled = load_feature_enabled(environment, "memory_embedding", false, None, None)
             .unwrap_or(false);
         let rerank_enabled = load_feature_enabled(environment, "memory_rerank", false, None, None)
@@ -142,6 +145,7 @@ impl App {
         self.registry_options.memory = memory;
         // 工作日志与 Skill 检索的第二阶段精排与记忆共用同一份向量模型配置。
         self.registry_options.search_embedding = embedding;
+        self.rebuild_registry()
     }
 
     // ---------- 决策模型页（渠道 / 功能开关 / 自部署） ----------
@@ -266,18 +270,8 @@ impl App {
         ))
     }
 
-    /// 重建四处决策模型重排运行期（记忆搜索、工作日志检索、Skill 检索与联网搜索各一份）。
+    /// 重建两处决策模型重排运行期（Skill 检索与联网搜索各一份）。
     pub(super) fn rebuild_rerank(&mut self, environment: &ConfigEnvironment) -> Result<(), String> {
-        self.registry_options.memory.rerank =
-            Arc::new(omnicrawl_host::tools::rerank_options_from_config(
-                environment,
-                DECISION_SWITCH_MEMORY_SEARCH,
-            ));
-        self.registry_options.worklog_rerank =
-            Arc::new(omnicrawl_host::tools::rerank_options_from_config(
-                environment,
-                DECISION_SWITCH_KB_SEARCH,
-            ));
         self.registry_options.skill_rerank =
             Arc::new(omnicrawl_host::tools::rerank_options_from_config(
                 environment,

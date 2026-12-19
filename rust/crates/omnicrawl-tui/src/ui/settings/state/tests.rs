@@ -3073,37 +3073,25 @@ fn sandbox_row_opens_the_form_with_every_field() {
     goto(&mut state, "sandbox");
     state.handle_key(KeyCode::Enter);
     assert_eq!(state.pane(), Pane::Form(FormKind::Sandbox));
-    // 启用 / 模式 / 可写 / 可读 / 策略 / 白名单 / 黑名单 / 超时 / 记录 / 进程 / 内存 / CPU /
-    // 沙盒外自动审查。
-    assert_eq!(state.form_field_count(), 13);
+    // 启用 / 模式 / 可写 / 可读 / 策略 / 白名单 / 黑名单 / 超时 / 记录 / 进程 / 内存 / CPU。
+    assert_eq!(state.form_field_count(), 12);
 
-    // 末尾新增的「沙盒外自动审查」是开关：↕ 能走到它，Enter 就地翻转且不写盘。
-    for _ in 0..12 {
+    for _ in 0..11 {
         state.handle_key(KeyCode::Down);
     }
     let form = state.form().expect("表单应已打开");
-    assert_eq!(form.focused(), 12);
+    assert_eq!(form.focused(), 11);
     assert_eq!(
-        form.field(12).map(|spec| spec.label),
-        Some("沙盒外自动审查")
+        form.field(11).map(|spec| spec.label),
+        Some("CPU 速率上限（%）")
     );
-    assert_eq!(form.field(12).map(|spec| spec.kind), Some(FieldKind::Flag));
-    assert!(!form.value(12).map(FieldValue::flag).unwrap_or(true));
-    state.handle_key(KeyCode::Enter);
-    assert!(
-        state
-            .form()
-            .and_then(|form| form.value(12))
-            .map(FieldValue::flag)
-            .unwrap_or(false),
-        "Enter 应翻转开关草稿"
-    );
+    assert_eq!(form.field(11).map(|spec| spec.kind), Some(FieldKind::Int));
 }
 
 #[test]
 fn sandbox_field_table_matches_the_config_sections() {
     let specs = FormKind::Sandbox.specs();
-    assert_eq!(specs.len(), 13);
+    assert_eq!(specs.len(), 12);
     let labels: Vec<&str> = specs.iter().map(|spec| spec.label).collect();
     assert_eq!(
         labels,
@@ -3120,7 +3108,6 @@ fn sandbox_field_table_matches_the_config_sections() {
             "进程上限",
             "内存上限（MB）",
             "CPU 速率上限（%）",
-            "沙盒外自动审查",
         ]
     );
     // 两个候选字段必须是 Enum：写成 Text 会让回车变成自由输入而不是展开候选。
@@ -3132,8 +3119,6 @@ fn sandbox_field_table_matches_the_config_sections() {
         matches!(specs[4].kind, FieldKind::Enum(_)),
         "网络策略应是候选"
     );
-    // 新字段追加在末尾，必须是开关，且不挤占原字段下标。
-    assert_eq!(specs[12].kind, FieldKind::Flag);
 }
 
 /// 沙盒保存后要能读回同一份取值：中途任何一处下标错位都会在这里暴露。
@@ -3142,7 +3127,6 @@ fn sandbox_form_values_round_trip_through_the_field_table() {
     let config = SandboxConfig {
         enabled: true,
         mode: SandboxMode::AppContainer,
-        escape_auto_review: true,
         writable: vec!["D:\\out".to_string()],
         readable: vec!["C:\\tools".to_string()],
         net_policy: NetPolicy::Allowlist,
@@ -3171,16 +3155,13 @@ fn sandbox_form_values_round_trip_through_the_field_table() {
         FieldValue::Text(config.limits.max_processes.to_string()),
         FieldValue::Text(config.limits.max_memory_mb.to_string()),
         FieldValue::Text(config.limits.cpu_rate_percent.to_string()),
-        FieldValue::Flag(config.escape_auto_review),
     ];
     let specs = FormKind::Sandbox.specs();
-    assert_eq!(specs.len(), 13);
+    assert_eq!(specs.len(), 12);
     assert_eq!(values.len(), specs.len());
-    // 开关字段的类型必须与字段表一致，末尾新增的字段是 Flag。
+    // 开关字段的类型必须与字段表一致。
     assert!(matches!(values[0], FieldValue::Flag(true)));
     assert!(matches!(values[8], FieldValue::Flag(false)));
-    assert!(matches!(values[12], FieldValue::Flag(true)));
-    assert_eq!(specs[12].kind, FieldKind::Flag);
     // 经 `FormState::new` 补齐/截断后应原样保留，不被错误当成文本或丢弃。
     let form = FormState::new(FormKind::Sandbox, values.clone());
     assert_eq!(form.values(), values.as_slice());
@@ -3209,7 +3190,6 @@ fn sandbox_form_values_round_trip_through_the_field_table() {
         values[11].text().parse::<u32>().expect("CPU 上限应是数字"),
         config.limits.cpu_rate_percent
     );
-    assert_eq!(values[12].flag(), config.escape_auto_review);
 }
 
 /// 滚轮等价于 `↑` / `↓`：右栏按行移动，到顶不越界。
@@ -3253,8 +3233,12 @@ fn scroll_wheel_is_capped_per_click() {
 fn scroll_wheel_moves_the_open_candidate_list() {
     let mut state = model_state("gpt-main");
     state.select_key("model_management");
-    // 挪到最后一行参数（推理强度），`Enter` 展开候选。
-    for _ in 0..ModelParamRow::ORDER.len() {
+    // 挪到推理强度行，`Enter` 展开候选。
+    let index = ModelParamRow::ORDER
+        .iter()
+        .position(|row| *row == ModelParamRow::Reasoning)
+        .unwrap();
+    for _ in 0..state.channel_rows().len() + index {
         state.handle_key(KeyCode::Down);
     }
     state.handle_key(KeyCode::Enter);
@@ -3282,6 +3266,50 @@ fn native_compaction_setting_defaults_on_and_can_be_switched_off() {
     state.apply_succeeded(&change, "已切换为摘要压缩。".to_string());
     assert!(state.model_param_rows().iter().any(|(row, value, _)| *row == ModelParamRow::NativeCompaction && value == "关闭"));
 }
+
+#[test]
+fn codex_auto_review_switch_defaults_off_and_toggles_without_dropdown() {
+    let mut state = model_state("gpt-main");
+    goto(&mut state, "model_management");
+    let row = |state: &SettingsState| {
+        state
+            .model_param_rows()
+            .into_iter()
+            .find(|(row, _, _)| *row == ModelParamRow::CodexAutoReview)
+            .expect("模型与参数区应有 codex-auto-review 开关")
+    };
+    assert_eq!(row(&state).1, "关闭", "默认关闭");
+    assert!(!state.codex_auto_review());
+
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Up);
+    assert!(row(&state).2, "开关位于模型管理页末尾");
+    let enabled = SettingsChange::CodexAutoReview { enabled: true };
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(SettingsEvent::Apply(enabled.clone()))
+    );
+    assert!(state.dropdown().is_none(), "布尔开关不展开候选");
+    assert!(!state.codex_auto_review(), "写盘成功前界面不动");
+    state.apply_succeeded(&enabled, "codex-auto-review 已开启。".to_string());
+    assert!(state.codex_auto_review());
+    assert_eq!(row(&state).1, "开启");
+
+    let disabled = SettingsChange::CodexAutoReview { enabled: false };
+    assert_eq!(
+        state.handle_key(KeyCode::Char(' ')),
+        Some(SettingsEvent::Apply(disabled.clone()))
+    );
+    state.apply_succeeded(&disabled, "codex-auto-review 已关闭。".to_string());
+    assert!(!state.codex_auto_review());
+    assert_eq!(row(&state).1, "关闭");
+
+    let loaded = SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows()).with_codex_auto_review(true),
+    );
+    assert!(loaded.codex_auto_review(), "配置读入的初值要显示为开启");
+}
+
 
 #[test]
 fn resident_skill_selector_is_multi_choice_and_can_clear() {

@@ -12,13 +12,12 @@
 //! 图片块的那几行解析成「用系统默认应用打开原图」。点击目标的解析不能只看「第几条记录」
 //! ——同一条记录会折成多行，因此命中信息跟着显示行一起产出。
 
-use std::borrow::Cow;
 use std::cell::Ref;
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use ratatui_image::sliced::{SignedPosition, SlicedImage};
 
@@ -55,8 +54,6 @@ const MESSAGE_PAD: &str = " ";
 const USER_STRIPE: &str = " ";
 /// 欢迎 Logo 的垂直下移行数（对映 CSS `#welcome-logo { offset: 0 4 }`）。
 const LOGO_OFFSET_ROWS: usize = 4;
-/// 欢迎页最多再挂多少条系统提示（见 [`welcome_page`]）：超过就交回正常记录流。
-const WELCOME_NOTICE_BUDGET: usize = 32;
 
 /// 一行显示行上的可点击目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,7 +222,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
     let text = text_area(area);
-    // 窗口只取屏幕上真的要看的那几行：成本与总行数（2000 行）无关。
+    // 窗口只取屏幕上真的要看的那几行：成本与屏幕高度相关，与总行数无关。
     let visible = visible_window(
         state,
         text.width,
@@ -412,7 +409,7 @@ pub fn selection_text(state: &AppState, width: u16) -> Option<String> {
     }
     let ((start_line, start_col), (end_line, end_col)) = selection.normalized();
     let cache = cache_of(state, width);
-    let total = cache.visible_len();
+    let total = cache.total;
     if start_line >= total {
         return None;
     }
@@ -465,62 +462,46 @@ fn render_scrollbar(
     height: usize,
     scroll_from_bottom: usize,
 ) {
-    if height == 0 || total <= height || area.width == 0 || area.height == 0 {
+    let Some(column) = scrollbar_column(area) else {
         return;
-    }
-    let column = Rect {
-        x: area.x + area.width.saturating_sub(SCROLLBAR_WIDTH),
-        width: SCROLLBAR_WIDTH.min(area.width),
-        ..area
     };
-    if column.width == 0 {
+    let Some(layout) = ScrollbarLayout::new(area.y, height, total) else {
         return;
+    };
+    let top = layout.thumb_row(scroll_from_bottom);
+    let style = theme::rich_style(theme::SCROLLBAR);
+    for row in top..top.saturating_add(layout.thumb_height) {
+        frame.buffer_mut()[(column, row)].set_symbol("█").set_style(style);
     }
-    let max_offset = total - height;
-    let offset = max_offset.saturating_sub(scroll_from_bottom);
-    let mut scrollbar = ScrollbarState::new(max_offset).position(offset);
-    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-        .begin_symbol(None)
-        .end_symbol(None)
-        // 轨道保持透明（对映 `scrollbar-background: $terminal-background`）。
-        .track_symbol(None)
-        .thumb_symbol("█")
-        .style(theme::rich_style(theme::SCROLLBAR));
-    frame.render_stateful_widget(bar, column, &mut scrollbar);
 }
-
-/// 会话区显示行数上限（用户要求 2000 行，超出部分不再显示）。
-pub const CONVERSATION_MAX_LINES: usize = 2000;
 
 /// 会话区显示行的**分块增量缓存**（性能核心）。
 ///
-/// 每条记录渲染出的显示行单独存一块，块与 `AppState::records` 的一段连续下标一一对应；
+/// 每条记录渲染出的显示行单独存一块，块与 `AppState::records` 的下标一一对应；
 /// 只有被打上脏标记的记录之后的部分才会重算。于是：
 ///
 /// - 流式追加正文只重算**最后一条记录**，而不是每次增量都重排整段会话；
 /// - 帧渲染、鼠标命中、选区抽取与滚动条计算共用同一份行，不再各自重建；
-/// - 2000 行上限只在取窗口时剪裁，不复制整份行；
-/// - 缓存本身也按行数封顶：只保留窗口够得到的那一段，历史再长也不涨内存。
+/// - 显示不设行数上限（历史与单条超长正文都完整保留）；窗口由 `starts` 二分定位，
+///   只复制屏幕上真的要看的那些行，与历史长度无关。
 ///
 /// 缓存装在 `AppState` 里（`RefCell`）是因为渲染路径只拿得到 `&AppState`，
 /// 与 `runtime_esc_area` 用 `Cell` 是同一思路。
-#[derive(Default)]
 pub struct ConversationCache {
     /// 缓存对应的文本区宽度：宽度变了整块重算（软折行结果依赖列宽）。
     width: u16,
-    /// 缓存的是「空会话首屏的欢迎 Logo」还是记录流：两者是两套内容，切换时整块重算。
-    empty: bool,
-    /// 块 i = 记录 `first_index + i` 的显示行（含它前面那条分隔空行）；空会话时只有一块 Logo。
+    /// 会话最上方的欢迎块（Logo + 会话徽标）：始终作为显示行第一块，随对话一起
+    /// 向上滚成历史画面；只属于显示层，不写进 `AppState::records`（不属于会话历史）。
+    welcome: Vec<DisplayLine>,
+    /// 欢迎块是否需要重算（宽度变化、Logo 动画推进、徽标悬停、新会话复位）。
+    welcome_dirty: bool,
+    /// 块 i = 记录 i 的显示行（含它前面那条分隔空行）；空块同样保留占位，保证下标对齐。
     chunks: Vec<Vec<DisplayLine>>,
-    /// 块 i 的起始显示行号（未截断的绝对行号）。
+    /// 块 i 的起始显示行号（已含欢迎块偏移，单调不减，空块的起点与下一块相同）。
     starts: Vec<usize>,
-    /// `chunks[0]` 对应哪一条记录。历史被裁掉前缀后，块与记录仍按下标对齐。
-    first_index: usize,
-    /// `chunks[0]` 的绝对起始显示行号（含已被裁掉的头部行）。
-    base_line: usize,
-    /// 未截断的总显示行数（记录流含末尾那条空行）。
+    /// 总显示行数（欢迎块 + 记录流含末尾那条空行）。
     total: usize,
-    /// 还需要重算的起始记录下标（绝对下标）；等于 `first_index + chunks.len()` 时缓存是干净的。
+    /// 还需要重算的起始记录下标；等于 `chunks.len()` 时缓存是干净的。
     dirty_from: usize,
     /// 上一次结算以来**尾部**新增的显示行数（新记录、正在流出的增量）。
     ///
@@ -532,23 +513,38 @@ pub struct ConversationCache {
     pub rebuilds: usize,
 }
 
+impl Default for ConversationCache {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            welcome: Vec::new(),
+            welcome_dirty: true,
+            chunks: Vec::new(),
+            starts: Vec::new(),
+            total: 0,
+            dirty_from: 0,
+            tail_growth: 0,
+            #[cfg(test)]
+            rebuilds: 0,
+        }
+    }
+}
+
 impl ConversationCache {
     /// 标记第 `index` 条记录（含）之后需要重算。
     pub fn mark_record_dirty(&mut self, index: usize) {
         self.dirty_from = self.dirty_from.min(index);
     }
 
-    /// 整块失效：记录被清空/重放、全局开关（思考显示、展开态）变化时用。
-    pub fn mark_all_dirty(&mut self) {
-        self.dirty_from = 0;
+    /// 只标记欢迎块失效：Logo 动画、徽标悬停这类变化不牵动下方任何记录块。
+    pub fn mark_welcome_dirty(&mut self) {
+        self.welcome_dirty = true;
     }
 
-    /// 缓存里第一条仍保留的记录下标。
-    ///
-    /// 可见窗口只会落在最后 [`CONVERSATION_MAX_LINES`] 行，索引更小的记录不会再被渲染；
-    /// `AppState` 据此把 `records` 的前缀一并裁掉，避免「显示缓存有上限、记录没有」。
-    pub fn retained_from_record(&self) -> usize {
-        self.first_index
+    /// 整块失效：记录被清空/重放、全局开关（思考显示、展开态）变化时用。
+    pub fn mark_all_dirty(&mut self) {
+        self.welcome_dirty = true;
+        self.dirty_from = 0;
     }
 
     /// 取走「尾部新增的显示行数」，并清零（每帧结算一次）。
@@ -556,58 +552,47 @@ impl ConversationCache {
         std::mem::take(&mut self.tail_growth)
     }
 
-    /// `records` 被裁掉前 `removed` 条之后，把缓存里的记录下标同步左移。
+    /// 取显示行区间 `[start, end)`。
     ///
-    /// 只在下标区间内调用（`removed <= first_index`）：块、起始行号与总行数都还对应
-    /// 原来的显示行，不需要重算。
-    pub(crate) fn rebase_after_records_pruned(&mut self, removed: usize) {
-        if removed == 0 {
-            return;
-        }
-        if removed > self.first_index {
-            self.reset_blocks();
-            return;
-        }
-        self.first_index -= removed;
-        self.dirty_from = self.dirty_from.saturating_sub(removed);
-    }
-
-    /// 会话区被 2000 行上限裁掉的行数。
-    fn trimmed_offset(&self) -> usize {
-        self.total.saturating_sub(CONVERSATION_MAX_LINES)
-    }
-
-    /// 应用 2000 行上限之后仍可见的显示行数。
-    fn visible_len(&self) -> usize {
-        self.total.min(CONVERSATION_MAX_LINES)
-    }
-
-    /// 取可见行区间 `[start, end)`（行号是「裁掉旧行之后」的空间）。
-    ///
-    /// 只复制这一段：复制量与窗口高（屏幕上真的要看的那几行）成正比，与总行数无关。
+    /// 先用 `starts.partition_point` 二分定位起始块，再只复制窗口覆盖到的几块：
+    /// 成本是 `O(log 历史块数 + 窗口行数)`，拖动滚动条时不会每帧遍历整段历史。
     fn visible_slice(&self, start: usize, end: usize) -> Vec<DisplayLine> {
-        let end = end.min(self.visible_len());
+        let end = end.min(self.total);
         let start = start.min(end);
-        let offset = self.trimmed_offset();
         let mut out: Vec<DisplayLine> = Vec::with_capacity(end - start);
-        let mut from = offset + start;
-        let to = offset + end;
-        for (chunk_index, chunk) in self.chunks.iter().enumerate() {
-            let chunk_start = self.starts[chunk_index];
+        if start >= end {
+            return out;
+        }
+        let mut from = start;
+        // 欢迎块固定在显示行的最前面，先复制它落在窗口里的那一段。
+        if from < self.welcome.len() {
+            let to = end.min(self.welcome.len());
+            out.extend(self.welcome[from..to].iter().cloned());
+            from = to;
+        }
+        let mut index = if from < end {
+            self.starts
+                .partition_point(|&chunk_start| chunk_start <= from)
+                .saturating_sub(1)
+        } else {
+            self.chunks.len()
+        };
+        while index < self.chunks.len() && from < end {
+            let chunk = &self.chunks[index];
+            let chunk_start = self.starts[index];
             let chunk_end = chunk_start + chunk.len();
             if chunk_end <= from {
+                index += 1;
                 continue;
             }
-            if chunk_start >= to {
+            if chunk_start >= end {
                 break;
             }
             let begin = from.max(chunk_start) - chunk_start;
-            let finish = to.min(chunk_end) - chunk_start;
+            let finish = end.min(chunk_end) - chunk_start;
             out.extend(chunk[begin..finish].iter().cloned());
             from = chunk_end;
-            if from >= to {
-                break;
-            }
+            index += 1;
         }
         // 末尾空行落在窗口里时补上（它不属于任何块）。
         while out.len() + start < end {
@@ -620,106 +605,68 @@ impl ConversationCache {
     fn reset_blocks(&mut self) {
         self.chunks.clear();
         self.starts.clear();
-        self.first_index = 0;
-        self.base_line = 0;
         self.total = 0;
         self.dirty_from = 0;
+    }
+
+    /// 欢迎块行数变了（徽标出现/消失）：下方各记录块的起始行整体平移。
+    fn reindex_starts(&mut self) {
+        let mut cursor = self.welcome.len();
+        for (start, chunk) in self.starts.iter_mut().zip(self.chunks.iter()) {
+            *start = cursor;
+            cursor += chunk.len();
+        }
+        self.total = if self.chunks.is_empty() {
+            cursor
+        } else {
+            cursor + 1
+        };
     }
 
     /// 把缓存同步到 `state.records` 的当前内容；只重算脏掉的块。
     fn sync(&mut self, state: &AppState, width: u16) {
         let width = width.max(1);
-        let empty = welcome_page(state);
-        if self.width != width || self.empty != empty {
+        if self.width != width {
             self.width = width;
-            self.empty = empty;
+            self.welcome_dirty = true;
             self.reset_blocks();
-            // 重排（换宽度）或换会话都不是「尾部长高」，读者手里的位置无从保持。
+            // 重排（换宽度）不是「尾部长高」，读者手里的位置无从保持。
             self.tail_growth = 0;
         }
-        if empty {
-            // 空会话首屏 = 欢迎 Logo + 徽标，其后才是跟进的系统提示（`/new` 的回执等）。
-            //
-            // 这一屏只有十几行，且内容会随入场动画、徽标悬停与追加的提示变化，而这些
-            // 变化都不经过脏标记（`touch_appended` 只重画、`mark_all_dirty` 才重算），
-            // 因此这里每帧重算一次：成本与「一行提示把整屏顶成空白」的代价不可同日而语。
-            let mut lines = welcome_logo_lines(state, width);
-            for index in 0..state.records.len() {
-                lines.extend(record_lines(state, index, width));
-            }
-            #[cfg(test)]
-            {
-                self.rebuilds += 1;
-            }
-            self.total = lines.len();
-            self.starts.clear();
-            self.starts.push(0);
-            self.chunks.clear();
-            self.chunks.push(lines);
-            self.dirty_from = 1;
-            // 首屏不跟滚动走（`/new` 本来就把偏移清零），不记账。
-            self.tail_growth = 0;
-            return;
+        if self.welcome_dirty {
+            self.welcome = if state.welcome_logo_visible() {
+                welcome_logo_lines(state, width)
+            } else {
+                Vec::new()
+            };
+            self.welcome_dirty = false;
+            self.reindex_starts();
         }
         // 这一轮要重算的行是不是只在尾部（新记录、最后一条的流式增量）？
         // 只有尾部增长才该推动读者的滚动偏移；展开上方某张工具卡让画面跟着跳是反人性。
         // 缓存还空着（首次建、整块重来）时没有「原来的画面」可言，一律不算。
         let total_before = self.total;
-        let mut tail_only = !self.chunks.is_empty()
-            && self.dirty_from >= self.first_index + self.chunks.len().saturating_sub(1);
-        // 整块失效（重放 / 全局开关）：被裁掉的前缀行数也可能变了，
-        // 连前缀一起重算，缓存行号与真实内容才继续对齐。
-        if self.dirty_from < self.first_index {
-            self.reset_blocks();
-            tail_only = false;
-        }
         let records_len = state.records.len();
-        // 记录少到连缓存已裁掉的前缀都覆盖不住了：前缀行数随之变化，整块重算。
-        if records_len < self.first_index {
-            self.reset_blocks();
-            tail_only = false;
-        }
-        let clean_end = self.first_index + self.chunks.len();
+        let mut tail_only = !self.chunks.is_empty()
+            && self.dirty_from >= self.chunks.len().saturating_sub(1);
         // 记录被回滚 / 重放而变少：多出来的块丢掉，并从新的尾部起重算。
-        if clean_end > records_len {
-            let keep = records_len.saturating_sub(self.first_index);
-            self.chunks.truncate(keep);
-            self.starts.truncate(keep);
-            // 尾部被砍掉时 `total` 必须跟着收：此时 `dirty_from` 可能已经是「干净」的，
-            // 下面的早退分支不会再重算它。
-            self.total = match self.chunks.last() {
-                Some(chunk) => self.starts[self.chunks.len() - 1] + chunk.len(),
-                None => self.base_line,
-            } + 1;
+        if self.chunks.len() > records_len {
+            self.chunks.truncate(records_len);
+            self.starts.truncate(records_len);
             // 脏点只夹到新尾部之内：`mark_all_dirty` 置的 0 必须保留（整块都要重算）。
-            self.dirty_from = self.dirty_from.min(self.first_index + keep);
+            self.dirty_from = self.dirty_from.min(records_len);
             // 记录变少不是「长高」，读者的位置不再有对应内容。
             tail_only = false;
         }
-        // 脏点早于缓存起点（整块失效）：旧前缀的行数可能已经变了，
-        // 连前缀一起重算，缓存行号与真实内容才继续对齐。
-        let mut cursor = if self.dirty_from < self.first_index {
-            self.first_index = 0;
-            self.base_line = 0;
-            self.chunks.clear();
-            self.starts.clear();
-            self.dirty_from = 0;
-            tail_only = false;
-            0
-        } else {
-            let truncate_to = self.dirty_from - self.first_index;
-            self.chunks.truncate(truncate_to);
-            self.starts.truncate(truncate_to);
-            match truncate_to.checked_sub(1) {
-                Some(last) => self.starts[last] + self.chunks[last].len(),
-                None => self.base_line,
-            }
+        // 从脏点起丢掉旧块，游标接在上一块末尾（没有块时从欢迎块末尾开始）。
+        let truncate_to = self.dirty_from.min(self.chunks.len());
+        self.chunks.truncate(truncate_to);
+        self.starts.truncate(truncate_to);
+        let mut cursor = match (self.starts.last(), self.chunks.last()) {
+            (Some(start), Some(chunk)) => start + chunk.len(),
+            _ => self.welcome.len(),
         };
-        // 早退：缓存已覆盖到记录尾部、也没有待重算的块。
-        if self.dirty_from >= records_len && self.first_index + self.chunks.len() == records_len {
-            return;
-        }
-        for index in self.dirty_from..records_len {
+        for index in truncate_to..records_len {
             let chunk = record_lines(state, index, width);
             #[cfg(test)]
             {
@@ -728,51 +675,21 @@ impl ConversationCache {
             self.starts.push(cursor);
             cursor += chunk.len();
             self.chunks.push(chunk);
-            // 边建边裁：首次恢复 / 宽度变化时原本会先建完整份会话再丢前缀，
-            // 峰值与历史长度成正比。这里每加一块就按当前总行数裁一次，
-            // 缓存峰值稳定在「保留预算 + 单条记录」而不是整份历史。
-            self.total = cursor;
-            self.trim_prefix();
         }
-        // 记录流末尾还有一条空行（对映 Python 消息流段落之间的留白）。
-        self.total = cursor + 1;
         self.dirty_from = records_len;
-        self.trim_prefix();
+        // 记录流末尾还有一条空行（对映 Python 消息流段落之间的留白）；
+        // 还没有记录时（首屏或 `/new` 之后）只显示欢迎块本身。
+        self.total = if self.chunks.is_empty() {
+            self.welcome.len()
+        } else {
+            cursor + 1
+        };
         if tail_only {
             // 只记正向增长：尾部变短（思考段收口、卡片收起）时读者看到的内容其实没动，
             // 减回去反而会把他往前拖。
             self.tail_growth = self
                 .tail_growth
                 .saturating_add(self.total.saturating_sub(total_before));
-        }
-    }
-
-    /// 丢掉窗口再也够不到的前缀块。
-    ///
-    /// 可见窗口只会落在最后 [`CONVERSATION_MAX_LINES`] 行里，因此更早的块对渲染没有任何
-    /// 贡献；历史越长（压缩前后的长会话尤其明显），这些块就会一路把内存堆上去。
-    /// 保留量按 2 倍上限计，避免每帧都裁剪。
-    fn trim_prefix(&mut self) {
-        let budget = CONVERSATION_MAX_LINES * 2;
-        let keep_from = self.total.saturating_sub(CONVERSATION_MAX_LINES);
-        let mut drop_count = 0usize;
-        while drop_count < self.chunks.len() {
-            let chunk_end = self.starts[drop_count] + self.chunks[drop_count].len();
-            // 与保留区相交的块不能丢；总行数已回到预算内也不必再丢。
-            if chunk_end > keep_from || self.total - self.starts[drop_count] <= budget {
-                break;
-            }
-            drop_count += 1;
-        }
-        if drop_count == 0 {
-            return;
-        }
-        self.chunks.drain(..drop_count);
-        self.starts.drain(..drop_count);
-        self.first_index += drop_count;
-        self.base_line = self.starts.first().copied().unwrap_or(self.total);
-        if self.dirty_from < self.first_index {
-            self.dirty_from = self.first_index;
         }
     }
 }
@@ -806,27 +723,27 @@ fn image_width(width: u16) -> u16 {
         .max(1)
 }
 
-/// 全部记录的显示行（已按宽度折行，并应用 2000 行上限）。
+/// 全部记录的显示行（已按宽度折行，保留完整历史）。
 ///
-/// 还没有任何对话内容时（空会话首屏）先展示欢迎 Logo，与 Python 侧 `#welcome-logo`
-/// 在首条消息出现前可见、清空会话后重新出现的语义一致；系统提示（`/new` 回执等）排在
-/// Logo 之后，不取代它。
+/// 最前面永远是欢迎块（Logo + 会话徽标）：发消息后新内容接在它下面，对话变长时
+/// 欢迎块跟记录流一起向上滚成历史画面（可上滑回看），但不会写进 `AppState::records`，
+/// 因此不属于会话历史；`/new` 清空记录后它自然复位到首屏。
 pub fn display_lines(state: &AppState, width: u16) -> Vec<DisplayLine> {
     let cache = cache_of(state, width);
-    let len = cache.visible_len();
+    let len = cache.total;
     cache.visible_slice(0, len)
 }
 
-/// 会话区显示行总数（已应用 2000 行上限）。
+/// 会话区显示行总数（完整历史，不设上限）。
 pub fn display_line_count(state: &AppState, width: u16) -> usize {
-    cache_of(state, width).visible_len()
+    cache_of(state, width).total
 }
 
 /// 会话区当前可见窗口：滚动条、选区高亮与渲染共用同一套窗口数学。
 pub struct VisibleWindow {
     /// 窗口首行在显示行里的下标。
     pub start: usize,
-    /// 显示行总数（已应用 2000 行上限）。
+    /// 显示行总数（完整历史，不设上限）。
     pub total: usize,
     /// 窗口内的显示行。
     pub lines: Vec<DisplayLine>,
@@ -840,7 +757,7 @@ pub fn visible_window(
     scroll_from_bottom: usize,
 ) -> VisibleWindow {
     let cache = cache_of(state, width);
-    let total = cache.visible_len();
+    let total = cache.total;
     let (start, end) = window_range(total, height, scroll_from_bottom);
     VisibleWindow {
         start,
@@ -849,18 +766,10 @@ pub fn visible_window(
     }
 }
 
-/// 单条记录最多展开的显示行数。
-///
-/// [`CONVERSATION_MAX_LINES`] 只裁剪**已经算完**的块，对单条记录一次性的展开规模不设防：
-/// 一条百万字符的正文按列宽折行就是上万行，压缩后摘要与长正文叠在同一条记录上时，
-/// 这一条就能把内存顶到峰值，而且它在 `trim_prefix` 里是「永远不能丢」的块。
-/// 上限取得比可见窗口更大，超出部分折成一行省略提示。
-const RECORD_MAX_LINES: usize = CONVERSATION_MAX_LINES + 200;
-
 /// 单条记录的显示行：先放一条分隔空行，再按记录类型铺内容。
 ///
 /// 「思考显示」关闭、或这条思考根本没有正文时，思考段整块不出现（连它上面那行空行也不占位），
-/// 因此这里可能返回空块。
+/// 因此这里可能返回空块。单条正文不再按行数或字符数截断，完整铺出。
 fn record_lines(state: &AppState, index: usize, width: u16) -> Vec<DisplayLine> {
     let width = width.max(1) as usize;
     let mut lines: Vec<DisplayLine> = Vec::new();
@@ -893,13 +802,6 @@ fn record_lines(state: &AppState, index: usize, width: u16) -> Vec<DisplayLine> 
         Record::SubagentWindow(notice) => {
             push_prefixed(&mut lines, "· ", &notice.line(), width, Color::DarkGray)
         }
-    }
-    if lines.len() > RECORD_MAX_LINES {
-        let hidden = lines.len() - RECORD_MAX_LINES;
-        lines.truncate(RECORD_MAX_LINES);
-        lines.push(DisplayLine::plain(Line::raw(format!(
-            "{MESSAGE_PAD}…（本条过长，另有 {hidden} 行未显示）"
-        ))));
     }
     lines
 }
@@ -1003,29 +905,70 @@ struct RuntimeStatusLine {
     esc: Option<(u16, u16)>,
 }
 
-/// 会话是否还停在首屏（欢迎页）：一条**对话内容**都没有，最多只有少量系统提示。
-///
-/// `Notice` 记录（`/new` 的回执、压缩计量、会话中断说明）也进消息流，但它们不是「谁说过
-/// 的话」：首条消息之前欢迎 Logo 必须一直可见。此前用 `records.is_empty()` 判定，`/new`
-/// 回执那一条提示就把 Logo 顶掉，新会话只剩一行灰字和一大片空白。
-///
-/// 提示条数有预算：偶尔几条提示仍算首屏，攒到几十条说明这一屏已经在当记录流看了，
-/// 交回正常路径（那里有 2000 行窗口与记录裁剪，不会因为提示越攒越多而不受控）。
-pub fn welcome_page(state: &AppState) -> bool {
-    state.records.len() <= WELCOME_NOTICE_BUDGET
-        && state
-            .records
-            .iter()
-            .all(|record| matches!(record, Record::Notice(_)))
-}
-
-/// 欢迎页那一块的行数：下移留白 + 块字 + 徽标（不含其后的系统提示）。
+/// 欢迎块的行数：下移留白 + 块字 + 徽标。
 fn welcome_block_len(state: &AppState) -> usize {
     LOGO_OFFSET_ROWS + state.logo.text().split_lines().len()
 }
 
-/// 欢迎 Logo 的显示行：绝对定位覆盖层（对映 CSS `#welcome-logo { position: absolute;
-/// offset: 0 4; padding: 0 2; content-align: center top; text-wrap: nowrap }`）。
+/// 欢迎字标/徽标在屏幕上的实际行带（启动转场逐格遮罩用，与正常渲染同源）。
+pub(crate) struct WelcomeScreenGeometry {
+    /// 8 行块字的屏幕区域（只包含当前窗口里可见的行），逐列从左到右显露。
+    pub wordmark: Option<Rect>,
+    /// 块字下方会话徽标所在的行，完成字标后再淡入。
+    pub badge: Option<Rect>,
+}
+
+/// 计算欢迎块的屏幕矩形；被滚出窗口或窗口不显示欢迎块时对应项为 `None`。
+pub(crate) fn welcome_screen_geometry(
+    state: &AppState,
+    conversation: Rect,
+) -> WelcomeScreenGeometry {
+    let text = text_area(conversation);
+    if text.width == 0 || text.height == 0 || !state.welcome_logo_visible() {
+        return WelcomeScreenGeometry {
+            wordmark: None,
+            badge: None,
+        };
+    }
+    let total = display_line_count(state, text.width);
+    let (start, _) = window_range(total, usize::from(text.height), state.scroll_from_bottom);
+    let visible_row = |line_index: usize| -> Option<u16> {
+        if line_index >= total || line_index < start {
+            return None;
+        }
+        let row = line_index - start;
+        (row < usize::from(text.height)).then(|| text.y + row as u16)
+    };
+    let wordmark_first = LOGO_OFFSET_ROWS;
+    let wordmark_end = LOGO_OFFSET_ROWS + welcome_logo::WELCOME_LOGO_LINES.len();
+    let visible_first = wordmark_first.max(start);
+    let visible_end = wordmark_end.min(start + usize::from(text.height));
+    // 块字按最宽一行在文本区居中（与 centered_line 同一算法）；遮罩只覆盖
+    // 实际字形包络列，避免把两侧空白算进「从左到右」的进度。
+    let full_width = welcome_logo::welcome_logo_width();
+    let content_left = usize::from(text.width).saturating_sub(full_width) / 2;
+    let content_width = full_width.min(usize::from(text.width)) as u16;
+    let wordmark = (visible_end > visible_first && content_width > 0).then(|| Rect {
+        x: text.x + content_left as u16,
+        y: text.y + (visible_first - start) as u16,
+        width: content_width,
+        height: (visible_end - visible_first) as u16,
+    });
+    let badge = state.logo.subtitle().and_then(|_| {
+        let index = welcome_block_len(state).saturating_sub(1);
+        visible_row(index).map(|y| Rect {
+            x: text.x,
+            y,
+            width: text.width,
+            height: 1,
+        })
+    });
+    WelcomeScreenGeometry { wordmark, badge }
+}
+
+/// 欢迎 Logo 的显示行（会话显示内容的第一块，随对话一起滚动）：
+/// 对映 CSS `#welcome-logo { position: absolute; offset: 0 4; padding: 0 2;
+/// content-align: center top; text-wrap: nowrap }`。
 ///
 /// 垂直下移 [`LOGO_OFFSET_ROWS`] 行、水平居中；块字比多数窗口宽，这里不折行：
 /// 超出部分按 ratatui 的默认行为裁掉，避免把块字拆成两段错位。
@@ -1053,7 +996,7 @@ fn welcome_logo_lines(state: &AppState, width: u16) -> Vec<DisplayLine> {
 
 /// 把徽标的第 `index` 段描成淡黄色（悬停态）。
 ///
-/// 按**字符区间**重铺样式：动画帧把字形换成了乱码但字符布局不变，同一个区间照样对得上。
+/// 按**字符区间**重铺样式；启动转场只遮罩不改字形，同一个区间始终对得上。
 fn highlight_badge_segment(line: &StyledText, badge: &StyledText, index: usize) -> StyledText {
     let Some(segment) = welcome_logo::badge_segments(badge).get(index).copied() else {
         return line.clone();
@@ -1075,9 +1018,9 @@ fn highlight_badge_segment(line: &StyledText, badge: &StyledText, index: usize) 
 
 /// 欢迎页徽标可点段的屏幕矩形（顺序与 [`welcome_logo::badge_segments`] 一致）。
 ///
-/// 徽标只在欢迎页出现，且固定是**欢迎块的最后一行**（其后可能还跟着 `/new` 回执一类
-/// 系统提示行，因此不能用「整屏最后一行」定位）。位置由文本区宽度与居中偏移算出，
-/// 与 [`welcome_logo_lines`] 用同一套算法。徽标不可见时返回全 `None`。
+/// 徽标固定是**欢迎块的最后一行**（欢迎块永远排在显示内容最前面，随对话一起向上滚）。
+/// 位置由文本区宽度与居中偏移算出，与 [`welcome_logo_lines`] 用同一套算法；
+/// 徽标被滚出窗口或窗口不显示欢迎块时返回全 `None`。
 fn welcome_badge_areas(
     state: &AppState,
     text: Rect,
@@ -1085,7 +1028,7 @@ fn welcome_badge_areas(
     start: usize,
 ) -> [Option<Rect>; BADGE_SEGMENT_COUNT] {
     let mut areas = [None; BADGE_SEGMENT_COUNT];
-    if !welcome_page(state) || total == 0 {
+    if !state.welcome_logo_visible() || total == 0 {
         return areas;
     }
     let Some(badge) = state.logo.subtitle() else {
@@ -1154,27 +1097,128 @@ pub fn scrollbar_column(area: Rect) -> Option<u16> {
     Some(area.x + area.width - SCROLLBAR_WIDTH)
 }
 
-/// 把鼠标按在第 `row` 行（屏幕绝对行）时的滚动偏移（`scroll_from_bottom`）。
-///
-/// 拖到轨道顶部 = 看最早的行，拖到底部 = 贴底跟随最新记录；与渲染共用同一套
-/// 窗口数学（`display_lines` + `window_range`），所以拖动不会与画面对不上。
+struct ScrollbarLayout {
+    origin: u16,
+    thumb_height: u16,
+    travel: usize,
+    max_offset: usize,
+}
+
+fn scale_rounded(value: usize, to: usize, from: usize) -> usize {
+    ((value as u128 * to as u128 + (from / 2) as u128) / from as u128) as usize
+}
+
+impl ScrollbarLayout {
+    fn new(origin: u16, height: usize, total: usize) -> Option<Self> {
+        if height < 2 || total <= height {
+            return None;
+        }
+        let thumb = scale_rounded(height, height, total).clamp(1, height - 1);
+        Some(Self {
+            origin,
+            thumb_height: thumb as u16,
+            travel: height - thumb,
+            max_offset: total - height,
+        })
+    }
+
+    fn thumb_row(&self, scroll: usize) -> u16 {
+        let offset = self.max_offset.saturating_sub(scroll);
+        self.origin + scale_rounded(offset, self.travel, self.max_offset) as u16
+    }
+
+    fn hit_thumb(&self, scroll: usize, row: u16) -> bool {
+        let top = self.thumb_row(scroll);
+        (top..top.saturating_add(self.thumb_height)).contains(&row)
+    }
+
+    fn scroll_for_row(&self, row: u16) -> usize {
+        self.scroll_for_top(row.saturating_sub(self.origin).saturating_sub(self.thumb_height / 2))
+    }
+
+    fn scroll_for_top(&self, top: u16) -> usize {
+        let from_bottom = self.travel.saturating_sub(usize::from(top));
+        scale_rounded(from_bottom, self.max_offset, self.travel)
+    }
+
+    fn drag_scroll(&self, anchor_row: u16, anchor_scroll: usize, row: u16) -> usize {
+        if row == anchor_row {
+            return anchor_scroll.min(self.max_offset);
+        }
+        let grab = anchor_row.saturating_sub(self.thumb_row(anchor_scroll));
+        self.scroll_for_top(row.saturating_sub(self.origin).saturating_sub(grab))
+    }
+}
+
+fn scrollbar_layout(state: &AppState, area: Rect) -> Option<ScrollbarLayout> {
+    let total = display_line_count(state, text_area(area).width);
+    ScrollbarLayout::new(area.y, area.height as usize, total)
+}
+
 pub fn scroll_offset_for_row(state: &AppState, area: Rect, row: u16) -> Option<usize> {
-    if area.height == 0 || row < area.y || row >= area.y.saturating_add(area.height) {
+    if !(area.y..area.bottom()).contains(&row) {
         return None;
     }
-    let text = text_area(area);
-    let height = text.height as usize;
-    if height == 0 {
-        return Some(0);
+    Some(scrollbar_layout(state, area).map_or(0, |layout| layout.scroll_for_row(row)))
+}
+
+#[derive(Default)]
+pub(crate) struct ScrollbarDrag {
+    anchor: Option<(u16, usize)>,
+    last_row: u16,
+}
+
+impl ScrollbarDrag {
+    pub(crate) fn is_active(&self) -> bool {
+        self.anchor.is_some()
     }
-    let total = display_line_count(state, text.width);
-    let max_offset = total.saturating_sub(height);
-    if max_offset == 0 {
-        return Some(0);
+    pub(crate) fn handle(
+        &mut self,
+        state: &mut AppState,
+        viewport: Rect,
+        mouse: &crossterm::event::MouseEvent,
+    ) -> bool {
+        use crossterm::event::{
+            MouseButton::Left,
+            MouseEventKind::{Down, Drag, Up},
+        };
+        match mouse.kind {
+            Down(Left) => {
+                self.anchor = None;
+                let area = super::layout(viewport, state).conversation;
+                if scrollbar_column(area) != Some(mouse.column)
+                    || !(area.y..area.bottom()).contains(&mouse.row)
+                {
+                    return false;
+                }
+                let Some(layout) = scrollbar_layout(state, area) else {
+                    return false;
+                };
+                if !layout.hit_thumb(state.scroll_from_bottom, mouse.row) {
+                    state.set_scroll_from_bottom(layout.scroll_for_row(mouse.row));
+                }
+                self.anchor = Some((mouse.row, state.scroll_from_bottom.min(layout.max_offset)));
+            }
+            Drag(Left) | Up(Left) => {
+                let Some((row, scroll)) = self.anchor else {
+                    return false;
+                };
+                if mouse.kind == Up(Left) {
+                    self.anchor = None;
+                }
+                if mouse.row == self.last_row {
+                    return true;
+                }
+                let area = super::layout(viewport, state).conversation;
+                if let Some(layout) = scrollbar_layout(state, area) {
+                    state.set_scroll_from_bottom(layout.drag_scroll(row, scroll, mouse.row));
+                }
+            }
+            _ => return false,
+        }
+        self.last_row = mouse.row;
+        true
     }
-    let track = height.saturating_sub(1).max(1);
-    let position = usize::from(row.saturating_sub(text.y)).min(track);
-    Some(max_offset - max_offset * position / track)
 }
 
 /// 可见窗口在全部显示行里的下标区间；`height` 为 0 时是空区间。
@@ -1200,7 +1244,7 @@ pub fn hit_test(
     let text = text_area(area);
     let cache = cache_of(state, text.width);
     let (start, end) = window_range(
-        cache.visible_len(),
+        cache.total,
         text.height as usize,
         scroll_from_bottom,
     );
@@ -1232,7 +1276,7 @@ pub fn card_button_columns(
     let text = text_area(area);
     let cache = cache_of(state, text.width);
     let (start, end) = window_range(
-        cache.visible_len(),
+        cache.total,
         text.height as usize,
         scroll_from_bottom,
     );
@@ -1256,7 +1300,7 @@ pub fn card_button_kind(
     let text = text_area(area);
     let cache = cache_of(state, text.width);
     let (start, end) = window_range(
-        cache.visible_len(),
+        cache.total,
         text.height as usize,
         scroll_from_bottom,
     );
@@ -1278,7 +1322,7 @@ pub fn continue_button_columns(
     let text = text_area(area);
     let cache = cache_of(state, text.width);
     let (start, end) = window_range(
-        cache.visible_len(),
+        cache.total,
         text.height as usize,
         scroll_from_bottom,
     );
@@ -1462,53 +1506,24 @@ fn striped_line(text: &str, style: Style, stripe: Style) -> Line<'static> {
     ])
 }
 
-/// 单条正文参与 LaTeX/Markdown 渲染的字符上限。
-///
-/// 正文是流式增长的，而 `latex_to_text` + `render_markdown` 每帧都要吃完整段：
-/// 正文一旦失控增长（重复下发、模型死循环），渲染代价随长度平方级放大，
-/// 内存也会按「字符 × 展开倍数」膨胀。超过上限的部分不参与渲染，末尾给一行省略提示。
-const ASSISTANT_RENDER_MAX_CHARS: usize = 1_000_000;
-
-/// 助手正文：先 LaTeX 归一到 Unicode，再走对映层 Markdown 渲染。
+/// 助手正文：先 LaTeX 归一到 Unicode，再走对映层 Markdown 渲染，完整铺开不截断。
 ///
 /// 与 Python `AssistantMessage` 同一句——`render_markdown(format!("{display_prefix}{}",
 /// latex_to_text(body)))`，行首的 `◇ ` 也算在 Markdown 文本里。渲染出来的富文本按真实列宽
 /// 软折行（行首保留 CSS `.message { padding: 0 1 }` 的 1 格内边距），以便滚动窗口的行数
 /// 计算保持准确。
-///
-/// 渲染器按「扣掉内边距与首行 `◇ ` 前缀」的列宽排版：分隔线才不会铺满后又被迫折一格，
-/// 表格也才能按真实可用宽度分配列宽。
 fn push_assistant(lines: &mut Vec<DisplayLine>, text: &str, width: usize) {
     // 正文先 LaTeX 归一（行首数学围栏要求 `$`/`$$` 从行首开始），再整段走 Markdown 渲染。
     let body = text.strip_prefix("◇ ").unwrap_or(text);
-    // 字节数不超过上限时字符数必然不超过，直接借用，省掉一次整段复制。
-    let (body, over_limit): (Cow<'_, str>, bool) = if body.len() > ASSISTANT_RENDER_MAX_CHARS {
-        let mut clipped = String::new();
-        let mut chars = body.chars();
-        for _ in 0..ASSISTANT_RENDER_MAX_CHARS {
-            match chars.next() {
-                Some(ch) => clipped.push(ch),
-                None => break,
-            }
-        }
-        (Cow::Owned(clipped), chars.next().is_some())
-    } else {
-        (Cow::Borrowed(body), false)
-    };
     // 首行行首要放 `◇ `，先按扣除它的窄预算排版，避免分隔线/表格首行被撑出屏幕再折一次。
     let head_width = width
         .saturating_sub(display_width(MESSAGE_PAD) + display_width(ASSISTANT_PREFIX))
         .max(1);
     let block = markdown::render_markdown_with_width(
-        &latex::latex_to_text_with_width(&body, head_width),
+        &latex::latex_to_text_with_width(body, head_width),
         head_width,
     );
     push_markdown(lines, &block, width, ASSISTANT_PREFIX);
-    if over_limit {
-        lines.push(DisplayLine::plain(Line::raw(format!(
-            "{MESSAGE_PAD}…（正文过长，超出部分未渲染）"
-        ))));
-    }
 }
 
 /// 把一段对映层富文本铺成显示行：每行按列宽软折行，续行同样带 1 格内边距。
@@ -1523,7 +1538,11 @@ fn push_markdown(lines: &mut Vec<DisplayLine>, block: &StyledText, width: usize,
     let body = width.saturating_sub(pad).max(1);
     // 首行行首要放 `◇ `：首行预算相应收窄，否则整行会被撑出屏幕再被终端折一次。
     let head = body.saturating_sub(display_width(prefix)).max(1).min(body);
+    let mut leading_table = block.spans().first().is_some_and(|span| {
+        span.style == "dim" && span.text.starts_with('┌')
+    });
     for (index, line) in block.split_lines().iter().enumerate() {
+        leading_table &= !line.is_empty();
         // 代码块里的 `• ` / `1. ` 是内容，不是列表标记：不给它算悬挂缩进。
         let indent = if markdown::is_code_line(line) {
             0
@@ -1536,6 +1555,8 @@ fn push_markdown(lines: &mut Vec<DisplayLine>, block: &StyledText, width: usize,
             let mut cells: Vec<Span<'static>> = vec![Span::raw(MESSAGE_PAD.to_string())];
             if index == 0 && row_index == 0 && !prefix.is_empty() {
                 cells.push(Span::raw(prefix.to_string()));
+            } else if leading_table {
+                cells.push(Span::raw(" ".repeat(display_width(prefix))));
             } else if row_index > 0 && indent > 0 {
                 cells.push(Span::raw(" ".repeat(indent)));
             }
@@ -2205,7 +2226,7 @@ mod tests {
     use crate::args::ApprovalMode;
     use crate::state::AppState;
     use serde_json::json;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     fn text_of(line: &Line<'static>) -> String {
         line.spans
@@ -2233,57 +2254,51 @@ mod tests {
             Instant::now(),
         );
         let lines = display_lines(&state, 60);
+        // 断言只看记录流（跳过显示流最上面的欢迎块）。
+        let lines = lines[welcome_block_len(&state)..].to_vec();
         (state, lines)
     }
 
     #[test]
-    fn a_single_record_is_capped_at_the_line_budget() {
-        // 单条记录的展开规模同样要封顶：`CONVERSATION_MAX_LINES` 只裁剪算完的块，
-        // 截不住这一条的峰值，而它在 `trim_prefix` 里是永远不能丢的块。
+    fn a_long_single_record_is_shown_in_full() {
+        // 单条记录的正文不再按行数截断：几千行的正文也要从头到尾完整显示。
         let mut state = AppState::new("prj".to_string(), "m".to_string(), ApprovalMode::Manual);
-        state.begin_turn("t1".to_string(), "问题".to_string(), Vec::new(), Vec::new());
-        state.apply(
-            &omnicrawl_ipc::HostEvent::Delta(omnicrawl_ipc::bridge::TextPayload {
-                text: "很长的一段正文。".repeat(10_000),
-            }),
-            Instant::now(),
-        );
-        let lines = record_lines(&state, 1, 60);
+        let body: String = (0..3000)
+            .map(|index| format!("第{index}段正文内容\n\n"))
+            .collect::<String>()
+            + "结尾巴标记";
+        state.records.push(Record::Assistant(body));
+        state.touch_conversation();
+        let lines = record_lines(&state, 0, 60);
         assert!(
-            lines.len() <= RECORD_MAX_LINES + 1,
-            "单条记录最多铺 {} 行，实际 {}",
-            RECORD_MAX_LINES + 1,
+            lines.len() > 3000,
+            "单条超长正文应完整铺开，实际 {} 行",
             lines.len()
         );
         let rendered = plain(&lines);
         assert!(
-            rendered
-                .last()
-                .is_some_and(|line| line.contains("另有") && line.contains("行未显示")),
-            "截断处要给省略提示：{:?}",
-            rendered.last()
+            !rendered.iter().any(|line| line.contains("本条过长")),
+            "不应再出现单条记录截断提示"
+        );
+        assert!(
+            rendered.iter().any(|line| line.contains("结尾巴标记")),
+            "正文最后一段也必须显示出来"
         );
     }
 
     #[test]
-    fn a_huge_assistant_body_is_clipped_before_rendering() {
-        // 正文失控增长时渲染必须封顶：超过上限的部分不参与 Markdown/LaTeX，末尾留一行提示。
-        let body = "这是一段很长的正文。".repeat(ASSISTANT_RENDER_MAX_CHARS / 8 + 5000);
-        assert!(body.chars().count() > ASSISTANT_RENDER_MAX_CHARS);
+    fn a_huge_assistant_body_is_rendered_in_full() {
+        // 正文不再按字符数预截断：超过旧上限的长文也要完整参与 Markdown/LaTeX 渲染。
+        let mut body = "a".repeat(1_000_100);
+        body.push_str("END_MARKER");
         let mut lines: Vec<DisplayLine> = Vec::new();
         push_assistant(&mut lines, &body, 60);
-        let rendered = plain(&lines);
-        assert!(
-            rendered
-                .last()
-                .is_some_and(|line| line.contains("正文过长")),
-            "超出上限要给省略提示"
-        );
-        // 封顶后不该铺出与正文等量的行（CJK 宽度 2 列，1M 字符约 3.3 万行）。
-        assert!(
-            lines.len() < ASSISTANT_RENDER_MAX_CHARS / 20,
-            "封顶后的行数应与上限成正比，而不是与原始正文成正比"
-        );
+        let rendered: String = plain(&lines)
+            .iter()
+            .map(|line| line.trim_start_matches(MESSAGE_PAD))
+            .collect();
+        assert_eq!(rendered.len(), ASSISTANT_PREFIX.len() + body.len());
+        assert!(rendered.strip_prefix(ASSISTANT_PREFIX) == Some(body.as_str()));
     }
 
     #[test]
@@ -2346,9 +2361,12 @@ mod tests {
             .filter(|line| line.contains('│') || line.contains('─'))
             .collect();
         assert!(!table.is_empty(), "表格应画出列分隔：{rendered:?}");
-        // 每行都不超过消息宽度（60 列），否则终端会自己折，列对齐全乱。
+        // 记录流里每行都不超过消息宽度（60 列），否则终端会自己折，列对齐全乱；欢迎块单独画。
         assert!(
-            rendered.iter().all(|line| display_width(line) <= 60),
+            rendered
+                .iter()
+                .skip(welcome_block_len(&_state))
+                .all(|line| display_width(line) <= 60),
             "表格行不得超出消息宽度：{rendered:?}"
         );
         let data: Vec<&&String> = table
@@ -2356,6 +2374,19 @@ mod tests {
             .filter(|line| line.contains("苹果") || line.contains("香蕉"))
             .collect();
         assert_eq!(data.len(), 2, "两行数据都要在：{rendered:?}");
+        assert!(table[0].starts_with(" ◇ ┌"), "{table:?}");
+        assert!(table.last().unwrap().starts_with("   └"), "{table:?}");
+        assert!(table.iter().all(|line| display_width(line) == display_width(table[0])), "{table:?}");
+    }
+
+    #[test]
+    fn table_indent_stays_with_the_leading_table() {
+        let table = "| 项目 | 说明 |\n| --- | --- |\n| 甲 | 乙 |";
+        let (_, display) = assistant_lines(&format!("{table}\n\n正文\n\n{table}"));
+        let lines = plain(&display);
+        assert!(lines.iter().any(|line| line == " 正文"), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with(" ┌")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with(" └")), "{lines:?}");
     }
 
     #[test]
@@ -2375,9 +2406,12 @@ mod tests {
             body[1].starts_with("   "),
             "续行应缩进到圆点右边（1 格内边距 + 2 格缩进）：{body:?}"
         );
-        // 折行后的任何一行都不能超出消息宽度。
+        // 折行后的任何记录行都不能超出消息宽度（欢迎块不属于正文）。
         assert!(
-            rendered.iter().all(|line| display_width(line) <= 60),
+            rendered
+                .iter()
+                .skip(welcome_block_len(&_state))
+                .all(|line| display_width(line) <= 60),
             "列表折行后不得超宽：{rendered:?}"
         );
     }
@@ -2394,8 +2428,11 @@ mod tests {
         // 消息宽 60：扣掉一格内边距与首行的 `◇ ` 前缀，分隔线铺满剩下的 57 列。
         assert_eq!(columns, 57, "分隔线应铺满正文宽度：{rule:?}");
         assert!(
-            rendered.iter().all(|line| display_width(line) <= 60),
-            "任何一行都不得超出消息宽度：{rendered:?}"
+            rendered
+                .iter()
+                .skip(welcome_block_len(&_state))
+                .all(|line| display_width(line) <= 60),
+            "任何记录行都不得超出消息宽度：{rendered:?}"
         );
     }
 
@@ -2416,6 +2453,7 @@ mod tests {
             assert!(
                 rendered
                     .iter()
+                    .skip(welcome_block_len(&state))
                     .all(|line| display_width(line) <= usize::from(width)),
                 "{width} 列下表格行溢出：{rendered:?}"
             );
@@ -3152,6 +3190,25 @@ mod tests {
     }
 
     #[test]
+    fn retry_resends_the_document_paths_note_for_the_model() {
+        // 界面记录只存用户正文（路径另挂在 documents 上）；重试发给模型的文本要把
+        // 「粘贴的文档：」注脚按 documents 补回来，模型才能继续按路径读文件。
+        let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
+        state.begin_turn(
+            "t1".to_string(),
+            "读一下 plan.md ".to_string(),
+            Vec::new(),
+            vec!["C:/a/plan.md".to_string()],
+        );
+        state.fail_turn_with("网络中断".to_string(), true);
+        let index = state.last_failure_slot().expect("有失败记录");
+        assert_eq!(
+            state.retry_failure(index).expect("可重试"),
+            "读一下 plan.md \n\n粘贴的文档：\nC:/a/plan.md"
+        );
+    }
+
+    #[test]
     fn empty_conversation_shows_welcome_logo_only() {
         let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
         let rendered = plain(&display_lines(&state, 40));
@@ -3195,12 +3252,31 @@ mod tests {
             "提示行要接在 Logo 之后，不能连回执一起丢掉：{with_notice:?}"
         );
 
-        // 真正的对话内容进来后 Logo 才让位；清空会话后重新出现（动画已落定为静态字形）。
+        // 对话内容出现后欢迎块仍留在显示流最上方（随对话一起滚动，可上滑回看），
+        // 但它不写进 records（不属于会话历史）；清空会话后自然回到只有欢迎块的首屏。
+        let before_records = state.records.len();
         state
             .records
             .push(Record::User(crate::state::UserRecord::text_only("你好")));
         let with_record = plain(&display_lines(&state, 40));
-        assert!(!with_record.iter().any(|line| line.contains("██████")));
+        assert!(
+            with_record[LOGO_OFFSET_ROWS + 2]
+                .trim_start()
+                .starts_with("██████"),
+            "发消息后 Logo 应留在会话最上方：{with_record:?}"
+        );
+        assert_eq!(
+            state.records.len(),
+            before_records + 1,
+            "欢迎块只是显示，不算会话记录"
+        );
+        assert!(
+            with_record
+                .iter()
+                .skip(LOGO_OFFSET_ROWS + 8)
+                .any(|line| line.contains("你好")),
+            "用户消息应出现在 Logo 与模型信息下方：{with_record:?}"
+        );
         state.records.clear();
         assert_eq!(
             plain(&display_lines(&state, 40)).len(),
@@ -3259,10 +3335,6 @@ mod tests {
             "review",
             1,
         ));
-        let start = Instant::now();
-        state.logo.start(start);
-        state.logo.tick(start + Duration::from_secs(2));
-
         state.set_welcome_badge_hover(Some(0)); // 模型名
         let lines = display_lines(&state, 120);
         let badge = lines.last().expect("徽标是最后一行").line.clone();
@@ -3305,8 +3377,8 @@ mod tests {
             }),
             Instant::now(),
         );
-        let lines = display_lines(&state, 20);
-        let rendered = plain(&lines);
+        let all = plain(&display_lines(&state, 20));
+        let rendered = &all[welcome_block_len(&state)..];
         // 用户消息：`user：` 标签行（灰斜）+ 白色正文，不再有 `$ ` 前缀。
         assert!(
             rendered.iter().any(|line| line.contains("user：")),
@@ -3328,7 +3400,7 @@ mod tests {
                 .any(|line| line.trim_start().starts_with("◇ 回答")),
             "{rendered:?}"
         );
-        for line in &rendered {
+        for line in rendered {
             assert!(display_width(line) <= 20, "行超宽：{line:?}");
         }
     }
@@ -3343,8 +3415,9 @@ mod tests {
             .repeat(3);
         let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
         state.begin_turn("t1".to_string(), text.clone(), Vec::new(), Vec::new());
-        let rendered = plain(&display_lines(&state, 41));
-        for line in &rendered {
+        let all = plain(&display_lines(&state, 41));
+        let rendered = &all[welcome_block_len(&state)..];
+        for line in rendered {
             assert!(
                 display_width(line) <= 41,
                 "行超宽会被终端裁掉末尾字符：{line:?}"
@@ -3519,7 +3592,8 @@ mod tests {
         // 整条记录也整块不占位：连它上面那行分隔空行都省掉，屏幕上不留空洞。
         let mut state = AppState::new("prj".to_string(), "m".to_string(), ApprovalMode::Manual);
         state.records.push(Record::Reasoning("\"\"\"".to_string()));
-        let rendered = plain(&display_lines(&state, 40));
+        let all = plain(&display_lines(&state, 40));
+        let rendered = &all[welcome_block_len(&state)..];
         assert!(
             rendered.iter().all(|line| line.trim().is_empty()),
             "空思考段只剩记录流末尾那条留白，不该有内容行：{rendered:?}"
@@ -3528,7 +3602,8 @@ mod tests {
         // 真内容照常画：正文 + 提示行（分隔空行与末尾留白不算）。
         state.records[0] = Record::Reasoning("想一下".to_string());
         state.touch_conversation();
-        let rendered = plain(&display_lines(&state, 40));
+        let all = plain(&display_lines(&state, 40));
+        let rendered = &all[welcome_block_len(&state)..];
         let painted: Vec<&String> = rendered
             .iter()
             .filter(|line| !line.trim().is_empty())
@@ -4188,35 +4263,27 @@ mod tests {
         assert_eq!(window_range(10, 0, 0), (0, 0));
     }
     #[test]
-    fn conversation_shows_at_most_two_thousand_lines() {
+    fn long_conversation_keeps_every_line_from_latest_to_earliest() {
         let mut state = AppState::new(
             "demo".to_string(),
             "m".to_string(),
             crate::args::ApprovalMode::Manual,
         );
-        // 灌够多的记录把显示行数顶过 2000（每条记录渲染成「空行 + 内容行」两行）：
-        // 用户要求「超出 2000 行的部分不再显示」。
+        // 每条提示渲染成「空行 + 内容行」两行，再加记录流末尾一条空行。
         for index in 0..3000 {
             state.records.push(Record::Notice(format!("第 {index} 行")));
         }
         let lines = display_lines(&state, 80);
-        assert_eq!(lines.len(), CONVERSATION_MAX_LINES, "显示行数封顶 2000");
-        let text: Vec<String> = lines
-            .iter()
-            .map(|line| {
-                line.line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.to_string())
-                    .collect::<String>()
-            })
-            .collect();
-        let joined = text.join("|");
-        assert!(!joined.contains("第 0 行"), "最早的记录已经滚出上限");
-        assert!(
-            joined.contains("第 2999 行") || joined.contains("第 2998 行"),
-            "最新的记录仍在显示"
+        assert_eq!(
+            lines.len(),
+            welcome_block_len(&state) + 3000 * 2 + 1,
+            "不再有 2000 行显示上限"
         );
+        assert_eq!(state.records.len(), 3000, "历史记录不得被裁剪");
+        let text = plain(&lines);
+        let joined = text.join("|");
+        assert!(joined.contains("第 0 行"), "最早的记录也要保留");
+        assert!(joined.contains("第 2999 行"), "最新的记录仍在显示");
     }
 
     #[test]
@@ -4270,24 +4337,19 @@ mod tests {
 
     /// 不走缓存的全量显示行（**只给下面对拍用**）。
     ///
-    /// 与 `record_lines` + 2000 行上限同源，因此「缓存结果 == 这里的结果」足以证明
+    /// 与 `record_lines` 同源，因此「缓存结果 == 这里的结果」足以证明
     /// 增量重算没有漏掉任何一条记录的改动。
     fn display_lines_uncached(state: &AppState, width: u16) -> Vec<DisplayLine> {
         let mut lines: Vec<DisplayLine> = Vec::new();
-        if welcome_page(state) {
-            // 欢迎页：Logo 在前，系统提示跟在其后（与缓存里的排法一致）。
+        if state.welcome_logo_visible() {
+            // 欢迎块永远在显示流最前面（与缓存里的排法一致）。
             lines.extend(welcome_logo_lines(state, width));
-            for index in 0..state.records.len() {
-                lines.extend(record_lines(state, index, width));
-            }
-            return lines;
         }
         for index in 0..state.records.len() {
             lines.extend(record_lines(state, index, width));
         }
-        lines.push(DisplayLine::plain(Line::raw("")));
-        if lines.len() > CONVERSATION_MAX_LINES {
-            lines.drain(..lines.len() - CONVERSATION_MAX_LINES);
+        if !state.records.is_empty() {
+            lines.push(DisplayLine::plain(Line::raw("")));
         }
         lines
     }
@@ -4327,9 +4389,9 @@ mod tests {
         state.conversation_cache().borrow().rebuilds
     }
 
-    /// 显示缓存裁掉前缀块后，`records` 也要跟着裁到尾部窗口。
+    /// 长会话的记录与显示块都完整保留，不随着滚动或绘制被裁掉。
     #[test]
-    fn pruning_records_follows_the_display_window() {
+    fn long_history_is_kept_in_full_and_matches_a_fresh_rebuild() {
         let mut state = AppState::new(
             "prj".to_string(),
             "m".to_string(),
@@ -4342,23 +4404,40 @@ mod tests {
         }
         state.touch_conversation();
 
-        let before = state.records.len();
-        let _ = display_lines(&state, 60);
-        let keep_from = state.conversation_cache().borrow().retained_from_record();
-        assert!(keep_from > 0, "长会话的显示缓存应当已经丢掉前缀块");
-
-        state.prune_records_to_cache();
-        assert!(state.records.len() < before, "records 应当跟随窗口收缩");
-        assert!(
-            state.records.len() <= crate::ui::conversation::CONVERSATION_MAX_LINES * 2 + 2,
-            "保留量应受显示行预算约束：{}",
-            state.records.len()
-        );
+        let lines = display_lines(&state, 60);
+        let welcome = welcome_block_len(&state);
+        assert_eq!(lines.len(), welcome + 6000 * 2 + 1);
+        assert_eq!(state.records.len(), 6000, "records 不应再被裁剪");
         assert_eq!(
-            state.conversation_cache().borrow().retained_from_record(),
-            0
+            state.conversation_cache().borrow().chunks.len(),
+            state.records.len(),
+            "缓存块与记录一一对应，全部保留"
         );
-        assert_cache_matches(&state, 60, "records 裁剪后");
+        assert_cache_matches(&state, 60, "长历史");
+
+        // 滚到顶先看到欢迎块（它是显示流的第一块），再往下是最早的记录；贴底是最新一条。
+        let top = visible_window(&state, 60, 12, usize::MAX);
+        assert_eq!(top.start, 0);
+        assert!(
+            top.lines
+                .iter()
+                .any(|line| text_of(&line.line).contains("██████")),
+            "显示流最上面是欢迎 Logo"
+        );
+        let total = display_line_count(&state, 60);
+        let earliest = visible_window(&state, 60, 12, total - 12 - welcome);
+        assert_eq!(earliest.start, welcome);
+        assert!(
+            text_of(&earliest.lines[1].line).ends_with("第 0 条提示"),
+            "最早一条记录紧跟在欢迎块之后：{:?}",
+            text_of(&earliest.lines[1].line)
+        );
+        let bottom = visible_window(&state, 60, 12, 0);
+        assert!(
+            text_of(&bottom.lines[10].line).ends_with("第 5999 条提示"),
+            "贴底是最新一条记录：{:?}",
+            text_of(&bottom.lines[10].line)
+        );
     }
 
     fn running_tool_state() -> AppState {
@@ -4402,18 +4481,8 @@ mod tests {
             crate::args::ApprovalMode::Manual,
         );
 
-        // 空会话首屏的欢迎 Logo（含入场动画逐帧推进）。
+        // 空会话首屏的静态欢迎 Logo（字形不再逐帧替换，转场只在渲染层做遮罩）。
         assert_cache_matches(&state, width, "空会话 Logo");
-        state.logo.start(now);
-        for step in 0..6 {
-            if state.logo.is_playing() {
-                state.touch_conversation();
-                state
-                    .logo
-                    .tick(now + std::time::Duration::from_millis(40 * step));
-            }
-            assert_cache_matches(&state, width, "Logo 动画");
-        }
 
         state.begin_turn(
             "t1".to_string(),
@@ -4757,7 +4826,7 @@ mod tests {
 
     /// 性能约定：缓存只在真的变脏时才重算，而且流式追加只重算**最后一条**记录。
     ///
-    /// 这是「2000 行也不卡」的根据：若哪天有人把水位退化成「每次整块失效」，
+    /// 这是「长会话也不卡」的根据：若哪天有人把水位退化成「每次整块失效」，
     /// 这里会直接失败。
     #[test]
     fn cache_recomputes_only_the_stale_records() {
@@ -4813,12 +4882,9 @@ mod tests {
         assert_eq!(cache_rebuilds(&state) - before, state.records.len());
     }
 
-    /// 缓存自身也按行数封顶：历史再长，常驻的显示行不会一路涨上去。
-    ///
-    /// 2000 行上限以前只作用在取窗口这一步，`chunks` 仍与全部记录一一对应，于是
-    /// 长会话（压缩前后的历史尤其长）会把每一行渲染结果一直留在内存里。
+    /// 两万条记录的长会话：全部保留，滚动条能从最新滚到最初，且缓存与全量重算一致。
     #[test]
-    fn cached_lines_stay_bounded_no_matter_how_long_the_history_is() {
+    fn long_history_navigates_from_latest_to_earliest_without_pruning() {
         let mut state = AppState::new(
             "prj".to_string(),
             "m".to_string(),
@@ -4829,36 +4895,51 @@ mod tests {
         }
         state.touch_conversation();
         let window = visible_window(&state, 80, 12, 0);
-        assert_eq!(window.total, CONVERSATION_MAX_LINES);
+        let welcome = welcome_block_len(&state);
+        assert_eq!(
+            window.total,
+            welcome + 20_000 * 2 + 1,
+            "总行数是完整历史 + 顶部欢迎块"
+        );
 
         let cache = state.conversation_cache().borrow();
         let cached_lines: usize = cache.chunks.iter().map(Vec::len).sum();
-        assert!(
-            cached_lines <= CONVERSATION_MAX_LINES * 2,
-            "常驻显示行应受 2 倍上限约束，实际 {cached_lines}"
-        );
-        assert!(
-            cache.chunks.len() < state.records.len(),
-            "前缀块应已释放：{} / {}",
-            cache.chunks.len(),
-            state.records.len()
-        );
+        assert_eq!(cached_lines, 20_000 * 2, "所有记录块都保留");
+        assert_eq!(cache.chunks.len(), state.records.len());
         drop(cache);
 
-        // 裁掉前缀之后缓存仍与全量重算逐行一致（含贴底与滚到顶两种窗口）。
         assert_cache_matches(&state, 80, "两万行历史");
         let top = visible_window(&state, 80, 12, usize::MAX);
+        assert_eq!(top.start, 0, "滚到顶落在显示行 0");
         assert!(
-            text_of(&top.lines[0].line)
-                .ends_with(&format!("第 {} 行", 20_000 - CONVERSATION_MAX_LINES / 2)),
-            "滚到顶仍是 2000 行可见区的第一行：{:?}",
-            text_of(&top.lines[0].line)
+            top.lines
+                .iter()
+                .any(|line| text_of(&line.line).contains("██████")),
+            "滚到顶先是欢迎块（可上滑回看）"
+        );
+        let earliest = visible_window(&state, 80, 12, window.total - 12 - welcome);
+        assert_eq!(earliest.start, welcome);
+        assert_eq!(
+            text_of(&earliest.lines[0].line),
+            "",
+            "第一条记录前的分隔空行"
+        );
+        assert!(
+            text_of(&earliest.lines[1].line).ends_with("第 0 行"),
+            "欢迎块之后能看到最早的一行：{:?}",
+            text_of(&earliest.lines[1].line)
+        );
+        let bottom = visible_window(&state, 80, 12, 0);
+        assert!(
+            text_of(&bottom.lines[10].line).ends_with("第 19999 行"),
+            "贴底是最新一行：{:?}",
+            text_of(&bottom.lines[10].line)
         );
     }
 
-    /// 缓存裁掉前缀后继续追加记录：新记录按绝对下标对齐，不会错位或重复渲染。
+    /// 长历史继续追加记录 / 流式增量：只重算新增或最后一条，不整块重来。
     #[test]
-    fn appending_after_a_prefix_trim_keeps_records_aligned() {
+    fn appending_to_a_long_history_only_rebuilds_the_new_tail() {
         let mut state = AppState::new(
             "prj".to_string(),
             "m".to_string(),
@@ -4868,10 +4949,10 @@ mod tests {
             state.records.push(Record::Notice(format!("第 {index} 行")));
         }
         state.touch_conversation();
-        assert_cache_matches(&state, 80, "裁剪后");
+        assert_cache_matches(&state, 80, "长历史首次");
         let before = cache_rebuilds(&state);
 
-        // 追加一条：只重算这一条（不因为前缀已被丢掉而整块重来）。
+        // 追加一条：只重算这一条。
         state.notice("追加".to_string());
         assert_cache_matches(&state, 80, "追加后");
         assert_eq!(
@@ -4904,7 +4985,7 @@ mod tests {
         );
     }
 
-    /// 可见窗口只复制屏幕上那几行：返回的行数就是窗口高，与总行数无关。
+    /// 可见窗口只复制窗口高的那几行，二分定位落在窗口的起始块。
     #[test]
     fn visible_window_copies_only_the_screenful() {
         let mut state = AppState::new(
@@ -4917,8 +4998,9 @@ mod tests {
         }
         state.touch_conversation();
         let window = visible_window(&state, 80, 12, 0);
+        let welcome = welcome_block_len(&state);
         assert_eq!(window.lines.len(), 12);
-        assert_eq!(window.total, CONVERSATION_MAX_LINES);
+        assert_eq!(window.total, welcome + 3000 * 2 + 1);
         assert!(
             text_of(&window.lines[10].line).ends_with("第 2999 行"),
             "贴底时窗口倒数第二行是最新一条记录：{:?}",
@@ -4929,19 +5011,41 @@ mod tests {
             "",
             "最后一行是记录流末尾的空行"
         );
-        // 滚到顶：窗口落在最新的 2000 行里的第一行（记录 2000 的正文行）。
-        let top = visible_window(&state, 80, 12, usize::MAX);
+        // 窗中段：二分定位到覆盖起始行的那一块。
+        let middle = visible_window(&state, 80, 12, 3000);
+        assert_eq!(middle.lines.len(), 12);
+        assert_eq!(
+            middle.start,
+            welcome + 3000 * 2 + 1 - 3000 - 12
+        );
         assert!(
-            text_of(&top.lines[0].line).ends_with("第 2000 行"),
-            "滚到顶是可见区的第一行：{:?}",
-            text_of(&top.lines[0].line)
+            text_of(&middle.lines[0].line).ends_with("第 1494 行"),
+            "中段窗口首行是第 1494 条记录正文：{:?}",
+            text_of(&middle.lines[0].line)
+        );
+        // 滚到顶：窗口最上面是欢迎块（随显示流一起滚动），下面接最早的历史行。
+        let top = visible_window(&state, 80, 12, usize::MAX);
+        assert_eq!(top.start, 0);
+        assert!(
+            top.lines
+                .iter()
+                .any(|line| text_of(&line.line).contains("██████")),
+            "滚到顶先看到欢迎块"
+        );
+        let earliest = visible_window(&state, 80, 12, window.total - 12 - welcome);
+        assert_eq!(earliest.start, welcome);
+        assert_eq!(text_of(&earliest.lines[0].line), "");
+        assert!(
+            text_of(&earliest.lines[1].line).ends_with("第 0 行"),
+            "欢迎块之后是最早一条记录：{:?}",
+            text_of(&earliest.lines[1].line)
         );
     }
 }
 
 #[cfg(test)]
 mod scrollbar_tests {
-    use super::{scroll_offset_for_row, scrollbar_column};
+    use super::{scroll_offset_for_row, scrollbar_column, scrollbar_layout};
     use crate::args::ApprovalMode;
     use crate::state::{AppState, Record};
     use ratatui::layout::Rect;
@@ -4975,7 +5079,90 @@ mod scrollbar_tests {
             "拖动应当单调：bottom={bottom} middle={middle} top={top}"
         );
         // 内容装得下时任何位置都是 0（不产生假滚动）。
+        // 显示流顶部常驻欢迎块（12 行），这里用更高的文本区验证「装得下」。
         let short = state_with_lines(2);
-        assert_eq!(scroll_offset_for_row(&short, area, 0), Some(0));
+        let tall = Rect::new(0, 0, 40, 30);
+        assert_eq!(scroll_offset_for_row(&short, tall, 0), Some(0));
+    }
+
+    #[test]
+    fn long_history_scrollbar_reaches_both_ends() {
+        let state = state_with_lines(2000);
+        let area = Rect::new(0, 0, 40, 10);
+        let total = super::display_line_count(&state, super::text_area(area).width);
+        let layout = scrollbar_layout(&state, area).expect("长会话应当有滚动条");
+        assert_eq!(layout.max_offset, total - area.height as usize);
+
+        let top = scroll_offset_for_row(&state, area, 0).expect("顶部");
+        let bottom = scroll_offset_for_row(&state, area, 9).expect("底部");
+        assert_eq!(top, layout.max_offset, "顶行能精确到达最早的显示行");
+        assert_eq!(bottom, 0, "底行能精确贴底跟随最新记录");
+        assert_eq!(layout.thumb_row(top), area.y, "看最早时滑块在顶行");
+        assert_eq!(
+            layout.thumb_row(bottom),
+            area.y + area.height - 1,
+            "贴底时滑块在底行"
+        );
+        assert!(layout.hit_thumb(top, layout.thumb_row(top)));
+        assert!(layout.hit_thumb(bottom, layout.thumb_row(bottom)));
+    }
+
+    #[test]
+    fn grabbing_the_thumb_does_not_jump_and_release_reaches_ends() {
+        let state = state_with_lines(2000);
+        let area = Rect::new(0, 0, 40, 10);
+        let layout = scrollbar_layout(&state, area).expect("长会话应当有滚动条");
+        let max = layout.max_offset;
+        // 取一个会因「按落点反推」而被量化跳走的中间偏移。
+        let anchor = max / 2 + 123;
+        let thumb = layout.thumb_row(anchor);
+        assert!(layout.hit_thumb(anchor, thumb), "锚点应当落在滑块上");
+
+        // 抓住滑块不按就不动：同一行拖回原处也精确回到原偏移，不漂移。
+        assert_eq!(layout.drag_scroll(thumb, anchor, thumb), anchor);
+        let moved = layout.drag_scroll(thumb, anchor, thumb + 1);
+        assert!(moved < anchor, "向下拖应看更新的内容");
+
+        // 拖到轨道两端（哪怕鼠标继续拖出文本区上下边界）都能精确到首尾。
+        assert_eq!(layout.drag_scroll(thumb, anchor, 0), max);
+        assert_eq!(layout.drag_scroll(thumb, anchor, 9), 0);
+        assert_eq!(layout.drag_scroll(thumb, anchor, u16::MAX), 0);
+    }
+
+    #[test]
+    fn scrollbar_requires_room_to_move() {
+        assert!(super::ScrollbarLayout::new(0, 1, 5).is_none());
+        let layout = super::ScrollbarLayout::new(0, 2, 5).unwrap();
+        assert_eq!(layout.scroll_for_row(0), 3);
+        assert_eq!(layout.scroll_for_row(1), 0);
+    }
+
+    #[test]
+    fn grabbing_any_part_of_a_tall_thumb_preserves_the_offset() {
+        let layout = super::ScrollbarLayout::new(5, 12, 24).unwrap();
+        assert_eq!(layout.thumb_height, 6);
+        let top = layout.thumb_row(6);
+        for grab in 0..layout.thumb_height {
+            let row = top + grab;
+            assert!(layout.hit_thumb(6, row));
+            assert_eq!(layout.drag_scroll(row, 6, row), 6);
+            assert_eq!(layout.drag_scroll(row, 6, row + 1), 4);
+            assert_eq!(layout.drag_scroll(row, 6, 5), 12);
+            assert_eq!(layout.drag_scroll(row, 6, 16), 0);
+        }
+    }
+
+    #[test]
+    fn scrollbar_math_does_not_overflow_on_very_long_history() {
+        // 极端长的历史用 u128 做乘除，不触发整数溢出。
+        let layout = super::ScrollbarLayout::new(0, 10, usize::MAX).expect("有滚动条");
+        let max = layout.max_offset;
+        assert!(max > 0);
+        assert_eq!(layout.scroll_for_row(0), max);
+        assert_eq!(layout.scroll_for_row(9), 0);
+        let mid = layout.scroll_for_row(4);
+        assert!(mid > 0 && mid < max);
+        assert_eq!(layout.drag_scroll(layout.thumb_row(mid), mid, 0), max);
+        assert_eq!(layout.drag_scroll(layout.thumb_row(mid), mid, 9), 0);
     }
 }

@@ -350,7 +350,10 @@ pub fn collect_screenshots(observations: &[String]) -> Vec<String> {
         if let Some(path) = value.get("path").and_then(Value::as_str) {
             candidates.push(path);
         }
-        if let Some(path) = value.pointer("/screenshot/path").and_then(Value::as_str) {
+        if let Some(path) = value
+            .pointer("/before/screenshot/path")
+            .and_then(Value::as_str)
+        {
             candidates.push(path);
         }
         if let Some(items) = value.get("shots").and_then(Value::as_array) {
@@ -359,6 +362,9 @@ pub fn collect_screenshots(observations: &[String]) -> Vec<String> {
                     candidates.push(path);
                 }
             }
+        }
+        if let Some(path) = value.pointer("/screenshot/path").and_then(Value::as_str) {
+            candidates.push(path);
         }
         for path in candidates {
             let path = path.trim();
@@ -638,9 +644,16 @@ mod tests {
             "read_image",
             "read",
         ] {
-            assert!(names.contains(&expected.to_string()), "缺少 {expected}：{names:?}");
+            assert!(
+                names.contains(&expected.to_string()),
+                "缺少 {expected}：{names:?}"
+            );
         }
-        assert_eq!(names.len(), CHILD_TOOLS.len(), "白名单之外的不得混入：{names:?}");
+        assert_eq!(
+            names.len(),
+            CHILD_TOOLS.len(),
+            "白名单之外的不得混入：{names:?}"
+        );
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted, "顺序稳定：{names:?}");
@@ -671,9 +684,16 @@ mod tests {
             "read_image",
             "read",
         ] {
-            assert!(names.contains(&expected), "子代理缺少 {expected}：{names:?}");
+            assert!(
+                names.contains(&expected),
+                "子代理缺少 {expected}：{names:?}"
+            );
         }
-        assert_eq!(names.len(), CHILD_TOOLS.len(), "白名单之外不得混入：{names:?}");
+        assert_eq!(
+            names.len(),
+            CHILD_TOOLS.len(),
+            "白名单之外不得混入：{names:?}"
+        );
         assert!(
             !names.contains(&"powershell"),
             "父表里的非白名单工具不得混入：{names:?}"
@@ -689,7 +709,10 @@ mod tests {
         assert_eq!(item["type"], "function");
         assert_eq!(item["function"]["name"], "windows_control");
         let parameters = &item["function"]["parameters"];
-        assert_eq!(parameters["type"], "object", "参数契约要是对象：{parameters}");
+        assert_eq!(
+            parameters["type"], "object",
+            "参数契约要是对象：{parameters}"
+        );
         let properties = parameters["properties"]
             .as_object()
             .expect("参数契约要带 properties");
@@ -711,6 +734,31 @@ mod tests {
                 .is_empty(),
             "声明必须带说明，否则模型不知道这个工具做什么"
         );
+    }
+
+    #[test]
+    fn desktop_observation_and_address_parameters_are_declared() {
+        for (tool, keys) in [
+            (
+                "windows_control",
+                &["element_id", "tree_rev", "diff", "settle_ms"][..],
+            ),
+            ("windows_batch", &["frame_id", "observe", "settle_ms"]),
+            ("windows_input", &["frame_id", "observe", "settle_ms"]),
+            ("windows_window", &["observe", "settle_ms"]),
+        ] {
+            let declarations = child_tool_declarations(&[], &[tool.to_string()]);
+            let props = &declarations[0]["function"]["parameters"]["properties"];
+            for key in keys {
+                assert!(props.get(*key).is_some(), "{tool} {key}");
+            }
+            if tool == "windows_batch" {
+                assert_eq!(
+                    props["steps"]["items"]["properties"]["element_id"]["type"],
+                    "string"
+                );
+            }
+        }
     }
 
     #[test]
@@ -738,8 +786,14 @@ mod tests {
 
     #[test]
     fn batch_shot_steps_count_as_screenshots() {
+        let ordered = json!({"before":{"screenshot":{"path":"first.png"}},"shots":[{"path":"middle.png"}],"screenshot":{"path":"last.png"}});
+        assert_eq!(
+            collect_screenshots(&[ordered.to_string()]),
+            vec!["first.png", "middle.png", "last.png"]
+        );
         let observations = vec![json!({
             "action": "batch",
+            "before":{"screenshot":{"path":"first.png"}},"screenshot":{"path":"last.png"},
             "shots": [
                 {"label": "after_scroll_1", "path": ".omnicrawl/.agent_tmp/images/a.png"},
                 {"label": "after_scroll_2", "path": ".omnicrawl/.agent_tmp/images/b.png"},
@@ -750,7 +804,8 @@ mod tests {
             collect_screenshots(&observations),
             vec![
                 ".omnicrawl/.agent_tmp/images/a.png",
-                ".omnicrawl/.agent_tmp/images/b.png"
+                ".omnicrawl/.agent_tmp/images/b.png",
+                "last.png"
             ]
         );
     }
@@ -759,10 +814,8 @@ mod tests {
     /// 归一后应只剩工作区相对路径，且与已有的相对写法去重。
     #[test]
     fn screenshot_paths_are_normalized_to_workspace_relative() {
-        let workspace = std::env::temp_dir().join(format!(
-            "omnicrawl-shot-normalize-{}",
-            std::process::id()
-        ));
+        let workspace =
+            std::env::temp_dir().join(format!("omnicrawl-shot-normalize-{}", std::process::id()));
         let image = workspace
             .join(".omnicrawl")
             .join(".agent_tmp")

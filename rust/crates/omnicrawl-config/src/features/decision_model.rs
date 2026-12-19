@@ -594,12 +594,6 @@ pub fn save_local_deployment(
 /// 「工具调用审查走决策模型」开关的配置键。
 pub const DECISION_SWITCH_TOOL_REVIEW: &str = "tool_call_review";
 
-/// 「记忆搜索走决策模型排序」开关的配置键。
-pub const DECISION_SWITCH_MEMORY_SEARCH: &str = "memory_search_rerank";
-
-/// 「工作日志检索走决策模型排序」开关的配置键。
-pub const DECISION_SWITCH_KB_SEARCH: &str = "worklog_search_rerank";
-
 /// 「Skill 检索走决策模型排序」开关的配置键。
 pub const DECISION_SWITCH_SKILL_SEARCH: &str = "skill_search_rerank";
 
@@ -634,22 +628,10 @@ pub struct DecisionSwitchSpec {
 }
 
 /// 已落地的决策模型功能开关（顺序即界面顺序）。
-pub const DECISION_SWITCHES: [DecisionSwitchSpec; 7] = [
+pub const DECISION_SWITCHES: [DecisionSwitchSpec; 5] = [
     DecisionSwitchSpec {
         key: DECISION_SWITCH_TOOL_REVIEW,
         label: "工具调用审查使用决策模型",
-        default: false,
-        page: SwitchPage::Decision,
-    },
-    DecisionSwitchSpec {
-        key: DECISION_SWITCH_MEMORY_SEARCH,
-        label: "记忆搜索使用决策模型排序",
-        default: false,
-        page: SwitchPage::Decision,
-    },
-    DecisionSwitchSpec {
-        key: DECISION_SWITCH_KB_SEARCH,
-        label: "工作日志检索使用决策模型排序",
         default: false,
         page: SwitchPage::Decision,
     },
@@ -1434,15 +1416,7 @@ mod tests {
             Some(false)
         );
         assert!(!decision_switch_default(DECISION_SWITCH_TOOL_REVIEW));
-        // 三个检索重排开关同样默认关闭。
-        assert_eq!(
-            switches.get(DECISION_SWITCH_MEMORY_SEARCH).copied(),
-            Some(false)
-        );
-        assert_eq!(
-            switches.get(DECISION_SWITCH_KB_SEARCH).copied(),
-            Some(false)
-        );
+        // Skill 检索重排开关同样默认关闭。
         assert_eq!(
             switches.get(DECISION_SWITCH_SKILL_SEARCH).copied(),
             Some(false)
@@ -1471,14 +1445,6 @@ mod tests {
         );
         // 写一个开关会把整张表落全：其余开关按当前值（默认）补齐，不是被写错。
         assert_eq!(
-            reloaded.get(DECISION_SWITCH_MEMORY_SEARCH).copied(),
-            Some(false)
-        );
-        assert_eq!(
-            reloaded.get(DECISION_SWITCH_KB_SEARCH).copied(),
-            Some(false)
-        );
-        assert_eq!(
             reloaded.get(DECISION_SWITCH_ASK_USER_CUSTODY).copied(),
             Some(false)
         );
@@ -1488,14 +1454,12 @@ mod tests {
         );
 
         // 新开关各自独立写回，互不影响。
-        save_decision_switch(&env, DECISION_SWITCH_KB_SEARCH, true, None).expect("写工作日志开关");
         save_decision_switch(&env, DECISION_SWITCH_SKILL_SEARCH, true, None)
             .expect("写 Skill 开关");
         save_decision_switch(&env, DECISION_SWITCH_WEB_SEARCH, true, None).expect("写联网搜索开关");
         save_decision_switch(&env, DECISION_SWITCH_ASK_USER_CUSTODY, true, None)
             .expect("写提问托管开关");
         let reloaded = load_decision_switches(&env, None);
-        assert_eq!(reloaded.get(DECISION_SWITCH_KB_SEARCH).copied(), Some(true));
         assert_eq!(
             reloaded.get(DECISION_SWITCH_SKILL_SEARCH).copied(),
             Some(true)
@@ -1530,6 +1494,37 @@ mod tests {
                 .copied(),
             Some(false)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removed_switches_are_ignored_but_left_untouched() {
+        let root = temp_root("removed-switches");
+        let env = env_for(&root);
+        let target = root
+            .join(crate::core::runtime::USER_CONFIG_DIRNAME)
+            .join(crate::core::runtime::DEFAULT_DECISION_MODELS_FILENAME);
+        let legacy = "[features]\nmemory_search_rerank = true\nworklog_search_rerank = true\nskill_search_rerank = false\n";
+        std::fs::write(&target, legacy).expect("写旧配置");
+
+        let switches = load_decision_switches(&env, None);
+        assert!(!switches.contains_key("memory_search_rerank"));
+        assert!(!switches.contains_key("worklog_search_rerank"));
+        assert_eq!(switches.get(DECISION_SWITCH_SKILL_SEARCH).copied(), Some(false));
+
+        // 保存其他开关不改写、不删除旧键，也不被旧键影响。
+        save_decision_switch(&env, DECISION_SWITCH_SKILL_SEARCH, true, None).expect("写 Skill 开关");
+        let reloaded = load_decision_switches(&env, None);
+        assert_eq!(
+            reloaded.get(DECISION_SWITCH_SKILL_SEARCH).copied(),
+            Some(true)
+        );
+        assert!(!reloaded.contains_key("memory_search_rerank"));
+        assert!(!reloaded.contains_key("worklog_search_rerank"));
+        let saved = std::fs::read_to_string(&target).expect("读盘");
+        assert!(saved.contains("memory_search_rerank = true"), "{saved}");
+        assert!(saved.contains("worklog_search_rerank = true"), "{saved}");
+        assert!(saved.contains("skill_search_rerank = true"), "{saved}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

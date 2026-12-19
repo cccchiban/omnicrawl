@@ -270,9 +270,11 @@ pub fn extract_answers(mode: &str, text: &str) -> Result<Value, String> {
     }
     // Workers AI 的 REST 响应在外层再包一层 `result`（`{"result":{"answers":...},"success":true}`）；
     // 决策模型本身也给顶层 `answers`，两处都认。
-    let answers = payload
-        .get("answers")
-        .or_else(|| payload.get("result").and_then(|result| result.get("answers")));
+    let answers = payload.get("answers").or_else(|| {
+        payload
+            .get("result")
+            .and_then(|result| result.get("answers"))
+    });
     answers
         .cloned()
         .ok_or_else(|| format!("决策服务响应缺少 answers：{}", truncate(text)))
@@ -664,7 +666,11 @@ mod tests {
             "https://api.openlux.ai/v1/chat/completions"
         );
         assert_eq!(
-            decide_url(DECISION_MODE_ONEJEV, "http://127.0.0.1:8766/", "OneJev-0.8B"),
+            decide_url(
+                DECISION_MODE_ONEJEV,
+                "http://127.0.0.1:8766/",
+                "OneJev-0.8B"
+            ),
             "http://127.0.0.1:8766/v1/systemone"
         );
         // Workers AI 走原生 Run 端点：模型 ID 在路径上（`@cf/...` 原样保留）。
@@ -826,7 +832,10 @@ mod tests {
         assert_eq!(body["state"]["ticket"], "空白页");
         assert_eq!(body["questions"]["urgency"]["type"], "choice");
         assert!(body.get("messages").is_none(), "决策模型不带 messages");
-        assert!(body.get("response_format").is_none(), "决策模型没有输出约束项");
+        assert!(
+            body.get("response_format").is_none(),
+            "决策模型没有输出约束项"
+        );
 
         // 多段模型 ID 一律取最后一段；没有斜杠的名字照原样用。
         let clef = request_body(

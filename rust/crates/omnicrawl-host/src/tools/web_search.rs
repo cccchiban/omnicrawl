@@ -21,17 +21,15 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
-use omnicrawl_config::features::web_search::{
-    complete_search_endpoint, WEB_SEARCH_ENGINES,
-};
+use omnicrawl_config::features::web_search::{complete_search_endpoint, WEB_SEARCH_ENGINES};
 use regex::Regex;
 use scraper::Html;
 use serde_json::{Map, Value};
 
 use super::decision_search::apply_order;
-use super::web_rank::{channel_ranking, WebRankOptions};
 use super::error::{ToolError, ToolOutcome};
 use super::tls_transport::{normalize_impersonate, TlsWebTransport};
+use super::web_rank::{channel_ranking, WebRankOptions};
 use super::web_transport::{
     detect_windows_proxy, host_of, is_private_host, WebErrorKind, WebRequest, WebTransport,
     MAX_REDIRECTS,
@@ -92,8 +90,8 @@ const KEENABLE_ENGINE: &str = "keenable";
 const TAVILY_ENDPOINT: &str = "https://api.tavily.com/search";
 /// Exa 检索接口（`POST`，`x-api-key` 鉴权）。
 const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
-/// Firecrawl 检索接口（`POST`，Bearer 鉴权）。
-const FIRECRAWL_ENDPOINT: &str = "https://api.firecrawl.dev/v1/search";
+/// Firecrawl 检索接口（v2，`POST`，Bearer 鉴权；v1 已于 2026-12-17 永久下线，返回 HTTP 410）。
+const FIRECRAWL_ENDPOINT: &str = "https://api.firecrawl.dev/v2/search";
 /// AnySearch 检索接口（`POST`，Bearer 鉴权可选：不带头即按 IP 走匿名免费额度）。
 const ANYSEARCH_ENDPOINT: &str = "https://api.anysearch.com/v1/search";
 /// AnySearch 单次请求的结果条数上限（接口硬限制，超出即 400）。
@@ -1483,7 +1481,8 @@ fn api_request(
             headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
             serde_json::json!({
                 "query": query,
-                "limit": max_results,
+                // v2 的 limit 必填范围是 1–100，超出会直接被 400 拒绝。
+                "limit": max_results.clamp(1, 100),
             })
         }
         "anysearch" => {
@@ -1556,7 +1555,7 @@ fn key_field(engine: &str) -> &'static str {
 
 /// 解析接口返回的结果数组；结构异常（不是 JSON、缺结果数组）如实报错。
 ///
-/// Tavily / Exa 把列表放在 `results`，Firecrawl 放在 `data`，AnySearch 放在 `data.results`
+/// Tavily / Exa 把列表放在 `results`，Firecrawl v2 放在 `data.web`，AnySearch 放在 `data.results`
 /// （外层还带 `code`/`message` 与 `request_id`），TinyFish 与 Keenable 放在顶层 `results`。
 fn parse_api_results(engine: &str, body: &str) -> Result<Vec<WebSearchResult>, ToolError> {
     if engine == GROK_ENGINE {
@@ -1565,6 +1564,21 @@ fn parse_api_results(engine: &str, body: &str) -> Result<Vec<WebSearchResult>, T
     let parsed: Value = serde_json::from_str(body).map_err(|error| {
         ToolError::new(format!("搜索失败（{engine}）：响应不是合法 JSON：{error}"))
     })?;
+    if engine == "firecrawl" && parsed.get("success").and_then(Value::as_bool) == Some(false) {
+        let reason = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        return Err(ToolError::new(format!(
+            "搜索失败（firecrawl）：{}",
+            if reason.is_empty() {
+                "接口返回 success=false".to_string()
+            } else {
+                reason.to_string()
+            }
+        )));
+    }
     let (field, items) = if engine == ANYSEARCH_ENGINE {
         // 业务码非 0 时 `data` 可能缺失或为空，按接口给的 message 报错。
         if let Some(code) = parsed.get("code").and_then(Value::as_i64) {
@@ -1589,13 +1603,14 @@ fn parse_api_results(engine: &str, body: &str) -> Result<Vec<WebSearchResult>, T
             .and_then(|data| data.get("results"))
             .and_then(Value::as_array);
         ("data.results", items)
+    } else if engine == "firecrawl" {
+        let items = parsed
+            .get("data")
+            .and_then(|data| data.get("web"))
+            .and_then(Value::as_array);
+        ("data.web", items)
     } else {
-        let field = if engine == "firecrawl" {
-            "data"
-        } else {
-            "results"
-        };
-        (field, parsed.get(field).and_then(Value::as_array))
+        ("results", parsed.get("results").and_then(Value::as_array))
     };
     let items = items.ok_or_else(|| {
         ToolError::new(format!(
@@ -1638,7 +1653,17 @@ fn parse_api_results(engine: &str, body: &str) -> Result<Vec<WebSearchResult>, T
                 title: if title.is_empty() { url.clone() } else { title },
                 url,
                 snippet: snippet.replace('\n', " "),
-                published: date_of(item, &["published_date", "publishedDate", "published_at", "publishedAt", "date", "created_at"]),
+                published: date_of(
+                    item,
+                    &[
+                        "published_date",
+                        "publishedDate",
+                        "published_at",
+                        "publishedAt",
+                        "date",
+                        "created_at",
+                    ],
+                ),
             })
         })
         .collect())
@@ -1650,9 +1675,8 @@ fn parse_api_results(engine: &str, body: &str) -> Result<Vec<WebSearchResult>, T
 /// 优先用 `annotations` 里的 `url_citation`（带标题、以及对应正文片段）；没有时就退到
 /// 纯 URL 列表并让标题等于 URL——与其余引擎「至少给出可访问的链接」保持一致。
 fn parse_grok_results(body: &str) -> Result<Vec<WebSearchResult>, ToolError> {
-    let parsed: Value = serde_json::from_str(body).map_err(|error| {
-        ToolError::new(format!("搜索失败（grok）：响应不是合法 JSON：{error}"))
-    })?;
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|error| ToolError::new(format!("搜索失败（grok）：响应不是合法 JSON：{error}")))?;
     if let Some(error) = parsed.get("error") {
         let message = error
             .get("message")
@@ -1671,7 +1695,11 @@ fn parse_grok_results(body: &str) -> Result<Vec<WebSearchResult>, ToolError> {
             let Some(url) = citation.as_str().map(str::trim) else {
                 continue;
             };
-            if url.is_empty() || collected.iter().any(|item| url_key(&item.url) == url_key(url)) {
+            if url.is_empty()
+                || collected
+                    .iter()
+                    .any(|item| url_key(&item.url) == url_key(url))
+            {
                 continue;
             }
             collected.push(WebSearchResult {
@@ -1935,8 +1963,8 @@ fn scalar_text(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::web_rank::RankLane;
+    use super::*;
     use crate::tools::web_transport::{WebError, WebResponse};
     use serde_json::json;
     use std::sync::Mutex;
@@ -2355,7 +2383,8 @@ mod tests {
         assert_eq!(anonymous_transport.take_requests().len(), 1);
 
         // 匿名时不得带 Authorization：带上无效 Key 会被直接 401，不回落匿名额度。
-        let (_, headers, payload) = api_request(&WebSearchOptions::default(), "anysearch", "rust", 3, "");
+        let (_, headers, payload) =
+            api_request(&WebSearchOptions::default(), "anysearch", "rust", 3, "");
         assert!(
             !headers.iter().any(|(name, _)| name == "Authorization"),
             "{headers:?}"
@@ -2364,7 +2393,13 @@ mod tests {
         assert_eq!(request_body["max_results"], 3);
 
         // 配了 Key 就走 Bearer。
-        let (_, headers, _) = api_request(&WebSearchOptions::default(), "anysearch", "rust", 3, "as-key");
+        let (_, headers, _) = api_request(
+            &WebSearchOptions::default(),
+            "anysearch",
+            "rust",
+            3,
+            "as-key",
+        );
         assert_eq!(
             headers,
             vec![
@@ -2436,8 +2471,13 @@ mod tests {
     /// DeepSeek：`POST` + Bearer，请求体是 `query` / `count`；结果在顶层 `results`。
     #[test]
     fn deepseek_uses_count_in_the_body_and_reads_top_level_results() {
-        let (url, headers, payload) =
-            api_request(&WebSearchOptions::default(), "deepseek", "rust 工具", 8, "ds-key");
+        let (url, headers, payload) = api_request(
+            &WebSearchOptions::default(),
+            "deepseek",
+            "rust 工具",
+            8,
+            "ds-key",
+        );
         assert_eq!(url, "https://api.deepseek.com/v1/tools/search");
         assert_eq!(
             headers,
@@ -2458,7 +2498,10 @@ mod tests {
         ]}"#;
         let results = parse_api_results("deepseek", response).expect("DeepSeek 结构");
         assert_eq!(results.len(), 2, "没有 url 的条目应当被丢弃");
-        assert_eq!(results[0].snippet, "短摘要", "snippet 优先于 content 与 summary");
+        assert_eq!(
+            results[0].snippet, "短摘要",
+            "snippet 优先于 content 与 summary"
+        );
         assert_eq!(
             results[1].snippet, "",
             "DeepSeek 的长摘要在 summary 里，不当作 snippet"
@@ -2523,7 +2566,10 @@ mod tests {
         let results = parse_grok_results(body).expect("Grok 结构");
         assert_eq!(results.len(), 3, "citations 里的来源应当全部保留");
         assert_eq!(results[0].url, "https://a.example");
-        assert_eq!(results[0].title, "https://a.example", "没有标注时标题用 URL");
+        assert_eq!(
+            results[0].title, "https://a.example",
+            "没有标注时标题用 URL"
+        );
         assert_eq!(results[1].url, "https://b.example");
         assert_eq!(results[1].title, "乙站", "标注给了标题就用它");
 
@@ -2578,8 +2624,13 @@ mod tests {
     /// 不带 Key 改打 `/v1/search/public`，必须附应用名头（缺它就是 400）。
     #[test]
     fn keenable_switches_between_the_keyed_and_public_endpoints() {
-        let (url, headers, payload) =
-            api_request(&WebSearchOptions::default(), "keenable", "rust 工具", 8, "keen-key");
+        let (url, headers, payload) = api_request(
+            &WebSearchOptions::default(),
+            "keenable",
+            "rust 工具",
+            8,
+            "keen-key",
+        );
         assert_eq!(url, KEENABLE_ENDPOINT);
         assert_eq!(
             headers,
@@ -2591,7 +2642,10 @@ mod tests {
         let body: Value = serde_json::from_str(&payload).expect("请求体是 JSON");
         assert_eq!(body["query"], "rust 工具");
         assert_eq!(body["max_results"], 8);
-        assert_eq!(body["disable_cards"], true, "卡片 URL 只活一天，结果里不要它");
+        assert_eq!(
+            body["disable_cards"], true,
+            "卡片 URL 只活一天，结果里不要它"
+        );
 
         let (url, headers, _) =
             api_request(&WebSearchOptions::default(), "keenable", "rust", 3, "");
@@ -2713,7 +2767,7 @@ mod tests {
         assert_eq!(body["contents"]["text"], true);
 
         let (url, headers, payload) = api_request(&options, "firecrawl", "rust 工具", 5, "fc-key");
-        assert_eq!(url, "https://api.firecrawl.dev/v1/search");
+        assert_eq!(url, "https://api.firecrawl.dev/v2/search");
         assert_eq!(
             headers,
             vec![
@@ -2724,12 +2778,23 @@ mod tests {
         let body: Value = serde_json::from_str(&payload).expect("请求体是 JSON");
         assert_eq!(body["query"], "rust 工具");
         assert_eq!(body["limit"], 5);
+
+        // v2 的 limit 上限 100：超出时收紧到合法范围内，避免被接口 400 拒绝。
+        let (_, _, payload) = api_request(&options, "firecrawl", "rust 工具", 500, "fc-key");
+        let body: Value = serde_json::from_str(&payload).expect("请求体是 JSON");
+        assert_eq!(body["limit"], 100);
     }
 
     /// TinyFish：`GET` + `X-API-Key`，查询串带 query，没有请求体。
     #[test]
     fn tinyfish_uses_a_get_request_with_the_api_key_header() {
-        let (url, headers, payload) = api_request(&WebSearchOptions::default(), "tinyfish", "rust 工具", 20, "tf-key");
+        let (url, headers, payload) = api_request(
+            &WebSearchOptions::default(),
+            "tinyfish",
+            "rust 工具",
+            20,
+            "tf-key",
+        );
         assert_eq!(
             url,
             "https://api.search.tinyfish.ai/?query=rust+%E5%B7%A5%E5%85%B7"
@@ -2845,15 +2910,27 @@ mod tests {
         assert_eq!(results[0].snippet, "嵌套正文");
         assert_eq!(results[0].title, "https://d.example", "缺标题时用 url 顶上");
 
-        // Firecrawl 的结果在 `data` 里，摘要字段是 `description`。
-        let firecrawl = r#"{"success":true,"data":[
+        // Firecrawl v2 的结果在 `data.web` 里，摘要字段是 `description`。
+        let firecrawl = r#"{"success":true,"data":{"web":[
             {"title":"丙","url":"https://e.example","description":"摘要丙"},
             {"url":"https://f.example"}
-        ]}"#;
+        ]}}"#;
         let results = parse_api_results("firecrawl", firecrawl).expect("Firecrawl 结构");
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].snippet, "摘要丙");
         assert_eq!(results[1].title, "https://f.example");
+
+        // v2 回包里 success=false 时带着 error，按 error 原文报错。
+        let failed = parse_api_results(
+            "firecrawl",
+            r#"{"success":false,"error":"Invalid API key"}"#,
+        )
+        .expect_err("success=false 应当报错");
+        assert!(
+            failed.message.contains("Invalid API key"),
+            "{}",
+            failed.message
+        );
 
         let error = parse_api_results("tavily", "not json").expect_err("非 JSON 应当报错");
         assert!(
@@ -2868,9 +2945,9 @@ mod tests {
             error.message
         );
         let error =
-            parse_api_results("firecrawl", r#"{"success":true}"#).expect_err("缺 data 数组");
+            parse_api_results("firecrawl", r#"{"success":true}"#).expect_err("缺 data.web 数组");
         assert!(
-            error.message.contains("缺少 data 数组"),
+            error.message.contains("缺少 data.web 数组"),
             "{}",
             error.message
         );
@@ -3609,7 +3686,7 @@ mod tests {
             &no_dates(texts.len()),
             0,
         )
-            .expect("原始名次总是可用");
+        .expect("原始名次总是可用");
         assert_eq!(ranking.lane, RankLane::Weighted, "开关关着时只有原始排序");
         assert_eq!(ranking.order, (0..texts.len()).collect::<Vec<_>>());
     }
@@ -3664,7 +3741,8 @@ mod tests {
             &few,
             &no_dates(few.len()),
             0,
-        ).is_none());
+        )
+        .is_none());
         assert!(judge.judged_sites().is_empty(), "候选太少时不该判定");
     }
 
@@ -3686,7 +3764,7 @@ mod tests {
             &no_dates(texts.len()),
             0,
         )
-            .expect("决策模型开启时应当排出来");
+        .expect("决策模型开启时应当排出来");
         assert_eq!(ranking.lane, RankLane::Decision, "开关开着时接入决策模型");
         assert_eq!(ranking.order[0], 6, "综合置信度最高的排第一");
         // 一次一路、一个站点一个请求：判过的站点就是整条候选。
@@ -3710,7 +3788,7 @@ mod tests {
             &no_dates(texts.len()),
             0,
         )
-            .expect("判定失败时仍应用原始排序");
+        .expect("判定失败时仍应用原始排序");
         assert_eq!(ranking.lane, RankLane::Weighted, "判定不可用时只剩原始排序");
         assert_eq!(ranking.order[0], 0, "按原始名次排");
     }
@@ -3738,7 +3816,7 @@ mod tests {
             &no_dates(texts.len()),
             0,
         )
-            .expect("部分失败仍应排序");
+        .expect("部分失败仍应排序");
         assert_eq!(ranking.lane, RankLane::Decision);
         assert_eq!(ranking.order[0], 0, "全部同分时按原始名次排");
     }
@@ -3754,8 +3832,8 @@ mod tests {
             ..route_options(transport)
         };
 
-        let output = web_search(&options, &arguments(json!({"query": "rust"})))
-            .expect("搜索应当成功");
+        let output =
+            web_search(&options, &arguments(json!({"query": "rust"}))).expect("搜索应当成功");
         let normalized = normalize(&output);
         // 回退到搜索原始排序加权后同样每路保留 5 条。
         assert!(normalized.contains("共 5 条"), "{normalized}");
@@ -3790,7 +3868,7 @@ mod tests {
             &no_dates(texts.len()),
             0,
         )
-            .expect("决策模型开启时应当排出来");
+        .expect("决策模型开启时应当排出来");
         assert_eq!(
             ranking.order,
             (0..texts.len()).collect::<Vec<_>>(),
