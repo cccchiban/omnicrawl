@@ -1,4 +1,8 @@
-   Compiling omnicrawl-mcp v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-mcp)
+[host] 内置 ripgrep v14.1.1 校验通过：D:\PythonProject\omnicrawl仓库\rust\assets\rg
+[host] cargo build --release -p omnicrawl-entry -p omnicrawl-cli -p omnicrawl-tui -p omnicrawl-api -p omnicrawl-decision -p omnicrawl-fetch -p omnicrawl-trigger -p omnicrawl-mcp -p omnicrawl-brush -p omnicrawl-tray -p omnicrawl-dream
+    Blocking waiting for file lock on build directory
+   Compiling windows-sys v0.52.0
+   Compiling omnicrawl-config v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-config)
 warning: unreachable pattern
    --> crates\omnicrawl-tts\src\deepseek.rs:271:27
     |
@@ -16,6 +20,15 @@ warning: unreachable pattern
     |         --------------- matches all the relevant values       ^^^^^^^^^^^^^^^ no value can reach this
 
 warning: `omnicrawl-tts` (lib) generated 2 warnings
+   Compiling omnicrawl-session v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-session)
+   Compiling fd-lock v4.0.4
+   Compiling reedline v0.47.0
+   Compiling omnicrawl-controllers v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-controllers)
+   Compiling omnicrawl-workspace v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-workspace)
+   Compiling brush-interactive v0.4.0
+   Compiling omnicrawl-connectors v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-connectors)
+   Compiling omnicrawl-tray v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tray)
+   Compiling brush-shell v0.4.0
 warning: field `queued` is never read
    --> crates\omnicrawl-connectors\src\qqbot\bot\task.rs:101:9
     |
@@ -27,12 +40,11 @@ warning: field `queued` is never read
     |
     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
 
-warning: `omnicrawl-connectors` (lib) generated 1 warning
+   Compiling omnicrawl-mcp v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-mcp)
    Compiling omnicrawl-commands v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-commands)
    Compiling omnicrawl-compaction v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-compaction)
-   Compiling omnicrawl-entry v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-entry)
-   Compiling omnicrawl-tray v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tray)
    Compiling omnicrawl-cli v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-cli)
+   Compiling omnicrawl-entry v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-entry)
    Compiling omnicrawl-host v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-host)
 warning: method `history_released` is never used
    --> crates\omnicrawl-cli\src\compaction.rs:117:12
@@ -93,11 +105,20 @@ warning: method `session_id` is never used
 608 |     fn session_id(&self) -> Option<String> {
     |        ^^^^^^^^^^
 
-   Compiling omnicrawl-decision v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-decision)
    Compiling omnicrawl-fetch v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-fetch)
+   Compiling omnicrawl-decision v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-decision)
    Compiling omnicrawl-onejev v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-onejev)
+warning: `omnicrawl-connectors` (lib) generated 1 warning
    Compiling omnicrawl-api v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-api)
    Compiling omnicrawl-tui v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tui)
+warning: unused import: `CARET_BLINK_INTERVAL`
+  --> crates\omnicrawl-tui\src\ui\composer.rs:28:43
+   |
+28 | use crate::state::{AppState, ComposerRow, CARET_BLINK_INTERVAL, COMPOSER_MAX_LINES};
+   |                                           ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
 warning: method `execute_run` is never used
    --> crates\omnicrawl-api\src\service\runs.rs:414:23
     |
@@ -120,11 +141,13 @@ warning: method `index` is never used
     |
     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
 
-   Compiling omnicrawl-trigger v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-trigger)
    Compiling omnicrawl-dream v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-dream)
+   Compiling omnicrawl-trigger v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-trigger)
 warning: `omnicrawl-cli` (lib) generated 1 warning
-warning: `omnicrawl-tui` (lib) generated 1 warning
+   Compiling omnicrawl-brush v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-brush)
+warning: `omnicrawl-tui` (lib) generated 2 warnings (run `cargo fix --lib -p omnicrawl-tui` to apply 1 suggestion)
 warning: `omnicrawl-api` (lib) generated 1 warning
 warning: `omnicrawl-host` (lib) generated 5 warnings
-    Finished `release` profile [optimized] target(s) in 7m 38s
+    Finished `release` profile [optimized] target(s) in 6m 09s
+[host] 载荷就绪：D:\PythonProject\omnicrawl仓库\dist\host\win32-x64\payload（122.1 MB，omnicrawl 0.6.0）
 BUILD_EXIT=0
