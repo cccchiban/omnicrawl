@@ -11,7 +11,7 @@
 
 [文档索引](docs/README.md) · [桌面端](desktop/README.md) · [本地 API](rust/assets/docs/API.md) · [Rust 开发](rust/README.md) · [npm 启动器](packages/cli/README.md)
 
-OmniCrawl 是本地 AI 编程工作台，提供全屏终端界面、Windows 桌面客户端和本地 HTTP/SSE API。Agent 可以读取和编辑项目文件、检索代码、执行命令。默认由独立模型审查删除文件、下载执行和高风险 Git 操作。你也可以在本地终端切换为手动确认或自动批准。
+OmniCrawl 是本地 AI 编程工作台，提供全屏终端界面、Windows 桌面客户端和本地 HTTP/SSE API。Agent 可以读取和编辑项目文件、检索代码、执行命令。默认由独立模型审查网络访问、MCP 工具调用、写文件、删除文件和请求扩大权限这几类操作，其余工具调用不触发审批。你也可以在本地终端切换为手动确认或自动批准。
 
 ## 快速开始
 

@@ -402,7 +402,7 @@ cpu_rate_percent = 0
 ```
 
 因此 `[approval] mode = "auto"` + `[sandbox] enabled = true` 是**推荐组合**：
-审批全放行（不烦人），但爆炸半径被沙盒兜住（注意 `auto` 模式不等于自动同意沙盒外执行：`unsandboxed: true` 默认仍须用户人工批准）。这比今天"要么全问、要么全放"好得多。
+审批全放行（不烦人），但爆炸半径被沙盒兜住（注意 `auto` 模式不等于自动同意沙盒外执行：代码判定的宿主执行请求仍须用户在「允许一次 / 总是允许 / 不允许」中明确选择）。这比今天"要么全问、要么全放"好得多。
 
 ## 10. 关键流程：一次 `bash` 调用在沙盒内的完整路径
 
@@ -1272,7 +1272,9 @@ shell 错误，模型无从判断是沙盒拦的，只能反复重试或瞎猜�
   沙盒临时目录以及 `[sandbox.fs] readable`/`writable` 显式配置的目录，且不继承宿主环境变量
   （如 `CARGO_TARGET_DIR`、`RUSTUP_HOME`、`CARGO_HOME`、`LIBCLANG_PATH`、`CMAKE_TOOLCHAIN_FILE`）；
   给出两条出路——把必需的具体目录加入 `[sandbox.fs] readable`/`writable`（不鼓励放开整个用户
-  目录或含凭据的 `~/.cargo` 根），或在本次调用传 `unsandboxed: true`（仅本次有效，默认需用户人工批准；开启「沙盒外自动审查」且 `approval.mode = review` 时逐次送审）。
+  目录或含凭据的 `~/.cargo` 根），或由代码在执行前识别可能需要边界外资源的受支持命令并展示
+  原因、Shell 与完整待执行命令，等待用户选择「允许一次 / 总是允许 / 不允许」（拒绝、无界面、
+  超时、撤销或取消均不执行，`auto`/`review` 不自动同意）。
 - 沙盒准备失败（`SANDBOX_UNAVAILABLE`）、沙盒内解释器不可用、启动失败（`SANDBOX_SPAWN_FAILED`）
   的错误回执同样附上这段说明，并明确「不会自动回退到宿主身份」；失败方向仍是关闭。
 
@@ -1284,15 +1286,13 @@ shell 错误，模型无从判断是沙盒拦的，只能反复重试或瞎猜�
 仍然只在用户显式配置时放行，**不会**自动授予 `USERPROFILE`、`APPDATA`、`~/.cargo` 根或任意
 写目录。
 
-### 26.3 `unsandboxed` 改为一次性授权
+### 26.3 跳出沙盒统一为用户三选一授权
 
-`EscapeStation` 去掉会话级 `granted` 布尔与 `is_granted`/`grant`/`revoke`：每次
-`unsandboxed: true` 请求默认都须由用户在界面上人工批准，批准只放行当次调用，仅本次有效。
-在「设置 → 沙盒」开启「沙盒外自动审查」（`[sandbox] escape_auto_review = true`）且使用
-`approval.mode = review` 时，主命令与诊断命令（`diagnostic_command`）一并逐次送审，
-拒绝、不可用或响应异常均不执行；`auto` 模式不等于自动同意沙盒外执行。
-TUI 面板、桌面端对话框与提示、工具描述（`agent_tools.json`）以及 `config.example.toml` 已同步
-更新为「仅本次有效」。换会话时撤销未决请求（`cancel_all`）。
+真隔离下，`bash`、`powershell` 和 `monitor start` 拒绝旧参数 `unsandboxed`。宿主在启动前检查路径、目录读写权限、常见构建工具和系统管理命令。主命令和 `diagnostic_command` 分别判断，共用一次确认，只有命中判定的命令才会在宿主执行。授权覆盖对应的整条 Shell 命令，包括管道、串联操作和子进程。
+
+TUI 和桌面端显示原因、Shell 和待执行命令。用户可以选择「允许一次」「总是允许」「不允许」。总是允许仅在当前工作区和会话内有效，按前后台、Shell、完整命令组合和判定原因匹配。切换会话后清空。拒绝、无界面、超时或取消时均不启动命令。普通工具审批与网络审批仍按各自策略执行。沙盒外自动审查已移除，读取旧配置时忽略 `escape_auto_review`，保存沙盒设置时移除旧键。
+
+静态判断只能预测访问需求。脚本内部的动态路径可能无法预判，构建命令也可能只用工作区内的缓存。未命中判定时仍走隔离执行，失败后不会自动重跑。
 
 ## 27. 跳出沙盒拒绝原因细分与失败回执列出越界路径（2026-12-17）
 
@@ -1303,8 +1303,7 @@ TUI 面板、桌面端对话框与提示、工具描述（`agent_tools.json`）�
 `NoInterface`（当前无界面接管）、`Cancelled`（被 `cancel_all()` / `set_interactive(false)`
 撤销）。提供 `is_approved()` 与 `reason()` 中文原因描述；`denials()` 统计语义不变（非
 `Approved` 均计数）。`tools/command.rs` 的 `SANDBOX_ESCAPE_DENIED` 回执按具体原因生成文案，
-仍保留一次性授权与 `[sandbox.fs] readable`/`writable` 出路说明。TUI/API/桌面端交互协议
-（`pending`、`answer`、`cancel_all`、`set_interactive`）签名不变。
+并保留 `[sandbox.fs] readable` / `writable` 的配置说明。交互界面通过 `answer_decision` 发送选择，过期或已撤销的请求不会接受回答。
 
 ### 27.2 沙盒内失败回执列出命令中的越界路径
 

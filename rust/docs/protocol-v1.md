@@ -259,12 +259,13 @@ NDJSON 流通信：一行一个 JSON-RPC 2.0 帧。
 
 | 方法 | params | result |
 | --- | --- | --- |
-| `tool.batch` | `{turn_id, step, calls: [ToolCall], workspace_root?}` | `{observations: [AgentLoopObservation]}` |
+| `tool.batch` | `{turn_id, step, calls: [ToolCall], workspace_root?, recent_context?}` | `{observations: [AgentLoopObservation]}` |
 | `model.reply` | `{turn_id, messages: [Value]}` | AgentModelReply：`{message, content, tool_calls, reasoning, content_streamed}` |
 
 `tool.batch` 是刻意保留的批次边界：宿主必须先完成整批规范化与审批，再按 `calls` 顺序返回**同数量**
 的观察。数量不符时内核按协议错误处理并终止该回合（不变式已在 `omnicrawl-core` 内校验）。
 
+`recent_context` 缺省为空数组。内核按时间顺序发送最多 16 条近期记录，紧凑 JSON 的预算为 2400 个字符。`kind` 为 `assistant` 的记录只含正文 `text`，`kind` 为 `tool_call` 的记录只含已成功执行的工具名 `tool` 和参数 `arguments`。单条正文上限 500 个字符，参数超过 400 个字符时改用截断的 JSON 字符串。宿主在自动审查时补入当前执行目录的环境摘要和 `AGENTS.md`。
 宿主拒绝执行某个调用时，观察里回 `result.error_code = "denied"`（常量 `omnicrawl_ipc::DENIED_ERROR_CODE`），
 `result.output` 写拒绝原因；内核据此把这次拒绝落成 `tool_call_denied` 会话事件。拒绝不额外设协议方法。
 

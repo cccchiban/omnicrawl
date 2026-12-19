@@ -79,7 +79,7 @@ Host 侧同时保留对旧式哈希函数名的宽容反查：模型若回显被
 
 `bash` 和 `powershell` 负责目录、文件名和内容检索及 Git 操作。优先用 `rg --files -g '*.rs'` 和 `rg -n worklog rust/crates`。Windows 安装包携带固定版本的 ripgrep，打包与验收步骤见 [内置 ripgrep](../rg/README.md)。
 
-`review` 模式自动放行 `git status`、`git diff`、`git log`、`git show` 等只读查询。主命令或诊断命令中出现 `git add`、`git commit`、`git push` 等变更操作会进入审查。人工确认模式逐条确认 shell 调用。只读子代理拒绝 Git 变更。
+`review` 模式只对五类审批对象送审：网络访问（shell 命令中的 `curl`、`wget`、`Invoke-WebRequest`、`git push/pull/clone/fetch` 等联网操作；`web_search` 与 `fetcher` 专用工具不在其中）、MCP 工具调用、写文件、删除文件、请求扩大权限；`git add`、`git commit`、`git status` 等本地操作与只读查询不再触发审查。人工确认模式逐条确认 shell 调用。只读子代理拒绝 Git 变更。
 
 ## 工作日志
 
@@ -96,7 +96,7 @@ Host 侧同时保留对旧式哈希函数名的宽容反查：模型若回显被
 
 `read` 返回配置文本，**凭据值打码为 `<已隐藏>`**（键名与结构保留）。`set` 复用 `omnicrawl-config` 的原子写盘，与设置面板写出的 TOML 形状一致；写入只落在 `file` 指定的那一份，其余三份保持原样。
 
-该工具默认与其他工具一样受工具调用审查：声明里 `requires_confirmation` 为真，`manual` 模式人工确认，`review` 模式按现有删除/写入意图规则走。它同时被排除在工具结果淘汰（`context.prune`）范围外——写配置是已落盘的副作用，记录必须留在上下文里。
+该工具默认与其他工具一样受工具调用审查：声明里 `requires_confirmation` 为真，`manual` 模式人工确认；`review` 模式下 `action=set` 属于写文件类调用，会送审，`action=read` 放行。它同时被排除在工具结果淘汰（`context.prune`）范围外——写配置是已落盘的副作用，记录必须留在上下文里。
 
 - `rust/crates/omnicrawl-host/src/tools/config_tool.rs`：路径导航、取值折算与凭据打码（判定面）。
 - `rust/crates/omnicrawl-host/src/tools/registry.rs`：执行分发与 `RegistryOptions.config_env`。

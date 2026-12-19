@@ -163,13 +163,12 @@ agent 不能按单次任务改搜索通路。与前几段分开是刻意的：`[
 不重试）交由出站落点 `omnicrawl-host::decision_wire::post_body` 消费。
 
 同一文件里的 `[features]` 段是功能开关（`DECISION_SWITCHES` 是唯一来源：读盘、写盘、界面与
-测试都读它；新增开关只需往表里加一项）。当前七项：
-`tool_call_review`（工具调用审查使用决策模型）、`memory_search_rerank`（记忆搜索使用决策模型
-排序）、`worklog_search_rerank`（工作日志检索使用决策模型排序）、`skill_search_rerank`（Skill 检索使用
+测试都读它；新增开关只需往表里加一项）。当前五项：
+`tool_call_review`（工具调用审查使用决策模型）、`skill_search_rerank`（Skill 检索使用
 决策模型排序）、`web_search_rerank`（联网搜索使用决策模型重排序）、`ask_user_custody`（提问由
 决策模型自动作答）与 `tool_call_prune`（旧一轮工具调用按需淘汰），均默认关闭；读写走
 `load_decision_switches` / `save_decision_switch`——前者读不出来时
-按默认值回落，后者保留同段其他键与 `channels` 段。联网搜索的重排序是三路加权（搜索原始
+按默认值回落，后者保留同段其他键（含已卸载的旧开关键）与 `channels` 段。联网搜索的重排序是三路加权（搜索原始
 排序、决策模型综合置信度、发布时间的时间远近），决策这一路由本开关控制，关掉即只剩原始
 排序加权时间。
 

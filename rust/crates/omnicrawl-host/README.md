@@ -80,17 +80,19 @@ TUI 与本地 API 共用这一层——界面状态留在 TUI，HTTP/SSE 留在 
 
 ## 决策模型审查（可选，默认关闭）
 
-`review.rs` 是 `approval.mode = review` 的审查闸：静态规则判定为 Review 的调用（删除类、
-下载并执行类、高风险 Git）交给审查者做最后一道安全闸，失败一律 fail-closed。默认走对话模型
+`review.rs` 是 `approval.mode = review` 的审查闸：只有五类审批对象会交给审查者做最后一道
+安全闸——网络访问（shell 联网命令，不含 `web_search` / `fetcher` 专用工具）、MCP 工具调用、
+写文件、删除文件、请求扩大权限；其余类型的工具调用不触发审查，直接放行。失败一律
+fail-closed。默认走对话模型
 （独立身份提示词 + 一次单轮补全，`{"approve": ...}` JSON）；`decision_models.toml` 的
 `[features] tool_call_review` 打开后改走结构化决策模型（`ReviewChannel`，`review_options_from_config`
 由 TUI 与本地 API 共用装配）。
 
 - 决策通道把同一份待审查负载当 `state`，提**两个** choice 提问：`tool_call_verdict`
   （`approve` / `reject`）与 `tool_call_reject_reason`（拒绝理由，候选项键 `r0`、`r1`…，
-  候选表见 `DECISION_REVIEW_REJECT_REASONS`：未经允许删除工作区外文件、删除范围越界、
-  删除目标不明确、下载脚本后直接执行、高风险 Git 超出任务范围 / 不可逆且未授权、调用与任务
-  目标不符）。一次往返取回两个答案，不生成文本、不用解析。
+  候选表见 `DECISION_REVIEW_REJECT_REASONS`：未经允许写入或删除工作区外文件、删除范围越界、
+  写入或删除目标不明确、下载脚本后直接执行、网络访问目标不明确或超出任务范围、MCP 工具调用
+  与任务不符或超出授权范围、调用与任务目标不符）。一次往返取回两个答案，不生成文本、不用解析。
 - 判定拒绝时，拒绝文案以**选中的候选理由**开头（附置信度），主模型一眼能看出这是审查者的判断
   而不是决策服务故障；理由答案缺失或键落在候选表之外时退回原有的「决策模型判定拒绝（confidence …，
   响应：…）」诊断文案，不编造理由。
@@ -101,15 +103,15 @@ TUI 与本地 API 共用这一层——界面状态留在 TUI，HTTP/SSE 留在 
 
 ## 检索重排（决策模型排序可选、默认关闭；BM25 固定启用）
 
-`tools/decision_search.rs` 把 `memory_search`、`worklog(action="search")`、`skill_search` 的候选交给结构化决策
-模型按相关度排序。三个开关各自独立（`decision_models.toml` 的 `[features]` 里的
-`memory_search_rerank` / `worklog_search_rerank` / `skill_search_rerank`），装配入口
-`rerank_options_from_config(env, switch_key)` 由 TUI 与本地 API 共用
-（`RegistryOptions.worklog_rerank`、`RegistryOptions.skill_rerank` 与 `MemoryOptions.rerank`）。
+记忆搜索和工作日志检索仅在 `[memory_rerank] enabled` 开启时使用独立重排序模型。
+它们与 Skill 检索共用重排客户端和失败冷却期，返回条数受 `max_results` 限制。
 
-- 开启后本地检索先取更宽的候选池（`RERANK_CANDIDATE_LIMIT`，最多 20 条），再向决策服务提一个
-  `choice` 问题（候选项键 `c0`、`c1`…），按 `answers.<id>.probabilities` 降序排列；**返回条数仍按
-  调用方的 `max_results`**，不做固定截断。
+`decision_models.toml` 的 `[features]` 中，`skill_search_rerank` 控制 Skill 检索的决策模型排序。
+TUI 和本地 API 通过 `rerank_options_from_config` 装配 `RegistryOptions.skill_rerank`。
+
+- 带关键词检索时，本地先取最多 20 条候选（`RERANK_POOL_LIMIT`）。开启决策排序后，
+  `tools/decision_search.rs` 按关键词覆盖面选出最多 10 条，每批最多 5 条交给决策模型。
+  `skill_search` 最多返回 10 条。
 - 出网内容沿用审查通道的 `[desensitization]` 旁路（`review::masking_from_config`）；脱敏构造失败
   按「重排不可用」处理，绝不外发原文。
 - `RerankClient` 是注入点：测试用桩替换真实 HTTP 调用，回环用例在 `decision_search.rs` 内部自带。

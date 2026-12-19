@@ -6,6 +6,8 @@
 把内核通知渲染成界面，把用户输入、审批与提问答案按帧回给内核。协议规格见
 [`rust/docs/protocol-v1.md`](../../docs/protocol-v1.md)。
 
+底栏用 Unicode 盲文点阵显示上下文用量。胶囊条最长 15 列，星点从左向右扫过。程序沿用终端当前字体。
+
 ## 模块
 
 | 文件 | 职责 |
@@ -48,10 +50,10 @@
 （上下文占用条的分母）按配置口径算，与哪份会话无关，因此保留；`Ctrl+L` 只清视图不动会话，
 也就不动遥测。
 
-`/new` 之后视图要回到欢迎页：首屏判定看的是「有没有**对话内容**」（`ui::conversation::welcome_page`）
-而不是 `records` 是否为空。`/new` 的回执是一条 `Notice` 提示记录，它排在 Logo 与会话徽标之后，
-不取代欢迎页——按「记录非空就让位」判定时，这一行提示会把新会话顶成一片空白。提示攒到几十条时
-`welcome_page` 交回正常记录流（那里有 2000 行窗口与记录裁剪）。
+`/new` 会清空会话记录并直接显示静态欢迎块（Logo + 徽标）。欢迎块
+始终是会话显示流的第一块（只存在于显示层，不写进 `records` / 会话历史）：发消息后新内容接在
+它下方，对话变长时随记录一起向上滚成历史画面，上滑即可回看；`/new` 成功后不追加任何提示行。
+子代理窗口把欢迎块关掉（`AppState::set_welcome_logo_visible(false)`）。
 
 三块都干净时**一帧都不画**：空闲的 TUI 不再以 20fps 空转（以前每 50ms 都要把整段会话
 从头渲染一遍）。模态弹层（设置 / 配置对话 / 文件选择）铺满整屏，自己每帧重画。
@@ -64,15 +66,16 @@
 - 块 `i` = 第 `i` 条记录的显示行，与 `AppState::records` 的前缀一一对应；
 - 变更按下标打脏（`AppState::touch_record` / `touch_conversation`），只重算它之后的部分；
   纯追加（新消息、流式分片落在最后一条）只补算新记录；
-- 帧渲染、鼠标命中、拖选抽取与滚动条计算都从同一份缓存里**只复制屏幕上那几行**，
-  成本与总行数无关；
-- 2000 行上限（`CONVERSATION_MAX_LINES`）只在取窗口时裁剪，不复制整份行。
+- 会话和单条正文均不设显示行数上限。记录和显示行保留在内存中，内存用量随历史长度增长。
+  恢复长会话或调整终端宽度时，需要重新排版全部记录。工具输出和思考段仍按原有规则折叠。
+- `starts.partition_point` 二分定位窗口起始块，绘制时只复制当前屏幕需要的行。
+  鼠标命中、选区复制和滚动条拖动都复用这份增量缓存。
 
 整块失效（`mark_all_dirty`）只留给这些情况：记录被清空或重放、切换 `ui.show_thinking`、
 切换 `ui.thinking_collapsed`、文本区宽度变化、回合结束清侧信道。时间相关的量单独驱动：回合在跑时 `AppState::tick_activity`
 逐帧把运行中的工具卡重新置脏（标题里的耗时在变），空闲时什么都不做。
 
-实测（`--release`，201 条记录 / 顶到 **2000 行**上限的满会话，180 列宽 × 40 行窗口，
+实测（`--release`，201 条记录 / 180 列宽 × 40 行窗口（旧版在 2000 行上限下测得，仅作量级参考），
 `TestBackend` 计时；“改前”= 每次强制整块失效以复现旧行为）：
 
 | 指标 | 改前（每帧全量重算） | 改后 |
@@ -173,7 +176,8 @@ try_read_clipboard_image_png`：`CF_DIBV5` / `CF_DIB` → RGBA → PNG），本 
   只按扩展名筛，不读文件内容——判定的是「该不该折成附件」，真伪由模型读文件时裁决。
 - **提交时占位符展开成文件名**（`Composer::take` → `expanded_text`），完整路径由
   `take_documents` 单独交出：正文里因此只剩文件名，路径另由 `src/document_note.rs` 追加成
-  正文末尾的「粘贴的文档：」注脚（模型只能按路径读文件，与剪贴板位图补路径是同一个理由）。
+  发给模型的正文末尾「粘贴的文档：」注脚（模型只能按路径读文件，与剪贴板位图补路径是同一个理由）。
+  界面记录里的正文不含这段注脚，避免路径在屏幕上重复显示；失败重试时按 `documents` 重新补上。
 - **不占用附件通路**：文档不随 `turn.submit` 发字节，也不要求原生视觉；`Record::User` 只带
   `documents: Vec<String>`（路径），在正文下方逐行显示（`push_user_documents`），多个文档上下叠加。
   路径不进会话事件，重放历史时不再显示。
@@ -243,7 +247,9 @@ try_read_clipboard_image_png`：`CF_DIBV5` / `CF_DIB` → RGBA → PNG），本 
 
 审批语义与 Python `_approve_tool_call` 对齐：`manual` 模式**只对 shell 命令（`bash` / `powershell`）与非只读 git 操作弹确认**，文件、搜索与后台监控类工具直接放行（`auto` 全部放行）。`auto` 不等于自动同意沙盒外执行。同一批审批完成后工具并发执行，最后按模型调用顺序回观察（顺序与数量都不能变）。`F8` 中断最早一个可停工具，工具卡 `[ 停止 ]` 停止指定调用：`bash`/`powershell` 终止进程树，其他工具仅能停止等待并提示后台可能继续；调用超时或停止后先核查副作用、不自动重试。`Esc` 整轮中断，`F6` 或点 `[ 继续 ]` 让内核从会话进度续跑（`turn.submit` 带 `resume`：按转录重建上下文、摘掉取消占位并重入模型循环，不追加提示词也不新增用户消息；断在模型请求上即原样重发，悬空的工具调用补「已中断」结果），不恢复已终止的进程。
 
-真隔离下 `unsandboxed: true` 仅本次调用有效，默认由用户人工批准；在「设置 → 沙盒」开启「沙盒外自动审查」（`[sandbox] escape_auto_review = true`）且 `approval.mode = review` 时，主命令与诊断命令一并逐次送审，拒绝、不可用或响应异常不执行。
+真隔离下，宿主在执行前检查 Bash、PowerShell 和 `monitor start` 的路径及常见构建操作。主命令与诊断命令分别判断。需要在沙盒外执行时，面板显示原因、Shell 和命令。用 ↑↓ 查看长命令，Home 回到顶部。按 Y 允许一次，A 总是允许，N 或 Esc 不允许。没有交互界面、超时或取消时不执行。
+
+“总是允许”仅限本工作区当前会话，前后台、Shell、完整命令组合和判定原因都相同时才会复用。授权覆盖命中的整条命令及其子进程。脚本内部的动态访问可能无法预判，沙盒内失败不会触发宿主重试。
 
 取消只针对当回合：工具表的取消令牌跨回合沿用（重建工具表、切换工作区都不换），按调用派生的子令牌用于 `F8` / 卡片停止，`Esc` 整轮中断会级联取消全部子令牌；新回合提交前（`dispatch_submission` 发 `turn.submit` 之前）会调用 `CancelToken::reset` 清掉上一回合的取消标记（旧子令牌不恢复）。不复位时中断之后继续对话，每个 `bash` / `powershell` 都会在子进程刚起来时被判成「命令已取消」。
 
@@ -359,7 +365,7 @@ LaTeX 接线：`AssistantMessage`（全量重绘先剥离 `◇ ` 前缀再转换
 - **思考折叠**（`/thinking_collapsed on|off`）：折叠只改本机消息流的默认形态（`AppState::set_thinking_collapsed`，会话区整块重排），写回 `ui.thinking_collapsed`，启动期按该键定初值；折叠态每段思考仍只显示最新五行并可单独点击展开，`off` 则整段铺开。隐藏整段思考是另一件事：`ui.show_thinking` 只在启动期读一次，改了要下次启动才生效；`/think off` 属于思考强度、关的是模型的思考，不动这个开关。非 TUI 入口没有折叠开关时如实回一句原因。
 - **能力面**（`commands::TuiHostAgent`）按「有什么报什么」实现：审批模式、模型与推理强度（写盘后随 `session.settings` 热更新内核）、思考段显隐（`ui.show_thinking`，只读启动值，改写走配置文件）、思考折叠（`/thinking_collapsed`）、后台任务查询、**会话生命周期与历史**（`/sessions`、`/archives`、`/history`、`/rename`、`/new`、`/archive`、`/resume` 各走一次内核往返）、工作区根、只读 git 探测、评审报告注入、**顾问策略**（`/advisor`：命令层写盘后由宿主同步运行期选项并重建工具表，顾问工具即时进出表）、**记忆清理**（`/memory:clean`：按项目 → 会话 → 用户清理过期记忆）、**工作区切换**（`/workspace`：见下文「工作区切换」）可用。`/skills` 与本地 API 同口径：宿主自己按工作区发现 Skill 目录。
 - **工作区切换**（`/workspace <路径>`）：宿主按 Python `WorkspaceSwitchingMixin` 的主体重排运行态——解析校验目标目录 → **子 Agent 排空**（活跃任务逐个 `subagent.query cancel` 并轮询到退出，超期报 `subagent_drain_error`）→ **pending worktree 拦阻**（`subagent.query list_worktrees` + `pending_worktrees_error`）→ 本地预备新工具表（含新工作区的 MCP 连接与全新后台任务管理器）与提示词运行时（**候选装配在工作线程**，见下文「慢命令」）→ 关闭旧工作区的 MCP 与后台任务 → 暂定/恢复 `monitor` 轮询并废弃旧游标 → 提交新状态 → 下发 `session.settings`（新工具表与上下文消息）并请内核在同一会话转录 `workspace_switched`。切换是事务式的：候选装配失败时旧运行态原样保留。
-- **会话状态的唯一真相在内核**：`App` 只记一个 `session_id`（握手回包的 `result.session_id` 给出，各会话命令的回执再校准）。`/resume` 换会话时先读一次会话列表，把运行中的工作区切到该会话**最后一次所在**的根（索引里的 `workspace_root` 由内核在 `workspace_switched` 时同步更新）——走的是 `/workspace` 同一条门禁与事务：回合进行中、子 Agent 未排空或有未处理 worktree 时按同一套文案拒绝，记录目录已不存在时只跳过跟随。之后切会话与 `/undo` 都向内核索取 `session.events`（回退投影后的有效事件流）并用 `AppState::replay_events` 重建对话视图——消息、工具卡（含未收口/被拒绝的收口文案）、计划清单、SubAgent 窗口受理提示与压缩边界都按事件重建，而不是只投影 user/assistant 文本；回执里的 `history` 只在事件流读不到时兜底（`AppState::replay_history`）。默认会话根与 Python、本地 API 同址（`~/.OmniCrawl/.agent_sessions`），`--session-root` 可覆盖。握手时下发的 `session` 块带齐**记忆根与整段压缩策略**：`memory_root` 取用户数据根（`[memory] enabled` 缺省开启时），`compaction` 由 `[context_compaction]` 整段映射（触发阈值优先按当前窗口的百分比换算，`target_summary_tokens = 0` 原样传「不限预算」）—— 内核不读配置文件，不给就等于回落默认值（摘要预算 2000 token、记忆回写关闭），用户配置形同没写。
+- **会话状态的唯一真相在内核**：`App` 只记一个 `session_id`（握手回包的 `result.session_id` 给出，各会话命令的回执再校准）。`/resume` 换会话时先读一次会话列表，把运行中的工作区切到该会话**最后一次所在**的根（索引里的 `workspace_root` 由内核在 `workspace_switched` 时同步更新）——走的是 `/workspace` 同一条门禁与事务：回合进行中、子 Agent 未排空或有未处理 worktree 时按同一套文案拒绝，记录目录已不存在时只跳过跟随。之后切会话与 `/undo` 都向内核索取 `session.events`（回退投影后的**完整**有效事件流，`limit: None`，不再只取末尾 2000 事件；其他类型的条数限制不变）并用 `AppState::replay_events` 重建对话视图——消息、工具卡（含未收口/被拒绝的收口文案）、计划清单、SubAgent 窗口受理提示与压缩边界都按事件重建，而不是只投影 user/assistant 文本；回执里的 `history` 只在事件流读不到时兜底（`AppState::replay_history`）。默认会话根与 Python、本地 API 同址（`~/.OmniCrawl/.agent_sessions`），`--session-root` 可覆盖。握手时下发的 `session` 块带齐**记忆根与整段压缩策略**：`memory_root` 取用户数据根（`[memory] enabled` 缺省开启时），`compaction` 由 `[context_compaction]` 整段映射（触发阈值优先按当前窗口的百分比换算，`target_summary_tokens = 0` 原样传「不限预算」）—— 内核不读配置文件，不给就等于回落默认值（摘要预算 2000 token、记忆回写关闭），用户配置形同没写。
   内核按 Python 的口径把工具事件一并落进转录：每次模型请求工具先落 `tool_call_requested`（公开参数 + 本批 assistant 原文的 `assistant_content` / 思考回传字段 / `function_name`），整批执行且输出预算/视觉/压缩处理过之后落 `tool_result`（`output` 展示全文、`model_output` 模型可见输出，超长输出由会话存储落 artifact），被拒绝的调用另有 `tool_call_denied`；因此回放出的历史页能还原工具卡，`/undo` 的 `event_ids` 也自然覆盖这些事件。已知缺口只剩两处：`tool_call_approved` 仍未落盘（审批在宿主侧完成，协议里还没有宿主→内核的审批通知），以及宿主协议观察不带 `ui_artifact`，事件里按 Python 缺省写 `{}`。子代理内部的工具调用**不落父会话**（Python 的 `persist_session_events=False` 口径）。
 - **异步内核往返**：命令层的接口是同步的、内核链路是异步帧，因此 `/undo`、`/compact` 与 `/review` 由宿主在进命令层之前拦下、异步下发（响应按请求 id 回填，状态行随回执收起）。`/review` 必须走异步：评审子 Agent 的工具批次要回到宿主执行，同步等待会与 `tool.batch` 互相卡死；它先在宿主侧跑 git 预检（复用命令层的 `check_review_preconditions`），回执到了先渲染报告、再发一条 `session.append` 把报告注入内核上下文（下一轮请求可见）。
 - **同步往返**：只读或本地毫秒级的几条用宿主侧快速往返（`/tasks`、`/task`、`/sessions`、`/archives`、`/history`、`/rename`、`/new`、`/archive`、`/resume`）；等待期间让路的帧收进 `deferred_frames`，下次 `drain_frames` 按原顺序处理，通知不丢。
@@ -409,7 +415,7 @@ Python 的「工具子进程结束就立刻核对」相当于把这一秒的窗�
 - `rgba(...)` 令牌（用户消息背景）只取 RGB 分量：ratatui 无 alpha 混合，Python 侧由 Textual 与终端底色混合；
 - `difflib` 等价层自实现（不引入 diff crate）：与 CPython 在 7 组对照用例上 opcodes 逐段一致，未覆盖 `isjunk` / `autojunk` 路径（Python 侧两处均传 `autojunk=False` 且无 junk 函数）；
 - Markdown 渲染为**近似样式映射**：走 `pulldown-cmark` 事件流 + 本项目主题令牌，不复刻 Rich 的 Markdown 主题（各段精确色值、标题色相不同）；代码块已做逐 token 高亮（`rendering/highlight.rs`，色值取 monokai 原值），但分词是手写扫描器、不是 pygments 等价：只覆盖 8 门常见语言（其余语言保持整块灰底），且不处理 f-string 内部表达式、Rust 宏体内部、正则字面量等嵌套分词，未知 token 一律落回纯文本；
-- Markdown 的**表格**是本轮新增的终端原生实现：Rich 那边由 `rich.table` 画真边框（`┏━┳┓` 与列分隔），这里只用 `│` 与表头下一行 `─┼─`，列宽按内容与可用宽度分配、超宽单元格以 `…` 收尾；`ENABLE_GFM` 未开，因此 `> [!NOTE]` 这类告警框按普通引用渲染；脚注、定义列表、上下标同样未开，按普通文本落盘；
+- Markdown 表格使用单线外框、列分隔线和表头分隔线。每格左右各留一格，按终端显示宽度排版，优先收窄长列并折行。空间不足时先去掉内边距，仍放不下时按行逐格显示。`ENABLE_GFM` 未开，因此 `> [!NOTE]` 这类告警框按普通引用渲染。脚注、定义列表、上下标同样未开，按普通文本落盘。
 - 段内软换行（段内单换行）在两侧都是宽字符（CJK/全角）时**不补空格**：汉字之间本无词距，插一个空格会让中文正文看起来像被拆成两段。Rich 与 CommonMark 都一律补空格，这是本项目相对 Python 侧的一处**有意差异**；中英混排仍保留英文那一侧的空格，硬换行（行尾两个空格或 `\`）仍是真的换行；
 - 列表项与引用块的续行按行首结构前缀做**悬挂缩进**（圆点/序号换成等宽空白、引用竖线照抄），代码块正文不吃这套缩进；
 - **LaTeX 转换层已接入**（`rendering/latex.rs`）：AI 回复与思考在渲染前都走 `latex_to_text`。两处 Unicode 细节与 Python 有出入，且都只作用于启发式判定：裸公式行的 `str.isdigit()` 用 `char::is_numeric()` 近似、`str.isalpha()` 用 `char::is_alphabetic()`，`str.strip()` 用 `str::trim()`；
@@ -423,8 +429,9 @@ Python 的「工具子进程结束就立刻核对」相当于把这一秒的窗�
 
 ## 本阶段（骨架）的边界
 
-**鼠标与提示行**：会话区右缘那 1 格滚动条可以**按住拖动**（拖到顶看最早、拖到底贴底跟随最新；
-本轮新增，Python 用 Textual 自带滚动条），拖选复制的结果不再写进会话流，而是显示在
+主窗口和子代理窗口都支持拖动会话区右侧的滚动条。按住滑块时保留原阅读位置，点击轨道可跳转，
+松手时按最终落点更新。拖到顶端可查看最早的记录，拖到底端会恢复跟随最新输出。
+重复收到同一行的拖动事件时，跳过布局计算和重绘。拖选复制的结果显示在
 **输入框上方那一行**（`ui/mod.rs` 的 `notice` 条带，3 秒后自散，见 `NOTICE_LINE_LINGER`）。
 
 **上下文装配失败会显式提示**：`initialize` / 切工作区推送 `context_messages` 时，如果装配失败
@@ -593,7 +600,7 @@ assistant 消息。决策模型可用时由它裁决淘汰，不可用时自动�
 **输入区方框**：任务清单 / 排队预览 / 瞬时提示 / 命令菜单 / 输入本体**共用一个圆角方框**
 （对映 Python `#composer-wrap`），不再裸在屏幕上；运行状态 `⠋ 正在调用 [ ESC ]` 写在方框的
 **上边框**上（`-------⠋ 正在调用[ESC]-------`，用 `Block::title_top`），不再作为会话流里的
-一行。会话区显示上限 2000 行，更早的内容不再显示；底部 HUD 只跟随遥测，不再换页。
+一行。会话区不设显示行数上限（原 2000 行限制已解除），可从最新滚到最初且单条超长正文完整显示；底部 HUD 只跟随遥测，不再换页。
 
 **计划清单属于这一屏的会话现场**：整视图重建（`/new` 的 `clear_conversation`、`/resume` 与
 `/undo` 的 `replay_events` / `replay_history`）都必须把清单一并复位并置脏输入块——它画在
@@ -603,8 +610,9 @@ assistant 消息。决策模型可用时由它裁决淘汰，不可用时自动�
 
 **输入卡**：与会话区之间**不再留空行**（CSS 的 `margin: 1 0 0 0` 已去掉，按用户要求）；
 内容**紧贴左右边框**（去掉 CSS 的 `padding: 0 2` / `0 1`，只留 1 格边框）；
-内容超过 5 行时右侧画与消息区同款的细线滚动条（`█` 滑块，透明轨道）；光标由自绘的**白色粗块**
-（白底黑字，宽字符连占位格一起染）代替终端光标，既够粗也不会闪。
+内容超过 5 行时右侧画与消息区同款的细线滚动条（`█` 滑块，透明轨道）；光标由自绘的**绿色粗块**
+（亮绿底黑字，宽字符连占位格一起染）代替终端光标，按 `CARET_BLINK_INTERVAL`（500ms）可见/隐藏
+交替闪烁，键盘与粘贴重置为可见；空输入时光标停在占位提示符 `› ` 之后，不盖住箭头。
 
 **多行输入可用鼠标滚轮翻看**：滚轮落点在输入框正文区（`ui::composer::text_rect`，与点选同一套
 命中）且内容超出 5 行时滚的是输入框——`Composer::scroll_rows` 把窗口起点存进 `scroll`
@@ -637,7 +645,8 @@ assistant 消息。决策模型可用时由它裁决淘汰，不可用时自动�
 每帧把插入点的屏幕坐标登记进 `AppState::composer_caret`（与 `[ ESC ]` 的 `runtime_esc_area`
 同一套 `Cell` 登记），事件循环绘制完用它 `Terminal::set_cursor_position` 移动隐藏光标：只移动、
 不显示，屏幕上不会多一个闪烁的细光标。设置面板铺满整屏时主输入框不在屏上，登记清空，光标不会
-留在被盖住的位置。
+留在被盖住的位置。光标块自身的闪烁由 `AppState::tick_caret_blink` 推进（相位切换时置脏输入块
+触发重绘），`App::poll_budget` 经 `AppState::next_animation_frame` 睡到下一次切换时刻。
 
 **底部单行 HUD**：遥测行尾接工作区名（`… t/s ⁕ <工作区名> ⁕ v0.4.6`），不再轮播、也不再显示模型与开关——
 它们改到欢迎 Logo 下方的会话徽标（`模型 * THINKING 档位 APPROVAL 模式 MCP n`），与块字同一段解密动画入场；
@@ -763,7 +772,7 @@ system prompt（末尾追加 `<active_mode_prompt name="plan">`）与上下文�
 | 工具设置 | 已实现 | 首行「工具调用审查」按 `←`/`→` 在 `人工确认`/`自动审查`/`完全自动批准` 三档间循环（写回 `[approval] mode`，并对本会话立即生效）；其余行逐工具启用/关闭（只画工具英文名与 `已启用`/`已关闭`，不带括号说明），写回 config.toml 的 `tools` 段，随即重建宿主工具表（禁用的工具不进声明，模型不可见即不可调） |
 | 联网搜索 | 已实现 | 左栏独立一级项（不再挂在工具设置页里）：`搜索引擎`（duckduckgo / github / arxiv / huggingface / tavily / exa / firecrawl / anysearch / tinyfish / deepseek / grok / keenable / mixed 候选）+ `Tavily API Key` + `Exa API Key` + `Firecrawl API Key` + `AnySearch API Key` + `TinyFish API Key` + `GitHub Token` + `DeepSeek 接口地址` / `DeepSeek API Key` + `Grok 接口地址` / `Grok API Key` / `Grok 模型` + `Keenable API Key`，`Ctrl+S` 写回 `[web_search]` 段并立刻换掉宿主侧搜索运行期，保存后留在本页；凭据只渲染掩码（未配显示 `（未配置）`），**保持掩码＝不改动**，选中凭据行按 `Del` 清空后 `Ctrl+S` 即删除磁盘上的该把凭据（`mixed` 随之不再请求这个渠道），刚录入的明文在保存回填时立即换回掩码 |
 | 抓取引擎 | 已实现（Rust 专有） | 左栏独立一级项「抓取引擎」：`抓取引擎` 候选（`local（本地直连）` / `tavily` / `exa` / `firecrawl` / `anysearch` / `tinyfish` / `deepseek` / `balanced（多引擎负载均衡）`）+ `接口失败时回落本地` 开关，`Ctrl+S` 写回 `[fetcher]` 段并立刻换掉宿主侧 `fetcher` 运行期（保存后留在本页）。本页不存凭据：抓取接口与联网搜索打的是同一批服务，API Key 仍填在「联网搜索」页，避免同一把 Key 在两页各存一份；`balanced` 只轮转有凭据的引擎，`anysearch` 无 Key 也参与（匿名额度）；回落默认开启——抓取按次计费，一次额度耗尽不该让整次抓取失败 |
-| 结构化决策模型 | 已实现（Rust 专有） | 决策渠道列表 + 单条决策渠道表单（渠道名称 / 请求方式 / Base URL 或 Account ID / **API Key** / 模型 ID / 失败重试次数 / 启用），键位与「模型渠道」页一致：列表 `↑↓` 选、`Enter` 编辑、`N` 新建（草稿在 `Ctrl+S` 前不落列表）、`D` 删除（至少留一条）；表单 `↑↓`/`Tab` 换字段、`Enter` 文本字段进输入态 / 「请求方式」展开候选 / 开关就地翻转、`Ctrl+S` 保存、`Esc` 丢弃。保存走 `save_decision_model_configuration` 写 `decision_models.toml`（默认一条 Jev 渠道：`https://api.typesafe.ai` + `jev-latest`），密钥同样只渲染掩码且**留空＝不改动**。「请求方式」候选与配置域 `DECISION_MODES` 同源，四项：`jev`（官方 TypeSafe System One 接口，`POST {base_url}/v1/systemone`）、`onejev`（同一形状的本机自部署，回环地址走管道）、`chat_completions`（OpenAI 兼容，`POST {base_url}/chat/completions`，`base_url` 按 OpenAI 兼容口径填到 `/v1`，`state` + `questions` 作为 user 消息发出并从返回内容里解析 `answers`）与 `cloudflare_workers_ai`（Cloudflare Workers AI 上的决策模型：请求形状与 `jev` 一致——`model` + `state` + `questions` 进、顶层 `answers` 出——但**不显示 Base URL**：地址由官方前缀 + 表单里的 `Account ID` 拼成原生 Run 端点 `{account_id}/ai/run`，调用时追加模型 ID，写盘即折算，用户无从填错；模型名形如 `@cf/cloudflare/clef-flash`，**不要**改用 OpenAI 兼容的 `/ai/v1/chat/completions`，那条路径只服务文本生成模型）。**本页只提供配置与接入点**：决策渠道不推给内核（`initialize` 没有对映字段），接入方按 `decide_url()` / `resolve_api_key()` / `active_channel()` 取用；请求的构造与发送留给后续功能。**下方「功能开关」分区**（渠道列表之后）：`↑↓` 选行、`←`/`→`/`Enter`/空格 就地切换（选中即保存，写 `[features]` 段，不写 `Ctrl+S`）；当前十项，均默认关闭：`tool_call_review`（工具调用审查使用决策模型）开启后 `approval.mode = review` 的审查请求改走决策模型（见 `omnicrawl-host/src/review.rs` 的 `ReviewChannel`），开关变更即时重建审查运行期；`memory_search_rerank` / `worklog_search_rerank` / `skill_search_rerank`（记忆搜索 / 工作日志检索 / Skill 检索使用决策模型排序）开启后检索先取更宽候选池（最多 20 条），由决策模型按置信度排序，条数仍按各工具的上限（Skill 检索固定十条），决策服务不可用时回退本地排序（见 `omnicrawl-host/src/tools/decision_search.rs`；Skill 检索只在带关键词时送审，按作用域列出全部不送）；`web_search_rerank`（联网搜索使用决策模型重排序）开启后每一路渠道结果单独重排序：名次由两路加权得出——搜索原始排序与决策模型的综合置信度（是否相关 → 相关程度 → 是否符合提问目的，三级相乘），判定一个网站一个请求并发发出，每路保留前 5 条；`engine=mixed` 时总量随渠道数增长（N 路 × 5 条），无固定总量上限，只有显式 `max_results` 才收窄；某个站点判定失败按已判定站点的均值参与，全部失败或决策服务不可用时回退到「搜索原始排序加权」，搜索不会失败（见 `omnicrawl-host/src/tools/web_rank.rs`），开关变更重建工具表；`ask_user_custody`（提问由决策模型自动作答）开启后 `ask_user` 带选项的提问不再弹面板，而是把提问正文、你本回合的请求与本回合已有的顾问答复交给决策模型选一项，选中即作答并在会话流里留一条可见提示；候选项末尾固定带一项「我有自己的想法...」，需要你自己填写答案时决策模型会选它，提问退回面板由你选或输入自己的回答；没有选项的提问照旧交给你，决策服务不可用时回退人工提问（见 `omnicrawl-host/src/tools/decision_choice.rs`），开关变更即时重建托管运行期；`tool_call_prune`（旧一轮工具调用按需淘汰）开启后「刚变老」的那批调用交决策模型裁决，判为无用的整组移出上下文，最新一批永远保留，裁决不可用时全部保留原文（见 `omnicrawl-host/src/tools/decision_prune.rs`），开关变更重建淘汰运行期并把新的能力声明下发给内核；「提问建议」页（`[suggestion] skills`，默认关）上方一个建议开关、下方一个 Skills 列表：开关选中即写盘并重建建议运行期；列表列出本机已索引的 Skill（名称 + 作用域），`↑↓` 选、`Enter` 打开描述详情（一次显示四行，`↑↓`/滚轮翻看，`Esc` 回列表）。建议本身是你每发一条新提问时，宿主先由主模型识别「技能词」（`suggestion_keywords_system.md`，思考强度固定 low，最多 6 词），再用本地 BM25 检索 Skill 索引（名称 + 描述 + 正文），命中的前三个拼成「建议使用skills：…」注入提问尾部；关键词识别不可用时退化为整句检索，失败一律 fail-open（见 `omnicrawl-host/src/tools/suggestion.rs`） |
+| 结构化决策模型 | 已实现（Rust 专有） | 决策渠道列表 + 单条决策渠道表单（渠道名称 / 请求方式 / Base URL 或 Account ID / **API Key** / 模型 ID / 失败重试次数 / 启用），键位与「模型渠道」页一致：列表 `↑↓` 选、`Enter` 编辑、`N` 新建（草稿在 `Ctrl+S` 前不落列表）、`D` 删除（至少留一条）；表单 `↑↓`/`Tab` 换字段、`Enter` 文本字段进输入态 / 「请求方式」展开候选 / 开关就地翻转、`Ctrl+S` 保存、`Esc` 丢弃。保存走 `save_decision_model_configuration` 写 `decision_models.toml`（默认一条 Jev 渠道：`https://api.typesafe.ai` + `jev-latest`），密钥同样只渲染掩码且**留空＝不改动**。「请求方式」候选与配置域 `DECISION_MODES` 同源，四项：`jev`（官方 TypeSafe System One 接口，`POST {base_url}/v1/systemone`）、`onejev`（同一形状的本机自部署，回环地址走管道）、`chat_completions`（OpenAI 兼容，`POST {base_url}/chat/completions`，`base_url` 按 OpenAI 兼容口径填到 `/v1`，`state` + `questions` 作为 user 消息发出并从返回内容里解析 `answers`）与 `cloudflare_workers_ai`（Cloudflare Workers AI 上的决策模型：请求形状与 `jev` 一致——`model` + `state` + `questions` 进、顶层 `answers` 出——但**不显示 Base URL**：地址由官方前缀 + 表单里的 `Account ID` 拼成原生 Run 端点 `{account_id}/ai/run`，调用时追加模型 ID，写盘即折算，用户无从填错；模型名形如 `@cf/cloudflare/clef-flash`，**不要**改用 OpenAI 兼容的 `/ai/v1/chat/completions`，那条路径只服务文本生成模型）。**本页只提供配置与接入点**：决策渠道不推给内核（`initialize` 没有对映字段），接入方按 `decide_url()` / `resolve_api_key()` / `active_channel()` 取用；请求的构造与发送留给后续功能。**下方「功能开关」分区**（渠道列表之后）：`↑↓` 选行、`←`/`→`/`Enter`/空格 就地切换（选中即保存，写 `[features]` 段，不写 `Ctrl+S`）；当前五项，均默认关闭：`tool_call_review`（工具调用审查使用决策模型）开启后 `approval.mode = review` 的审查请求改走决策模型（见 `omnicrawl-host/src/review.rs` 的 `ReviewChannel`），开关变更即时重建审查运行期；`skill_search_rerank`（Skill 检索使用决策模型排序）开启后检索先取更宽候选池（最多 20 条），由决策模型按置信度排序，最多返回 10 条，决策服务不可用时回退本地排序（见 `omnicrawl-host/src/tools/decision_search.rs`；Skill 检索只在带关键词时送审，按作用域列出全部不送）；`web_search_rerank`（联网搜索使用决策模型重排序）开启后每一路渠道结果单独重排序：名次由两路加权得出——搜索原始排序与决策模型的综合置信度（是否相关 → 相关程度 → 是否符合提问目的，三级相乘），判定一个网站一个请求并发发出，每路保留前 5 条；`engine=mixed` 时总量随渠道数增长（N 路 × 5 条），无固定总量上限，只有显式 `max_results` 才收窄；某个站点判定失败按已判定站点的均值参与，全部失败或决策服务不可用时回退到「搜索原始排序加权」，搜索不会失败（见 `omnicrawl-host/src/tools/web_rank.rs`），开关变更重建工具表；`ask_user_custody`（提问由决策模型自动作答）开启后 `ask_user` 带选项的提问不再弹面板，而是把提问正文、你本回合的请求与本回合已有的顾问答复交给决策模型选一项，选中即作答并在会话流里留一条可见提示；候选项末尾固定带一项「我有自己的想法...」，需要你自己填写答案时决策模型会选它，提问退回面板由你选或输入自己的回答；没有选项的提问照旧交给你，决策服务不可用时回退人工提问（见 `omnicrawl-host/src/tools/decision_choice.rs`），开关变更即时重建托管运行期；`tool_call_prune`（旧一轮工具调用按需淘汰）开启后「刚变老」的那批调用交决策模型裁决，判为无用的整组移出上下文，最新一批永远保留，裁决不可用时全部保留原文（见 `omnicrawl-host/src/tools/decision_prune.rs`），开关变更重建淘汰运行期并把新的能力声明下发给内核；「提问建议」页（`[suggestion] skills`，默认关）上方一个建议开关、下方一个 Skills 列表：开关选中即写盘并重建建议运行期；列表列出本机已索引的 Skill（名称 + 作用域），`↑↓` 选、`Enter` 打开描述详情（一次显示四行，`↑↓`/滚轮翻看，`Esc` 回列表）。建议本身是你每发一条新提问时，宿主先由主模型识别「技能词」（`suggestion_keywords_system.md`，思考强度固定 low，最多 6 词），再用本地 BM25 检索 Skill 索引（名称 + 描述 + 正文），命中的前三个拼成「建议使用skills：…」注入提问尾部；关键词识别不可用时退化为整句检索，失败一律 fail-open（见 `omnicrawl-host/src/tools/suggestion.rs`） |
 | 向量模型 | 已实现（Rust 专有） | 顶部两个开关 `启用嵌入模型`（写 `config.toml` 的 `[memory_embedding] enabled`）与 `启用重排序模型`（写 `[memory_rerank] enabled`），`Enter`/空格/`→` 翻转后立刻写盘并重建召回与重排运行期。开关下方分两段：`嵌入模型` 与 `重排序模型`，各是一组两行行式渠道（`› [x] 渠道名 [默认]` + `模型 ID  Base URL`）与单条渠道表单（渠道名称 / Base URL / **API Key** / 模型 ID / 向量维度 / 超时秒数 / 启用；重排渠道不显示「向量维度」）。嵌入渠道走 `POST {base_url}/embeddings` 做第一阶段粗筛召回，重排渠道走 `POST {base_url}/rerank` 做第二阶段精排，各自写 `embedding_models.toml` 的 `[channels.*]` 与 `[rerank_channels.*]`。键位与决策渠道页一致：列表 `↑↓` 选、`Enter`/`→` 编辑渠道、`N` 新建（落在游标所在那一段）、`D` 删除，表单 `↑↓`/`Tab` 换字段、`Enter` 编辑、`Ctrl+S` 保存、`Esc` 丢弃；凭据只渲染掩码且**留空＝不改动** |
 | 顾问设置 / 工具输出压缩 / 消息脱敏 / 持续运转 / 隔离工作区 / 图像生成 / TTS / 视觉 / 子任务设置 / MCP | 已实现 | 各面板的落点与键位见 `src/ui/settings/mod.rs` 的模块注释与各面板实现；MCP 另有一条写端点（`PUT /settings/mcp`）可在运行期重连 |
 

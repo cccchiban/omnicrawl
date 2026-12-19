@@ -94,7 +94,6 @@
 | [omnicrawl-trigger 进度记录](../rust/crates/omnicrawl-trigger/PROGRESS.md) | 触发接口已落地步骤与实现偏差 |
 | [omnicrawl-tts](../rust/crates/omnicrawl-tts/README.md) | 云端 TTS 合成通道、音频编码与播放 |
 | [omnicrawl-tui](../rust/crates/omnicrawl-tui/README.md) | 全屏终端工作台架构、交互、渲染与会话处理 |
-| [omnicrawl-tui 字体](../rust/crates/omnicrawl-tui/fonts/README.md) | OmniCrawl Wave 字体与 HUD 波纹显示 |
 | [omnicrawl-update](../rust/crates/omnicrawl-update/README.md) | npm registry 版本检测与比较 |
 | [omnicrawl-workspace](../rust/crates/omnicrawl-workspace/README.md) | 路径校验、隔离工作区、临时目录、进程控制与单例锁 |
 | [omnicrawl-tls 测试夹具](../rust/crates/omnicrawl-tls/tests/fixtures/README.md) | TLS 测试用证书与私钥说明 |

@@ -20,14 +20,13 @@
   `capabilities()` 给出 `background_input` / `background_capture` / `blockers`。
   完整性级别用 `OpenProcess` + `OpenProcessToken` + `GetTokenInformation(TokenIntegrityLevel)`，
   取 SID 末级 RID 映射；跨会话、更高完整性、cloaked 都会体现在能力位里。
-- 取帧只有两级：**PrintWindow(`PW_RENDERFULLCONTENT`)** → 空白帧降级 **屏幕 BitBlt**，
-  降级记在 `fallbacks` 里。**没有实现 WGC**：项目不引入 `windows` / `windows-capture` 依赖
-  （手写 FFI 的既有取舍），WGC 需要 D3D11 设备与帧池，代价与收益不匹配本期目标。
+- 自动取帧依次尝试 PrintWindow、Windows.Graphics.Capture 和屏幕 BitBlt。`fallbacks` 记录失败的方法。WGC 在 MTA 线程上使用 D3D11 帧池，等待首帧最多 500ms，显式指定时报告错误。
+- 按线程启用 Per-Monitor V2，坐标使用物理像素。`mapping.scale` 是输出图片与源区域的尺寸比。窗口帧号绑定句柄、进程、窗口位置、客户区和 DPI。
 - 空白判定：全零或单色占比 > 99.5%。最小化窗口直接报错，不给陈旧帧。
 - 返回里带 `source`、`background`、`fallbacks`、`mapping`（`space` / `origin` / `client_offset` /
   `scale` / `dpi`）。`scale` 用 `f64`，不是设计稿里的有理数；帧缩放来自区域平均，
   末像素误差在 1px 内，实测坐标换算够用。
-- `method` 只有 `auto|printwindow|bitblt`；`desktop` / `region` 明确拒绝 `method`。
+- `method` 支持 `auto|printwindow|wgc|bitblt`；`desktop` / `region` 明确拒绝 `method`。
 
 **动作（P2）**——`message.rs` + `input.rs`：
 
@@ -43,16 +42,13 @@
 - 键名白名单从 12 项扩到 16 项；`MapVirtualKeyW(VK_TO_VSC)` 补扫描码。
 - 失败语义：`PostMessage` 返回 `ERROR_ACCESS_DENIED` 时报「UIPI 拦截，请用同等权限重启或改前台」，
   不静默成功。
-- **UIA 仍是 PowerShell 子进程**：P1 的原生 `IUIAutomation` 没做，`windows_control` 的行为与性能
-  维持原样。它是后台语义动作的首选，但不是「必需项」，先用消息通道兜住坐标类动作。
+- UIA 使用常驻 PowerShell STA 进程，树节点有 `element_id`，版本 `rev` 在读树时更新。后续默认返回差分。`[computer_use] uia_worker=false` 或 `OMNICRAWL_UIA_ONESHOT=1` 切换到一次性入口，此时按名称或自动化 ID 操作。
   UIA 摘要/树节点带 `has_focus`（`tree` 行里写作 `focused`）：多标签浏览器的每个标签页
   document 都在树里且都 `offscreen=false`，只有持有键盘焦点的那个是当前画面。
 
 **校验与批处理（P3）**——`lease.rs` + `input.rs` + `batch.rs` / `batch_plan.rs` / `batch_run.rs`：
 
-- `verify`（`windows_input`，缺省 true）：动作前取目标窗口像素指纹（FNV 抽样），动作后
-  `wait_for_change(280ms)`，结果写 `verified`。指纹只用于「有没有变」，不用于比对具体内容；
-  取不到 before 帧时写 `verified: null`（例如 GPU 自绘窗口），不假装成功。
+- 输入、激活与批处理默认 `observe=status`，`image` 开启自动确认图，`none` 关闭自动观察。显式 `shot` 保留。分块比较覆盖每块 32×32 的所有像素，`verified` 只表示变化，缺少可信帧时为 null。`settle_ms` 默认 2000，稳定等待报告 `settled` 与 `waited_ms`。
 - `background_input` 能力位按 `cross_session` / `cloaked` / `higher_integrity` 判负；
   「窗口不可见」不再算阻断（发消息不需要它可见，测试窗口本身就是不可见的）。
 - 结果额外写 `input="message"`、`window`、`foreground_changed`、`elapsed_ms`；
@@ -81,7 +77,7 @@
 PrintWindow 取帧非空白（`captures_a_real_window`）与消息真的进入目标队列
 （`messages_reach_a_real_window_queue`）。
 
-**明确没做**：WGC、原生 IUIAutomation、`SHQueryUserNotificationState` 全屏共存策略
+**明确没做**：原生 IUIAutomation、`SHQueryUserNotificationState` 全屏共存策略
 （P4 剩余项）、反作弊拒绝清单、L1 `CreateDesktop` / L2 会话隔离。
 所以「前台跑独占全屏游戏时的表现」只有 L0 保证（不抢前台、不动光标、PrintWindow 取帧），
 没有针对 DWM 旁路的额外降级。
@@ -116,8 +112,8 @@ chromium.exe / msedgewebview2.exe` → `browser`；其余 `generic`。窗口标�
 
 **执行路由**：`windows_control` 的 `strategy` 取 `auto|uia|office|browser`。
 
-- `auto`：UIA 动作走 UIA；`get_value` / `set_value + cell` 走 Office COM；`browser_*` 走 DevTools。
-- `get_value` 只接受 `cell`，不提供 UIA 等价动作，所以 Office 失败就报错，不静默回退。
+- `auto`：UIA 动作走 UIA；`get_value + cell` / `set_value + cell` 走 Office COM；`browser_*` 走 DevTools。
+- `get_value` 带 `cell` 时走 Office，否则按 UIA 控件定位读取 `state.value`。
 - `set_value + cell` 在 `auto` 下先试 Office COM；目标不是 Office、或 COM 失败且同时给了 UIA 定位条件时，
   回退 UIA 并在结果里写 `attempts`。
 - `strategy=office` 只允许 Excel/WPS 单元格动作；`strategy=browser` 只允许 `browser_*`；
