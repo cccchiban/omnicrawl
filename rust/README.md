@@ -1,15 +1,13 @@
 # Rust 内核工程
 
-OmniCrawl 的 Rust 内核从这里起步，目标是两件事：
+导航：[项目总览](../README.md) · [全仓库文档索引](../docs/README.md) · [npm 启动器指南](../packages/cli/README.md)
 
-1. 能把核心内核编到嵌入式 Linux 上跑（musl 静态二进制，不带 CPython 运行时）；
-2. 给 TypeScript 插件生态留出稳定、版本化的进程边界（插件侧继续走 NDJSON JSON-RPC，
-   安全裁决留在内核，不下放给插件）。
+这个工作区包含协议内核、模型运行时、宿主、终端界面和本地服务。内核可编译为嵌入式 Linux 使用的 musl 静态二进制。宿主通过[协议 v1](docs/protocol-v1.md) 与内核交换 NDJSON 格式的 JSON-RPC 消息。
 
-当前落地三层内核：**协议内核层**（Provider 无关的消息块、工具调用、流事件与归并）、
-**回合循环**（模型回复 → 整批工具观察 → 下一次模型请求）、**Provider 运行时**
-（请求体组装、分片与 SSE 负载 → 内核流事件、用量归一化），外加**宿主桥接**（协议 v1 的
-NDJSON 帧、版本协商与事件/命令映射）。四者都是纯逻辑、无 I/O、零 Python 依赖，可单独单测。
+- `omnicrawl-protocol` 定义消息块、工具调用和流事件，负责归并流式回复。
+- `omnicrawl-core` 管理模型请求、工具批次与回合循环。
+- `omnicrawl-llm` 构建请求、处理 HTTP 传输与 SSE 流，并统一用量统计。
+- `omnicrawl-ipc` 处理帧编解码、版本协商和事件映射。
 
 ## 目录
 
@@ -28,7 +26,7 @@ rust/
 │   ├── src/types.rs                        # 循环的数据契约（工具调用/结果、回复、预算、错误）
 │   ├── src/runner.rs                       # 模型循环执行器与注入式时钟
 │   ├── tests/turn_loop_parity.rs           # 冻结对照契约测试
-│   ├── tests/fixtures/turn_loop_parity.json# 冻结的对照数据集
+│   ├── tests/fixtures/turn_loop_parity.json # 冻结的对照数据集
 │   └── README.md                           # 状态转移清单、边界与已知差异
 ├── crates/omnicrawl-llm/                   # Provider 运行时 crate（含 HTTP 传输）
 │   ├── src/openai_chat.rs                  # 分片归并、参数完整性、首选项
@@ -68,10 +66,9 @@ rust/
 ├── crates/omnicrawl-controllers/           # Agent 控制器域（判定、校验、文案、预算）
 │   ├── src/shared.rs                       # 常量表、整数配置校验、未知工具/超时文案、哈希名反查
 │   ├── src/settings.rs                     # 审批模式/推理强度归一化、压缩阈值换算、工具与 SubAgent 开关校验
-│   ├── src/control.rs                      # 插件状态文案、退出收尾动作、关闭/停用前的排空决策
+│   ├── src/control.rs                      # 会话收尾、关闭或停用子代理前的排空决策
 │   ├── src/approval.rs                     # 审批归属、shell 分流、git 风险分级、删除意图、审查结论解析
 │   ├── src/advisor.rs                      # 顾问可用性、消息分支、工具清单、结果信封
-│   ├── src/plugins.rs                      # Hook fail-closed 判定、拒绝事实与文案、分发结局
 │   ├── src/tool_args.rs                    # 工具名/参数名归一化、参数投影、Schema 压缩与校验、结果信封
 │   ├── src/tool_catalog.rs                 # 工具目录与注册规则
 │   ├── src/context_compaction/             # Token 估算、回合预算测量、压缩批次、触发决策、摘要校验、投影
@@ -108,27 +105,26 @@ rust/
 │   └── README.md                           # 模块对映、与界面/API 的边界、已知差异
 ├── crates/omnicrawl-tui/                   # 全屏终端工作台（协议 v1 的 Rust 宿主前端）
 │   ├── src/main.rs                         # 二进制入口：选内核、握手、进出全屏、事件循环
-│   ├── src/app.rs                          # 接线层：内核帧 ↔ 状态机 ↔ 写回内核
+│   ├── src/app/                            # 内核帧、界面状态与输入事件处理
 │   ├── src/state.rs                        # 界面状态机：消息记录、输入框、遥测
 │   ├── src/ui/                             # 渲染：HUD、消息流、输入框、面板
 │   └── README.md                           # 本阶段边界与尚未实现清单
-├── crates/omnicrawl-connectors/            # 消息平台连接器（Telegram Bot 与飞书自建应用）
+├── crates/omnicrawl-connectors/            # 消息平台连接器（Telegram、飞书、QQ 与 MQTT）
 │   ├── src/agent.rs                        # 连接器 ↔ 宿主边界：回合事件、驱动 trait、确认/提问桥
 │   ├── src/telegram/                       # 配置、分段与裁剪、文件接收、更新路由、Bot API、轮询服务
 │   ├── src/feishu/                         # 配置、文本、卡片渲染、资源、去重、时间线条目
+│   ├── src/qqbot/                          # QQ 机器人配置、网关、绑定与消息收发
+│   ├── src/mqtt/                           # 遥测窗口、规则、动作表与 MQTT 会话
 │   ├── src/autostart.rs                    # 自动启动监督器：配置探测、子进程拉起、单例锁、退出回收
-│   ├── tests/*_parity.rs                   # 冻结对照契约测试
 │   ├── tests/autostart_process.rs          # 真子进程测试（拉起 → 采集日志 → 连后代回收 → 锁释放）
-│   └── README.md                           # 模块分工、对照工作流、尚未移植清单
-├── crates/omnicrawl-extensions/            # 扩展子系统（插件模型与注册表、Hook 分发、Skill、安装器）
-│   ├── src/models.rs                       # Hook 表与策略、manifest 解析、JSON Patch、Handler 排序
-│   ├── src/registry.rs                     # 注册表读写、user/project 合并、执行计划与 replaces 解析
-│   ├── src/skill.rs                        # Skill 校验、frontmatter 解析、扫描与匹配、渐进式披露
-│   ├── src/protocol.rs                     # Worker NDJSON JSON-RPC 客户端与环境变量白名单
-│   ├── src/manager.rs                      # HookDispatcher / PluginManager / PluginRuntime
-│   ├── src/install.rs                      # npm 安装、本地包、启停、卸载、回滚、doctor
-│   ├── tests/extensions_parity.rs          # 冻结对照契约测试（23 组）
-│   └── README.md                           # 模块分工、已知差异、尚未纳入对照的面
+│   └── README.md                           # 模块分工、对照工作流与已知差异
+├── crates/omnicrawl-extensions/            # Skill 子系统（发现、索引、匹配与渐进式披露；插件子系统已移除）
+│   ├── src/skill.rs                        # Skill 校验、frontmatter 解析、扫描与匹配
+│   ├── src/bm25.rs                         # Skill 索引的 BM25 检索打分
+│   ├── src/path.rs                         # 路径解析与用户主目录辅助
+│   ├── tests/skill_discovery.rs            # 发现、作用域优先级与冲突诊断
+│   ├── tests/skill_bm25_search.rs          # BM25 检索与截断行为
+│   └── README.md                           # 模块分工、边界与已知差异
 ├── crates/omnicrawl-tts/                   # 语音合成：云服务（OpenAI audio/speech 与 Gemini TTS）
 │   ├── src/openai.rs                       # OpenAI audio/speech 的请求与响应
 │   ├── src/gemini.rs                       # Gemini TTS 的 generateContent 与 base64 音频解码
@@ -171,15 +167,14 @@ rust/
 │   ├── tests/isolation_git_roundtrip.rs    # 真 git 集成测试（worktree 往返、复用、local 镜像、收尾摘要）
 │   ├── tests/connector_lock_process.rs     # 真文件锁与真进程测试（同进程互斥、跨进程互斥、持有者退出后接管）
 │   └── README.md                           # 模块对映、四层门禁、实现差异、尚未移植的同包模块
-├── crates/omnicrawl-entry/                 # 统一启动入口（`entry.py` 路由 + `cli.py` 插件 CLI）
-│   ├── src/main.rs                         # 二进制 `omnicrawl-host`：help/version、kernel/api/TUI 子进程路由与退出码传播
-│   ├── src/cli.rs                          # `plugin ...`：参数面、作用域解析、十个子命令与退出码阶梯
-│   ├── src/startup.rs                      # 启动编排：首次配置与诊断、Node/插件探测、连接器自动启动与子进程形状
+├── crates/omnicrawl-entry/                 # 统一启动入口（`omnicrawl-host`）
+│   ├── src/main.rs                         # 子进程路由（TUI / api / decision / fetch / trigger / dream / connector / tray / kernel）与退出码传播
+│   ├── src/startup.rs                      # 启动编排：首次配置与诊断、连接器自动启动与子进程形状
 │   ├── src/channel_setup.rs                # 首次配置的渠道向导（行式，复用配置域的原子写与校验）
-│   ├── tests/plugin_cli_parity.rs          # 冻结对照契约测试（参数面 44 例 + 作用域 10 例 + 退出码）
-│   └── README.md                           # 已迁移 / 尚未迁移、参数面差异、验证边界
+│   └── README.md                           # 入口职责、启动顺序与验证边界
 ├── docs/protocol-v1.md                     # 协议 v1 规格（方法、负载、错误、版本）
-└── docs/python-free-build.md               # 纯 Rust 构建环境要求（交叉编译）
+├── docs/python-free-build.md               # 纯 Rust 构建环境要求（交叉编译）
+└── docs/fetch-context-options.md           # 抓取引擎与上下文档位核实记录
 ```
 
 ## 构建与验证
@@ -233,9 +228,9 @@ Rust 实现必须复现的逐字段结果（部分用例是字节级比对，键
 cd rust && cargo test
 ```
 
-即可全量校验，不依赖任何外部运行时。77 份 fixture 覆盖协议编解码、回合循环、四路 Provider 的
+即可运行工作区测试。对照数据覆盖协议编解码、回合循环、各 Provider 的
 请求构建/流解析/用量与错误分类、会话模型与存储、连接器、Agent 控制器、扩展层、MCP、配置对话、
-工作区隔离与临时目录、插件 CLI、TTS 与 TUI 工具面。各 crate 的覆盖范围与已知差异写在对应
+工作区隔离与临时目录、Skill、TTS 与 TUI 工具面。各 crate 的覆盖范围与已知差异写在对应
 `crates/<name>/README.md` 里。
 
 改动了被测实现却让 fixture 失配时，先确认是**实现回归**还是**契约本身要更新**：前者改实现，
@@ -269,37 +264,23 @@ cd rust && cargo test
 
 `crates/omnicrawl-cli` 产出 `omnicrawl` 二进制：在 stdin/stdout 上跑协议 v1，自己持有 `omnicrawl-core`
 的回合循环，把两个宿主端口经协议外发——`tool.batch` 交宿主执行、`model.reply` 由宿主代答模型。
-npm 侧分发骨架在 `packages/cli`（启动器 + 三个平台分包）。
+npm 侧分发骨架在 [`packages/cli`](../packages/cli/README.md)（启动器 + 五个平台分包）；在仓库根目录执行：
 
 ```bash
+cd rust
 cargo build --release -p omnicrawl-cli
-node packages/cli/scripts/prepare.mjs        # 暂存发布产物到 dist/npm
-npm test -w @omnicrawl/cli                   # e2e：启动器 + 真二进制 + 协议 v1
+cd ..
+npm test -w omnicrawl-cli                    # e2e：启动器 + 真二进制 + 协议 v1
 ```
 
-## 后续 crate 规划
+## 宿主与内核的协作
 
-**协议 v1 与内核进程均已落地**（`docs/protocol-v1.md`、`crates/omnicrawl-ipc`、`crates/omnicrawl-cli`）；
-插件侧按用户决策改用 Cordis 本体，宿主骨架在 `packages/plugin-host`（不再自研插件框架）；npm 分发骨架在
-`packages/cli`（启动器 + 三个平台分包，发布产物由 `scripts/prepare.mjs` 暂存到 `dist/npm`）。继续推进：
-`packages/plugin-host` 已接上协议 v1（`tool.batch` 的宿主对端、钩子挂到回合事件）；`omnicrawl-llm` 的
-请求构建、传输与回合运行已落地，内核自带 runtime 已接上（见下文），会话落盘与压缩触发也已在内核侧。
-分发路线见工作日志「分发路线与内核宿主边界决策」：主程序最终走 npm，内核与宿主的边界以
-「进程 + NDJSON JSON-RPC / 平台二进制」为一等公民，PyO3 内联不再是路线图项。
+`omnicrawl-host` 负责首次配置、启动诊断和连接器的启动与回收。渠道向导见 [`channel_setup.rs`](crates/omnicrawl-entry/src/channel_setup.rs)。
+[宿主提示词模块](crates/omnicrawl-host/src/prompt.rs)将模板、AGENTS.md、Skill 索引、模式区块和上下文消息组装为 `initialize.model` 中的 `system_prompt` 与 `context_messages`。切换模式时，宿主通过 `session.settings` 下发设置。
 
-**启动编排已脱离 Python**：`omnicrawl-host` 的默认路由自己跑首次配置与渠道向导
-（`crates/omnicrawl-entry/src/channel_setup.rs`）、Node/插件启动诊断、连接器自动启动与退出回收；
-提示词装配（模板 / AGENTS.md / Skill 索引 / 模式区块 / 上下文消息）在
-`crates/omnicrawl-host/src/prompt.rs`，经 `initialize.model.{system_prompt,context_messages}`
-进入真实请求路径，模式切换（`/plan`）经 `session.settings` 即时下发。
-npm 平台包的宿主载荷也换成 Rust 产物：`packages/cli/scripts/build-host.mjs` 默认走
-`cargo build --release`（宿主 + 内核 + TUI + API + MCP Server + 模板），
-`--target <三元组>` 指到交叉目标并让产物目录跟三元组走（Windows 侧 CI 会传它，产物与内核同处）。
-旧的 `--legacy-python` PyInstaller 冻结路径已随「彻底脱离 Python 宿主」删除
-（`packaging/pyinstaller/` 一并移除）：构建期不再需要 Python。Linux 侧宿主载荷原先只能构建原生 gnu 目标
-（`omnicrawl-tts → ort-sys` 没有 musl 预编译库）。TTS 改成云服务后该阻碍已消失：
-`omnicrawl-tts` 只剩 HTTP 与音频 I/O（`ureq` + `serde_json` + `base64`），`ort` 与
-`espeakng-sys` 都已移出依赖树，musl 宿主载荷不再受阻（详见 `docs/python-free-build.md` 第 7 节）。
+[扩展模块](crates/omnicrawl-extensions/README.md)负责 Skill 发现与检索。旧版插件子系统已移除。
+
+npm 发布时，`packages/cli/scripts/build-host.mjs` 构建并装配宿主，`packages/cli/scripts/prepare.mjs` 生成平台包和启动器。平台矩阵、`--target` 与 `--platform` 的用法见 [npm 启动器指南](../packages/cli/README.md)。
 
 `omnicrawl-llm` 与内核接线都已落地：宿主在 `initialize` 里给出可选的 `model` 块，内核就自己发模型请求，
 增量经 `turn.delta` / `turn.reasoning_delta` / `turn.token_usage` 外发，重试与文案按 `request_retry_count`
@@ -352,16 +333,7 @@ Provider 实现与出网脱敏装饰器都从这里换入。
 `recall_session_evidence` 也已在核心里闭环：内核自己持有会话时，这个「只读当前会话」的工具由内核
 直接作答（读转录 + `archive/compacted/` 归档 + 摘要授权校验），不占用宿主的 `tool.batch`。
 
-`omnicrawl-controllers` 已覆盖判定层与回合接线：`agent/controllers/` 的判定层（`shared`、`approval`、
-`undo`、`workspace`、`memory`、`settings`、`control`、`advisor`、`plugins`、`tool_args`、`tool_catalog`、`context_compaction`，以及
-`tools/` 的 `output`／`compression`／`building`）已落地并有 825 例对照；回合计线（`src/turn/turn_loop.rs`）已把宿主的模型请求与工具批次接到 `omnicrawl-core` 的循环，并把过程报告接到 `omnicrawl-ipc` 的回调面；setter 事务与资源关闭、`approval` 编排段、
-插件 Runtime 与顾问模型面、`_build_tools` 工具表构建、`turn/compaction` 与 `turn/loop.py` 的编排壳（依赖
-`agent/context_compaction/`）、`subagents/*` 依赖 `toolkit`／`session`／`core`／
-`context_compaction` 的既有实现，随后续批次收口。
-
-模型这条链上还剩两件宿主侧的事：
-把真实的 Provider 配置（Python 侧的 models 配置 / 启动器）接进 `initialize.model`，
-以及全部宿主迁移后让 `model.reply` 退役。
+[控制器](crates/omnicrawl-controllers/README.md)负责审批、撤销、工作区切换、工具参数校验和上下文预算等决策。宿主负责组织工具执行、处理确认请求和释放资源。模型配置通过 `initialize.model` 传给内核，未提供配置时可经 `model.reply` 由宿主代答。
 
 ## 全屏终端工作台：`omnicrawl-tui`
 
@@ -369,13 +341,9 @@ Provider 实现与出网脱敏装饰器都从这里换入。
 渲染内核通知（HUD、消息流、思考段、工具卡）、把输入与审批/提问决定回给内核。
 它按「判定留内核、渲染与交互留宿主」分工，因此同一个内核可以同时被启动器、连接器与 TUI 驱动。
 
-已落地：HUD、消息流、输入框、审批面板、提问面板、任务清单、取消/退出收尾，以及**工作区工具执行体**——
-`read` / `write_file` / `Edit_file` / `bash` / `powershell` / `list` / `find` / `grep` / `git` / `monitor` 十个工具按
-既定语义实现（保护路径、行窗口与 footer、count 语义、行尾风格、文件锁 + 原子写、显式解释器与超时回收、
-ripgrep 同族的遍历与忽略规则、git argv 直调与有界输出、后台命令的环形缓冲与游标轮询），
-并由工具表生成 `initialize.model.tools` 声明；工具表、参数归一化与 Schema 校验复用 `omnicrawl-controllers`，
-声明与行为由冻结契约钉住（`tests/workspace_tools_parity.rs`、`tests/search_tools_parity.rs`）。
-审批语义沿用 manual 分支：只对 shell 命令与非只读 git 操作确认。
+TUI 展示消息流、输入框、审批与提问面板、任务清单，并处理取消与退出。宿主根据[工具注册表](crates/omnicrawl-host/src/tools/registry.rs)生成 `initialize.model.tools` 声明，参数归一化与 Schema 校验由 `omnicrawl-controllers` 提供。
+
+工作区文件操作使用 `read`、`write_file` 和 `Edit_file`。通过 `bash` 或 `powershell` 运行 `rg` 检索文件与文本，运行 `git` 查看版本状态。`monitor` 管理后台命令并按游标读取增量输出。Windows 随包分发的 `rg.exe` 见 [ripgrep 说明](assets/rg/README.md)。
 
 界面层按目录对映既有设计：渲染侧已落 `difflib`（`SequenceMatcher` 等价）、`tool_diff`、`widgets`、
 `markdown`、`welcome_logo`、`logo_anim` 与 `latex`（LaTeX → Unicode 近似文本，含 `split_blocks` / `has_block_formula`），
@@ -399,8 +367,4 @@ ripgrep 同族的遍历与忽略规则、git argv 直调与有界输出、后台
 `conform_tool_names` 换成合法名、拿回调用后再还原成内部原名（宿主工具表、审批、审计、
 转录与界面看到仍是原名；Python 侧未收敛，见 `crates/omnicrawl-cli/README.md`）。
 身份指纹与 Python 逐字节对齐，见 `crates/omnicrawl-tui/README.md`。
-工具执行体本身（`read_image`、`web_search`、`fetcher`、
-`image_gen`、`tts_synthesize`、工作日志、记忆、Windows 桌面、`advisor`）已在
-`omnicrawl-host/src/tools/` 落地，缺口在 `crates/omnicrawl-host/README.md` 与本文件的
-`crates/omnicrawl-tui/README.md` 里逐项列出。
-边界与缺口清单见 `crates/omnicrawl-tui/README.md`；Python 侧 Textual 工作台在迁移完成前仍在服役。
+图像、搜索、语音、记忆和桌面等工具的实现见[宿主指南](crates/omnicrawl-host/README.md)。界面行为与快捷键见 [TUI 指南](crates/omnicrawl-tui/README.md)和 [Windows 桌面端指南](../desktop/README.md)。
