@@ -110,60 +110,59 @@ pub fn build_index_entry_from_events(
     };
 
     let active_events = active_session_events(events);
-    let title = session_title_from_events(&active_events, DEFAULT_TITLE);
-    let message_count = active_events
-        .iter()
-        .filter(|event| MESSAGE_EVENT_TYPES.contains(&event.event_type.as_str()))
-        .count() as u64;
-
-    // 工作区取最后一次落点：`session_started` 是起点，运行中的 `workspace_switched`
-    // （payload `{from, to}`）把会话搬到新根，索引必须跟着走，否则「恢复会话跟随它所属
-    // 工作区」会退回起点根。
-    let mut workspace_root = String::new();
-    let mut archived_at: Option<DateTime<Utc>> = None;
-    for event in &active_events {
-        let candidate = match event.event_type.as_str() {
-            "session_started" => event.payload.get("workspace_root").and_then(Value::as_str),
-            "workspace_switched" => event.payload.get("to").and_then(Value::as_str),
-            _ => None,
-        };
-        if let Some(workspace) = candidate {
-            if !workspace.trim().is_empty() {
-                workspace_root = workspace.trim().to_string();
+    let mut archived_at = None;
+    if normalized_path.starts_with(ARCHIVE_PATH_PREFIX) {
+        for event in &active_events {
+            match event.event_type.as_str() {
+                "session_archived" => archived_at = Some(event.created_at),
+                "session_unarchived" => archived_at = None,
+                _ => {}
             }
         }
-        if event.event_type == "session_archived" {
-            archived_at = Some(event.created_at);
-        } else if event.event_type == "session_unarchived" {
-            archived_at = None;
-        }
+        archived_at.get_or_insert(last_event.created_at);
     }
-
-    if normalized_path.starts_with(ARCHIVE_PATH_PREFIX) {
-        if archived_at.is_none() {
-            archived_at = Some(last_event.created_at);
-        }
-    } else {
-        // 活跃目录中的文件视为未归档，即使历史中出现过归档事件。
-        archived_at = None;
-    }
-
-    if workspace_root.is_empty() {
-        workspace_root = UNKNOWN_WORKSPACE.to_string();
-    }
-
-    Ok(SessionIndexEntry {
+    let mut entry = SessionIndexEntry {
         session_id: normalized_id,
-        title,
-        workspace_root,
+        title: String::new(),
+        workspace_root: String::new(),
         path: normalized_path,
         created_at: events[0].created_at,
         updated_at: last_event.created_at,
         event_count: events.len() as u64,
-        message_count,
+        message_count: 0,
         last_event_type: last_event.event_type.clone(),
         archived_at,
-    })
+    };
+    update_active_fields(&mut entry, &active_events);
+    Ok(entry)
+}
+
+pub(crate) fn update_active_fields(entry: &mut SessionIndexEntry, active: &[crate::SessionEvent]) {
+    entry.title = session_title_from_events(active, DEFAULT_TITLE);
+    entry.message_count = active
+        .iter()
+        .filter(|event| MESSAGE_EVENT_TYPES.contains(&event.event_type.as_str()))
+        .count() as u64;
+    entry.workspace_root = active
+        .iter()
+        .rev()
+        .find_map(|event| {
+            let (key, switched) = match event.event_type.as_str() {
+                "session_started" => ("workspace_root", false),
+                "workspace_switched" => ("to", true),
+                _ => return None,
+            };
+            let workspace = event.payload.get(key)?.as_str()?.trim();
+            if workspace.is_empty() {
+                return None;
+            }
+            Some(if switched {
+                crate::store::resolve_path_text(workspace)
+            } else {
+                workspace.to_string()
+            })
+        })
+        .unwrap_or_else(|| UNKNOWN_WORKSPACE.to_string());
 }
 
 /// 比较现有索引条目与从转录重建的期望值，按 Python 的检查顺序返回诊断列表。

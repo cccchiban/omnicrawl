@@ -32,7 +32,7 @@ use crate::naming::{
     clean_title, new_session_id, normalize_relative_file_path, normalize_session_id,
     EMPTY_SESSION_EVENT_TYPES,
 };
-use crate::projection::active_session_events_owned;
+use crate::projection::{active_session_events_owned, TURN_UNDONE_EVENT_TYPE};
 use crate::prompt_history::PromptHistoryStore;
 use crate::records::{
     read_session_events_with_diagnostics as read_events_with_diagnostics, SessionEventReadResult,
@@ -204,6 +204,7 @@ impl SessionStore {
             as_object(payload),
             None,
             now,
+            None,
         )?;
 
         Ok(CreatedSession {
@@ -225,7 +226,7 @@ impl SessionStore {
     ) -> Result<SessionEvent, SessionStoreError> {
         let _access = self.exclusive_write()?;
         self.ensure()?;
-        self.append_event_locked(session_id, event_type, payload, parent_id, now)
+        self.append_event_locked(session_id, event_type, payload, parent_id, now, None)
     }
 
     fn append_event_locked(
@@ -235,6 +236,7 @@ impl SessionStore {
         payload: Map<String, Value>,
         parent_id: Option<&str>,
         now: DateTime<Utc>,
+        undo_plan: Option<&SessionUndoPlan>,
     ) -> Result<SessionEvent, SessionStoreError> {
         let session_id = normalize_session_id(session_id)?;
         let mut entries = self.load_entries()?;
@@ -246,13 +248,28 @@ impl SessionStore {
         )?);
         let event = SessionEvent::create(&session_id, event_type, payload, parent_id, now)?;
 
-        let path = self.session_path(&entries[index].path)?;
+        let entry = &mut entries[index];
+        let path = self.session_path(&entry.path)?;
+        if event.event_type == TURN_UNDONE_EVENT_TYPE {
+            let mut active = active_session_events_owned(read_events_from_path(&path)?);
+            if let Some(plan) = undo_plan {
+                let current = build_undo_plan(&session_id, &active)?;
+                if current.event_ids != plan.event_ids {
+                    return Err(SessionStoreError::new(
+                        "最近一轮在回退期间发生变化，已取消回退。",
+                    ));
+                }
+            }
+            let hidden = crate::projection::hidden_event_ids(std::slice::from_ref(&event));
+            active.retain(|item| !hidden.contains(&item.event_id));
+            crate::consistency::update_active_fields(entry, &active);
+        }
+        update_entry_after_event(entry, &event);
         let line = format!("{}\n", event.to_json_line());
         append_text_line(&path, &line, self.policy.fsync).map_err(|error| {
             SessionStoreError::new(format!("写入会话转录失败：{}，{error}", path.display()))
         })?;
 
-        update_entry_after_event(&mut entries[index], &event);
         self.save_entries(&entries)?;
         Ok(event)
     }
@@ -490,7 +507,8 @@ impl SessionStore {
             return true;
         }
         if entry.event_count == 0
-            || !EMPTY_SESSION_EVENT_TYPES.contains(&entry.last_event_type.as_str())
+            || (entry.last_event_type != TURN_UNDONE_EVENT_TYPE
+                && !EMPTY_SESSION_EVENT_TYPES.contains(&entry.last_event_type.as_str()))
         {
             // 最后一条是业务事件：不用读转录就能判定不是占位。
             return entry.event_count == 0;
@@ -614,6 +632,7 @@ impl SessionStore {
             as_object(payload),
             None,
             now,
+            None,
         )?;
         let entries = self.load_entries()?;
         let index = self.entry_index(&entries, &session_id)?;
@@ -648,6 +667,7 @@ impl SessionStore {
             as_object(payload),
             None,
             now,
+            None,
         )?;
         let entries = self.load_entries()?;
         let index = self.entry_index(&entries, &session_id)?;
@@ -765,16 +785,6 @@ impl SessionStore {
     ) -> Result<SessionEvent, SessionStoreError> {
         let _access = self.exclusive_write()?;
         self.ensure()?;
-        let session_id = normalize_session_id(&plan.session_id)?;
-        let entries = self.load_entries()?;
-        let index = self.entry_index(&entries, &session_id)?;
-        let active = active_session_events_owned(self.read_events_locked(&entries[index])?);
-        let current = build_undo_plan(&session_id, &active)?;
-        if current.event_ids != plan.event_ids {
-            return Err(SessionStoreError::new(
-                "最近一轮在回退期间发生变化，已取消回退。",
-            ));
-        }
 
         let payload = json!({
             "event_ids": plan.event_ids,
@@ -788,11 +798,12 @@ impl SessionStore {
             "side_effects_reverted": side_effects_reverted,
         });
         self.append_event_locked(
-            &session_id,
-            crate::projection::TURN_UNDONE_EVENT_TYPE,
+            &plan.session_id,
+            TURN_UNDONE_EVENT_TYPE,
             as_object(payload),
             None,
             now,
+            Some(plan),
         )
     }
 
@@ -906,9 +917,7 @@ impl SessionStore {
     pub fn has_session(&self, session_id: &str) -> Result<bool, SessionStoreError> {
         let session_id = normalize_session_id(session_id)?;
         let entries = self.load_entries()?;
-        Ok(entries
-            .iter()
-            .any(|entry| entry.session_id == session_id))
+        Ok(entries.iter().any(|entry| entry.session_id == session_id))
     }
 
     /// 按会话 id 取索引条目；不存在时报「未找到会话」。
@@ -1277,7 +1286,7 @@ fn is_within(path: &Path, root: &Path) -> bool {
 
 /// 把工作区路径规范化成 Python `str(Path(...).resolve())` 的形状：
 /// 绝对化、折叠 `.` 与 `..`、使用平台分隔符。
-fn resolve_path_text(raw: &str) -> String {
+pub(crate) fn resolve_path_text(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -1397,10 +1406,8 @@ mod tests {
     /// 再把记录从索引里删干净（删之前备份索引）。
     #[test]
     fn missing_transcripts_are_hidden_and_pruned() {
-        let root = std::env::temp_dir().join(format!(
-            "omnicrawl-session-prune-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("omnicrawl-session-prune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let store = SessionStore::open(&root);
         store.ensure().expect("会话根应当就绪");
@@ -1423,8 +1430,11 @@ mod tests {
                 .expect("应当能追加用户消息");
         }
         // 模拟用户在磁盘上删掉其中一条会话的转录。
-        fs::remove_file(root.join("sessions").join(format!("{}.jsonl", gone.session_id)))
-            .expect("应当能删转录");
+        fs::remove_file(
+            root.join("sessions")
+                .join(format!("{}.jsonl", gone.session_id)),
+        )
+        .expect("应当能删转录");
 
         let listed = store
             .list_sessions_filtered(&SessionListQuery::default())
@@ -1433,7 +1443,11 @@ mod tests {
             .iter()
             .map(|entry| entry.session_id.as_str())
             .collect();
-        assert_eq!(ids, vec![kept.session_id.as_str()], "被删掉的会话不该列出来");
+        assert_eq!(
+            ids,
+            vec![kept.session_id.as_str()],
+            "被删掉的会话不该列出来"
+        );
         // 列表只读：索引此时还是两条，清理要显式调用。
         assert_eq!(
             store.load_entries().expect("应当能读索引").len(),
@@ -1444,14 +1458,21 @@ mod tests {
         let dropped = store
             .prune_missing_sessions(Utc::now())
             .expect("应当能清理幽灵会话");
-        assert_eq!(dropped, vec![gone.session_id.clone()], "只清掉文件不在的那条");
+        assert_eq!(
+            dropped,
+            vec![gone.session_id.clone()],
+            "只清掉文件不在的那条"
+        );
         assert_eq!(
             store.load_entries().expect("应当能读索引").len(),
             1,
             "索引里只剩还在的那条"
         );
         assert!(
-            !store.prune_missing_sessions(Utc::now()).expect("再清一次应当为空").len()
+            !store
+                .prune_missing_sessions(Utc::now())
+                .expect("再清一次应当为空")
+                .len()
                 > 0,
             "没有幽灵条目时不该再动索引"
         );
@@ -1566,9 +1587,7 @@ mod tests {
             .expect("应当能建会话");
 
         assert!(
-            store
-                .has_session(&talked.session_id)
-                .expect("应当能查会话"),
+            store.has_session(&talked.session_id).expect("应当能查会话"),
             "有内容的会话必须在索引里"
         );
         assert!(
@@ -1597,9 +1616,7 @@ mod tests {
             "从没建过的 id 不算存在"
         );
         assert!(
-            store
-                .has_session(&talked.session_id)
-                .expect("应当能查会话"),
+            store.has_session(&talked.session_id).expect("应当能查会话"),
             "丢掉占位不该波及别的会话"
         );
 

@@ -431,15 +431,24 @@ impl TurnHistoryProjector {
     fn feed_compact_summary(&mut self, event: &SessionEvent) {
         self.flush_tool_group();
         if let Some(Value::Array(items)) = event.payload.get("responses_compaction") {
-            let recent = remaining_event_ids(&event.payload).map(|wanted| self.entries.iter()
-                .filter(|(anchor, _)| wanted.contains(anchor.as_str())).cloned().collect::<Vec<_>>())
+            let recent = remaining_event_ids(&event.payload)
+                .map(|wanted| {
+                    self.entries
+                        .iter()
+                        .filter(|(anchor, _)| wanted.contains(anchor.as_str()))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default();
-            self.entries = vec![(event.event_id.clone(), json!({
-                "role": "assistant", "content": "", "responses_compaction": items,
-                "responses_compaction_model": event.payload.get("responses_compaction_model"),
-                "responses_compaction_base_url": event.payload.get("responses_compaction_base_url"),
-                "responses_compaction_tokens": event.payload.get("responses_compaction_tokens"),
-            }))];
+            self.entries = vec![(
+                event.event_id.clone(),
+                json!({
+                    "role": "assistant", "content": "", "responses_compaction": items,
+                    "responses_compaction_model": event.payload.get("responses_compaction_model"),
+                    "responses_compaction_base_url": event.payload.get("responses_compaction_base_url"),
+                    "responses_compaction_tokens": event.payload.get("responses_compaction_tokens"),
+                }),
+            )];
             self.entries.extend(recent);
             return;
         }
@@ -508,8 +517,15 @@ fn payload_string_ids(value: Option<&Value>) -> Option<BTreeSet<String>> {
 /// 出口处统一按 `tool_call_evicted` 剔除被淘汰的调用——不依赖事件顺序：压缩边界会重选事件，
 /// 若只在流中就地应用，边界之前的标记可能被落下，被淘汰的内容就会在压缩后复活。
 pub fn project_history_messages(events: &[SessionEvent]) -> Vec<ProjectedEntry> {
+    project_selected_events(events, events)
+}
+
+fn project_selected_events<'a>(
+    events: &[SessionEvent],
+    selected: impl IntoIterator<Item = &'a SessionEvent>,
+) -> Vec<ProjectedEntry> {
     let mut projector = TurnHistoryProjector::new();
-    for event in events {
+    for event in selected {
         projector.feed(event);
     }
     let mut entries = projector.take();
@@ -520,47 +536,62 @@ pub fn project_history_messages(events: &[SessionEvent]) -> Vec<ProjectedEntry> 
     entries
 }
 
+fn project_boundary(
+    events: &[SessionEvent],
+    summary: &SessionEvent,
+    before: &[SessionEvent],
+    after: &[SessionEvent],
+    wanted: &BTreeSet<String>,
+) -> Vec<ProjectedEntry> {
+    let retained = before.iter().filter(|event| {
+        event.event_type != "compact_summary" && wanted.contains(event.event_id.as_str())
+    });
+    project_selected_events(
+        events,
+        std::iter::once(summary).chain(retained).chain(after),
+    )
+}
+
 /// 投影整份会话历史，并正确处理压缩边界。
 pub fn project_session_history(events: &[SessionEvent]) -> Vec<ProjectedEntry> {
-    let mut boundary_index: Option<usize> = None;
-    let mut boundary_ids: BTreeSet<String> = BTreeSet::new();
-    for index in (0..events.len()).rev() {
-        if events[index].event_type != "compact_summary" {
-            continue;
-        }
-        if events[index].payload.get("restore_native_history").and_then(Value::as_bool) == Some(true) {
-            let restored: Vec<SessionEvent> = events.iter().filter(|event| {
-                event.event_type != "compact_summary" || (event.payload.get("responses_compaction").is_none()
-                    && event.payload.get("restore_native_history").and_then(Value::as_bool) != Some(true))
-            }).cloned().collect();
-            return project_session_history(&restored);
-        }
-        if let Some(ids) = remaining_event_ids(&events[index].payload) {
-            boundary_index = Some(index);
-            boundary_ids = ids;
-        }
-        break;
-    }
-
-    let Some(boundary_index) = boundary_index else {
+    let Some(index) = events
+        .iter()
+        .rposition(|event| event.event_type == "compact_summary")
+    else {
         return project_history_messages(events);
     };
-
-    // 压缩边界之后的全部事件都是压缩后新增的（恢复指令、后续工具调用、后续最终回复），
-    // 必须完整保留；边界之前只保留摘要声明的保留窗口。
-    let mut selected: Vec<SessionEvent> = vec![events[boundary_index].clone()];
-    selected.extend(
-        events
+    let summary = &events[index];
+    if summary
+        .payload
+        .get("restore_native_history")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let restored: Vec<SessionEvent> = events
             .iter()
-            .enumerate()
-            .filter(|(index, event)| {
-                *index != boundary_index
-                    && event.event_type != "compact_summary"
-                    && (*index > boundary_index || boundary_ids.contains(event.event_id.as_str()))
+            .filter(|event| {
+                event.event_type != "compact_summary"
+                    || (event.payload.get("responses_compaction").is_none()
+                        && event
+                            .payload
+                            .get("restore_native_history")
+                            .and_then(Value::as_bool)
+                            != Some(true))
             })
-            .map(|(_, event)| event.clone()),
-    );
-    project_history_messages(&selected)
+            .cloned()
+            .collect();
+        return project_session_history(&restored);
+    }
+    let Some(wanted) = remaining_event_ids(&summary.payload) else {
+        return project_history_messages(events);
+    };
+    project_boundary(
+        events,
+        summary,
+        &events[..index],
+        &events[index + 1..],
+        &wanted,
+    )
 }
 
 /// 按压缩摘要的保留窗口重建运行期历史消息。
@@ -568,30 +599,13 @@ pub fn project_compaction_boundary_history(
     summary_payload: &Map<String, Value>,
     events: &[SessionEvent],
 ) -> Vec<Value> {
-    let summary_event =
+    let summary =
         projection_only_event("compact_summary", summary_payload).expect("投影专用事件可构造");
-    let messages = |entries: Vec<ProjectedEntry>| {
-        entries
-            .into_iter()
-            .map(|(_, message)| message)
-            .collect::<Vec<Value>>()
+    let entries = match remaining_event_ids(summary_payload) {
+        Some(wanted) => project_boundary(events, &summary, events, &[], &wanted),
+        None => project_selected_events(events, std::iter::once(&summary).chain(events)),
     };
-    let Some(wanted) = remaining_event_ids(summary_payload) else {
-        let mut all = vec![summary_event];
-        all.extend(events.iter().cloned());
-        return messages(project_history_messages(&all));
-    };
-
-    let mut selected = vec![summary_event];
-    selected.extend(
-        events
-            .iter()
-            .filter(|event| {
-                event.event_type != "compact_summary" && wanted.contains(event.event_id.as_str())
-            })
-            .cloned(),
-    );
-    messages(project_history_messages(&selected))
+    entries.into_iter().map(|(_, message)| message).collect()
 }
 
 /// 构造只参与投影、不落盘的临时事件（锚点 id 固定，不会与真实事件冲突）。
@@ -1008,11 +1022,15 @@ mod tool_call_summary_tests {
             json!({"tool": "bash", "tool_call_id": "c0", "ok": true, "output": "过程性探查"}),
         );
         let evicted = event("tool_call_evicted", json!({"evicted_call_ids": ["c0"]}));
-        // 压缩摘要声明的保留窗口**不含**淘汰标记，也不含那两条工具事件。
         let summary = event(
             "compact_summary",
-            json!({"content": "之前的进展", "remaining_event_ids": []}),
+            json!({"content": "之前的进展", "remaining_event_ids": [call.event_id, result.event_id]}),
         );
+        let runtime = project_compaction_boundary_history(
+            &summary.payload,
+            &[call.clone(), result.clone(), evicted.clone()],
+        );
+        assert_eq!(runtime.len(), 1, "压缩时只保留摘要：{runtime:?}");
         let final_reply = event("assistant_message", json!({"content": "结果报告"}));
         let events = vec![call, result, evicted, summary, final_reply];
 
@@ -1069,14 +1087,29 @@ mod native_compaction_tests {
 
     #[test]
     fn replay_preserves_native_items_and_subsequent_messages() {
-        let items = json!([{"type": "compaction", "id": "cmp_test", "encrypted_content": "opaque-bytes"}]);
+        let items =
+            json!([{"type": "compaction", "id": "cmp_test", "encrypted_content": "opaque-bytes"}]);
         let events = vec![
-            projection_only_event("user_message", json!({"content": "旧消息"}).as_object().unwrap()).unwrap(),
-            projection_only_event("compact_summary", json!({
-                "responses_compaction": items, "remaining_event_ids": [],
-                "content": "OpenAI 原生上下文压缩",
-            }).as_object().unwrap()).unwrap(),
-            projection_only_event("user_message", json!({"content": "继续"}).as_object().unwrap()).unwrap(),
+            projection_only_event(
+                "user_message",
+                json!({"content": "旧消息"}).as_object().unwrap(),
+            )
+            .unwrap(),
+            projection_only_event(
+                "compact_summary",
+                json!({
+                    "responses_compaction": items, "remaining_event_ids": [],
+                    "content": "OpenAI 原生上下文压缩",
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap(),
+            projection_only_event(
+                "user_message",
+                json!({"content": "继续"}).as_object().unwrap(),
+            )
+            .unwrap(),
         ];
         let history = project_session_history(&events);
         assert_eq!(history.len(), 2);

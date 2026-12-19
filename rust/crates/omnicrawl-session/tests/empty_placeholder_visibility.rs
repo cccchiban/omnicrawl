@@ -53,6 +53,54 @@ fn the_current_empty_session_stays_listed() {
 }
 
 #[test]
+fn undo_updates_the_index_and_only_hides_empty_sessions() {
+    let root = temp_root("undo");
+    let store = SessionStore::open(&root);
+    let id = store
+        .start_session("D:/work", "项目", Utc::now())
+        .unwrap()
+        .session_id;
+    let append = |kind: &str, text: &str| {
+        let payload = serde_json::json!({"content": text});
+        store
+            .append_event(
+                &id,
+                kind,
+                payload.as_object().unwrap().clone(),
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+    };
+    append("user_message", "第一问");
+    append("assistant_message", "第一答");
+    append("user_message", "第二问");
+    append("turn_cancelled", "取消");
+    store.undo_last_turn(&id, Utc::now()).unwrap();
+    let listed = store.list_sessions_filtered(&query(None)).unwrap();
+    assert_eq!(listed[0].message_count, 2);
+    assert_eq!(listed[0].title, "第一问");
+    assert!(!store.discard_empty_session(&id).unwrap());
+
+    store.undo_last_turn(&id, Utc::now()).unwrap();
+    let listed = store.list_sessions_filtered(&query(Some(&id))).unwrap();
+    assert_eq!(listed[0].event_count, 7);
+    assert_eq!(listed[0].message_count, 0);
+    assert_eq!(listed[0].title, "项目");
+    assert!(store.check_consistency().unwrap().issues.is_empty());
+    assert!(store
+        .list_sessions_filtered(&query(None))
+        .unwrap()
+        .is_empty());
+
+    append("user_message", "重新开始");
+    assert_eq!(store.list_sessions().unwrap()[0].title, "重新开始");
+    store.undo_last_turn(&id, Utc::now()).unwrap();
+    assert!(store.discard_empty_session(&id).unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn the_exception_does_not_leak_to_other_placeholders() {
     let root = temp_root("others");
     let store = SessionStore::open(&root);

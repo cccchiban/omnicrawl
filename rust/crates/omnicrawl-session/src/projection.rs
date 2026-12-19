@@ -43,7 +43,8 @@ pub fn is_turn_abort_placeholder(message: &Value) -> bool {
         return false;
     };
     let trimmed = content.trim();
-    trimmed == INTERRUPTED_TURN_DEFAULT_SUMMARY || trimmed.starts_with(CANCELLED_TURN_SUMMARY_PREFIX)
+    trimmed == INTERRUPTED_TURN_DEFAULT_SUMMARY
+        || trimmed.starts_with(CANCELLED_TURN_SUMMARY_PREFIX)
 }
 
 const RUN_GUARD_PENDING_EVENTS: [&str; 5] = [
@@ -83,7 +84,7 @@ pub fn active_session_events_owned(mut events: Vec<SessionEvent>) -> Vec<Session
 }
 
 /// 收集所有 `turn_undone` 事件声明要隐藏的事件 id。
-fn hidden_event_ids(events: &[SessionEvent]) -> BTreeSet<String> {
+pub(crate) fn hidden_event_ids(events: &[SessionEvent]) -> BTreeSet<String> {
     let mut hidden: BTreeSet<String> = BTreeSet::new();
     for event in events {
         if event.event_type != TURN_UNDONE_EVENT_TYPE {
@@ -815,13 +816,21 @@ mod active_session_events_tests {
     #[test]
     fn owned_filter_matches_the_borrowed_filter() {
         let keep = event("e1", "user_message", serde_json::json!({"content": "问"}));
-        let hidden = event("e2", "assistant_message", serde_json::json!({"content": "答"}));
+        let hidden = event(
+            "e2",
+            "assistant_message",
+            serde_json::json!({"content": "答"}),
+        );
         let undone = event(
             "e3",
             TURN_UNDONE_EVENT_TYPE,
             serde_json::json!({"event_ids": ["e2"]}),
         );
-        let last = event("e4", "assistant_message", serde_json::json!({"content": "再答"}));
+        let last = event(
+            "e4",
+            "assistant_message",
+            serde_json::json!({"content": "再答"}),
+        );
         let events = vec![keep, hidden, undone, last];
 
         let borrowed = active_session_events(&events);

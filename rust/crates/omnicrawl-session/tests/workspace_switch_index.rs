@@ -54,6 +54,39 @@ fn workspace_switched_event_moves_the_index_entry() {
 }
 
 #[test]
+fn undo_keeps_the_switched_workspace_and_its_business_event() {
+    let root = temp_root("undo");
+    let store = SessionStore::open(&root);
+    let id = store
+        .start_session("D:/work/first", "任务", Utc::now())
+        .unwrap()
+        .session_id;
+    for (kind, payload) in [
+        ("workspace_switched", json!({"to": "D:/work/./second"})),
+        ("user_message", json!({"content": "问题"})),
+    ] {
+        store
+            .append_event(
+                &id,
+                kind,
+                payload.as_object().unwrap().clone(),
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+    }
+    let before = store.list_sessions().unwrap().remove(0);
+    store.undo_last_turn(&id, Utc::now()).unwrap();
+    let after = store.list_sessions().unwrap().remove(0);
+    assert_eq!(after.workspace_root, before.workspace_root);
+    assert_eq!(after.message_count, 0);
+    assert!(!store.is_empty_placeholder(&after));
+    assert!(!store.discard_empty_session(&id).unwrap());
+    assert!(store.check_consistency().unwrap().issues.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn rebuild_uses_the_last_workspace() {
     let root = temp_root("rebuild");
     let store = SessionStore::open(&root);
