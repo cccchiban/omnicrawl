@@ -2,31 +2,23 @@
 
 ## 1. 启动与配置
 
-安装依赖：
+安装 `omnicrawl-cli` 后，先运行 `omnicrawl` 完成模型配置。在 `~/.OmniCrawl/config.toml` 中添加或更新 `[api]` 段，将示例令牌替换为自己生成的随机长令牌。
 
-```powershell
-pip install -r requirements.txt
+```toml
+[api]
+bearer_token = "请替换为随机长令牌"
+host = "127.0.0.1"
+port = 8765
+allowed_origins = ["http://localhost:5173"]
+confirmation_timeout_seconds = 300
 ```
 
-推荐在 `config.toml` 中配置 API 段：
+`allowed_origins` 只需列出实际使用的浏览器前端来源。无需跨域访问时可省略该项。模型配置示例见 `config.example.toml` 与 `models.example.toml`。
 
-```yaml
-api:
-  bearer_token: "替换为随机长令牌"
-  host: "127.0.0.1"
-  port: 8765
-  allowed_origins:
-    - "http://localhost:5173"
-  confirmation_timeout_seconds: 300
-```
-
-也可用 JSON 等价写法。完整多模型配置见 `config.example.toml` 与 `models.example.toml`。
-
-令牌也可通过环境变量提供，且优先于配置文件：
+在目标工作区启动服务。
 
 ```powershell
-$env:OMNICRAWL_API_TOKEN = "替换为随机长令牌"
-python -m omnicrawl.api
+omnicrawl api
 ```
 
 服务只接受 `127.0.0.1`、`localhost` 或 `::1`，拒绝 `0.0.0.0`。Token 为空、
@@ -227,10 +219,11 @@ data: {"delta":"你好"}
 
 ## 5. 调用示例
 
-创建任务：
+在另一个 PowerShell 7 终端中创建任务。提示输入令牌时，填写服务端 `[api].bearer_token` 的值。
 
 ```powershell
-$headers = @{ Authorization = "Bearer $env:OMNICRAWL_API_TOKEN" }
+$token = Read-Host 'API 令牌' -MaskInput
+$headers = @{ Authorization = "Bearer $token" }
 $body = @{ message = "分析当前项目结构" } | ConvertTo-Json
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/api/v1/runs -Headers $headers -ContentType application/json -Body $body
 ```
