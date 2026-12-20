@@ -659,7 +659,12 @@ mod tests {
             "{}",
             error.message()
         );
-        git(&repo, &["checkout", "--", "."]);
+        git(&repo, &["add", "dirty.txt"]);
+        let staged = create_session(&repo, "task-000000000002", "HEAD", Some(&parent))
+            .expect_err("仅加入暂存区仍应拒绝");
+        assert!(staged.message().contains("explore"));
+        assert!(staged.message().contains("dirty.txt"));
+        git(&repo, &["reset", "--", "dirty.txt"]);
         let _ = std::fs::remove_file(repo.join("dirty.txt"));
 
         let session =

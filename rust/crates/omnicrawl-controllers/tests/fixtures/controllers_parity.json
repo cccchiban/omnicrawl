@@ -26501,17 +26501,17 @@
       {
         "label": "一行脏",
         "status": " M a.py",
-        "error": "主工作区存在未提交变更，禁止静默创建或应用 worktree。请先提交、暂存或清理后再操作。脏项预览：M a.py"
+        "error": "主工作区存在未提交变更，禁止静默创建或应用 worktree。请先提交或用 git stash -u 收起改动。只读检索可改用 explore。变更预览：M a.py"
       },
       {
         "label": "八行脏",
         "status": " M f0.py\n M f1.py\n M f2.py\n M f3.py\n M f4.py\n M f5.py\n M f6.py\n M f7.py",
-        "error": "主工作区存在未提交变更，禁止静默创建或应用 worktree。请先提交、暂存或清理后再操作。脏项预览：M f0.py;  M f1.py;  M f2.py;  M f3.py;  M f4.py;  M f5.py;  M f6.py;  M f7.py"
+        "error": "主工作区存在未提交变更，禁止静默创建或应用 worktree。请先提交或用 git stash -u 收起改动。只读检索可改用 explore。变更预览：M f0.py;  M f1.py;  M f2.py;  M f3.py;  M f4.py;  M f5.py;  M f6.py;  M f7.py"
       },
       {
         "label": "九行脏",
         "status": " M f0.py\n M f1.py\n M f2.py\n M f3.py\n M f4.py\n M f5.py\n M f6.py\n M f7.py\n M f8.py",
-        "error": "主工作区存在未提交变更，禁止静默创建或应用 worktree。请先提交、暂存或清理后再操作。脏项预览：M f0.py;  M f1.py;  M f2.py;  M f3.py;  M f4.py;  M f5.py;  M f6.py;  M f7.py; ..."
+        "error": "主工作区存在未提交变更，禁止静默创建或应用 worktree。请先提交或用 git stash -u 收起改动。只读检索可改用 explore。变更预览：M f0.py;  M f1.py;  M f2.py;  M f3.py;  M f4.py;  M f5.py;  M f6.py;  M f7.py; ..."
       }
     ],
     "changes": [

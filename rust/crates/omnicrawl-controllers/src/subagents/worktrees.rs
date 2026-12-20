@@ -153,7 +153,7 @@ pub fn dirty_main_tree_error(status_porcelain: &str) -> Option<String> {
         preview.push_str("; ...");
     }
     Some(format!(
-        "主工作区存在未提交变更，禁止静默创建或应用 worktree。请先提交、暂存或清理后再操作。脏项预览：{preview}"
+        "主工作区存在未提交变更，禁止静默创建或应用 worktree。请先提交或用 git stash -u 收起改动。只读检索可改用 explore。变更预览：{preview}"
     ))
 }
 
