@@ -124,7 +124,8 @@ pub fn session_badge_text(
     text.push(model.trim(), &value_style);
     text.push(" * ", TEXT_MUTED);
     text.push("THINKING ", TEXT_MUTED);
-    text.push(&reasoning_effort.trim().to_uppercase(), &value_style);
+    let effort = reasoning_effort.trim().to_uppercase();
+    text.push(if effort.is_empty() { "DEFAULT" } else { &effort }, &value_style);
     text.push(" APPROVAL ", TEXT_MUTED);
     text.push(&approval_code(approval_mode), &value_style);
     text.push(" MCP ", TEXT_MUTED);
@@ -272,6 +273,15 @@ mod tests {
         assert!(badge("人工确认").contains("APPROVAL MAN"));
         assert!(badge("完全自动批准").contains("APPROVAL AUTO"));
         assert!(badge("-1").contains("MCP 0"), "负数按 0 显示");
+    }
+
+    #[test]
+    fn badge_preserves_links_when_effort_is_unset() {
+        let badge = session_badge_text("m", " ", "manual", 0);
+        assert_eq!(badge.plain(), "m * THINKING DEFAULT APPROVAL MAN MCP 0");
+        let segments = badge_segments(&badge);
+        assert_eq!(segments.len(), BADGE_SEGMENT_COUNT);
+        assert_eq!(segments[3].link, BadgeLink::Mcp);
     }
 
     #[test]

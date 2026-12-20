@@ -418,29 +418,26 @@ fn normalize_screenshot_path(raw: &str, workspace: Option<&std::path::Path>) -> 
     let Some(workspace) = workspace else {
         return slash;
     };
-    let path = std::path::Path::new(trimmed);
-    if path.is_absolute() {
+    let native = slash.replace('\\', std::path::MAIN_SEPARATOR_STR);
+    let path = std::path::Path::new(&native);
+    let windows_drive = slash.as_bytes().get(1..3) == Some(b":\\");
+    if path.is_absolute() || windows_drive {
         if path.is_file() {
             return match path.strip_prefix(workspace) {
                 Ok(relative) => relative.to_string_lossy().to_string(),
-                Err(_) => slash,
+                Err(_) => native,
             };
         }
         // 绝对路径不存在：按 `.omnicrawl` 后缀在工作区里找同一份文件。
-        let lower = slash.to_lowercase();
+        let lower = slash.to_ascii_lowercase();
         if let Some(index) = lower.find("\\.omnicrawl\\") {
-            let relative = &slash[index + 1..];
+            let relative = &native[index + 1..];
             if workspace.join(relative).is_file() {
                 return relative.to_string();
             }
         }
-        return slash;
     }
-    // 相对路径按 `read_image` 的口径绑工作区，而不是进程当前目录。
-    if workspace.join(trimmed).is_file() {
-        return trimmed.replace('/', "\\");
-    }
-    slash
+    native
 }
 
 /// 一次桌面子回合的结果：线程里产出，主线程据此投影给模型。
@@ -828,7 +825,7 @@ mod tests {
         let relative = ".omnicrawl\\.agent_tmp\\images\\shot.png";
         let paths = vec![bogus.to_string(), relative.to_string()];
         let normalized = normalize_screenshot_paths(&paths, Some(&workspace));
-        assert_eq!(normalized, vec![relative.to_string()]);
+        assert_eq!(normalized, vec![image.strip_prefix(&workspace).unwrap().to_string_lossy()]);
         assert!(
             workspace.join(&normalized[0]).is_file(),
             "归一后的路径必须真的是父代理能读到的文件"
