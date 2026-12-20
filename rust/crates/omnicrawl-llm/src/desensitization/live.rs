@@ -325,6 +325,14 @@ impl TurnSink for ForwardingSink<'_, '_, '_> {
         self.forward(&event)
     }
 
+    fn request_stream_usage(&self) -> bool {
+        self.sink.request_stream_usage()
+    }
+
+    fn on_wire_reply(&mut self, reply: &ModelReply, meta: &crate::ResponseMeter) {
+        self.sink.on_wire_reply(reply, meta);
+    }
+
     /// 取消语义必须透传：外层（界面 / 回合注册表）停流时内层要立刻看见。
     fn cancelled(&self) -> bool {
         self.sink.cancelled()

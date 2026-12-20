@@ -32,6 +32,10 @@ struct StubServer {
 
 impl StubServer {
     fn spawn(body: &'static str) -> Self {
+        Self::respond_with(move |_| (200, body.to_owned()))
+    }
+
+    fn respond_with(response: impl Fn(usize) -> (u16, String) + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("无法监听回环端口");
         let addr = listener.local_addr().expect("无法取本地地址");
         let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -44,8 +48,9 @@ impl StubServer {
                 if let Ok(value) = serde_json::from_str::<Value>(&raw) {
                     recorded.lock().expect("记录锁").push(value);
                 }
+                let (status, body) = response(recorded.lock().expect("记录锁").len());
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
+                    "HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
                      Connection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -229,6 +234,67 @@ fn methods(frames: &[Value]) -> Vec<String> {
         .iter()
         .map(|frame| frame["method"].as_str().unwrap_or_default().to_string())
         .collect()
+}
+
+#[test]
+fn repeated_usage_snapshots_count_once_per_request() {
+    let server = StubServer::respond_with(|_| {
+        let input = json!({"choices":[],"usage":{"prompt_tokens":17}});
+        let output = json!({"choices":[],"usage":{"completion_tokens":5}});
+        let text = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]});
+        (200, format!("data: {input}\n\ndata: {text}\n\ndata: {output}\n\ndata: {output}\n\ndata: [DONE]\n\n"))
+    });
+    let mut kernel = Kernel::spawn();
+    kernel.initialize(Some(model_config(&server)));
+    for _ in 0..2 {
+        let frames = kernel.run_turn(None);
+        let sum = |key: &str| frames.iter()
+            .filter(|frame| frame["method"] == "turn.token_usage")
+            .map(|frame| frame["params"][key].as_i64().unwrap())
+            .sum::<i64>();
+        assert_eq!((sum("input_tokens"), sum("output_tokens")), (17, 5));
+    }
+}
+
+#[test]
+fn model_health_tracks_completed_requests_without_extra_calls() {
+    let server = StubServer::respond_with(|index| {
+        let tokens = if (6..=10).contains(&index) { 160 } else { 200 };
+        let text = "This is an ordinary business response with a stable length. ".repeat(12);
+        let content = json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]});
+        let usage = json!({"choices":[],"usage":{"completion_tokens":tokens + 10,"completion_tokens_details":{"reasoning_tokens":10}}});
+        (200, format!("data: {content}\n\ndata: {usage}\n\ndata: [DONE]\n\n"))
+    });
+    let mut kernel = Kernel::spawn();
+    kernel.initialize(Some(model_config(&server)));
+    for expected in [0,0,0,0,0,1,1,1,1,2,2,2,2,2,0] {
+        let frames = kernel.run_turn(None);
+        let health: Vec<_> = frames.iter().filter(|frame| frame["method"] == "turn.model_response_after")
+            .map(|frame| frame["params"]["model_health"].as_u64()).collect();
+        assert_eq!(health, [Some(expected)]);
+    }
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 15);
+    assert!(bodies.iter().all(|body| body["stream_options"]["include_usage"] == true));
+}
+
+#[test]
+fn model_health_remembers_stream_options_rejection() {
+    let server = StubServer::respond_with(|index| if index == 1 {
+        (400, "unsupported parameter stream_options".to_owned())
+    } else {
+        (200, TEXT_STREAM.to_owned())
+    });
+    let mut kernel = Kernel::spawn();
+    kernel.initialize(Some(model_config(&server)));
+    for _ in 0..2 {
+        let frames = kernel.run_turn(None);
+        assert_eq!(frames.last().unwrap()["params"]["final_text"], "你好");
+    }
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["stream_options"]["include_usage"], true);
+    assert!(bodies[1..].iter().all(|body| body.get("stream_options").is_none()));
 }
 
 #[test]

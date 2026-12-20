@@ -175,6 +175,7 @@ fn run_computer_use_loop(
         stream: true,
         runtime: None,
         model_turns: 0,
+        usage: Default::default(),
         overflow_relieved: false,
     };
     let mut tools = BackgroundTools {

@@ -32,8 +32,9 @@ pub(crate) fn run_subagent_tool(
     conn: &Rc<RefCell<Conn>>,
     arguments: &Map<String, Value>,
     call_id: &str,
+    workspace_root: Option<&str>,
 ) -> (bool, String) {
-    let runtime = match SubAgentRuntime::load() {
+    let runtime = match conn.borrow().subagent_runtime(workspace_root) {
         Ok(runtime) => runtime,
         Err(detail) => {
             return (

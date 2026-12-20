@@ -4,11 +4,12 @@ use super::*;
 /// 这是 `verify` 角色唯一的执行入口。argv 全部来自 `verify.rs` 的表，模型只能选
 /// 标识与更短超时，不能塞命令文本；cwd 固定在工作区根（Rust 仓库落在 `rust/`）。
 pub(crate) fn run_verify_command(
-    _conn: &Rc<RefCell<Conn>>,
+    conn: &Rc<RefCell<Conn>>,
     arguments: &Map<String, Value>,
+    workspace_root: Option<&str>,
 ) -> (bool, String) {
     use omnicrawl_controllers::subagents::verify::parse_verify_arguments_for;
-    let runtime = match SubAgentRuntime::load() {
+    let runtime = match conn.borrow().subagent_runtime(workspace_root) {
         Ok(runtime) => runtime,
         Err(detail) => {
             return (

@@ -241,6 +241,8 @@ pub struct ModelResponseAfterPayload {
     pub model: String,
     pub content: String,
     pub tool_call_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_health: Option<u8>,
 }
 
 /// 一次模型请求以协议错误终结的通知：对应 Python `model.request.error` 的载荷。

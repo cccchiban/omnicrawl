@@ -41,9 +41,9 @@ impl GatedServer {
                         let guard = lock.lock().unwrap();
                         let (guard, _) = signal.wait_timeout_while(guard, WAIT, |open| !*open).unwrap();
                         assert!(*guard, "子代理闸门必须由测试释放");
-                        tool_call_stream("read", "{\"path\":\"a.py\"}")
+                        with_usage_snapshots(tool_call_stream("read", r#"{"path":"a.py"}"#), &[(50, 3, 10)])
                     } else if child {
-                        text_stream(CHILD_TEXT)
+                        with_usage_snapshots(text_stream(CHILD_TEXT), &[(70, 5, 20)])
                     } else {
                         match parent_count.fetch_add(1, Ordering::SeqCst) {
                             0 => tool_call_stream("subagent_run", &json!({
@@ -51,7 +51,7 @@ impl GatedServer {
                                 "tasks": [{"description": "受控子任务", "prompt": "读 a.py", "subagent_type": "review"}],
                             }).to_string()),
                             1 => tool_call_stream("read", "{\"path\":\"parent.txt\"}"),
-                            _ => text_stream(PARENT_TEXT),
+                            _ => with_usage_snapshots(text_stream(PARENT_TEXT), &[(900, 90, 90)]),
                         }
                     };
                     stream.write_all(sse_response(&body).as_bytes()).unwrap();
@@ -103,7 +103,11 @@ fn background_returns_before_child_completion_and_remains_queryable() {
     }
     let tasks = host.request("subagent.query", json!({"action": "list"}));
     assert_eq!(tasks["result"]["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(tasks["result"]["tasks"][0]["result"]["summary"], CHILD_TEXT);
+    let result = &tasks["result"]["tasks"][0]["result"];
+    assert_eq!(result["summary"], CHILD_TEXT);
+    assert_eq!(result["usage"]["input_tokens"], 120);
+    assert_eq!(result["usage"]["output_tokens"], 8);
+    assert_eq!(result["usage"]["cached_input_tokens"], 30);
     assert!(host.batches.iter().any(|(turn, _, _)| turn == &task_id));
     host.shutdown();
     std::fs::remove_dir_all(root).unwrap();

@@ -290,7 +290,7 @@ NDJSON 流通信：一行一个 JSON-RPC 2.0 帧。
 | `turn.token_usage` | `{input_tokens, output_tokens, cached_input_tokens}` | `on_token_usage` |
 | `turn.finished` | `{turn_id, final_text, reasoning, model_turns, tool_calls, paused, post_compaction_context_tokens?}` | `run_stream` 的返回值 |
 | `turn.context_compaction` | `{post_turn_context_tokens, trigger_context_tokens, turn_id, post_compaction_context_tokens?}` | 回合收尾的压缩触发点（`_trigger_context_compaction_after_turn`）；宿主据此分发 `context.compaction.after_turn` |
-| `turn.model_response_after` | `{model, content, tool_call_count}` | 模型请求返回点（`_request_agent_reply` 里 `model.response.after`）；宿主据此分发 `model.response.after` |
+| `turn.model_response_after` | `{model, content, tool_call_count, model_health?}` | 模型成功返回时分发 `model.response.after`。主代理可附带检测状态，0 正常、1 偏移、2 降智。旧内核和子代理省略该字段，不改主会话的指示灯 |
 | `turn.model_request_error` | `{error, model}` | 模型请求以 `AgentProtocolError` 终结（`_request_agent_reply` 里 `model.request.error`）；宿主据此分发 `model.request.error` |
 | `turn.tool_call_started` | `{call_id, tool}` | 无（Rust 侧新增）：模型开始吐一个工具调用，参数还在流里 |
 | `turn.tool_call_arguments` | `{call_id, delta}` | 无（Rust 侧新增）：工具调用参数的增量，可能是半截 JSON |

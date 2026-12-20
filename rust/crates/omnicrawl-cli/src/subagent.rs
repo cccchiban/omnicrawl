@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 use omnicrawl_config::core::runtime::ConfigEnvironment;
 use omnicrawl_config::features::subagents::{load_subagent_config, SubAgentConfig};
+use omnicrawl_config::models::llm::LlmConfig;
+use omnicrawl_config::models::llm_multi::apply_model_selection;
 use omnicrawl_controllers::subagents::coordinator::{
     json_result_text, select_profile_tools, top_level_error, validate_task_arguments, PreparedTaskView,
 };
@@ -86,13 +88,16 @@ pub struct SubAgentRuntime {
 
 impl SubAgentRuntime {
     /// 从进程环境读数（与 Python 侧一致：独立 `subagents.toml`，环境变量只能收紧）。
-    pub fn load() -> Result<Self, String> {
+    pub fn load(workspace_root: Option<&str>) -> Result<Self, String> {
         let env = ConfigEnvironment::from_process();
         let config =
             load_subagent_config(&env, None).map_err(|error| error.message().to_string())?;
         let home = env.home().to_path_buf();
         let mut registry = AgentDefinitionRegistry::with_located_builtin(Some(home));
-        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let workspace = workspace_root
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         registry.discover(&workspace);
         let workspace_kind = WorkspaceKind::detect(&workspace);
         Ok(Self {
@@ -245,7 +250,7 @@ impl SubAgentRuntime {
         &self,
         model_config: &KernelModelConfig,
         task: &PreparedTask,
-    ) -> KernelModelConfig {
+    ) -> Result<KernelModelConfig, (String, String)> {
         let mut config = model_config.clone();
         config.tools = model_config
             .tools
@@ -302,8 +307,45 @@ impl SubAgentRuntime {
             task.definition.system_prompt.clone()
         };
         if let Some(selection) = self.config.model_overrides.get(&task.agent_type) {
-            if !selection.trim().is_empty() {
-                config.model = selection.clone();
+            let env = ConfigEnvironment::from_process();
+            let base = LlmConfig::with_environment(&env);
+            let selected = apply_model_selection(&env, &base, selection)
+                .map_err(|err| ("SUBAGENT_MODEL_ERROR".to_string(), err.message().to_string()))?;
+            config.model = selected.model;
+            // 裸模型 ID 沿用父连接，选中渠道时整组替换，避免跨渠道混用凭据。
+            if !selected.profile_id.is_empty() {
+                if selected.api_key.is_empty() {
+                    return Err(("SUBAGENT_MODEL_ERROR".into(), "子代理模型渠道不可用。".into()));
+                }
+                if selected.context_window_tokens > 0 {
+                    config.context_window_tokens = selected.context_window_tokens;
+                }
+                config.provider = selected.provider;
+                config.protocol = selected.protocol;
+                config.base_url = selected.base_url;
+                config.api_key = selected.api_key;
+                config.user_agent = selected.user_agent;
+                config.prompt_cache_capable = selected.prompt_cache.unwrap_or(false);
+                config.native_vision = selected.native_vision;
+                config.vision_capability = selected.vision_capability;
+                config.request_timeout_seconds = Some(selected.request_timeout_seconds as f64);
+                config.request_retry_count = selected.request_retry_count.max(1) as u32;
+                if config.options.is_null() {
+                    config.options = json!({});
+                }
+                if let Some(options) = config.options.as_object_mut() {
+                    options.insert("request_retry_count".into(), json!(config.request_retry_count));
+                    options.insert("request_timeout_seconds".into(), json!(config.request_timeout_seconds));
+                    options.remove("max_output_tokens");
+                    options.remove("temperature");
+                    options.insert("provider_options".into(), json!(selected.provider_options));
+                    if selected.max_output_tokens > 0 {
+                        options.insert("max_output_tokens".into(), json!(selected.max_output_tokens));
+                    }
+                    if let Some(temperature) = selected.temperature {
+                        options.insert("temperature".into(), json!(temperature));
+                    }
+                }
             }
         }
         // 窗口覆盖与模型覆盖各自独立：换模型不一定换窗口（同一模型可配不同上限），
@@ -311,9 +353,9 @@ impl SubAgentRuntime {
         config.context_window_tokens = child_context_window(
             &self.config,
             &task.agent_type,
-            model_config.context_window_tokens,
+            config.context_window_tokens,
         );
-        config
+        Ok(config)
     }
 
     /// 子任务完成后的公开结果投影。

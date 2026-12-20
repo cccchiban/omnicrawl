@@ -85,10 +85,7 @@ pub(crate) fn run_task_in_isolation(
             }
             result
         }
-        Err((code, message)) if code == "SUBAGENT_CANCELLED" => {
-            omnicrawl_controllers::subagents::coordinator::cancelled_payload(&view, &message)
-        }
-        Err((code, message)) => failure_payload(&view, &code, &message, None),
+        Err(payload) => payload,
     };
     let result = match artifacts {
         Some(Ok(artifacts)) => attach_worktree_artifacts(result, &artifacts),

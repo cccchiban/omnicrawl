@@ -210,6 +210,7 @@ impl Conn {
         let runtime = Rc::new(KernelModelRuntime {
             key: key.clone(),
             runtime: build()?,
+            health: RefCell::new(model_health::Detector::load(key)),
         });
         self.runtime_cache = Some(Rc::clone(&runtime));
         Ok(runtime)
@@ -441,9 +442,20 @@ impl Conn {
 pub(crate) struct ProtocolSink {
     pub(crate) conn: Rc<RefCell<Conn>>,
     pub(crate) usage: Rc<RefCell<TurnUsage>>,
+    pub(in crate::session) request_usage: omnicrawl_protocol::TokenUsage,
+    pub(in crate::session) sample: Option<model_health::Sample>,
+    pub(in crate::session) text_only_usage: bool,
 }
 
 impl TurnSink for ProtocolSink {
+    fn request_stream_usage(&self) -> bool {
+        true
+    }
+
+    fn on_wire_reply(&mut self, reply: &ModelReply, meta: &omnicrawl_llm::ResponseMeter) {
+        self.sample = model_health::Sample::from_wire(reply, meta, self.text_only_usage);
+    }
+
     fn on_event(&mut self, event: ModelStreamEvent) -> SinkFlow {
         // 内核自己发请求时主循环正阻塞在这一层：宿主的 `turn.cancel` / `shutdown` 只能靠
         // 每个流事件里顺手把入站帧抽干才会被看见（否则 ESC 要等整段流跑完）。
@@ -459,19 +471,22 @@ impl TurnSink for ProtocolSink {
                 connection.notify(HostEvent::ReasoningDelta(TextPayload { text: delta.text }));
             }
             ModelStreamEvent::UsageReported(usage) => {
-                // 用量字段是有符号的：负值原样累加与透传，与 Python 同口径。
-                {
-                    let mut totals = self.usage.borrow_mut();
-                    totals.last_request_input_tokens = usage.input_tokens;
-                    totals.input_tokens += usage.input_tokens;
-                    totals.output_tokens += usage.output_tokens;
-                    totals.cached_input_tokens += usage.cached_input_tokens;
-                }
-                connection.notify(HostEvent::TokenUsage(TokenUsagePayload {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    cached_input_tokens: usage.cached_input_tokens,
-                }));
+                // 同一请求可分段或重复上报累计值，缺失字段被解析为零。
+                let delta = |previous: &mut i64, next: i64| {
+                    if next == 0 { 0 } else { next.saturating_sub(std::mem::replace(previous, next)) }
+                };
+                let snapshot = &mut self.request_usage;
+                let change = TokenUsagePayload {
+                    input_tokens: delta(&mut snapshot.input_tokens, usage.input_tokens),
+                    output_tokens: delta(&mut snapshot.output_tokens, usage.output_tokens),
+                    cached_input_tokens: delta(&mut snapshot.cached_input_tokens, usage.cached_input_tokens),
+                };
+                let mut totals = self.usage.borrow_mut();
+                totals.last_request_input_tokens = snapshot.input_tokens;
+                totals.input_tokens += change.input_tokens;
+                totals.output_tokens += change.output_tokens;
+                totals.cached_input_tokens += change.cached_input_tokens;
+                connection.notify(HostEvent::TokenUsage(change));
             }
             ModelStreamEvent::ProviderWarning(warning) => {
                 connection.notify(provider_warning_event(&warning));

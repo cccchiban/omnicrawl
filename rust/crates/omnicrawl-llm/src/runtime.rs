@@ -69,6 +69,13 @@ impl Default for ChatEndpoint {
 pub trait TurnSink {
     fn on_event(&mut self, event: ModelStreamEvent) -> SinkFlow;
 
+    fn request_stream_usage(&self) -> bool {
+        false
+    }
+
+    /// 仅供本地计量，正文尚未进行脱敏还原，不得持久化。
+    fn on_wire_reply(&mut self, _reply: &ModelReply, _meta: &crate::ResponseMeter) {}
+
     /// 事件之外的取消检查：流静默时也要能停下（对应 Python 的 `cancel_check`）。
     fn cancelled(&self) -> bool {
         false
@@ -92,6 +99,7 @@ impl TurnSink for DiscardSink {
 
 pub struct OpenAiChatRuntime {
     endpoint: ChatEndpoint,
+    usage_unsupported: std::sync::atomic::AtomicBool,
     agent: ureq::Agent,
 }
 
@@ -123,6 +131,7 @@ impl OpenAiChatRuntime {
     pub fn new(endpoint: ChatEndpoint) -> Self {
         Self {
             endpoint,
+            usage_unsupported: Default::default(),
             agent: transport::shared_agent().clone(),
         }
     }
@@ -153,12 +162,26 @@ impl OpenAiChatRuntime {
 
         let mut events: Vec<ModelStreamEvent> = Vec::new();
         let mut body = plan.body;
-        let mut response = self.post(&url, api_key, &body, plan.timeout_seconds)?;
-
-        let mut error_text = String::new();
-        if response.status >= 400 {
-            error_text = response.read_text();
-            let text = error_text.clone();
+        use std::sync::atomic::Ordering::Relaxed;
+        if sink.request_stream_usage() && !self.usage_unsupported.load(Relaxed) {
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+        let response = loop {
+            let mut response = self.post(&url, api_key, &body, plan.timeout_seconds)?;
+            if response.status < 400 {
+                break response;
+            }
+            let text = response.read_text();
+            if matches!(response.status, 400 | 422)
+                && (text.contains("stream_options") || text.contains("include_usage"))
+                && body.as_object_mut().and_then(|map| map.remove("stream_options")).is_some()
+            {
+                self.usage_unsupported.store(true, Relaxed);
+                if sink.cancelled() {
+                    return Err(RuntimeError::cancelled());
+                }
+                continue;
+            }
             // prompt_cache_key 只是缓存优化：网关不认就摘掉重发一次，并把这件事报给调用方。
             if body.get("prompt_cache_key").is_some()
                 && RuntimeError::is_unsupported_prompt_cache_error(&text)
@@ -173,15 +196,13 @@ impl OpenAiChatRuntime {
                 if emit(&mut events, sink, warning) == SinkFlow::Cancel {
                     return Err(RuntimeError::cancelled());
                 }
-                response = self.post(&url, api_key, &body, plan.timeout_seconds)?;
+                continue;
             }
-        }
-        if response.status >= 400 {
             return Err(RuntimeError::from_model_error(http_status_error_with_body(
                 response.status,
-                &error_text,
+                &text,
             )));
-        }
+        };
 
         self.consume_stream(response, sink, &mut events)
     }
@@ -216,6 +237,7 @@ impl OpenAiChatRuntime {
         sink: &mut dyn TurnSink,
         events: &mut Vec<ModelStreamEvent>,
     ) -> Result<ModelReply, RuntimeError> {
+        let mut meter = crate::ResponseMeter::default();
         let mut stream = StreamReader::spawn(response.body);
         let mut buffers: BTreeMap<u64, ToolCallBuffer> = BTreeMap::new();
         let mut started: BTreeSet<u64> = BTreeSet::new();
@@ -244,6 +266,7 @@ impl OpenAiChatRuntime {
                 StreamOutcome::Step(SseStep::Terminated) => break,
                 StreamOutcome::Step(SseStep::Skip) => continue,
                 StreamOutcome::Step(SseStep::Payload(value)) => {
+                    meter.observe(&value);
                     let flow = handle_payload(
                         &value,
                         &mut buffers,
@@ -307,7 +330,9 @@ impl OpenAiChatRuntime {
         if emit(events, sink, event) == SinkFlow::Cancel {
             return Err(RuntimeError::cancelled());
         }
-        Ok(aggregate_stream_events_ref(events.iter()))
+        let reply = aggregate_stream_events_ref(events.iter());
+        sink.on_wire_reply(&reply, &meter);
+        Ok(reply)
     }
 }
 
@@ -398,6 +423,7 @@ impl AnthropicRuntime {
         sink: &mut dyn TurnSink,
         events: &mut Vec<ModelStreamEvent>,
     ) -> Result<ModelReply, RuntimeError> {
+        let mut meter = crate::ResponseMeter::default();
         let mut stream = StreamReader::spawn(response.body);
         let mut state = AnthropicStreamState::new();
 
@@ -425,6 +451,7 @@ impl AnthropicRuntime {
                 StreamOutcome::Step(SseStep::Terminated) => break,
                 StreamOutcome::Step(SseStep::Skip) => continue,
                 StreamOutcome::Step(SseStep::Payload(value)) => {
+                    meter.observe(&value);
                     let mut produced: Vec<ModelStreamEvent> = Vec::new();
                     state.handle_event(&value, &mut produced);
                     for event in produced {
@@ -443,7 +470,9 @@ impl AnthropicRuntime {
                 return Err(RuntimeError::cancelled());
             }
         }
-        Ok(aggregate_stream_events_ref(events.iter()))
+        let reply = aggregate_stream_events_ref(events.iter());
+        sink.on_wire_reply(&reply, &meter);
+        Ok(reply)
     }
 }
 
@@ -642,6 +671,7 @@ impl ResponsesRuntime {
         prompt_cache_warning: bool,
         tool_history_warning: bool,
     ) -> Result<ModelReply, RuntimeError> {
+        let mut meter = crate::ResponseMeter::default();
         let mut stream = StreamReader::spawn(response.body);
         let mut state = ResponsesStreamState::new();
         let mut events: Vec<ModelStreamEvent> = Vec::new();
@@ -671,6 +701,7 @@ impl ResponsesRuntime {
                 StreamOutcome::Step(SseStep::Terminated) => break,
                 StreamOutcome::Step(SseStep::Skip) => continue,
                 StreamOutcome::Step(SseStep::Payload(value)) => {
+                    meter.observe(&value);
                     let mut produced: Vec<ModelStreamEvent> = Vec::new();
                     state.handle_event(&value, &mut produced);
                     for event in produced {
@@ -710,7 +741,9 @@ impl ResponsesRuntime {
                 return Err(RuntimeError::cancelled());
             }
         }
-        Ok(aggregate_stream_events_ref(events.iter()))
+        let reply = aggregate_stream_events_ref(events.iter());
+        sink.on_wire_reply(&reply, &meter);
+        Ok(reply)
     }
 }
 
@@ -832,6 +865,7 @@ impl GeminiRuntime {
         sink: &mut dyn TurnSink,
         events: &mut Vec<ModelStreamEvent>,
     ) -> Result<ModelReply, RuntimeError> {
+        let mut meter = crate::ResponseMeter::default();
         let mut stream = StreamReader::spawn(response.body);
         let mut state = GeminiStreamState::new();
 
@@ -859,6 +893,7 @@ impl GeminiRuntime {
                 StreamOutcome::Step(SseStep::Terminated) => break,
                 StreamOutcome::Step(SseStep::Skip) => continue,
                 StreamOutcome::Step(SseStep::Payload(value)) => {
+                    meter.observe(&value);
                     let mut produced: Vec<ModelStreamEvent> = Vec::new();
                     state.handle_chunk(&value, &mut produced);
                     for event in produced {
@@ -877,7 +912,9 @@ impl GeminiRuntime {
                 return Err(RuntimeError::cancelled());
             }
         }
-        Ok(aggregate_stream_events_ref(events.iter()))
+        let reply = aggregate_stream_events_ref(events.iter());
+        sink.on_wire_reply(&reply, &meter);
+        Ok(reply)
     }
 }
 

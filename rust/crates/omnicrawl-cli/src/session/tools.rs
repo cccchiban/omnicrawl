@@ -524,11 +524,13 @@ impl RemoteTools {
             return Some(self.local_observation(call, ok, &output));
         }
         if call.name == omnicrawl_controllers::subagents::verify::VERIFY_COMMAND_TOOL_NAME {
-            let (ok, output) = run_verify_command(&self.conn, &call.arguments);
+            let (ok, output) = run_verify_command(&self.conn, &call.arguments, self.workspace_root.as_deref());
             return Some(self.local_observation(call, ok, &output));
         }
         if is_kernel_subagent_tool(&call.name) {
-            let (ok, output) = run_subagent_tool(&call.name, &self.conn, &call.arguments, &call.id);
+            let (ok, output) = run_subagent_tool(
+                &call.name, &self.conn, &call.arguments, &call.id, self.workspace_root.as_deref(),
+            );
             return Some(self.local_observation(call, ok, &output));
         }
         if call.name != RECALL_SESSION_EVIDENCE_TOOL_NAME {

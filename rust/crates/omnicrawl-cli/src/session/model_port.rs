@@ -82,6 +82,7 @@ mod cancellation_tests {
             runtime: RefCell::new(Some(Rc::new(KernelModelRuntime {
                 key: RuntimeBuildKey::of(&config, "", ""),
                 runtime: Box::new(InterruptedOnce(Cell::new(false))),
+                health: RefCell::default(),
             }))),
             config,
             active_assistant: Rc::new(RefCell::new(None)),
@@ -190,6 +191,7 @@ pub(super) struct KernelModelPort {
 pub(super) struct KernelModelRuntime {
     pub(super) key: RuntimeBuildKey,
     pub(super) runtime: Box<dyn ModelRuntime>,
+    pub(super) health: RefCell<model_health::Detector>,
 }
 
 /// 运行时构建键：这些字段任一变化都必须重建运行时（凭据也在内，换 Key 要立刻生效）。
@@ -390,15 +392,15 @@ impl ReplySource for KernelModelPort {
                 prompt_cache_capable: self.config.prompt_cache_capable,
                 prompt_cache_identity: &identity,
             };
+            let runtime = self.runtime_handle()?;
             let mut sink = ProtocolSink {
                 conn: Rc::clone(&self.conn),
                 usage: Rc::clone(&self.usage),
+                request_usage: Default::default(),
+                sample: None,
+                text_only_usage: runtime.health.borrow().text_only_usage(),
             };
-            // 正常运行期命中跨回合缓存（构造一次）；只有中继账号池/工具定义类拒绝会
-            // 丢掉缓存，让下一次重试换一条连接重新选题上游账号。
-            let runtime = self.runtime_handle()?;
-            let runtime: &dyn ModelRuntime = runtime.runtime.as_ref();
-            match runtime.run_turn(&input, &mut sink) {
+            match runtime.runtime.run_turn(&input, &mut sink) {
                 Ok(reply) => {
                     if is_empty_reply(&reply) {
                         attempt += 1;
@@ -411,9 +413,11 @@ impl ReplySource for KernelModelPort {
                         )));
                     }
                     let mut reply = reply;
+                    let behavior = model_health::behavior_sample(&reply, &input);
                     name_map.restore_reply(&mut reply);
                     let reply = to_agent_reply(reply)?;
-                    self.notify_model_response(&reply);
+                    let health = runtime.health.borrow_mut().update(sink.sample, behavior, options);
+                    self.notify_model_response(&reply, health);
                     remember_active_assistant(&self.active_assistant, &reply);
                     return Ok(reply);
                 }
@@ -612,13 +616,14 @@ impl KernelModelPort {
     }
 
     /// `model.response.after`：一次模型请求成功返回后的观察通知。
-    fn notify_model_response(&self, reply: &AgentModelReply) {
+    fn notify_model_response(&self, reply: &AgentModelReply, health: u8) {
         self.conn
             .borrow_mut()
             .notify(HostEvent::ModelResponseAfter(ModelResponseAfterPayload {
                 model: self.config.model.clone(),
                 content: reply.content.clone(),
                 tool_call_count: reply.tool_calls.len(),
+                model_health: Some(health),
             }));
     }
 }

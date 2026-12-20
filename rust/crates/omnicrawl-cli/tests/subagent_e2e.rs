@@ -84,6 +84,29 @@ fn tool_call_stream(name: &str, arguments: &str) -> String {
     format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n")
 }
 
+/// SSE：在结束标记前补若干条 OpenAI Chat 的流式用量快照（含缓存命中明细）。
+fn with_usage_snapshots(mut body: String, snapshots: &[(i64, i64, i64)]) -> String {
+    let mut chunks = String::new();
+    for &(input_tokens, output_tokens, cached_input_tokens) in snapshots {
+        let usage = json!({
+            "id": "chatcmpl-usage",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+                "prompt_tokens_details": {"cached_tokens": cached_input_tokens}
+            }
+        });
+        chunks.push_str(&format!("data: {usage}\n\n"));
+    }
+    match body.rfind("data: [DONE]") {
+        Some(position) => body.insert_str(position, &chunks),
+        None => body.push_str(&chunks),
+    }
+    body
+}
+
 /// SSE：模型在同一批里要求调用多个工具（并行子代理的调用形状）。
 fn multi_tool_call_stream(calls: &[(&str, &str)]) -> String {
     let items: Vec<serde_json::Value> = calls
@@ -315,7 +338,7 @@ impl Host {
                 .recv_timeout(WAIT)
                 .unwrap_or_else(|error| panic!("等待 {method} 响应失败：{error}"));
             let frame: Value = serde_json::from_str(&line).expect("响应是合法 JSON");
-            if frame.get("id").and_then(Value::as_i64) == Some(id) {
+            if frame.get("method").is_none() && frame.get("id").and_then(Value::as_i64) == Some(id) {
                 return frame;
             }
             self.handle_side_frame(&frame);
@@ -359,7 +382,7 @@ impl Host {
                             "error_code": null,
                             "retryable": false,
                         },
-                        "message": {"role": "tool", "content": TOOL_OUTPUT},
+                        "message": {"role": "tool", "tool_call_id": call["id"], "content": TOOL_OUTPUT},
                         "followup_messages": [],
                     })
                 })
@@ -396,7 +419,7 @@ impl Host {
                 continue;
             };
             let frame: Value = serde_json::from_str(&line).expect("帧是合法 JSON");
-            if frame.get("id").and_then(Value::as_i64) == Some(id) {
+            if frame.get("method").is_none() && frame.get("id").and_then(Value::as_i64) == Some(id) {
                 response_seen = true;
                 if !finished.is_empty() {
                     break;
@@ -644,6 +667,11 @@ fn kernel_runs_subagent_with_host_tool_batch() {
     assert_eq!(created.len(), 1, "应有批次创建事件");
     assert_eq!(started.len(), 1, "应有任务开始事件");
     assert_eq!(completed.len(), 1, "应有任务完成事件");
+    // 流里没有回报 usage 时不能估算或虚构：三项 token 用量保持 0。
+    let no_usage = &completed[0]["params"]["payload"]["result"]["usage"];
+    assert_eq!(no_usage["input_tokens"], 0);
+    assert_eq!(no_usage["output_tokens"], 0);
+    assert_eq!(no_usage["cached_input_tokens"], 0);
     // 收尾事件恰好一次：宿主的子代理窗口靠它自动关闭。
     let finished = host.notifications("subagent.event", Some("subagent.batch.finished"));
     assert_eq!(finished.len(), 1, "批次收尾事件应恰好发一次");
@@ -800,6 +828,221 @@ fn host_entry_subagent_run_derives_the_task() {
     );
     assert_eq!(child_text, 1, "子任务应正常收尾");
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repeated_child_call_ids_stay_paired_on_the_wire() {
+    let server = StubServer::spawn(vec![
+        ok_stream(tool_call_stream("web_search", r#"{"query":"版本公告"}"#)),
+        ok_stream(tool_call_stream("web_search", r#"{"query":"更新日期"}"#)),
+        ok_stream(text_stream(CHILD_TEXT)),
+    ]);
+    let (root, workspace, agents, config) =
+        prepare_root("call-ids", "[subagents]\nenabled = true\n");
+    let mut host = Host::start(&workspace, &agents, &config);
+    handshake(
+        &mut host,
+        &server,
+        json!([{"type": "function", "function": {"name": "web_search"}}]),
+        None,
+    );
+    let response = host.request(
+        "subagent.run",
+        json!({"agent_type": "explore", "description": "检索", "prompt": "检索版本和更新日期。"}),
+    );
+    host.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(response["result"]["output"], CHILD_TEXT, "{response}");
+    assert_eq!(host.batches.len(), 2);
+    let requests = server.requests.lock().unwrap();
+    assert!(requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == "web_search"));
+    let messages = requests[2]["messages"].as_array().unwrap();
+    let calls: Vec<_> = messages
+        .iter()
+        .filter_map(|message| message.pointer("/tool_calls/0/id").and_then(Value::as_str))
+        .collect();
+    let results: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            assert_eq!(message["content"], TOOL_OUTPUT);
+            message["tool_call_id"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0], calls[1]);
+    assert_eq!(calls, results);
+}
+
+#[test]
+fn subagent_usage_accumulates_per_model_turn() {
+    let server = StubServer::spawn(vec![
+        // 仅后段补输出：保留前段输入与缓存。
+        ok_stream(with_usage_snapshots(
+            tool_call_stream("read", r#"{"path":"a.py"}"#),
+            &[(100, 1, 40), (0, 10, 0)],
+        )),
+        // 快照增长后重复最终快照：取最新非零值，不叠加。
+        ok_stream(with_usage_snapshots(
+            tool_call_stream("read", r#"{"path":"b.py"}"#),
+            &[(120, 10, 0), (200, 20, 5), (200, 20, 5)],
+        )),
+        ok_stream(with_usage_snapshots(
+            text_stream(CHILD_TEXT),
+            &[(150, 30, 0), (150, 60, 0), (150, 60, 0)],
+        )),
+    ]);
+    let (root, workspace, agents, config) =
+        prepare_root("usage-turns", "[subagents]\nenabled = true\n");
+    let mut host = Host::start(&workspace, &agents, &config);
+    handshake(
+        &mut host,
+        &server,
+        json!([{"type": "function", "function": {"name": "read"}}]),
+        None,
+    );
+    let response = host.request(
+        "subagent.run",
+        json!({"agent_type": "review", "description": "读两处", "prompt": "读取 a.py 与 b.py。"}),
+    );
+    host.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert!(response.get("error").is_none(), "子任务应成功：{response}");
+    let usage = &response["result"]["task"]["usage"];
+    assert_eq!(usage["input_tokens"], 450, "输入用量应逐轮合并后累加：{usage}");
+    assert_eq!(usage["output_tokens"], 90, "输出用量应逐轮合并后累加：{usage}");
+    assert_eq!(
+        usage["cached_input_tokens"], 45,
+        "缓存命中应单独合并后累加：{usage}"
+    );
+    assert_eq!(usage["model_turns"], 3);
+    assert_eq!(usage["tool_calls"], 2);
+
+    let completed = host.notifications("subagent.event", Some("subagent.task.completed"));
+    assert_eq!(completed.len(), 1, "应恰好有一次任务完成事件");
+    let event_usage = &completed[0]["params"]["payload"]["result"]["usage"];
+    assert_eq!(
+        event_usage, usage,
+        "完成事件与宿主入口返回的任务结果必须使用同一份用量"
+    );
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in requests.iter() {
+        assert_eq!(
+            request["stream_options"]["include_usage"], true,
+            "子代理请求必须显式索要流式用量：{request}"
+        );
+    }
+}
+
+#[test]
+fn child_failure_keeps_usage_and_redacts_gateway_detail() {
+    let body = r#"{"error":{"message":"invalid_tool_state Bearer synthetic-secret-123456"}}"#;
+    let server = StubServer::spawn(vec![
+        ok_stream(with_usage_snapshots(
+            tool_call_stream("read", r#"{"path":"a.txt"}"#),
+            &[(120, 12, 64)],
+        )),
+        Reply::Raw(format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )),
+    ]);
+    let (root, workspace, agents, config) =
+        prepare_root("failure-detail", "[subagents]\nenabled = true\n");
+    let mut host = Host::start(&workspace, &agents, &config);
+    handshake(
+        &mut host,
+        &server,
+        json!([{"type": "function", "function": {"name": "read"}}]),
+        Some(1),
+    );
+    let response = host.request(
+        "subagent.run",
+        json!({"agent_type": "review", "description": "读取", "prompt": "读取文件。"}),
+    );
+    host.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    let failed = host.notifications("subagent.event", Some("subagent.task.failed"));
+    let payload = &failed[0]["params"]["payload"];
+    assert_eq!(payload["result"]["usage"]["input_tokens"], 120);
+    assert_eq!(payload["result"]["usage"]["output_tokens"], 12);
+    assert_eq!(payload["result"]["usage"]["cached_input_tokens"], 64);
+    assert_eq!(payload["result"]["usage"]["model_turns"], 2);
+    assert_eq!(payload["result"]["usage"]["tool_calls"], 1);
+    let errors = host.notifications(omnicrawl_ipc::bridge::method::TURN_MODEL_REQUEST_ERROR, None);
+    assert_eq!(errors.len(), 1);
+    for value in [&response["error"], payload, &errors[0]["params"]] {
+        let text = value.to_string();
+        assert!(text.contains("invalid_tool_state"), "{text}");
+        assert!(!text.contains("synthetic-secret"));
+    }
+}
+
+#[test]
+fn custom_subagent_model_is_reloaded_between_calls() {
+    let server = StubServer::spawn(vec![ok_stream(text_stream(CHILD_TEXT)); 3]);
+    let other = StubServer::spawn(vec![ok_stream(text_stream(CHILD_TEXT))]);
+    let (root, workspace, agents, config) =
+        prepare_root("custom-model", "[subagents]\nenabled = true\n");
+    let profile = format!(
+        "[llm.profiles.primary]\nprovider = 'openai'\nbase_url = '{}'\napi_key = '{TEST_KEY}'\n\
+         [llm.profiles.openai-main3]\nprovider = 'openai'\nbase_url = '{}'\napi_key = '{TEST_KEY}'\n",
+        server.addr, other.addr
+    );
+    std::fs::write(config.with_file_name("config.toml"), profile).unwrap();
+    std::fs::write(
+        config.with_file_name("models.toml"),
+        "version = 1\n[models.openai-main]\ndisplay_name = 'DeepSeek'\nprofile = 'primary'\n\
+         model_id = 'auto/deepseek-v4.1-flash'\nprotocol = 'openai_chat_completions'\n\
+         [models.openai-main3]\ndisplay_name = 'DeepSeek'\nprofile = 'openai-main3'\n\
+         model_id = 'auto/deepseek-v4.1-flash'\nprotocol = 'openai_chat_completions'\n",
+    )
+    .unwrap();
+    let active = root.join("active");
+    let project = active.join(".omnicrawl/agents");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("proofreader.md"),
+        agent_definition().replace("name: review", "name: proofreader"),
+    )
+    .unwrap();
+    let mut host = Host::start(&workspace, &agents, &config);
+    let tools = json!([{"type": "function", "function": {"name": "read"}}]);
+    let init = host.request("initialize", json!({
+        "protocol_version": "1.0",
+        "client": {"name": "subagent-e2e", "version": "0.1.0"},
+        "model": model_block(&server, tools, None),
+        "session": {"root": root.join("sessions"), "workspace_root": active},
+    }));
+    assert!(init.get("result").is_some(), "{init}");
+    for (selection, target, expected_model) in [
+        ("child-model", &server, "child-model"),
+        ("openai-main", &server, "auto/deepseek-v4.1-flash"),
+        ("openai-main3", &other, "auto/deepseek-v4.1-flash"),
+        ("inherit", &server, "stub-model"),
+    ] {
+        let settings = format!(
+            "[subagents]\nenabled = true\n[subagents.models.proofreader]\nmodel = \"{selection}\"\n"
+        );
+        std::fs::write(&config, settings).unwrap();
+        let response = host.request("subagent.run", json!({
+            "agent_type": "proofreader", "description": "校对", "prompt": "校对文档。"
+        }));
+        assert!(response.get("error").is_none(), "{response}");
+        let request = target.requests.lock().unwrap().pop().expect(selection);
+        assert_eq!(request["model"], expected_model, "{selection}");
+        assert!(server.requests.lock().unwrap().is_empty(), "{selection}");
+        assert!(other.requests.lock().unwrap().is_empty(), "{selection}");
+    }
+    host.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1462,6 +1705,11 @@ fn subagent_model_error_stops_at_retry_limit() {
         payload["error"]["code"], "SUBAGENT_MODEL_ERROR",
         "失败码应指出模型请求失败：{payload}"
     );
+    let message = payload["error"]["message"].as_str().unwrap();
+    assert!(message.contains("重试上限"), "{message}");
+    assert!(message.contains("HTTP 500"), "{message}");
+    assert_eq!(payload["result"]["usage"]["model_turns"], 1);
+    assert_eq!(payload["result"]["usage"]["tool_calls"], 0);
 
     let _ = std::fs::remove_dir_all(&root);
 }

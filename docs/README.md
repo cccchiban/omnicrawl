@@ -68,6 +68,7 @@
 | [protocol-v1.md](../rust/docs/protocol-v1.md) | 宿主桥接协议 v1：传输、握手、帧、错误码与版本兼容 | 仅仓库文件 |
 | [python-free-build.md](../rust/docs/python-free-build.md) | 纯 Rust 构建环境、各平台前置项与交叉编译 | 仅仓库文件 |
 | [fetch-context-options.md](../rust/docs/fetch-context-options.md) | 抓取引擎与上下文档位的核实记录 | 仅仓库文件 |
+| [model-family-switch-detection.md](../rust/docs/model-family-switch-detection.md) | 闭源模型的多分词器统计指纹、对话内偏移提示与同家族降级检测 | 仅仓库文件 |
 
 ## Rust crate 与模块文档
 

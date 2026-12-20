@@ -5,7 +5,14 @@ use super::*;
 
 
 use super::tools::{execute_tasks, next_subagent_batch_id, subagent_failure_code};
-use super::turn::{Conn};
+use super::turn::Conn;
+
+impl Conn {
+    pub(super) fn subagent_runtime(&self, root: Option<&str>) -> Result<SubAgentRuntime, String> {
+        let workspace = root.or_else(|| self.session.as_ref()?.workspace.as_deref());
+        SubAgentRuntime::load(workspace)
+    }
+}
 
 /// `subagent.run`：派生单个子 Agent 并等它跑完，回子 Agent 的**原始输出文本**。
 ///
@@ -61,8 +68,10 @@ pub(super) fn run_subagent_request(
     description: &str,
     prompt: &str,
 ) -> Result<(String, Value), (String, String)> {
-    let runtime =
-        SubAgentRuntime::load().map_err(|detail| ("SUBAGENT_DISABLED".to_string(), detail))?;
+    let runtime = conn
+        .borrow()
+        .subagent_runtime(None)
+        .map_err(|detail| ("SUBAGENT_DISABLED".to_string(), detail))?;
     if !runtime.enabled() {
         return Err((
             "SUBAGENT_DISABLED".to_string(),

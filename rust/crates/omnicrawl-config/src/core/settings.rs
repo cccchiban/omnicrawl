@@ -285,6 +285,80 @@ pub fn save_subagent_switch(
     save_config_data(env, &data, Some(&target))
 }
 
+/// 保留 `subagents.models.<role>` 的窗口与其他字段，只更新该角色的模型覆盖。
+///
+/// 角色名按运行期口径归一化为小写；`model` 为 `None`、空串或 `inherit` 时移除
+/// `model` 键恢复继承，角色表若因此变空则一并删掉。`computer-use` 走独立的
+/// `[computer_use]` 配置，不接受这里的覆盖。
+pub fn save_subagent_model_override(
+    env: &ConfigEnvironment,
+    role: &str,
+    model: Option<&str>,
+    subagents_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    let normalized_role = role.trim().to_lowercase();
+    if normalized_role.is_empty() {
+        return Err(ConfigError::new("子代理角色名不能为空。"));
+    }
+    if normalized_role == "computer-use" {
+        return Err(ConfigError::new(
+            "computer-use 使用独立的 [computer_use] 模型配置，不能在 subagents.models 中设置。",
+        ));
+    }
+    let selection = model
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("inherit"))
+        .map(str::to_string);
+
+    let target = resolve_subagents_write_path(env, subagents_path)?;
+    let mut data = load_config_data(env, Some(&target))?;
+    let mut section = get_section(&data, "subagents")?;
+    let mut models = match section.remove("models") {
+        None => Table::new(),
+        Some(Value::Table(table)) => table,
+        Some(Value::String(text)) if text.trim().is_empty() => Table::new(),
+        Some(_) => return Err(ConfigError::new("配置项 subagents.models 必须是对象。")),
+    };
+    // 合并大小写/空白等价的已有角色表，避免写回后同一角色出现多条配置。
+    let matching_keys: Vec<String> = models
+        .keys()
+        .filter(|key| key.trim().to_lowercase() == normalized_role)
+        .cloned()
+        .collect();
+    let mut entry = Table::new();
+    for key in matching_keys {
+        match models.remove(&key) {
+            Some(Value::Table(table)) => {
+                for (field, value) in table {
+                    entry.entry(field).or_insert(value);
+                }
+            }
+            Some(_) => {
+                return Err(ConfigError::new(format!(
+                    "配置项 subagents.models.{key} 必须是对象。"
+                )))
+            }
+            None => {}
+        }
+    }
+    if let Some(selection) = selection {
+        entry.insert("model".to_string(), Value::String(selection));
+        models.insert(normalized_role, Value::Table(entry));
+    } else {
+        entry.remove("model");
+        if !entry.is_empty() {
+            models.insert(normalized_role, Value::Table(entry));
+        }
+    }
+    if models.is_empty() {
+        section.remove("models");
+    } else {
+        section.insert("models".to_string(), Value::Table(models));
+    }
+    data.insert("subagents".to_string(), Value::Table(section));
+    save_config_data(env, &data, Some(&target))
+}
+
 fn advanced_value(value: AdvancedValue) -> Value {
     match value {
         AdvancedValue::Int(number) => Value::Integer(number),
@@ -600,6 +674,115 @@ mod tests {
         };
         assert_eq!(worklog.get("flush_seconds"), Some(&Value::Integer(30)));
         assert_eq!(worklog.get("enabled"), Some(&Value::Boolean(true)));
+        let _ = std::fs::remove_dir_all(env.home());
+    }
+
+    #[test]
+    fn subagent_model_override_preserves_window_and_other_fields() {
+        let env = environment("subagent-model");
+        let path = env
+            .home()
+            .join(crate::core::runtime::USER_CONFIG_DIRNAME)
+            .join("subagents.toml");
+        std::fs::write(
+            &path,
+            r#"version = 1
+
+[subagents]
+enabled = false
+model_request_concurrency = 3
+
+[subagents.models.explore]
+context_window_tokens = 128000
+extra = "keep"
+
+[subagents.models.my-helper]
+model = "old-model"
+context_window_tokens = 64000
+"#,
+        )
+        .expect("写 subagents.toml");
+
+        let written =
+            save_subagent_model_override(&env, " Explore ", Some("gpt-5.2"), None).expect("保存模型");
+        assert_eq!(written, path);
+        let loaded = crate::features::subagents::load_subagent_config(&env, None).expect("读回配置");
+        assert!(!loaded.enabled, "只改模型，总开关保持关闭");
+        assert_eq!(loaded.model_request_concurrency, 3);
+        assert_eq!(
+            loaded.model_overrides.get("explore").map(String::as_str),
+            Some("gpt-5.2")
+        );
+        assert_eq!(loaded.context_window_overrides.get("explore"), Some(&128_000));
+        assert_eq!(
+            loaded.model_overrides.get("my-helper").map(String::as_str),
+            Some("old-model")
+        );
+        let text = std::fs::read_to_string(&path).expect("读回文本");
+        assert!(text.contains("context_window_tokens = 128000"));
+        assert!(text.contains("extra = \"keep\""));
+
+        save_subagent_model_override(&env, "my-helper", None, None).expect("恢复继承");
+        let loaded = crate::features::subagents::load_subagent_config(&env, None).expect("读回配置");
+        assert!(!loaded.model_overrides.contains_key("my-helper"));
+        assert_eq!(
+            loaded.context_window_overrides.get("my-helper"),
+            Some(&64_000),
+            "恢复继承仍保留窗口字段"
+        );
+
+        save_subagent_model_override(&env, "explore", Some("inherit"), None).expect("inherit 同义清空");
+        let loaded = crate::features::subagents::load_subagent_config(&env, None).expect("读回配置");
+        assert!(!loaded.model_overrides.contains_key("explore"));
+        assert_eq!(loaded.context_window_overrides.get("explore"), Some(&128_000));
+        let text = std::fs::read_to_string(&path).expect("读回文本");
+        assert!(text.contains("extra = \"keep\""));
+
+        let rejected = save_subagent_model_override(&env, " computer-use ", Some("gpt-5.2"), None);
+        assert!(rejected.is_err(), "computer-use 走独立配置，不能写入 subagents.models");
+        let _ = std::fs::remove_dir_all(env.home());
+    }
+
+    #[test]
+    fn subagent_model_override_merges_case_variants_and_removes_empty_role() {
+        let env = environment("subagent-model-case");
+        let path = env
+            .home()
+            .join(crate::core::runtime::USER_CONFIG_DIRNAME)
+            .join("subagents.toml");
+        std::fs::write(
+            &path,
+            r#"[subagents.models.Explore]
+model = "old"
+context_window_tokens = 32000
+
+[subagents.models."  Explore  "]
+model = "old2"
+
+[subagents.models.plan]
+model = "old3"
+"#,
+        )
+        .expect("写 subagents.toml");
+        save_subagent_model_override(&env, "explore", Some("gpt-5.2"), None).expect("保存模型");
+        let loaded = crate::features::subagents::load_subagent_config(&env, None).expect("读回配置");
+        assert_eq!(
+            loaded.model_overrides.get("explore").map(String::as_str),
+            Some("gpt-5.2")
+        );
+        assert_eq!(loaded.context_window_overrides.get("explore"), Some(&32_000));
+        let text = std::fs::read_to_string(&path).expect("读回文本");
+        assert!(!text.contains("models.Explore"), "归一化后只留一条角色配置：{text}");
+        assert!(!text.contains("Explore"), "重复大小写变体应被合并：{text}");
+
+        save_subagent_model_override(&env, "explore", None, None).expect("恢复继承");
+        save_subagent_model_override(&env, "plan", None, None).expect("清空只有模型的角色");
+        let data = load_config_data(&env, Some(&path)).unwrap();
+        let models = data["subagents"]["models"].as_table().unwrap();
+        assert!(!models.contains_key("plan"));
+        let loaded = crate::features::subagents::load_subagent_config(&env, None).expect("读回配置");
+        assert!(loaded.model_overrides.is_empty());
+        assert_eq!(loaded.context_window_overrides.get("explore"), Some(&32_000));
         let _ = std::fs::remove_dir_all(env.home());
     }
 }

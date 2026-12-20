@@ -1,5 +1,7 @@
 //! 由 `tools.rs` 按职责拆出，语义未变。
 
+use omnicrawl_protocol::TokenUsage;
+
 use super::subagent_tools::emit_subagent_event;
 use super::*;
 
@@ -14,10 +16,14 @@ pub(crate) fn run_background_task(
     cancel: &CancelToken,
     workspace_root: Option<&str>,
     stream_conversation: bool,
-) -> Result<SubAgentExecution, (String, String)> {
+) -> Result<SubAgentExecution, Value> {
     let mut messages = runtime.task_messages(task, fork_messages);
+    let config = runtime
+        .child_model_config(model_config, task)
+        .map_err(|(code, message)| failure_payload(&task.view(), &code, &message, None))?;
+    conn.borrow_mut().model = Some(config.clone());
     let mut model = BackgroundModelPort {
-        config: runtime.child_model_config(model_config, task),
+        config,
         conn: Rc::clone(conn),
         cancel: cancel.clone(),
         task_id: task.task_id.clone(),
@@ -26,6 +32,7 @@ pub(crate) fn run_background_task(
         stream: stream_conversation,
         runtime: None,
         model_turns: 0,
+        usage: TokenUsage::default(),
         overflow_relieved: false,
     };
     let mut tools = BackgroundTools {
@@ -57,20 +64,43 @@ pub(crate) fn run_background_task(
         max_tool_calls: None,
         timeout_seconds: Some(runtime.config.default_timeout_seconds),
     };
-    match runner.run(&mut messages, &mut model, &mut tools, limits, guards) {
+    let outcome = runner.run(&mut messages, &mut model, &mut tools, limits, guards);
+    let token_usage = model.usage;
+    match outcome {
         Ok(result) => Ok(SubAgentExecution {
             final_text: result.final_text,
             model_turns: result.model_turns,
             tool_calls: result.tool_calls,
-            input_tokens: 0,
-            output_tokens: 0,
-            cached_input_tokens: 0,
+            input_tokens: token_usage.input_tokens,
+            output_tokens: token_usage.output_tokens,
+            cached_input_tokens: token_usage.cached_input_tokens,
         }),
-        Err(LoopError::Cancelled(message)) => Err(("SUBAGENT_CANCELLED".to_string(), message)),
-        Err(error) => Err((
-            "SUBAGENT_MODEL_ERROR".to_string(),
-            format!("子任务模型请求失败：{}", error.tag()),
-        )),
+        Err(error) => {
+            let view = task.view();
+            let mut payload = match error {
+                LoopError::Cancelled(message) => {
+                    omnicrawl_controllers::subagents::coordinator::cancelled_payload(&view, &message)
+                }
+                LoopError::ReplySource(message) => failure_payload(
+                    &view,
+                    "SUBAGENT_MODEL_ERROR",
+                    &format!("子任务模型请求失败：{message}"),
+                    None,
+                ),
+                other => failure_payload(
+                    &view,
+                    "SUBAGENT_TASK_FAILED",
+                    &format!("子任务执行失败（{}）：{}", other.tag(), other.message()),
+                    None,
+                ),
+            };
+            payload["usage"]["input_tokens"] = json!(token_usage.input_tokens);
+            payload["usage"]["output_tokens"] = json!(token_usage.output_tokens);
+            payload["usage"]["cached_input_tokens"] = json!(token_usage.cached_input_tokens);
+            payload["usage"]["model_turns"] = json!(model.model_turns);
+            payload["usage"]["tool_calls"] = json!(tools.tool_calls);
+            Err(payload)
+        }
     }
 }
 
@@ -169,7 +199,7 @@ impl ToolBatchHost for BackgroundTools {
             };
             let observations = tools.execute_tool_batch(calls, 0);
             self.review_history = tools.review_history;
-            observations.map_err(|error| LoopError::ToolBatch(error.tag().to_string()))?
+            observations?
         };
         let elapsed = started.elapsed().as_secs_f64();
         // 工具调用数在这里累加：批次的观察条数就是真正执行过的调用数。
@@ -212,6 +242,7 @@ pub(crate) struct BackgroundModelPort {
     pub(super) runtime: Option<Box<dyn ModelRuntime>>,
     /// 已经发出的模型请求数：预算超限与取消路径也要如实上报，因此在这里自己数。
     pub model_turns: usize,
+    pub(super) usage: TokenUsage,
     /// 是否已经因上下文超限降载过一次：只降载一次，避免把任务上下文也裁干净。
     pub(super) overflow_relieved: bool,
 }
@@ -246,17 +277,15 @@ impl ReplySource for BackgroundModelPort {
                 self.runtime = Some(build_model_runtime(&self.config)?);
             }
             // 轮换只发生在重试路径：网关的重复提交判定按 id 认，原样再发等于再犯一次。
-            let mut attempt_messages = if rotate_ids {
+            let mut attempt_messages = messages.clone();
+            normalize_call_ids(&mut attempt_messages);
+            if rotate_ids {
                 rotate_ids = false;
-                let mut list = messages.clone();
-                let rotated = rotate_tail_call_ids(&mut list, &format!("r{attempt}"));
+                let rotated = rotate_tail_call_ids(&mut attempt_messages, &format!("r{attempt}"));
                 self.notify_retry(format!(
                     "网关判定工具调用重复提交，重试前已轮换 {rotated} 个 call_id"
                 ));
-                list
-            } else {
-                messages.clone()
-            };
+            }
             // 与主回合同一套出站收尾：配对缺口补齐/摘除，内部名改回线上名，
             // 只落在发出去的这份副本上。
             let pairing = repair_tool_pairing(&mut attempt_messages);
@@ -286,6 +315,7 @@ impl ReplySource for BackgroundModelPort {
                 batch_id: self.batch_id.clone(),
                 agent_type: self.agent_type.clone(),
                 stream: self.stream,
+                usage: None,
             };
             // 运行时在本段循环里只构建一次；只有中继账号池类拒绝会把 `self.runtime`
             // 置空，下一次重试重新建连接池。借用必须止于本行，否则拿不到可变借用。
@@ -293,6 +323,11 @@ impl ReplySource for BackgroundModelPort {
                 let runtime = self.runtime.as_ref().expect("运行时刚被构建");
                 runtime.run_turn(&input, &mut sink)
             };
+            if let Some(usage) = sink.usage.or_else(|| result.as_ref().ok()?.usage) {
+                self.usage.input_tokens += usage.input_tokens;
+                self.usage.output_tokens += usage.output_tokens;
+                self.usage.cached_input_tokens += usage.cached_input_tokens;
+            }
             match result {
                 Ok(reply) => {
                     if is_empty_reply(&reply) {
@@ -456,6 +491,7 @@ impl BackgroundModelPort {
 
     /// 记一条错误通知并把它原样折成循环错误。
     fn model_error(&self, message: String) -> LoopError {
+        let message = omnicrawl_session::redaction::redact_sensitive_text(&message);
         self.notify_model_error(&message);
         LoopError::ReplySource(message)
     }
@@ -501,6 +537,7 @@ impl BackgroundModelPort {
                 model: self.config.model.clone(),
                 content: reply.content.clone(),
                 tool_call_count: reply.tool_calls.len(),
+                model_health: None,
             }));
     }
 }
@@ -518,6 +555,7 @@ pub(crate) struct BackgroundSink {
     pub(super) batch_id: String,
     pub(super) agent_type: String,
     pub(super) stream: bool,
+    usage: Option<TokenUsage>,
 }
 
 impl BackgroundSink {
@@ -539,8 +577,25 @@ impl BackgroundSink {
 }
 
 impl TurnSink for BackgroundSink {
+    fn request_stream_usage(&self) -> bool {
+        true
+    }
+
     fn on_event(&mut self, event: ModelStreamEvent) -> SinkFlow {
         match event {
+            ModelStreamEvent::UsageReported(usage) => {
+                // 同一请求可能重复上报累计值，分段上报时缺失字段已归一为零。
+                let snapshot = self.usage.get_or_insert_default();
+                if usage.input_tokens != 0 {
+                    snapshot.input_tokens = usage.input_tokens;
+                }
+                if usage.output_tokens != 0 {
+                    snapshot.output_tokens = usage.output_tokens;
+                }
+                if usage.cached_input_tokens != 0 {
+                    snapshot.cached_input_tokens = usage.cached_input_tokens;
+                }
+            }
             ModelStreamEvent::ProviderWarning(ref warning) => {
                 let event = provider_warning_event(warning);
                 self.conn.borrow_mut().notify(event);
