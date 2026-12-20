@@ -1,8 +1,8 @@
-//! 斜杠命令：与 TUI 的命令表对齐，能接的直接做，接不了的明确报「暂不可用」。
+//! 斜杠命令：与 TUI 的 `omnicrawl-commands` 统一注册表对齐，能接的直接做，接不了的
+//! 明确报「暂不可用」。
 //!
-//! TUI 的命令来自 `omnicrawl-commands` 的注册表（20 个）。桌面端先落地与「会话 / 回合 /
-//! 设置」有关的那部分，其余保持同样的交互位置，但返回一条明确的提示，而不是让输入
-//! 悄悄变成一次模型对话。
+//! 桌面端落地与「会话 / 回合 / 工作区 / 设置」有关的部分；其余保持同样的交互位置，
+//! 但返回一条明确的提示，而不是让输入悄悄变成一次模型对话。
 
 /// 命令菜单里的一条候选。
 pub struct Item {
@@ -45,12 +45,36 @@ pub const LIST: &[Item] = &[
         hint: "推理强度：none / low / medium / high / xhigh / max",
     },
     Item {
+        name: "/reasoning",
+        hint: "查看或切换推理强度",
+    },
+    Item {
+        name: "/think",
+        hint: "切换思考强度",
+    },
+    Item {
+        name: "/thinking_collapsed",
+        hint: "折叠思考段",
+    },
+    Item {
+        name: "/archives",
+        hint: "归档会话列表",
+    },
+    Item {
+        name: "/speaking-style",
+        hint: "简洁回复模式",
+    },
+    Item {
         name: "/tasks",
         hint: "子代理与后台任务",
     },
     Item {
+        name: "/task",
+        hint: "子代理与后台任务",
+    },
+    Item {
         name: "/model",
-        hint: "所有渠道的模型：选中即切换",
+        hint: "模型列表与切换：/model [模型或 key]",
     },
     Item {
         name: "/settings",
@@ -58,11 +82,15 @@ pub const LIST: &[Item] = &[
     },
     Item {
         name: "/history",
-        hint: "最近提交过的消息",
+        hint: "查看或筛选最近提交过的消息：/history [关键词]",
     },
     Item {
         name: "/resume",
         hint: "切到指定会话：/resume <id>",
+    },
+    Item {
+        name: "/workspace",
+        hint: "查看或切换工作区：/workspace [路径]",
     },
     Item {
         name: "/review",
@@ -74,7 +102,11 @@ pub const LIST: &[Item] = &[
     },
     Item {
         name: "/plan",
-        hint: "进入计划模式（还有 /solve /programming）",
+        hint: "进入计划模式（还有 /solve /programming /deepsearch）",
+    },
+    Item {
+        name: "/deepsearch",
+        hint: "深度搜索，可附搜索目标",
     },
     Item {
         name: "/mode",
@@ -110,24 +142,34 @@ pub enum Action {
     Compact,
     Undo,
     Archive,
+    Archives,
+    DeepSearch(String),
+    SpeakingStyle(Option<bool>),
+    CollapseThinking(Option<bool>),
+    ShowEffort,
+    ShowApproval,
     Approval(String),
     Effort(String),
     Tasks,
     Settings,
-    /// `/model`：所有渠道的模型清单，选一条直接切换（对话页弹层，不进设置页）。
+    /// `/model` 无参：所有渠道的模型清单，选一条直接切换（对话页弹层，不进设置页）。
     Models,
-    /// 直接打开设置页的某一栏（`/mcp`、`/skills`、`/diagnostics`）。
+    /// `/model <id>`：按模型 key、`profile/model_id` 或裸 `model_id` 直接切换。
+    SwitchModel(String),
+    /// 直接打开设置页的某一栏（`/mcp`、`/skills`、`/sandbox`、`/diagnostics`）。
     OpenSettings(crate::views::SettingsTab),
     /// 清理记忆。
     CleanMemory,
-    /// 列出最近提交过的消息。
-    History,
-    /// 进入计划模式（`plan` / `solve` / `programming`）。
+    /// 查看或按关键词筛选最近提交过的消息。
+    History(String),
+    /// 进入主 Agent 模式（`plan` / `solve` / `programming` / `deepsearch`）。
     Mode(String),
-    /// 退出计划模式。
+    /// 退出当前主 Agent 模式。
     ExitMode,
     /// 切到指定会话。
     Resume(String),
+    /// 查看或切换当前工作区，带参时为切换。
+    Workspace(String),
     /// `/review [范围]`：派生评审子代理。
     Review(String),
     Clear,
@@ -139,7 +181,7 @@ pub enum Action {
     Usage(&'static str),
 }
 
-/// 解析一条以 `/` 开头的输入。
+/// 解析一条命令输入（斜杠命令，以及 TUI 接受的无斜杠整词退出别名）。
 pub fn parse(input: &str) -> Action {
     let trimmed = input.trim();
     let mut parts = trimmed.splitn(2, char::is_whitespace);
@@ -159,6 +201,27 @@ pub fn parse(input: &str) -> Action {
         "/compact" => Action::Compact,
         "/undo" => Action::Undo,
         "/archive" => Action::Archive,
+        "/archives" => Action::Archives,
+        "/approval" if rest.is_empty() => Action::ShowApproval,
+        "/think" | "/reasoning" | "/effort" if rest.is_empty() => Action::ShowEffort,
+        "/think" => match rest {
+            "on" | "开" | "开启" => Action::Effort("medium".into()),
+            "off" | "关" | "关闭" => Action::Effort("disabled".into()),
+            level => match omnicrawl_config::models::llm::normalize_reasoning_effort(level) {
+                Ok(value) => Action::Effort(value.into()),
+                Err(_) => Action::Usage("/think on|off|none|low|medium|high|xhigh|max"),
+            },
+        },
+        "/speaking-style" | "/thinking_collapsed" => {
+            let flag = match rest {
+                "" => None,
+                "on" | "1" | "true" | "yes" | "开" | "开启" => Some(true),
+                "off" | "0" | "false" | "no" | "关" | "关闭" => Some(false),
+                _ if head == "/speaking-style" => return Action::Usage("/speaking-style on|off"),
+                _ => return Action::Usage("/thinking_collapsed on|off"),
+            };
+            if head == "/speaking-style" { Action::SpeakingStyle(flag) } else { Action::CollapseThinking(flag) }
+        }
         "/approval" | "/approval:auto" | "/approval:manual" | "/approval:review" => {
             let mode = if head == "/approval" {
                 rest.to_string()
@@ -167,33 +230,57 @@ pub fn parse(input: &str) -> Action {
             };
             match mode.as_str() {
                 "auto" | "manual" | "review" => Action::Approval(mode),
-                "" => Action::Usage("/approval auto|manual|review"),
                 _ => Action::Usage("/approval auto|manual|review"),
             }
         }
+        // 注册表里的审批同义命令，直接落到同一个运行时动作。
+        "/auto-approve:on" => Action::Approval("auto".to_string()),
+        "/auto-approve:off" => Action::Approval("manual".to_string()),
+        "/auto-review:on" => Action::Approval("review".to_string()),
         // 六档与内核 `VALID_REASONING_EFFORTS` 一致。白名单只认规范写法，
         // 输错（`/effort ultra`）就把可选值列出来，别让它变成一条发给模型的提问。
-        "/effort" => match rest {
-            "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
-                Action::Effort(rest.to_string())
+        "/effort" | "/reasoning" => {
+            let usage = if head == "/reasoning" {
+                "/reasoning none|low|medium|high|xhigh|max"
+            } else {
+                "/effort none|low|medium|high|xhigh|max"
+            };
+            match rest {
+                "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
+                    Action::Effort(rest.to_string())
+                }
+                _ => Action::Usage(usage),
             }
-            _ => Action::Usage("/effort none|low|medium|high|xhigh|max"),
-        },
-        "/tasks" => Action::Tasks,
+        }
+        "/tasks" | "/task" => Action::Tasks,
         // 别名收着点：手快打少一个字母（`/seting`、`/setting`）不该变成一条发给模型的提问。
         "/settings" | "/setting" | "/seting" | "/设置" => Action::Settings,
-        "/model" | "/models" | "/模型" => Action::Models,
+        "/model" => {
+            if rest.is_empty() {
+                Action::Models
+            } else {
+                Action::SwitchModel(rest.to_string())
+            }
+        }
+        "/models" | "/模型" => Action::Models,
         "/mcp" => Action::OpenSettings(crate::views::SettingsTab::Mcp),
         "/skills" => Action::OpenSettings(crate::views::SettingsTab::Skills),
         "/diagnostics" => Action::OpenSettings(crate::views::SettingsTab::Diagnostics),
         "/memory:clean" => Action::CleanMemory,
-        "/history" => Action::History,
+        "/history" => Action::History(rest.to_string()),
         "/plan" | "/solve" | "/programming" => {
             Action::Mode(head.trim_start_matches('/').to_string())
         }
+        "/deepsearch" => {
+            if rest.is_empty() {
+                Action::Mode("deepsearch".to_string())
+            } else {
+                Action::DeepSearch(rest.into())
+            }
+        }
         "/mode" => match rest {
             "" | "off" | "exit" | "none" => Action::ExitMode,
-            "plan" | "solve" | "programming" => Action::Mode(rest.to_string()),
+            "plan" | "solve" | "programming" | "deepsearch" => Action::Mode(rest.to_string()),
             _ => Action::Usage("/mode off"),
         },
         "/resume" => {
@@ -203,9 +290,11 @@ pub fn parse(input: &str) -> Action {
                 Action::Resume(rest.to_string())
             }
         }
+        "/workspace" => Action::Workspace(rest.to_string()),
         "/clear" => Action::Clear,
         "/help" => Action::Help,
-        "/quit" => Action::Quit,
+        // 与 TUI 注册表一致：/quit 同时认斜杠别名与整词别名。
+        "/quit" | "/退出" | "/结束" | "/再见" | "退出" | "结束" | "再见" => Action::Quit,
         // `/sandbox` 在 TUI 是「查状态」：桌面端直接跳到沙盒那一栏，那里既能看也能改。
         "/sandbox" => Action::OpenSettings(crate::views::SettingsTab::Config("sandbox")),
         "/review" => Action::Review(rest.to_string()),
@@ -319,11 +408,50 @@ mod tests {
         assert!(matches!(parse("/effort max"), Action::Effort(level) if level == "max"));
         assert!(matches!(parse("/effort ultra"), Action::Usage(_)));
         assert!(matches!(parse("/model"), Action::Models));
+        assert!(matches!(parse("/model   "), Action::Models));
         assert!(matches!(parse("/models"), Action::Models));
+        assert!(
+            matches!(parse("/model gpt-5"), Action::SwitchModel(choice) if choice == "gpt-5")
+        );
         // 少打一个字母的 `/settings` 也认，别落到「未知命令」。
         assert!(matches!(parse("/seting"), Action::Settings));
         assert!(matches!(parse("/setting"), Action::Settings));
         assert!(matches!(parse("/settings"), Action::Settings));
+    }
+
+    #[test]
+    fn parses_extended_tui_commands() {
+        assert!(matches!(
+            parse("/model profile/model-x"),
+            Action::SwitchModel(choice) if choice == "profile/model-x"
+        ));
+        assert!(matches!(parse("/history"), Action::History(keyword) if keyword.is_empty()));
+        assert!(matches!(
+            parse("/history 编译 报错"),
+            Action::History(keyword) if keyword == "编译 报错"
+        ));
+        assert!(matches!(parse("/task"), Action::Tasks));
+        assert!(matches!(parse("/task task-1"), Action::Tasks));
+        assert!(matches!(parse("/workspace"), Action::Workspace(path) if path.is_empty()));
+        assert!(
+            matches!(parse("/workspace D:\\proj"), Action::Workspace(path) if path == "D:\\proj")
+        );
+        assert!(matches!(parse("/reasoning max"), Action::Effort(level) if level == "max"));
+        assert!(matches!(parse("/reasoning ultra"), Action::Usage(_)));
+        assert!(matches!(parse("/auto-approve:on"), Action::Approval(mode) if mode == "auto"));
+        assert!(matches!(parse("/auto-approve:off"), Action::Approval(mode) if mode == "manual"));
+        assert!(matches!(parse("/auto-review:on"), Action::Approval(mode) if mode == "review"));
+        assert!(matches!(parse("/deepsearch"), Action::Mode(mode) if mode == "deepsearch"));
+        assert!(matches!(parse("/mode deepsearch"), Action::Mode(mode) if mode == "deepsearch"));
+        assert!(matches!(parse("/deepsearch 量子计算"), Action::DeepSearch(target) if target == "量子计算"));
+        assert!(matches!(parse("/think off"), Action::Effort(level) if level == "disabled"));
+        assert!(matches!(parse("/think on"), Action::Effort(level) if level == "medium"));
+        assert!(matches!(parse("/archives"), Action::Archives));
+        assert!(matches!(parse("/thinking_collapsed off"), Action::CollapseThinking(Some(false))));
+        assert!(matches!(parse("/speaking-style"), Action::SpeakingStyle(None)));
+        for alias in ["/退出", "/结束", "/再见", "退出", "结束", "再见"] {
+            assert!(matches!(parse(alias), Action::Quit), "别名应退出：{alias}");
+        }
     }
 
     #[test]
@@ -333,7 +461,7 @@ mod tests {
         assert!(matches!(parse("/mcp"), Action::OpenSettings(_)));
         assert!(matches!(parse("/skills"), Action::OpenSettings(_)));
         assert!(matches!(parse("/memory:clean"), Action::CleanMemory));
-        assert!(matches!(parse("/history"), Action::History));
+        assert!(matches!(parse("/history"), Action::History(keyword) if keyword.is_empty()));
         assert!(matches!(
             parse("/sandbox"),
             Action::OpenSettings(SettingsTab::Config("sandbox"))
@@ -348,7 +476,17 @@ mod tests {
     fn prefix_filters_the_menu() {
         let hits = candidates("/se");
         assert!(hits.iter().any(|item| item.name == "/sessions"));
+        assert!(candidates("/wo").iter().any(|item| item.name == "/workspace"));
+        assert!(candidates("/tas").iter().any(|item| item.name == "/task"));
+        assert!(candidates("/rea").iter().any(|item| item.name == "/reasoning"));
+        assert!(candidates("/deep").iter().any(|item| item.name == "/deepsearch"));
         assert!(candidates("普通文本").is_empty());
+
+        let mut names: Vec<_> = LIST.iter().map(|item| item.name).collect();
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), total, "命令候选不应重复");
     }
 
     /// 工作区里装着的 Skill 也要出现在菜单里：`/skill:` 与直接打 Skill 名两种前缀都命中。

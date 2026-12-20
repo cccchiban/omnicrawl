@@ -854,7 +854,7 @@ fn skill_command_swaps_context_and_submits_the_task() {
     subject.handshake(&mut |_| {}).expect("握手应当成功");
     pipe.push(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
     pipe.push(
-        r#"{"jsonrpc":"2.0","method":"turn.finished","params":{"turn_id":"turn-2","final_text":"好","reasoning":"","model_turns":1,"tool_calls":0,"paused":false}}"#,
+        r#"{"jsonrpc":"2.0","method":"turn.finished","params":{"turn_id":"turn-1","final_text":"好","reasoning":"","model_turns":1,"tool_calls":0,"paused":false}}"#,
     );
     let mut interactor = Scripted {
         approve: false,

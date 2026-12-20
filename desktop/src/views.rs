@@ -1202,7 +1202,9 @@ fn config_pane(
             for field in spec.fields {
                 if let Some(row) = rows.iter().find(|row| row.key == field.key) {
                     setting_row(ui, section, field, &row.key, row, edit, &mut action);
-                } else if configview::renders_missing_keys(section) {
+                } else if configview::renders_missing_keys(section)
+                    && (section != "approval" || field.key == "codex_auto_review")
+                {
                     // 配置里整条缺席也照画：留空＝默认值，用户才知道该在哪儿填。
                     let blank = configview::blank_row(field);
                     setting_row(ui, section, field, field.key, &blank, edit, &mut action);
@@ -1239,7 +1241,6 @@ fn setting_row(
     edit: &mut Option<(String, String)>,
     action: &mut SettingsAction,
 ) {
-    let editing = edit.as_ref().is_some_and(|(key, _)| key == full_key);
     let hint = (!field.hint.is_empty()).then_some(field.hint);
     ui.field(field.label)
         .when_some(hint, |field, hint| field.description(hint))
@@ -1603,6 +1604,16 @@ mod tests {
         assert_eq!(configview::section_label("skills"), "Skills 管理");
         assert!(!configview::section_note("suggestion").is_empty());
         assert!(!configview::section_note("skills").is_empty());
+    }
+
+    #[test]
+    fn optional_switches_default_to_off_for_old_config() {
+        for (section, key) in [("approval", "codex_auto_review"), ("memory_embedding", "enabled"), ("memory_rerank", "enabled")] {
+            assert!(configview::renders_missing_keys(section));
+            let row = configview::blank_row(configview::field(section, key).unwrap());
+            assert_eq!(row.kind, "bool");
+            assert_eq!(row.value, "关");
+        }
     }
 
     #[test]

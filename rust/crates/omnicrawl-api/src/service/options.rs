@@ -53,7 +53,18 @@ pub fn options_from_process(env: &ConfigEnvironment) -> Result<ServiceOptions, S
 /// `AgentService::install_mcp_manager` 换上带能力的管理器——避免某个慢 MCP Server
 /// 把整个内核握手拖住。
 pub fn options_from_process_lazy(env: &ConfigEnvironment) -> Result<ServiceOptions, String> {
-    options_from_process_profile(env, true, false)
+    let mut options = options_from_process_profile(env, true, false)?;
+    match super::mcp::assemble_configured_registry_options(
+        env,
+        options.registry_options.clone(),
+        &options.model.model,
+        &options.model.base_url,
+        options.tool_timeout_seconds,
+    ) {
+        Ok(registry) => options.registry_options = registry,
+        Err(error) => eprintln!("[api] 桌面工具配置未完整加载：{}", error.message),
+    }
+    Ok(options)
 }
 /// 连接器宿主的服务选项：与 API 同源，但**不挂隔离工作区**。
 ///

@@ -64,6 +64,11 @@ fn footer(ui: &mut Ui<'_>, icon: IconName, label: &str, note: &str, accent: bool
 
 /// 对话区：只画盖住视窗的那几块，滚轮改变 `Chat::scroll`。
 pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat) {
+    let _ = live_transcript(ui, chat, &[]);
+}
+
+pub fn live_transcript(ui: &mut Ui<'_>, chat: &mut Chat, running_tools: &[String]) -> Option<String> {
+    let mut stop = None;
     // 这一帧动没动过滚动位置：滚动条要不要露出来看它（见 [`scrollbar`]）。
     let scroll_before = chat.scroll;
     // 拖动优先。大图打开时滚轮只缩放图片，正文也要停下上一格的余量。
@@ -159,8 +164,11 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat) {
                 let mut hit: Option<(u64, FoldAnchor)> = None;
                 let (_, response) = ui.key(block.id, |ui| {
                     ui.container(style).children_with_response(|ui| {
-                        let drawn = toolcard::draw(ui, block, visuals);
+                        let drawn = toolcard::draw_with_tools(ui, block, visuals, running_tools);
                         hit = drawn.toggle;
+                        if drawn.stop.is_some() {
+                            stop = drawn.stop;
+                        }
                     })
                 });
                 if let Some(hit) = hit {
@@ -279,6 +287,7 @@ pub fn transcript(ui: &mut Ui<'_>, chat: &mut Chat) {
     }
     // 滚动条最后画：这一帧的块高、总高、位移都定下来了，拇指的位置和长度才对得上。
     scrollbar(ui, chat, (chat.scroll - scroll_before).abs() > 0.5);
+    stop
 }
 
 /// 切会话时盖在正文上的等待层：旧正文留着（切失败还要退回来看），但当场告诉人

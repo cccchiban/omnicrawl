@@ -1,6 +1,15 @@
 //! 由 `service.rs` 按职责拆出，语义未变。
 
 use super::*;
+use omnicrawl_host::turn::TurnMode;
+
+fn retryable_error(error: &TurnError) -> bool {
+    let TurnError::Rejected(message) = error else { return false };
+    let lower = message.to_lowercase();
+    !["上下文长度", "context length", "超过上下文", "鉴权", "unauthorized", "401",
+      "invalid api key", "参数", "invalid params", "工具状态", "重复提交", "没有可继续"]
+        .iter().any(|marker| lower.contains(marker))
+}
 
 impl AgentService {
         /// 受理一个生成任务：登记运行、起回合线程，立刻返回待办视图。
@@ -21,6 +30,27 @@ impl AgentService {
                     "message 不能为空。",
                 ));
             }
+            self.start_foreground(text, images, TurnMode::User)
+        }
+
+        pub fn recover_run(self: &Arc<Self>, previous_id: &str) -> Result<RunRecord, ApiError> {
+            let invalid = || ApiError::bad_request("STALE_RUN", "上次回合已失效，无法继续。");
+            let previous = self.store.latest_run().map_err(|error| error.to_api_error())?
+                .filter(|run| run.run_id == previous_id && run.session_id == self.current_session_id())
+                .ok_or_else(invalid)?;
+            let mode = match previous.status {
+                RunStatus::Cancelled => TurnMode::Resume,
+                RunStatus::Failed if self.events_after(previous_id, 0)?.last().is_some_and(|event| {
+                    event.event == "run.failed" && event.data["retryable"] == true
+                }) => TurnMode::Retry,
+                _ => return Err(invalid()),
+            };
+            self.start_foreground(&previous.message, Vec::new(), mode)
+        }
+
+        fn start_foreground(
+            self: &Arc<Self>, text: &str, images: Vec<TurnImageAttachment>, mode: TurnMode,
+        ) -> Result<RunRecord, ApiError> {
             // 用户主动发起的新回合重置自动唤醒连击：下一次后台完成重新获得完整预算。
             self.background_wake_streak.store(0, Ordering::SeqCst);
             let record = self
@@ -30,7 +60,7 @@ impl AgentService {
             let run_id = record.run_id.clone();
             let service = Arc::clone(self);
             let message = text.to_string();
-            thread::spawn(move || service.execute_run_with_images(&run_id, &message, &images, false));
+            thread::spawn(move || service.execute_run_with_images(&run_id, &message, &images, mode));
             Ok(record)
         }
 
@@ -60,7 +90,7 @@ impl AgentService {
             self.background_wake_streak.fetch_add(1, Ordering::SeqCst);
             let run_id = record.run_id.clone();
             let service = Arc::clone(self);
-            thread::spawn(move || service.execute_run_with_images(&run_id, &message, &[], true));
+            thread::spawn(move || service.execute_run_with_images(&run_id, &message, &[], TurnMode::Background));
             Ok(record)
         }
 
@@ -147,6 +177,19 @@ impl AgentService {
                 .map_err(|error| error.to_api_error())
         }
 
+        fn turn_control(&self, run_id: &str) -> Option<TurnControl> {
+            let guard = self.control.lock().ok()?;
+            guard.as_ref().filter(|(id, _)| id == run_id).map(|(_, control)| control.clone())
+        }
+
+        pub fn running_tools(&self, run_id: &str) -> Vec<String> {
+            self.turn_control(run_id).map(|control| control.running_tools()).unwrap_or_default()
+        }
+
+        pub fn interrupt_tool(&self, run_id: &str, call_id: &str) -> bool {
+            self.turn_control(run_id).is_some_and(|control| control.interrupt_tool(call_id))
+        }
+
         /// 请求取消：置位取消标记并让待决决策得到 409。
         pub fn cancel_run(&self, run_id: &str) -> Result<Value, ApiError> {
             let run = self.get_run(run_id)?;
@@ -164,6 +207,20 @@ impl AgentService {
                 }
             }
             self.summary(run_id)
+        }
+
+        pub fn approve_tool_for_session(&self, run_id: &str, confirmation_id: &str) -> Result<(), ApiError> {
+            let mut tools = self.approved_tools.lock().map_err(|_| ApiError::service_unavailable())?;
+            let run = self.get_run(run_id)?;
+            if run.session_id.is_empty() || run.session_id != self.current_session_id()
+                || run.status != RunStatus::WaitingConfirmation || run.cancel_requested
+            {
+                return Err(ApiError::bad_request("STALE_CONFIRMATION", "审批请求已失效。"));
+            }
+            let confirmation = self.store.resolve_confirmation(run_id, confirmation_id, true)
+                .map_err(|error| error.to_api_error())?;
+            tools.insert(confirmation.tool);
+            Ok(())
         }
 
         /// 提交审批决议；重复决议得到 409，不认识的 id 得到 404。
@@ -212,6 +269,10 @@ impl AgentService {
                 "question_id": question.question_id,
                 "answer": question.answer,
             }))
+        }
+
+        pub fn dismiss_question(&self, run_id: &str, question_id: &str) -> Result<(), ApiError> {
+            self.store.expire_question(run_id, question_id).map_err(|error| error.to_api_error())
         }
 
         /// 把一条跨进程决策投进共享存储；单进程内存后端上是空操作。
@@ -412,7 +473,7 @@ impl AgentService {
         }
 
         pub(super) fn execute_run(self: Arc<Self>, run_id: &str, message: &str) {
-            self.execute_run_with_images(run_id, message, &[], false);
+            self.execute_run_with_images(run_id, message, &[], TurnMode::User);
         }
 
         /// 回合主体：`images` 原样交给宿主走视觉通道；`background` 为真时只把
@@ -422,8 +483,9 @@ impl AgentService {
             run_id: &str,
             message: &str,
             images: &[TurnImageAttachment],
-            background: bool,
+            mode: TurnMode,
         ) {
+            let background = mode == TurnMode::Background;
             let _ = self.store.set_status(run_id, RunStatus::Running);
             let session_id = self.current_session_id();
             let _ = self.store.append_event(
@@ -460,23 +522,7 @@ impl AgentService {
                     Some(runner) => {
                         let mut sink =
                             |event: HostEvent| self.publish_with_mode(run_id, event, background);
-                        if background {
-                            runner.submit_background_with_images(
-                                message,
-                                images,
-                                &control,
-                                &mut interactor,
-                                &mut sink,
-                            )
-                        } else {
-                            runner.submit_with_images(
-                                message,
-                                images,
-                                &control,
-                                &mut interactor,
-                                &mut sink,
-                            )
-                        }
+                        runner.submit_turn(message, images, &control, &mut interactor, &mut sink, mode)
                     }
                     None => Err(TurnError::KernelExited),
                 }
@@ -530,11 +576,11 @@ impl AgentService {
                     let _ = self
                         .store
                         .finish(run_id, RunStatus::Failed, "", RUN_FAILED_MESSAGE);
-                    let _ = self.store.append_event(
-                        run_id,
-                        "run.failed",
-                        json!({"run_id": run_id, "message": RUN_FAILED_MESSAGE}),
-                    );
+                    let mut data = json!({"run_id": run_id, "message": RUN_FAILED_MESSAGE});
+                    if self.options.stream_partials && !background && retryable_error(&error) {
+                        data["retryable"] = json!(true);
+                    }
+                    let _ = self.store.append_event(run_id, "run.failed", data);
                 }
             }
         }

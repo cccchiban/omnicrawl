@@ -306,7 +306,42 @@ fn request(method: &str, address: SocketAddr, path: &str, body: Option<Value>) -
     Reply { status, body: text }
 }
 
-/// 单条 Server 增改：未传字段沿用原值，全局阈值与策略按请求更新，写盘后立即重连。
+#[test]
+fn rejected_tool_reload_restores_deleted_embedding_channel() {
+    let harness = Harness::new("embedding-rollback");
+    let service = &harness.service;
+    harness.script.acknowledge_session_settings(2);
+    let values = [
+        ("key".into(), "extra".into()),
+        ("name".into(), "Extra".into()),
+        ("model".into(), "sample".into()),
+        ("base_url".into(), "https://example.invalid/v1".into()),
+    ].into_iter().collect();
+    let before = service.save_entity("embeddings", None, values).unwrap();
+    harness.script.push(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"拒绝工具表"}}"#);
+    let error = service.delete_entity("embeddings", "extra").unwrap_err();
+    assert_eq!(error.code, "SETTINGS_RUNTIME_FAILED");
+    assert_eq!(service.entity_view("embeddings").unwrap(), before);
+}
+#[test]
+fn desktop_settings_reload_and_reject_invalid_sandbox_without_leaving_bad_values() {
+    let harness = Harness::new("desktop-reload");
+    let service = &harness.service;
+    let bad = service.set_setting_leaf("sandbox", "enabled", json!("yes"));
+    assert!(bad.is_err());
+    assert!(!harness.config_text().contains("yes"));
+    harness.script.acknowledge_session_settings(2);
+    service.set_setting_leaf("memory_embedding", "enabled", json!(true)).unwrap();
+    assert!(harness.config_text().contains("[memory_embedding]"));
+    let before = harness.config_text();
+    let station = service.escape_approval().unwrap();
+    harness.script.push(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"拒绝工具表"}}"#);
+    assert!(service.set_setting_leaf("memory_embedding", "enabled", json!(false)).is_err());
+    assert_eq!(harness.config_text(), before);
+    assert!(Arc::ptr_eq(&station, &service.escape_approval().unwrap()));
+    assert!(harness.recorder.last_params("session.settings").unwrap()["model"]["tools"].is_array());
+}
+
 #[test]
 fn upsert_keeps_unset_server_fields_and_reloads_runtime() {
     let harness = Harness::new("upsert");

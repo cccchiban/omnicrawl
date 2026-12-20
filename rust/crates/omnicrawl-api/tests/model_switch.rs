@@ -428,6 +428,19 @@ fn switching_discovered_model_with_slash_keeps_the_current_profile() {
 
 /// 回合在途时换模型：不报错、不丢，回合收尾补发，下一次请求就是新模型。
 #[test]
+fn user_images_follow_current_vision_capability_and_explicit_override() {
+    let harness = Harness::new("vision-switch");
+    let mut llm = omnicrawl_config::models::llm::load_llm_config(&harness.env).unwrap();
+    llm.vision_capability = Some(true);
+    for (id, setting, expected) in [(2, None, true), (3, Some(false), false), (4, Some(true), true)] {
+        llm.native_vision = setting;
+        harness.script.push(&json!({"jsonrpc":"2.0", "id":id, "result":{}}).to_string());
+        harness.service.apply_model_switch(&llm).unwrap();
+        assert_eq!(harness.service.native_vision_enabled(), expected);
+    }
+}
+
+#[test]
 fn switching_during_a_run_is_deferred_then_applied() {
     let harness = Harness::new("defer");
     // 只应答 turn.submit：回合永远“在跑”，直到脚本里放 turn.finished。

@@ -68,6 +68,10 @@ impl AgentService {
             }
         }
 
+        pub fn native_vision_enabled(&self) -> bool {
+            self.native_vision.load(Ordering::Relaxed)
+        }
+
         /// 当前模型：启动值，或最近一次运行期切换后的值。
         pub fn current_model(&self) -> String {
             self.model
@@ -250,6 +254,11 @@ impl AgentService {
                 };
                 std::mem::take(&mut *queue)
             };
+            if let Ok(mut review) = self.pending_review.lock() {
+                if let Some(desired) = review.take() {
+                    runner.set_review(desired);
+                }
+            }
             for params in pending {
                 if let Err(detail) = runner.apply_session_settings(params, &mut |_| {}) {
                     // 逐条补发：一条被内核拒掉（例如取值非法）不该吃掉后面那几条。
@@ -294,18 +303,24 @@ impl AgentService {
             //
             // 运行器的锁可能被整段回合占着，这里只记判定值 + `try_lock`：抢到就当场生效，
             // 抢不到由回合收尾的补发统一落到运行器上（换模型不能为了写一个布尔等一整段生成）。
-            let attach = native_vision_effective(llm) || vision_proxy_configured(&self.options.env);
+            let review = build_review_options(llm, &self.options.env);
+            self.native_vision.store(native_vision_effective(llm), Ordering::Relaxed);
+            let attach = self.native_vision_enabled() || vision_proxy_configured(&self.options.env);
+            if let Ok(mut desired) = self.pending_review.lock() {
+                *desired = Some(review.clone());
+            }
             if let Ok(mut desired) = self.vision_attach.lock() {
                 *desired = attach;
             }
             if let Ok(mut guard) = self.runner.try_lock() {
                 if let Some(runner) = guard.as_mut() {
-                    runner.set_attach_vision_images(attach);
+                    self.flush_pending_settings_locked(runner);
                 }
             }
             if let Ok(mut spawner) = self.spawner.lock() {
                 if let Some(spawner) = spawner.as_mut() {
                     spawner.runner.attach_vision_images = attach;
+                    spawner.runner.review = review;
                     // 重起内核（切会话 / 切工作区）会按 `spawner.runner` 重建运行器并重新
                     // 握手：只改运行中的那份，换过模型后一重起就退回旧模型与旧窗口
                     // （审批模式与审查运行期早就按同一条路径同步了）。提示词与工具表由握手
@@ -413,30 +428,6 @@ impl AgentService {
             Ok(self.current_model())
         }
 
-        /// `[tools]` 段的全部开关（名称 → 是否启用），按名称排序（`BTreeMap` 天然有序）。
-        pub fn tool_switches(&self) -> Result<BTreeMap<String, bool>, ApiError> {
-            load_tool_switches(&self.options.env, None)
-                .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))
-        }
-
-        /// 写回单个工具开关并让新表即时生效。
-        ///
-        /// 顺序与 TUI 一致：先落盘（失败就整件事失败，不留「磁盘新、运行期旧」），
-        /// 再按新配置算出禁用名单重建工具表，最后回读一份当前开关交给界面。
-        pub fn set_tool_switch(
-            &self,
-            name: &str,
-            enabled: bool,
-        ) -> Result<BTreeMap<String, bool>, ApiError> {
-            let env = self.options.env.clone();
-            omnicrawl_config::features::tools::save_tool_switch(&env, name, enabled, None)
-                .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
-            let disabled = load_disabled_tools(&env, None)
-                .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
-            self.reload_tool_switches(disabled)?;
-            self.tool_switches()
-        }
-
     /// 设置面板的通用快照：`config.toml` 全部段，逐层摊平成「段 → 键 → 值」。
     ///
     /// 这一层只负责「把配置如实铺开并脱敏」，不做语义解释：段的顺序、中文标签、
@@ -501,20 +492,58 @@ impl AgentService {
                 "凭据没有改动，不需要写回。",
             ));
         }
+        let reload_tools = matches!(section, "tools" | "memory" | "worklog" | "memory_embedding" | "memory_rerank"
+            | "advisor" | "computer_use" | "image_gen" | "web_search" | "fetcher" | "tls_resumption" | "sandbox");
+        let review_model = if section == "approval" && key == "codex_auto_review" {
+            if !matches!(toml_value, TomlValue::Boolean(_)) {
+                return Err(ApiError::bad_request("INVALID_SETTING", "自动审查开关必须是布尔值。"));
+            }
+            Some(load_llm_config(&env)
+                .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?)
+        } else { None };
         omnicrawl_config::core::settings::save_setting_leaf(
-            &env, section, key, toml_value, None,
+            &env, section, key, toml_value.clone(), None,
         )
         .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
-        // `[tools]` 的开关决定工具进不进表，写盘后必须重建一次。
-        if section == "tools" {
-            if let Ok(disabled) = load_disabled_tools(&env, None) {
-                let _ = self.reload_tool_switches(disabled);
+        if reload_tools {
+            if let Err(error) = self.reload_configured_tools() {
+                use omnicrawl_config::core::runtime::{load_config_data, save_config_data};
+                let mut latest = load_config_data(&env, None)
+                    .map_err(|_| ApiError::bad_request("ROLLBACK_FAILED", "热更新失败，无法读取配置以恢复原值。"))?;
+                if lookup_leaf(&latest, section, key) == Some(&toml_value) {
+                    let mut table = &mut latest;
+                    for part in std::iter::once(section).chain(key.split('.').take(key.matches('.').count())) {
+                        let Some(TomlValue::Table(child)) = table.get_mut(part) else { return Err(error) };
+                        table = child;
+                    }
+                    let leaf = key.rsplit('.').next().unwrap_or(key);
+                    match existing {
+                        Some(value) => { table.insert(leaf.into(), value.clone()); }
+                        None => { table.remove(leaf); }
+                    }
+                    save_config_data(&env, &latest, None)
+                        .map_err(|_| ApiError::bad_request("ROLLBACK_FAILED", "热更新失败，配置原值未能恢复。"))?;
+                }
+                return Err(error);
             }
         }
         // `[llm]` 段（当前模型 / active_model / Profile 凭据与地址）：内核整段回合都按
         // 握手时的模型配置发请求，不会自己去读盘。改完不推一次，前台请求就还用旧模型。
         if section == "llm" {
             self.apply_current_model_from_disk();
+        }
+        if let Some(llm) = review_model {
+            let review = build_review_options(&llm, &env);
+            if let Ok(mut guard) = self.runner.lock() {
+                if let Some(runner) = guard.as_mut() {
+                    runner.set_review(review.clone());
+                }
+            }
+            if let Ok(mut guard) = self.spawner.lock() {
+                if let Some(spawner) = guard.as_mut() {
+                    spawner.runner.review = review;
+                }
+            }
         }
         // `[skills]` 段：常驻 Skill 与额外路径进的是每轮都带的上下文消息，写完要重建
         // 一次提示词装配。生成中拿不到运行器锁时当场放弃（下次重建会带新配置），
@@ -580,8 +609,9 @@ impl AgentService {
     ) -> Result<Value, ApiError> {
         let collection = parse_collection(collection)?;
         self.ensure_mutation_allowed()?;
-        omnicrawl_config::entities::upsert(&self.options.env, collection, original, &values)
-            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        self.update_tool_entity(collection, || {
+            omnicrawl_config::entities::upsert(&self.options.env, collection, original, &values)
+        })?;
         // 改的可能是「当前模型」自己（模型 id / 渠道 / 窗口）：运行期跟着磁盘走一次。
         if matches!(
             collection,
@@ -597,8 +627,9 @@ impl AgentService {
     pub fn delete_entity(&self, collection: &str, key: &str) -> Result<Value, ApiError> {
         let collection = parse_collection(collection)?;
         self.ensure_mutation_allowed()?;
-        omnicrawl_config::entities::remove(&self.options.env, collection, key)
-            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        self.update_tool_entity(collection, || {
+            omnicrawl_config::entities::remove(&self.options.env, collection, key)
+        })?;
         self.entity_view(collection.key())
     }
 
@@ -606,8 +637,9 @@ impl AgentService {
     pub fn activate_entity(&self, collection: &str, key: &str) -> Result<Value, ApiError> {
         let collection = parse_collection(collection)?;
         self.ensure_mutation_allowed()?;
-        omnicrawl_config::entities::activate(&self.options.env, collection, key)
-            .map_err(|error| ApiError::bad_request("INVALID_SETTING", error.to_string()))?;
+        self.update_tool_entity(collection, || {
+            omnicrawl_config::entities::activate(&self.options.env, collection, key)
+        })?;
         // 模型 / 渠道的「设为当前」就是在换模型：磁盘已经是新值，运行期必须跟上。
         // 只写盘的话，前台请求会继续用旧模型，直到重起内核才认（桌面端「设为当前」
         // 之后仍然走旧模型就是这个原因）。其他清单（向量 / 重排 / TTS）不碰模型。

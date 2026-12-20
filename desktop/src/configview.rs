@@ -389,7 +389,10 @@ pub const SECTIONS: &[SectionSpec] = &[
         label: "审批",
         note: "工具要不要先问你。「运行期」栏也能临时切，切完两处同步。",
         elsewhere: "",
-        fields: &[choice("mode", "审批模式", "自动批准最省事；人工确认最稳。", APPROVAL_MODES)],
+        fields: &[
+            choice("mode", "审批模式", "自动批准最省事；人工确认最稳。", APPROVAL_MODES),
+            toggle("codex_auto_review", "codex-auto-review", "自动审查使用当前渠道的 codex-auto-review。"),
+        ],
     },
     SectionSpec {
         key: "tools",
@@ -670,6 +673,20 @@ pub const SECTIONS: &[SectionSpec] = &[
         ],
     },
     SectionSpec {
+        key: "memory_embedding",
+        label: "向量检索",
+        note: "在向量模型页管理渠道。",
+        elsewhere: "",
+        fields: &[toggle("enabled", "启用向量检索", "")],
+    },
+    SectionSpec {
+        key: "memory_rerank",
+        label: "重排序",
+        note: "在重排序模型页管理渠道。",
+        elsewhere: "",
+        fields: &[toggle("enabled", "启用重排序", "")],
+    },
+    SectionSpec {
         key: "worklog",
         label: "工作日志",
         note: "任务收尾时写一条工作日志，供之后检索。",
@@ -725,7 +742,10 @@ pub const SECTIONS: &[SectionSpec] = &[
         label: "界面",
         note: "",
         elsewhere: "",
-        fields: &[toggle("show_thinking", "显示思考过程", "关掉后只看结论，不看推理段。")],
+        fields: &[
+            toggle("show_thinking", "显示思考过程", "用于新消息和会话回放。"),
+            toggle("thinking_collapsed", "折叠思考段", ""),
+        ],
     },
 ];
 
@@ -789,15 +809,20 @@ pub fn elsewhere(section: &str, key: &str) -> bool {
 /// 按「字段必须有行才画」的规则，桌面端连「在哪儿填」都看不到。这一段缺键补一行空值
 /// 是安全的——留空就等于默认值（无额外路径、不常驻）。
 pub fn renders_missing_keys(section: &str) -> bool {
-    section == "skills"
+    matches!(section, "skills" | "approval" | "memory_embedding" | "memory_rerank" | "ui")
 }
 
 /// 缺席键的占位行：空值、原始类型（写回时后端按这个键的语义转成数组）。
 pub fn blank_row(field: &Field) -> ConfigRow {
+    let (kind, value) = match field.control {
+        Control::Switch if matches!(field.key, "show_thinking" | "thinking_collapsed") => ("bool", "开"),
+        Control::Switch => ("bool", "关"),
+        _ => ("string", ""),
+    };
     ConfigRow {
         key: field.key.to_string(),
-        kind: "string".to_string(),
-        value: String::new(),
+        kind: kind.into(),
+        value: value.into(),
         secret: false,
     }
 }

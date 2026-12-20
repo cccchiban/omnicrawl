@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,14 @@ impl std::fmt::Display for TurnError {
 
 impl std::error::Error for TurnError {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TurnMode {
+    User,
+    Background,
+    Resume,
+    Retry,
+}
+
 /// 一轮的收尾信息（对应 `turn.finished`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnOutcome {
@@ -145,11 +153,28 @@ pub struct TurnOutcome {
 #[derive(Clone, Default)]
 pub struct TurnControl {
     cancelled: Arc<AtomicBool>,
+    running: Arc<Mutex<Vec<(String, crate::tools::command::CancelToken)>>>,
 }
 
 impl TurnControl {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn running_tools(&self) -> Vec<String> {
+        self.running.lock().map(|jobs| jobs.iter().map(|(id, _)| id.clone()).collect()).unwrap_or_default()
+    }
+
+    pub fn interrupt_tool(&self, call_id: &str) -> bool {
+        let Some(cancel) = self.remove_tool(call_id) else { return false };
+        cancel.cancel();
+        true
+    }
+
+    fn remove_tool(&self, call_id: &str) -> Option<crate::tools::command::CancelToken> {
+        let mut jobs = self.running.lock().ok()?;
+        let index = jobs.iter().position(|(id, _)| id == call_id)?;
+        Some(jobs.remove(index).1)
     }
 
     pub fn request_cancel(&self) {
@@ -159,6 +184,20 @@ impl TurnControl {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
+}
+
+#[test]
+fn interrupt_only_the_selected_running_tool() {
+    let control = TurnControl::new();
+    let parent = crate::tools::command::CancelToken::new();
+    let a = parent.fork();
+    let b = parent.fork();
+    control.running.lock().unwrap().extend([("a".into(), a.clone()), ("b".into(), b.clone())]);
+    assert!(control.interrupt_tool("b"));
+    assert!(!control.interrupt_tool("b"));
+    assert_eq!(control.running_tools(), ["a"]);
+    assert!(b.is_cancelled());
+    assert!(!a.is_cancelled() && !control.is_cancelled());
 }
 
 /// 一个调用执行完的通知。
@@ -229,6 +268,25 @@ impl TurnRunner {
         .map_err(|error| format!("工具表构建失败：{}", error.message))?;
         self.registry = Arc::new(registry);
         self.registry_options = options;
+        Ok(())
+    }
+
+    pub fn apply_registry(&mut self, options: &RegistryOptions) -> Result<(), String> {
+        let previous = Arc::clone(&self.registry);
+        let previous_options = self.registry_options.clone();
+        self.rebuild_registry(options)?;
+        let params = SessionSettingsParams {
+            model: Some(Box::new(SessionModelSettings {
+                tools: Some(self.registry.declarations()),
+                ..SessionModelSettings::default()
+            })),
+            compaction: None,
+        };
+        if let Err(error) = self.apply_session_settings(params, &mut |_| {}) {
+            self.registry = previous;
+            self.registry_options = previous_options;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -480,7 +538,7 @@ impl TurnRunner {
         interactor: &mut dyn Interactor,
         on_event: &mut dyn FnMut(HostEvent),
     ) -> Result<TurnOutcome, TurnError> {
-        self.submit_inner(text, images, control, interactor, on_event, false)
+        self.submit_turn(text, images, control, interactor, on_event, TurnMode::User)
     }
 
     /// 后台任务完成后由宿主自动提交：`turn_id` 带 `background-` 前缀，审批面按 `auto`
@@ -493,26 +551,27 @@ impl TurnRunner {
         interactor: &mut dyn Interactor,
         on_event: &mut dyn FnMut(HostEvent),
     ) -> Result<TurnOutcome, TurnError> {
-        self.submit_inner(text, images, control, interactor, on_event, true)
+        self.submit_turn(text, images, control, interactor, on_event, TurnMode::Background)
     }
 
-    fn submit_inner(
+    pub fn submit_turn(
         &mut self,
         text: &str,
         images: &[TurnImageAttachment],
         control: &TurnControl,
         interactor: &mut dyn Interactor,
         on_event: &mut dyn FnMut(HostEvent),
-        background: bool,
+        mode: TurnMode,
     ) -> Result<TurnOutcome, TurnError> {
-        let turn_id = if background {
+        let turn_id = if mode == TurnMode::Background {
             format!("background-{}", self.next_turn)
         } else {
             format!("turn-{}", self.next_turn)
         };
         self.next_turn += 1;
-        if background {
-            return self.run_turn(&turn_id, text, images, control, interactor, on_event);
+        if matches!(mode, TurnMode::Background | TurnMode::Resume) {
+            let (text, images) = if mode == TurnMode::Resume { ("", &[][..]) } else { (text, images) };
+            return self.run_turn(&turn_id, text, images, control, interactor, on_event, mode);
         }
         // `/skill:<名> [余下文本]` 在提交给内核之前处理（与 Python 的
         // `_apply_skill_command` 同位）：命中就把本轮上下文换成技能正文，未命中就换成
@@ -547,7 +606,7 @@ impl TurnRunner {
         self.custody_context.advisor_replies.clear();
         // 提问建议：把「本次该用哪些 Skill」拼进 user 尾部（不可用或没有建议时原文照发）。
         let user_text = self.with_suggestions(user_text);
-        let result = self.run_turn(&turn_id, &user_text, images, control, interactor, on_event);
+        let result = self.run_turn(&turn_id, &user_text, images, control, interactor, on_event, mode);
         if restore_skill_context {
             self.restore_skill_context(on_event);
         }
@@ -634,6 +693,7 @@ impl TurnRunner {
     }
 
     /// 一个回合的主体：提交 `turn.submit` 并跑到 `turn.finished`。
+    #[allow(clippy::too_many_arguments)]
     fn run_turn(
         &mut self,
         turn_id: &str,
@@ -642,6 +702,7 @@ impl TurnRunner {
         control: &TurnControl,
         interactor: &mut dyn Interactor,
         on_event: &mut dyn FnMut(HostEvent),
+        mode: TurnMode,
     ) -> Result<TurnOutcome, TurnError> {
         self.registry.set_monitor_scope(Some(turn_id));
         // 新回合开始：清掉上一回合取消（`TurnControl::request_cancel`）留下的取消标记。
@@ -653,8 +714,8 @@ impl TurnRunner {
             turn_id: turn_id.to_string(),
             user_text: text.to_string(),
             images: images.to_vec(),
-            retry: false,
-            resume: false,
+            retry: mode == TurnMode::Retry,
+            resume: mode == TurnMode::Resume,
             // 后台回合由 `turn_id` 前缀识别：审批面与工具闸都按同一前缀收紧，
             // 避免“自动唤醒”绕过用户对写操作的授权。
             background: crate::wake::is_background_turn(turn_id),
@@ -678,6 +739,9 @@ impl TurnRunner {
             if frame.is_notification() {
                 match HostEvent::from_frame(&frame) {
                     Ok(HostEvent::TurnFinished(payload)) => {
+                        if payload.turn_id != turn_id {
+                            continue;
+                        }
                         let outcome = TurnOutcome {
                             turn_id: payload.turn_id.clone(),
                             final_text: payload.final_text.clone(),
@@ -1078,6 +1142,9 @@ impl TurnRunner {
                             &mut finished,
                             on_event,
                         );
+                        if let Ok(mut running) = control.running.lock() {
+                            running.clear();
+                        }
                     }
                     flush_settled(&pending, batch.step, &mut started, &mut finished, on_event);
                     step = advance(
@@ -1135,6 +1202,11 @@ impl TurnRunner {
             );
             let deadline = deadline_after_seconds(timeout_seconds);
             let cancel = self.registry.cancel_token().fork();
+            if !call.id.is_empty() {
+                if let Ok(mut tracked) = control.running.lock() {
+                    tracked.push((call.id.clone(), cancel.clone()));
+                }
+            }
             running.push(RunningJob {
                 index,
                 timeout_seconds,
@@ -1163,7 +1235,7 @@ impl TurnRunner {
             // 超时按调用分别判定：同一批里显式长时限的 shell 不被批次超时截断，
             // 短时限与其它工具各自按自己的截止时间收口。
             let now = Instant::now();
-            let mut timed_out = false;
+            let mut settled = false;
             for job in running.iter_mut() {
                 if job.resolved {
                     continue;
@@ -1172,7 +1244,16 @@ impl TurnRunner {
                     job.resolved = true;
                     continue;
                 }
+                let call = &pending.calls()[job.index];
+                if job.cancel.is_cancelled() {
+                    job.resolved = true;
+                    let result = crate::tools::tool_interrupted_result(&call.name);
+                    pending.record_result(job.index, result, None);
+                    settled = true;
+                    continue;
+                }
                 if job.deadline.is_some_and(|deadline| now >= deadline) {
+                    control.remove_tool(&call.id);
                     job.resolved = true;
                     // 先取消对应调用令牌：shell 进程树会立即被回收，不等后台线程自然结束。
                     job.cancel.cancel();
@@ -1180,7 +1261,7 @@ impl TurnRunner {
                         .fill_timeout_for(job.index, job.timeout_seconds)
                         .is_some()
                     {
-                        timed_out = true;
+                        settled = true;
                         diagnostics::warn(format!(
                             "[host] 工具调用 #{} 执行超过 {} 秒仍未完成，已按超时回收等待。",
                             job.index, job.timeout_seconds
@@ -1188,7 +1269,7 @@ impl TurnRunner {
                     }
                 }
             }
-            if timed_out {
+            if settled {
                 flush_settled(pending, batch_step, started, finished, on_event);
             }
             if pending.is_ready() {
@@ -1202,6 +1283,14 @@ impl TurnRunner {
                     }
                     if let Some(job) = running.iter_mut().find(|job| job.index == done.index) {
                         if job.resolved {
+                            continue;
+                        }
+                        let call = &pending.calls()[done.index];
+                        if !call.id.is_empty() && control.remove_tool(&call.id).is_none() {
+                            let result = crate::tools::tool_interrupted_result(&call.name);
+                            pending.record_result(done.index, result, None);
+                            job.resolved = true;
+                            flush_settled(pending, batch_step, started, finished, on_event);
                             continue;
                         }
                         job.resolved = true;

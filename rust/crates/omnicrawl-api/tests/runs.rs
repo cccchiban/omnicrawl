@@ -118,6 +118,10 @@ struct Harness {
 impl Harness {
     /// 起假内核、握手、建服务。服务发出的 `initialize` 占帧 id 1，`turn.submit` 占 2。
     fn new(tag: &str) -> Self {
+        Self::with_partials(tag, false)
+    }
+
+    fn with_partials(tag: &str, stream_partials: bool) -> Self {
         let root = workspace(tag);
         let script = Script::default();
         let recorder = Recorder::default();
@@ -133,8 +137,9 @@ impl Harness {
 
         let mut options = ServiceOptions::new(root, model());
         options.confirmation_timeout_seconds = 5.0;
+        options.stream_partials = stream_partials;
         Self {
-            service: Arc::new(AgentService::with_runner(options, runner)),
+            service: Arc::new(AgentService::with_runner(options, runner).with_session_id("test-session".into())),
             recorder,
             script,
         }
@@ -540,6 +545,46 @@ fn manual_approval_and_question_close_the_loop() {
 }
 
 #[test]
+fn session_approval_is_scoped_and_dismissed_questions_close() {
+    let harness = Harness::with_partials("session-approval", true);
+    let address = harness.address();
+    for turn in 1..=3 {
+        let run = harness.service.start_run("测试人工审批").unwrap();
+        harness.script.push(&json!({"jsonrpc":"2.0", "id":100 + turn, "method":"tool.batch", "params":{
+            "turn_id":format!("turn-{turn}"), "step":1, "calls":[
+                {"name":"bash", "function_name":"bash", "arguments":{"command":""}, "id":"c1"},
+                {"name":"ask_user", "function_name":"ask_user", "arguments":{"question":"继续？", "kind":"text"}, "id":"c2"}
+            ]
+        }}).to_string());
+        if turn != 2 {
+            wait_for_status(address, &run.run_id, &["waiting_confirmation"]);
+            let pending = harness.service.get_run(&run.run_id).unwrap();
+            let id = &pending.confirmations()[0].confirmation_id;
+            if turn == 1 {
+                harness.service.approve_tool_for_session(&run.run_id, id).unwrap();
+                assert!(harness.service.approve_tool_for_session(&run.run_id, id).is_err());
+            } else {
+                harness.service.decide_confirmation(&run.run_id, id, false).unwrap();
+            }
+        }
+        wait_for_status(address, &run.run_id, &["waiting_user"]);
+        let pending = harness.service.get_run(&run.run_id).unwrap();
+        assert_eq!(pending.confirmations().is_empty(), turn == 2);
+        let id = &pending.questions()[0].question_id;
+        harness.service.dismiss_question(&run.run_id, id).unwrap();
+        assert!(harness.service.decide_question(&run.run_id, id, "迟到").is_err());
+        harness.script.push(&json!({"jsonrpc":"2.0", "method":"turn.finished", "params":{
+            "turn_id":format!("turn-{turn}"), "final_text":"完成", "reasoning":"", "model_turns":1, "tool_calls":2, "paused":false
+        }}).to_string());
+        wait_for_status(address, &run.run_id, &["completed"]);
+        if turn == 2 {
+            harness.script.push(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#);
+            harness.service.reload_tool_switches(Vec::new()).unwrap();
+        }
+    }
+}
+
+#[test]
 fn cancel_marks_run_cancelled_and_asks_kernel_to_stop() {
     let harness = Harness::new("cancel");
     harness.submit_only();
@@ -574,6 +619,37 @@ fn cancel_marks_run_cancelled_and_asks_kernel_to_stop() {
         "{}",
         events.body
     );
+}
+
+#[test]
+fn desktop_recovery_uses_turn_flags_and_rejects_stale_runs() {
+    for retry in [false, true] {
+        let harness = Harness::with_partials(if retry { "retry" } else { "resume" }, true);
+        let address = harness.address();
+        let first = harness.service.start_run("原始任务").unwrap();
+        if retry {
+            harness.script.push(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"HTTP 503"}}"#);
+            wait_for_status(address, &first.run_id, &["failed"]);
+        } else {
+            wait_for_status(address, &first.run_id, &["running"]);
+            harness.service.cancel_run(&first.run_id).unwrap();
+            wait_for_status(address, &first.run_id, &["cancelled"]);
+        }
+        let second = harness.service.recover_run(&first.run_id).unwrap();
+        assert!(harness.service.recover_run(&first.run_id).is_err());
+        harness.script.push(r#"{"jsonrpc":"2.0","method":"turn.finished","params":{"turn_id":"turn-1","final_text":"过期","reasoning":"","model_turns":1,"tool_calls":0,"paused":false}}"#);
+        harness.script.push(r#"{"jsonrpc":"2.0","method":"turn.finished","params":{"turn_id":"turn-2","final_text":"完成","reasoning":"","model_turns":1,"tool_calls":0,"paused":false}}"#);
+        wait_for_status(address, &second.run_id, &["completed"]);
+        assert_eq!(harness.service.get_run(&second.run_id).unwrap().result, "完成");
+        let frames = harness.recorder.frames();
+        let submits: Vec<_> = frames.iter().filter(|frame| frame["method"] == "turn.submit").collect();
+        assert_eq!(submits.len(), 2);
+        let params = &submits[1]["params"];
+        assert_eq!(params["resume"].as_bool().unwrap_or_default(), !retry);
+        assert_eq!(params["retry"].as_bool().unwrap_or_default(), retry);
+        assert_eq!(params["user_text"], if retry { "原始任务" } else { "" });
+        assert!(harness.service.recover_run(&second.run_id).is_err());
+    }
 }
 
 #[test]

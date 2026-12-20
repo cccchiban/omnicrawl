@@ -123,6 +123,7 @@ const SPIN_SECONDS: f32 = 0.9;
 pub struct Drawn {
     /// 点了哪一块的步骤行 / 正文 / 省略提示行，以及该把哪条边钉住。
     pub toggle: Option<(u64, FoldAnchor)>,
+    pub stop: Option<String>,
 }
 
 /// 一张工具卡「画成什么样」：与宽度、主题都无关的那部分先算好。
@@ -246,7 +247,12 @@ impl Thought {
 }
 
 /// 画一块，返回这一帧的回执（要切换哪块）。解析 / diff / 折行的结果从 `visuals` 里取。
+#[cfg(test)]
 pub fn draw(ui: &mut Ui<'_>, block: &Block, visuals: &mut VisualCache) -> Drawn {
+    draw_with_tools(ui, block, visuals, &[])
+}
+
+pub fn draw_with_tools(ui: &mut Ui<'_>, block: &Block, visuals: &mut VisualCache, running_tools: &[String]) -> Drawn {
     let theme = ui.theme();
     match block.kind {
         Kind::User => {
@@ -316,7 +322,7 @@ pub fn draw(ui: &mut Ui<'_>, block: &Block, visuals: &mut VisualCache) -> Drawn 
                 return Drawn::default();
             };
             let card = visuals.card(block.id, block.rev, tool);
-            tool_row(ui, block, card)
+            tool_row(ui, block, card, running_tools.contains(&tool.call_id))
         }
         Kind::Thinking => {
             // 思考段按正文列宽折行：这里先按气泡上限夹一下，和 `Chat` 估高用的是同一档宽度。
@@ -747,7 +753,7 @@ pub fn thinking_height(block: &Block, width: f32) -> f32 {
 }
 
 /// 工具步骤：一行标题 + 缩进正文，正文按 TUI 的规则折叠。
-fn tool_row(ui: &mut Ui<'_>, block: &Block, card: &Card) -> Drawn {
+fn tool_row(ui: &mut Ui<'_>, block: &Block, card: &Card, stoppable: bool) -> Drawn {
     let theme = ui.theme();
     let Some(tool) = block.tool.as_ref() else {
         return Drawn::default();
@@ -788,6 +794,9 @@ fn tool_row(ui: &mut Ui<'_>, block: &Block, card: &Card) -> Drawn {
                     ui.icon(status_icon).size(12).text_color(status_color);
                 }
                 ui.text(status_label).text_sm().text_color(status_color);
+                if running && stoppable && ui.button("停止").small().clicked() {
+                    drawn.stop = Some(tool.call_id.clone());
+                }
             },
         )
     });
@@ -795,7 +804,7 @@ fn tool_row(ui: &mut Ui<'_>, block: &Block, card: &Card) -> Drawn {
         // 运行中的流光 / 旋转指示器与入场展开都靠逐帧重绘推进。
         ui.request_repaint();
     }
-    if clicked && expandable {
+    if clicked && expandable && drawn.stop.is_none() {
         drawn.toggle = Some((block.id, FoldAnchor::Top));
     }
 

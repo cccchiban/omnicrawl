@@ -304,11 +304,10 @@ impl AgentService {
                 .handshake(&mut |_| {})
                 .map_err(|error| kernel_restart_failed(format!("内核握手失败：{error}")))?;
             let opened = wait_for_session_id(&ready);
+            self.adopt_sandbox_approvals(runner.registry().sandbox());
             *runner_guard = Some(runner);
             drop(spawner_guard);
             drop(runner_guard);
-            // 重起内核等于换了一份工具表（与新沙盒）：网络审批站也要换成新的。
-            self.remember_net_approvals();
 
             // 新会话 ID 由内核经 stderr 报出；等不到就沿用请求值（ID 未知不影响回合）。
             // 新建会话这条路没有「请求值」可沿用，等不到就只能是空串。
@@ -378,6 +377,14 @@ impl AgentService {
                 "pending_user_text": pending_user_text,
                 "todo_items": todo_items,
             }))
+        }
+
+        pub fn archive_and_new_session(&self) -> Result<Result<SessionIndexEntry, ApiError>, ApiError> {
+            self.ensure_mutation_allowed()?;
+            let store = self.session_store()?;
+            let previous = self.current_session_id();
+            self.switch_session("", None)?;
+            Ok(store.archive_session(&previous, utc_now()).map_err(session_store_error))
         }
 
         /// `POST /sessions/current/archive`：把当前会话移进归档，返回归档后的索引条目。

@@ -98,6 +98,8 @@ pub struct Chat {
     streaming: Option<u64>,
     /// 正在流式增长的那块思考段。
     reasoning: Option<u64>,
+    show_thinking: bool,
+    pub thinking_collapsed: bool,
     /// 估算校准：实测 ÷ 估算 的移动平均，正文与工具卡分开记。
     ///
     /// 估算是「滚到还没量过的块」时唯一的高度来源，估得偏几成，滚动范围就跟着偏几成，
@@ -371,6 +373,8 @@ impl Chat {
             stream_start: 1,
             streaming: None,
             reasoning: None,
+            show_thinking: true,
+            thinking_collapsed: true,
             sizes: HashMap::new(),
             heights: HeightIndex::default(),
             layout_w: TEXT_MAX_W,
@@ -441,6 +445,8 @@ impl Chat {
     /// 不接手的话第一帧先按默认高度排、下一帧再按真实高度重排——那就是切换时看到的
     /// 「空一帧再跳一下」。高度和宽度本来就跟正文无关，接过来即可。
     pub fn adopt_layout(&mut self, other: &Chat) {
+        self.show_thinking = other.show_thinking;
+        self.thinking_collapsed = other.thinking_collapsed;
         self.pane_h = other.pane_h;
         self.pane = other.pane;
         self.laid_out = other.laid_out;
@@ -461,11 +467,28 @@ impl Chat {
     /// 与 `append_reasoning` 的区别：这里收的是一整段落盘过的思考，不挂成「正在增长的
     /// 那一块」——否则切回会话后新回合的推理增量会接进旧块里。
     pub fn push_thinking(&mut self, text: &str) {
-        if text.trim().is_empty() {
+        if !self.show_thinking || text.trim().is_empty() {
             return;
         }
         self.reasoning = None;
         self.push(Kind::Thinking, text);
+    }
+
+    pub fn set_thinking(&mut self, show: bool, collapsed: bool) {
+        self.show_thinking = show;
+        if self.thinking_collapsed == collapsed {
+            return;
+        }
+        self.thinking_collapsed = collapsed;
+        for index in 0..self.blocks.len() {
+            let block = &mut self.blocks[index];
+            if block.kind == Kind::Thinking && block.expanded == collapsed {
+                block.expanded = !collapsed;
+                block.rev = block.rev.wrapping_add(1);
+                self.estimate(index);
+            }
+        }
+        self.settle();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -717,9 +740,7 @@ impl Chat {
             kind,
             text: text.into(),
             tool: None,
-            // 思考段默认收起，只露最新五行（见 `toolcard::thinking_row`）；工具卡的展开
-            // 状态在 `Tool::expanded` 上，同样默认收起。
-            expanded: false,
+            expanded: kind == Kind::Thinking && !self.thinking_collapsed,
             rev: id,
         });
         // 新块当场估一次：整列总高必须完整（少算一块，滚动范围就少一截，滚不到最早），
@@ -787,7 +808,7 @@ impl Chat {
     /// 思考永远属于它右边那块正文：正文正在流式增长时，思考插到它**前面**，已经是它前面
     /// 紧挨着的那块思考就接着写，别把一段思考拆成好几块。
     pub fn append_reasoning(&mut self, delta: &str) {
-        if delta.is_empty() {
+        if !self.show_thinking || delta.is_empty() {
             return;
         }
         if let Some(id) = self.reasoning {
@@ -816,7 +837,7 @@ impl Chat {
                     kind: Kind::Thinking,
                     text: delta.to_string(),
                     tool: None,
-                    expanded: false,
+                    expanded: !self.thinking_collapsed,
                     rev: id,
                 },
             );
@@ -1781,6 +1802,21 @@ mod tests {
             last = height;
         }
         assert!(last > 0.0);
+    }
+
+    #[test]
+    fn thinking_preferences_apply_to_history_and_live_blocks() {
+        let mut chat = Chat::new();
+        chat.set_thinking(false, true);
+        chat.push_thinking("历史");
+        chat.append_reasoning("实时");
+        assert!(chat.is_empty());
+        chat.set_thinking(true, false);
+        chat.push_thinking("历史");
+        chat.append_reasoning("实时");
+        assert!(chat.blocks().iter().all(|block| block.expanded));
+        chat.set_thinking(true, true);
+        assert!(chat.blocks().iter().all(|block| !block.expanded));
     }
 
     #[test]

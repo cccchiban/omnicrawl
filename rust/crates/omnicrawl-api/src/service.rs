@@ -243,7 +243,10 @@ pub struct AgentService {
     /// 换模型只能改这一个判定值：运行器的锁可能正被整段回合占着，为写一个布尔去等锁
     /// 会把换模型卡成一整段生成时间，因此先记在这里，回合收尾补发时落到运行器上。
     vision_attach: Mutex<bool>,
+    native_vision: AtomicBool,
+    pending_review: Mutex<Option<Option<omnicrawl_host::review::ReviewOptions>>>,
     control: Mutex<Option<(String, TurnControl)>>,
+    approved_tools: Mutex<HashSet<String>>,
     session_id: Mutex<String>,
     /// 连接器注入的 system prompt 追加段（如 QQ 机器人的预设提示词）。
     ///
@@ -515,7 +518,10 @@ impl AgentService {
             runner: Mutex::new(Some(runner)),
             pending_settings: Mutex::new(Vec::new()),
             vision_attach: Mutex::new(vision_attach),
+            native_vision: AtomicBool::new(options.native_vision),
+            pending_review: Mutex::new(None),
             control: Mutex::new(None),
+            approved_tools: Mutex::new(HashSet::new()),
             session_id: Mutex::new(String::new()),
             prompt_append: Mutex::new(String::new()),
             model: Mutex::new(model),
@@ -587,6 +593,9 @@ impl AgentService {
         let interactive = self
             .sandbox_approvals_interactive
             .load(Ordering::Relaxed);
+        if let Ok(mut tools) = self.approved_tools.lock() {
+            tools.clear();
+        }
         let station = sandbox.approvals();
         station.set_interactive(interactive);
         if let Ok(mut slot) = self.net_approval.lock() {
@@ -743,6 +752,9 @@ impl Interactor for ServiceInteractor {
             .unwrap_or(true)
         {
             return None;
+        }
+        if self.service.approved_tools.lock().is_ok_and(|tools| tools.contains(tool)) {
+            return Some(true);
         }
         let confirmation_id = random_id();
         let public = public_tool_arguments(tool, arguments);

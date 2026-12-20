@@ -311,10 +311,34 @@ fn merge_withdrawn(composer: &mut String, text: &str) {
     }
 }
 
-/// 排队中的一条消息：原文 + 随它一起走的图片。
 struct Queued {
     text: String,
-    images: Vec<TurnImageAttachment>,
+    attachments: Vec<attach::Attachment>,
+}
+
+fn is_session_action(text: &str) -> bool {
+    matches!(text.split_whitespace().next(), Some("/new" | "/compact" | "/undo" | "/archive"))
+        || matches!(text.split_once(char::is_whitespace), Some(("/deepsearch", target)) if !target.trim().is_empty())
+}
+
+struct Recovery {
+    run_id: String,
+    retry: bool,
+}
+
+impl Recovery {
+    fn from_event(name: &str, data: &Value, current: Option<&str>) -> Option<Self> {
+        let id = data["run_id"].as_str()?;
+        if Some(id) != current || id.is_empty() {
+            return None;
+        }
+        let retry = match name {
+            "run.cancelled" => false,
+            "run.failed" if data["retryable"] == true => true,
+            _ => return None,
+        };
+        Some(Self { run_id: id.into(), retry })
+    }
 }
 pub struct Desktop {
     backend: Backend,
@@ -325,6 +349,8 @@ pub struct Desktop {
     booting: bool,
     running: bool,
     run_id: Option<String>,
+    recovery: Option<Recovery>,
+    running_tools: Vec<String>,
     usage: Usage,
     meta: Meta,
     pending: Option<Pending>,
@@ -334,6 +360,7 @@ pub struct Desktop {
     todo: Vec<(String, bool)>,
     /// 生成期间排队的消息（带上随消息走的图片，出队时原样提交）。
     queue: Vec<Queued>,
+    session_action_pending: bool,
     /// 提交历史（输入框空着时按上下键翻）与当前翻到的位置。
     history: Vec<String>,
     history_cursor: Option<usize>,
@@ -615,6 +642,8 @@ impl Desktop {
             booting: true,
             running: false,
             run_id: None,
+            recovery: None,
+            running_tools: Vec::new(),
             usage: Usage::default(),
             meta: Meta {
                 model: "读取配置中".to_string(),
@@ -626,6 +655,7 @@ impl Desktop {
             banner: None,
             todo: Vec::new(),
             queue: Vec::new(),
+            session_action_pending: false,
             history: Vec::new(),
             history_cursor: None,
             view: View::Chat,
@@ -815,6 +845,10 @@ impl Desktop {
                         self.banner = Some(detail.clone());
                     }
                     self.running = false;
+                    self.session_action_pending = false;
+                    while !self.queue.is_empty() {
+                        self.withdraw_queued(0);
+                    }
                     self.status = "出错".to_string();
                     if !tray::window_visible() {
                         tray::notify("出错了", &brief(&detail), Level::Error);
@@ -829,6 +863,7 @@ impl Desktop {
                     self.chat.push_notice(&text);
                 }
                 Update::Started { run_id, session_id } => {
+                    self.recovery = None;
                     self.run_id = Some(run_id);
                     if !session_id.is_empty() {
                         self.meta.session = session_id.clone();
@@ -846,11 +881,35 @@ impl Desktop {
                     self.usage.live = 0;
                 }
                 Update::Event { name, data } => self.apply_event(&name, &data),
+                Update::RunningTools(ids) => self.running_tools = ids,
+                Update::Thinking { show, collapsed } => {
+                    self.chat.set_thinking(show, collapsed);
+                    for chat in self.subagent_chats.values_mut() {
+                        chat.set_thinking(show, collapsed);
+                    }
+                    if let Some((_, chat)) = self.preview.as_mut() {
+                        chat.set_thinking(show, collapsed);
+                    }
+                }
+                Update::SearchReady { target, error } => {
+                    self.session_action_pending = false;
+                    if let Some(error) = error {
+                        self.chat.push_error(&error);
+                        merge_withdrawn(&mut self.composer, &format!("/deepsearch {target}"));
+                        while !self.queue.is_empty() {
+                            self.withdraw_queued(0);
+                        }
+                    } else {
+                        self.mark_tab_used();
+                        self.send_message(Queued { text: target, attachments: Vec::new() });
+                    }
+                }
                 Update::Finished { run_id } => {
                     if self.run_id.as_deref() == Some(run_id.as_str()) {
                         self.run_id = None;
                     }
                     self.running = false;
+                    self.pending = None;
                     // 兜底：`run.completed` / `run.failed` 事件漏掉时也把卡片收口，
                     // 不能因为一条事件没到就永远转圈。
                     self.chat
@@ -872,15 +931,18 @@ impl Desktop {
                         );
                         self.tray_attention = true;
                     }
-                    // 排队里还有消息就接着发，和 TUI 的排队语义一致。
-                    if !self.queue.is_empty() {
-                        let next = self.queue.remove(0);
-                        self.chat.push_user(&next.text);
-                        self.status = "提交中".to_string();
-                        self.backend.send(Command::Submit(next.text, next.images));
-                    } else {
-                        // 生成中点开的那一格：这会儿内核空闲了，补上真正的切换。
-                        self.finish_preview();
+                    self.advance_queue();
+                }
+                Update::SessionActionDone(ok) => {
+                    if self.session_action_pending {
+                        self.session_action_pending = false;
+                        if ok {
+                            self.advance_queue();
+                        } else {
+                            while !self.queue.is_empty() {
+                                self.withdraw_queued(0);
+                            }
+                        }
                     }
                 }
                 Update::Sessions { rows, current } => {
@@ -908,6 +970,7 @@ impl Desktop {
                             // 回放里有内容：这一格不是空占位，内核退场时不会被丢掉。
                             self.mark_tab_used();
                         }
+                        self.recovery = None;
                         self.chat.clear();
                         self.todo.clear();
                         Self::fill_chat(items, &mut self.chat);
@@ -1053,6 +1116,13 @@ impl Desktop {
                 Update::NetApproval(pending) => self.net = pending,
                 Update::EscapeApproval(pending) => self.escape = pending,
                 Update::Config(sections) => self.config = sections,
+                Update::ConfigSaved { section, key, text } => {
+                    if matches!(self.settings_tab, SettingsTab::Config(current) if current == section)
+                        && self.config_edit.as_ref() == Some(&(key, text))
+                    {
+                        self.config_edit = None;
+                    }
+                }
                 Update::SandboxNote(note) => self.config_note = note,
                 Update::Entity(pane) => {
                     // 同集合的旧快照直接换掉：清单是一整份，不做增量合并。
@@ -1181,6 +1251,7 @@ impl Desktop {
                 self.usage.rate = self.stream.rate();
             }
             "run.failed" => {
+                self.recovery = Recovery::from_event(name, data, self.run_id.as_deref());
                 let message = match text("message") {
                     "" => "生成任务失败。",
                     other => other,
@@ -1193,6 +1264,7 @@ impl Desktop {
                 self.status = "出错".to_string();
             }
             "run.cancelled" => {
+                self.recovery = Recovery::from_event(name, data, self.run_id.as_deref());
                 self.chat.push_notice("已取消本次生成。");
                 self.chat
                     .close_running_tools("工具调用在回合结束前未收到结果。");
@@ -1465,8 +1537,14 @@ impl Desktop {
             if self.net.is_some() || self.escape.is_some() || !ui.input().preedit.is_empty() {
                 return;
             }
-            if self.pending.is_some() {
-                self.pending = None;
+            if let Some(pending) = self.pending.take() {
+                let run_id = self.run_id.clone().unwrap_or_default();
+                self.backend.send(match pending {
+                    Pending::Confirm { confirmation_id, .. } => Command::Confirm {
+                        run_id, confirmation_id, approved: false,
+                    },
+                    Pending::Question { question_id, .. } => Command::DismissQuestion { run_id, question_id },
+                });
             } else if self.on_preview() {
                 // 只看了一眼的那一页：Esc 退回内核手上这一格，别顺手把回合取消了。
                 self.land_on_live_tab();
@@ -1520,29 +1598,41 @@ impl Desktop {
 
     /// 附件里的图片 → 视觉通道载荷：视觉只吃 png/jpeg/webp，
     /// 所以 bmp/gif 之类先解码再转 PNG；单张超过 8 MB 只留路径（别把请求顶爆）。
-    fn pending_images(&self) -> Vec<TurnImageAttachment> {
-        let images: Vec<TurnImageAttachment> = self
-            .attach
-            .iter()
+    fn take_images(attachments: &mut Vec<attach::Attachment>) -> Vec<TurnImageAttachment> {
+        let images: Vec<TurnImageAttachment> = attachments
+            .drain(..)
             .filter(|item| item.kind == attach::Kind::Image)
             .filter_map(|item| vision_payload(&item.path))
             .collect();
         if !images.is_empty() {
-            crate::log::line(&format!("随消息上传 {} 张图片", images.len()));
+            crate::log::line(&format!("随消息准备 {} 张图片", images.len()));
         }
         images
     }
-    /// 附件图例：`#1 = C:\a\b.png`。正文保持用户原样，路径按编号补在后面，
-    /// 模型与工具都按路径取文件——和 TUI 的 `[ #1 ]` 记号是同一套口径。
-    fn attachment_legend(&self) -> String {
-        if self.attach.is_empty() {
-            return String::new();
+
+    fn advance_queue(&mut self) {
+        if self.queue.is_empty() {
+            self.finish_preview();
+            return;
         }
-        let mut legend = String::new();
-        for item in &self.attach {
-            legend.push_str(&format!("\n#{} = {}", item.index, item.path.display()));
+        let next = self.queue.remove(0);
+        if is_session_action(&next.text) {
+            self.run_command(&next.text);
+        } else {
+            self.send_message(next);
         }
-        legend
+    }
+
+    fn send_message(&mut self, mut next: Queued) {
+        self.recovery = None;
+        for item in &next.attachments {
+            next.text.push_str(&format!("\n#{} = {}", item.index, item.path.display()));
+        }
+        let images = Self::take_images(&mut next.attachments);
+        self.chat.push_user(&next.text);
+        self.status = "提交中".to_string();
+        self.running = true;
+        self.backend.send(Command::Submit(next.text, images));
     }
 
     /// `--tasks-window`：独立窗口只当一个视图用，不重复准备外部服务。
@@ -1642,7 +1732,7 @@ impl Desktop {
             self.composer = expanded;
             self.pastes.clear();
         }
-        let mut text = self.composer.trim().to_string();
+        let text = self.composer.trim().to_string();
         if text.is_empty() {
             return;
         }
@@ -1650,16 +1740,19 @@ impl Desktop {
         // 「活动 Skill 上下文」（`omnicrawl-host` 的 `TurnRunner` 在提交前拦截）。
         // 所以它照常当一轮对话发出去；落到 `run_command` 只会变成一句「未知命令」。
         let skill_turn = commands::is_skill_command(&text);
-        // 命令不吃附件图例（`/review src` 这类参数不能被路径串味）；Skill 是一轮对话，照吃。
-        if !text.starts_with('/') || skill_turn {
-            text.push_str(&self.attachment_legend());
-        }
+        self.recovery = None;
         self.composer.clear();
-        self.attach.clear();
         self.history_cursor = None;
         crate::log::line(&format!("提交 {} 字", text.chars().count()));
-        if text.starts_with('/') && !skill_turn {
-            self.run_command(&text);
+        if (text.starts_with('/') && !skill_turn) || matches!(text.as_str(), "退出" | "结束" | "再见") {
+            if !self.attach.is_empty() {
+                self.chat.push_notice("命令不接受附件，已保留在输入框。");
+            }
+            if (self.running || self.session_action_pending) && is_session_action(&text) {
+                self.queue.push(Queued { text, attachments: Vec::new() });
+            } else {
+                self.run_command(&text);
+            }
             return;
         }
         // 同一条连着发两次只记一次，和 TUI 的历史一样。
@@ -1669,22 +1762,16 @@ impl Desktop {
                 self.history.remove(0);
             }
         }
-        let images = self.pending_images();
-        // 说过话就不再是空占位：这一格的 id 内核不会再回收。
+        let next = Queued { text, attachments: std::mem::take(&mut self.attach) };
         self.mark_tab_used();
-        if self.running {
-            self.queue.push(Queued { text, images });
+        if self.running || self.session_action_pending {
+            self.queue.push(next);
             return;
         }
-        self.chat.push_user(&text);
-        self.status = "提交中".to_string();
-        self.backend.send(Command::Submit(text, images));
+        self.send_message(next);
     }
 
     /// 撤回一条排队消息：移出队列、正文回到输入框，接着改完再发。
-    ///
-    /// 图片随消息走的是 base64，撤回时回不到「附件芯片」那一层（芯片要的是路径），
-    /// 所以这里如实说一声：文字回来了，图得重新挂。
     fn withdraw_queued(&mut self, index: usize) {
         if index >= self.queue.len() {
             return;
@@ -1692,11 +1779,11 @@ impl Desktop {
         let item = self.queue.remove(index);
         merge_withdrawn(&mut self.composer, &item.text);
         crate::log::line(&format!("撤回排队消息 #{}", index + 1));
-        if !item.images.is_empty() {
-            self.chat.push_notice(&format!(
-                "这条排队消息带着 {} 张图片，文字已回到输入框，图片需要重新附上。",
-                item.images.len()
-            ));
+        for mut attachment in item.attachments {
+            if !self.attach.iter().any(|old| old.path == attachment.path) {
+                attachment.index = self.attach.len() + 1;
+                self.attach.push(attachment);
+            }
         }
         // 撤回后光标该落在末尾：换一个编辑区 id 就等于换一个光标（同补全那一套），
         // 再让输入区这一帧把焦点收回来，撤完就能直接改。
@@ -1743,6 +1830,7 @@ impl Desktop {
             None => self.backend.send(Command::NewSession(self.switch_seq)),
         }
         self.view = View::Chat;
+        self.recovery = None;
         self.chat.clear();
         self.todo.clear();
         self.pending = None;
@@ -1849,6 +1937,7 @@ impl Desktop {
             return;
         }
         let mut chat = Chat::new();
+        chat.adopt_layout(&self.chat);
         Self::fill_chat(items, &mut chat);
         if let Some((_, slot)) = self.preview.as_mut() {
             // 版式（视窗高、宽度、校准系数）从占位上接过来：正文是新的一份，
@@ -2126,8 +2215,27 @@ impl Desktop {
 
     /// 执行一条斜杠命令。
     fn run_command(&mut self, text: &str) {
+        if is_session_action(text) {
+            self.session_action_pending = true;
+        }
         match commands::parse(text) {
             Action::New => self.new_session("/新建"),
+            Action::Archives => self.backend.send(Command::ListArchives),
+            Action::ShowApproval => self.chat.push_notice(&format!("当前审批模式为 {}。", self.approval)),
+            Action::ShowEffort => self.chat.push_notice(&format!("当前推理强度为 {}。", self.effort)),
+            Action::DeepSearch(target) => self.backend.send(Command::DeepSearch(target)),
+            Action::SpeakingStyle(flag) => match (flag, self.mode == "speaking-style") {
+                (Some(true), false) => self.backend.send(Command::EnterMode("speaking-style".into())),
+                (Some(false), true) => self.backend.send(Command::ExitMode),
+                (_, true) => self.chat.push_notice("简洁回复模式已开启。"),
+                (_, false) => self.chat.push_notice("简洁回复模式未开启。"),
+            },
+            Action::CollapseThinking(flag) => match flag {
+                Some(value) => self.backend.send(Command::SetConfig {
+                    section: "ui".into(), key: "thinking_collapsed".into(), value: Value::Bool(value),
+                }),
+                None => self.chat.push_notice(if self.chat.thinking_collapsed { "思考段默认折叠。" } else { "思考段默认展开。" }),
+            },
             Action::Sessions => {
                 self.backend.send(Command::ListSessions);
                 self.view = View::Sessions;
@@ -2155,6 +2263,19 @@ impl Desktop {
                 self.view = View::Tasks;
             }
             Action::Models => self.open_model_picker(),
+            Action::SwitchModel(id) => self.backend.send(Command::SwitchModel(id)),
+            Action::Workspace(path) => {
+                if path.is_empty() {
+                    self.chat.push_notice(&self.meta.workspace);
+                } else {
+                    let path = PathBuf::from(&self.meta.workspace).join(path.trim_matches('"'));
+                    if !path.is_dir() {
+                        self.chat.push_notice("工作区目录不存在。");
+                    } else {
+                        self.backend.send(Command::SwitchWorkspace(path.display().to_string()));
+                    }
+                }
+            }
             Action::Settings => {
                 self.reset_mcp_transient();
                 self.settings_tab = SettingsTab::Runtime;
@@ -2192,18 +2313,14 @@ impl Desktop {
                     self.backend.send(Command::Review(scope));
                 }
             }
-            Action::History => {
-                if self.history.is_empty() {
-                    self.chat.push_notice("还没有提交过消息。");
-                } else {
-                    let mut lines = String::from("最近提交：\n");
-                    for (index, item) in self.history.iter().rev().take(10).enumerate() {
-                        lines.push_str(&format!("{}. {item}\n", index + 1));
-                    }
-                    self.chat.push_notice(lines.trim_end());
-                }
+            Action::History(query) => {
+                self.prompt_query = query;
+                self.settings_tab = SettingsTab::Prompt;
+                self.load_settings_tab(self.settings_tab);
+                self.view = View::Settings;
             }
             Action::Clear => {
+                self.recovery = None;
                 self.chat.clear();
                 self.todo.clear();
             }
@@ -2458,6 +2575,7 @@ impl Desktop {
                     .unwrap_or(0);
                 let expired = deadline.is_some() && remaining == 0;
                 let mut approved_clicked: Option<bool> = None;
+                let mut remember = false;
                 let _ = ui.dialog("confirm").title("需要确认").children(|ui| {
                     ui.text(format_args!("工具 {tool} 请求执行")).w_fill();
                     if *total > 0 {
@@ -2477,12 +2595,21 @@ impl Desktop {
                         if ui.button("拒绝").clicked() {
                             approved_clicked = Some(false);
                         }
+                        if !self.meta.session.is_empty() && ui.button("本会话允许此工具").clicked() {
+                            remember = true;
+                        }
                         if ui.button("允许").primary().clicked() {
                             approved_clicked = Some(true);
                         }
                     });
                 });
-                if let Some(approved) = approved_clicked {
+                if remember && !expired {
+                    self.backend.send(Command::ApproveForSession {
+                        run_id: self.run_id.clone().unwrap_or_default(),
+                        confirmation_id: confirmation_id.clone(),
+                    });
+                    resolved = true;
+                } else if let Some(approved) = approved_clicked.filter(|_| !expired) {
                     self.backend.send(Command::Confirm {
                         run_id: self.run_id.clone().unwrap_or_default(),
                         confirmation_id: confirmation_id.clone(),
@@ -2528,7 +2655,7 @@ impl Desktop {
                     }
                     if *kind == "text" || !has_options {
                         let _ = ui.text_input(draft).placeholder("输入回答后提交");
-                        if ui.button("提交").primary().clicked() {
+                        if ui.button("提交").primary().clicked() && !draft.trim().is_empty() {
                             *slot.borrow_mut() = Some(draft.clone());
                         }
                     }
@@ -2994,6 +3121,9 @@ impl App for Desktop {
         // 正在等内核换会话：正文先盖一层「正在切换」，别让旧会话一直挂在那里。
         let switching = self.tab_switch.is_some();
         let mut cancel = false;
+        let mut recover = false;
+        let mut stop_tool = None;
+        let allow_shortcuts = self.enter_sends() && !switching;
         let mut send = false;
         let mut open_models = false;
         let mut tab_action = tabs::Action::None;
@@ -3010,6 +3140,8 @@ impl App for Desktop {
                 composer,
                 status,
                 running,
+                recovery,
+                running_tools,
                 usage,
                 meta,
                 banner,
@@ -3279,17 +3411,25 @@ impl App for Desktop {
                                         chatview::preview_footer(ui, title);
                                     }
                                     None => {
-                                        chatview::transcript(ui, chat);
+                                        stop_tool = chatview::live_transcript(ui, chat, running_tools);
+                                        if allow_shortcuts && ui.key_pressed(Key::F8) && stop_tool.is_none() {
+                                            stop_tool = running_tools.first().cloned();
+                                        }
                                         // 切会话要重起内核，旧正文会留到 `Update::History` 到货；
                                         // 这一层等待遮罩让「已经点动了」当场可见。
                                         chatview::switch_scrim(ui, chat, switching);
+                                        if let Some(action) = recovery.as_ref().filter(|_| !*running && !switching) {
+                                            let label = if action.retry { "重试" } else { "继续 · F6" };
+                                            recover = ui.button(label).clicked()
+                                                || (allow_shortcuts && !action.retry && ui.key_pressed(Key::F6));
+                                        }
                                         let palette =
                                             commands::palette(composer.as_str(), skills.as_slice());
                                         let queue_rows = queue
                                             .iter()
                                             .map(|item| chatview::QueuedLine {
                                                 text: item.text.clone(),
-                                                images: item.images.len(),
+                                                images: item.attachments.iter().filter(|a| a.kind == attach::Kind::Image).count(),
                                             })
                                             .collect::<Vec<_>>();
                                         let acted = chatview::composer(
@@ -3497,8 +3637,16 @@ impl App for Desktop {
         }
         if cancel {
             self.cancel_run("停止按钮");
+        } else if let (Some(run_id), Some(call_id)) = (&self.run_id, stop_tool) {
+            self.backend.send(Command::InterruptTool { run_id: run_id.clone(), call_id });
         }
-        if send {
+        if recover && !self.running {
+            if let Some(action) = self.recovery.take() {
+                self.running = true;
+                self.status = "提交中".into();
+                self.backend.send(Command::Recover(action.run_id));
+            }
+        } else if send {
             self.submit();
         }
         match tab_action {
@@ -3613,11 +3761,10 @@ impl App for Desktop {
                 key,
                 value,
             } => {
-                // 布尔直接写：值统一走字符串，后端按现值定类型。
                 self.backend.send(Command::SetConfig {
                     section: section.to_string(),
                     key,
-                    value: value.to_string(),
+                    value: Value::Bool(value),
                 });
             }
             SettingsAction::ConfigValue {
@@ -3629,7 +3776,7 @@ impl App for Desktop {
                 self.backend.send(Command::SetConfig {
                     section: section.to_string(),
                     key,
-                    value,
+                    value: Value::String(value),
                 });
             }
             SettingsAction::ConfigEdit { key, value } => {
@@ -3641,11 +3788,10 @@ impl App for Desktop {
                         self.backend.send(Command::SetConfig {
                             section: section.to_string(),
                             key,
-                            value,
+                            value: Value::String(value),
                         });
                     }
                 }
-                self.config_edit = None;
             }
             SettingsAction::ConfigCancel => self.config_edit = None,
             SettingsAction::EntityRefresh(collection) => {
@@ -4059,6 +4205,15 @@ mod paste_tests {
             .expect("写 bmp");
         let payload = super::vision_payload(&bmp).expect("bmp 转 png");
         assert_eq!(payload.media_type, "image/png", "视觉只吃 png/jpeg/webp");
+        let mut attachments = vec![
+            crate::attach::Attachment::new(1, png),
+            crate::attach::Attachment::new(2, dir.join("note.txt")),
+            crate::attach::Attachment::new(3, bmp),
+        ];
+        let images = super::Desktop::take_images(&mut attachments);
+        assert_eq!(images.len(), 2);
+        assert!(attachments.is_empty());
+        assert!(super::Desktop::take_images(&mut attachments).is_empty());
         let raw = super::base64_encode(b"abc");
         assert_eq!(raw, "YWJj");
     }
@@ -4102,7 +4257,27 @@ mod paste_tests {
 
 #[cfg(test)]
 mod queue_tests {
-    use super::merge_withdrawn;
+    use super::{is_session_action, merge_withdrawn, Recovery};
+
+    #[test]
+    fn session_changes_wait_but_queries_and_skill_messages_do_not_become_actions() {
+        for text in ["/archive", "/new", "/undo", "/compact", "/deepsearch 目标"] {
+            assert!(is_session_action(text));
+        }
+        for text in ["/model", "/history 记录", "/skill:docs", "普通提问"] {
+            assert!(!is_session_action(text));
+        }
+    }
+
+    #[test]
+    fn only_current_cancelled_and_retryable_runs_offer_recovery() {
+        let data = serde_json::json!({"run_id":"r"});
+        assert!(!Recovery::from_event("run.cancelled", &data, Some("r")).unwrap().retry);
+        assert!(Recovery::from_event("run.failed", &data, Some("r")).is_none());
+        assert!(Recovery::from_event("run.cancelled", &data, Some("other")).is_none());
+        let retry = serde_json::json!({"run_id":"r", "retryable":true});
+        assert!(Recovery::from_event("run.failed", &retry, Some("r")).unwrap().retry);
+    }
 
     /// 撤回的正文回填输入框：空草稿直接放进去，有草稿接在后面（不清场）。
     #[test]

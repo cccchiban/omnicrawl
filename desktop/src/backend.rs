@@ -45,9 +45,12 @@ pub enum Command {
     /// 提交一条用户消息。
     /// 文本 + 随消息走的图片（视觉通道）。
     Submit(String, Vec<TurnImageAttachment>),
+    Recover(String),
+    InterruptTool { run_id: String, call_id: String },
+    DismissQuestion { run_id: String, question_id: String },
     /// 停止界面发起取消时对应的回合。
     Cancel(String),
-    /// 审批决议。
+    ApproveForSession { run_id: String, confirmation_id: String },
     Confirm {
         run_id: String,
         confirmation_id: String,
@@ -73,6 +76,8 @@ pub enum Command {
     Waker(Waker),
     /// 拉会话列表。
     ListSessions,
+    ListArchives,
+    DeepSearch(String),
     /// 新建会话（空 id 就是新建，与 `POST /sessions` 同一条路径）。
     ///
     /// 带界面的请求号：换会话要重起内核（数秒），回来时要让界面认得出这是哪一次请求
@@ -152,11 +157,10 @@ pub enum Command {
     ExitMode,
     /// 配置栏：读全部配置段。
     LoadConfig,
-    /// 配置栏：写回一个叶子（值统一走字符串，后端按现值定类型）。
     SetConfig {
         section: String,
         key: String,
-        value: String,
+        value: Value,
     },
     /// 结构化清单：读一份（模型库 / 渠道 / 向量 / 重排序 / 决策 / TTS）。
     LoadEntity(String),
@@ -246,6 +250,10 @@ pub enum Update {
     Event { name: String, data: Value },
     /// 回合进入终态。
     Finished { run_id: String },
+    RunningTools(Vec<String>),
+    SessionActionDone(bool),
+    SearchReady { target: String, error: Option<String> },
+    Thinking { show: bool, collapsed: bool },
     /// 会话列表。
     Sessions {
         rows: Vec<SessionRow>,
@@ -353,6 +361,7 @@ pub enum Update {
     EscapeApproval(Option<EscapeApprovalData>),
     /// `config.toml` 的段快照（设置页配置栏）。
     Config(Vec<ConfigSection>),
+    ConfigSaved { section: String, key: String, text: String },
     /// 一份结构化清单（读成功 / 写成功之后回推最新内容）。
     Entity(EntityPane),
     /// 结构化清单写失败：文案给人看，界面把表单留着好改。
@@ -516,6 +525,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     // 沙盒审批（网络审批 + 跳出沙盒授权）：桌面端接管之后，等待中的线程才会来问界面；
     // 没有界面接管时宿主按拒绝处理，不会把命令拖住一个超时。
     service.set_sandbox_approvals_interactive(true);
+    let _ = updates.send(thinking_update(&environment));
     let _ = updates.send(Update::Ready { model, workspace });
     // 后台任务把结果塞进这只队列，由工作线程下一拍统一转成 Update 并唤醒界面
     // （界面空闲时不画帧，直接跨线程发更新会叫不醒它）。
@@ -536,6 +546,7 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     let mut waker: Option<Waker> = None;
     // 当前在途回合：run_id 与事件游标。
     let mut active: Option<(String, u64)> = None;
+    let mut running_tools = Vec::new();
     // 本轮是否推出过更新：空闲时一帧都不画，只有真变化才唤醒界面。
     let mut dirty = false;
     // 上一轮看到的网络审批（用于去重，避免每秒都因为倒计时而重画）。
@@ -556,25 +567,49 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
     loop {
         match commands.recv_timeout(POLL) {
             Ok(Command::Waker(next)) => waker = Some(next),
-            Ok(Command::Submit(text, images)) => match service.start_run_with_images(&text, images)
-            {
-                Ok(record) => {
-                    push!(
-                        dirty,
-                        Update::Started {
-                            run_id: record.run_id.clone(),
-                            session_id: record.session_id.clone(),
+            Ok(command @ (Command::Submit(..) | Command::Recover(_))) => {
+                let result = match command {
+                    Command::Submit(text, mut images) => {
+                        if !images.is_empty() && !service.native_vision_enabled() {
+                            images.clear();
+                            push!(dirty, Update::Notice("当前模型未开启原生视觉，图片仅保留路径。".into()));
                         }
-                    );
-                    active = Some((record.run_id, 0));
+                        service.start_run_with_images(&text, images)
+                    }
+                    Command::Recover(id) => service.recover_run(&id),
+                    _ => unreachable!(),
+                };
+                match result {
+                    Ok(record) => {
+                        push!(dirty, Update::Started {
+                            run_id: record.run_id.clone(),
+                            session_id: record.session_id,
+                        });
+                        active = Some((record.run_id, 0));
+                    }
+                    Err(error) => push!(dirty, Update::Failed(error.message)),
                 }
-                Err(error) => push!(dirty, Update::Failed(error.message)),
-            },
+            }
+            Ok(Command::DismissQuestion { run_id, question_id }) => {
+                if let Err(error) = service.dismiss_question(&run_id, &question_id) {
+                    push!(dirty, Update::Notice(error.message));
+                }
+            }
+            Ok(Command::InterruptTool { run_id, call_id }) => {
+                if !service.interrupt_tool(&run_id, &call_id) {
+                    push!(dirty, Update::Notice("工具调用已结束。".into()));
+                }
+            }
             Ok(Command::Cancel(run_id)) => {
                 if active.as_ref().is_some_and(|(id, _)| id == &run_id) {
                     if let Err(error) = service.cancel_run(&run_id) {
                         push!(dirty, Update::Notice(format!("停止回合失败：{}", error.message)));
                     }
+                }
+            }
+            Ok(Command::ApproveForSession { run_id, confirmation_id }) => {
+                if let Err(error) = service.approve_tool_for_session(&run_id, &confirmation_id) {
+                    push!(dirty, Update::Notice(error.message));
                 }
             }
             Ok(Command::Confirm {
@@ -590,22 +625,47 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 question_id,
                 answer,
             }) => {
-                let _ = service.decide_question(&run_id, &question_id, &answer);
+                if let Err(error) = service.decide_question(&run_id, &question_id, &answer) {
+                    push!(dirty, Update::Notice(error.message));
+                }
             }
             Ok(Command::ListSessions) => push!(dirty, sessions_update(&service)),
+            Ok(Command::ListArchives) => {
+                let message = match service.list_sessions(50, true) {
+                    Ok(items) if items.is_empty() => "暂无归档会话。".into(),
+                    Ok(items) => items.iter().map(|entry| format!("{}  /resume {}", entry.title, entry.session_id)).collect::<Vec<_>>().join("\n"),
+                    Err(error) => error.message,
+                };
+                push!(dirty, Update::Notice(message));
+            }
+            Ok(Command::DeepSearch(target)) => {
+                let error = match service.activate_mode("deepsearch") {
+                    Ok(mode) => {
+                        push!(dirty, Update::Mode(mode));
+                        None
+                    }
+                    Err(error) => Some(error.message),
+                };
+                push!(dirty, Update::SearchReady { target, error });
+            }
             Ok(Command::NewSession(request)) => {
                 session_request = request;
                 match service.switch_session("", None) {
                     Ok(id) => {
                         // 换会话 = 换一条子代理事件流，游标得从头算。
                         subagent_cursor = 0;
-                        push!(dirty, Update::Notice(format!("已新建会话 {id}")));
                         push!(dirty, Update::History {
                             request,
                             items: Vec::new(),
                         });
+                        push!(dirty, sessions_update(&service));
+                        push!(dirty, Update::Notice(format!("已新建会话 {id}")));
+                        push!(dirty, Update::SessionActionDone(true));
                     }
-                    Err(error) => push!(dirty, Update::Notice(error.message)),
+                    Err(error) => {
+                        push!(dirty, Update::Notice(error.message));
+                        push!(dirty, Update::SessionActionDone(false));
+                    }
                 }
             }
             Ok(Command::NewSessionIn { request, workspace }) => {
@@ -711,31 +771,47 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 Ok(entry) => push!(dirty, Update::Renamed(entry.title)),
                 Err(error) => push!(dirty, Update::Notice(error.message)),
             },
-            Ok(Command::Compact) => match service.compact_current_session() {
-                Ok(_) => push!(dirty, Update::Notice("上下文已压缩。".to_string())),
-                Err(error) => push!(dirty, Update::Notice(error.message)),
-            },
+            Ok(Command::Compact) => {
+                let result = service.compact_current_session();
+                let ok = result.is_ok();
+                let notice = result.map(|_| "上下文已压缩。".to_string()).unwrap_or_else(|e| e.message);
+                push!(dirty, Update::Notice(notice));
+                push!(dirty, Update::SessionActionDone(ok));
+            }
             Ok(Command::Undo) => match service.undo_current_session() {
-                Ok(_) => {
+                Ok(result) => {
                     let id = service.current_session_id();
-                    let history = replay(&service, &id);
-                    push!(dirty, Update::Notice("已回退上一轮。".to_string()));
                     push!(dirty, Update::History {
                         request: session_request,
-                        items: history,
+                        items: replay(&service, &id),
                     });
+                    push!(dirty, Update::Notice(undo_message(&result)));
+                    push!(dirty, Update::SessionActionDone(true));
                 }
-                Err(error) => push!(dirty, Update::Notice(error.message)),
+                Err(error) => {
+                    push!(dirty, Update::Notice(error.message));
+                    push!(dirty, Update::SessionActionDone(false));
+                }
             },
-            Ok(Command::Archive) => match service.archive_current_session() {
-                Ok(entry) => {
-                    push!(dirty, Update::Notice(format!("已归档 {}。", entry.title)));
+            Ok(Command::Archive) => match service.archive_and_new_session() {
+                Ok(result) => {
+                    subagent_cursor = 0;
                     push!(dirty, Update::History {
                         request: session_request,
                         items: Vec::new(),
                     });
+                    push!(dirty, sessions_update(&service));
+                    let notice = match result {
+                        Ok(entry) => format!("已归档 {}，已新建会话。", entry.title),
+                        Err(error) => format!("已新建会话，原会话归档失败。{}", error.message),
+                    };
+                    push!(dirty, Update::Notice(notice));
+                    push!(dirty, Update::SessionActionDone(true));
                 }
-                Err(error) => push!(dirty, Update::Notice(error.message)),
+                Err(error) => {
+                    push!(dirty, Update::Notice(error.message));
+                    push!(dirty, Update::SessionActionDone(false));
+                }
             },
             Ok(Command::SetApproval(mode)) => {
                 match omnicrawl_host::approval::ApprovalMode::from_config(&mode) {
@@ -1067,13 +1143,14 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 key,
                 value,
             }) => {
-                // 统一按字符串送进来，类型由后端对着现值判定：这样界面不必知道
-                // 「这一格是整数还是浮点」。
-                if section == "sandbox" {
-                    // 沙盒改动只写盘：是否真能隔离由宿主下次起命令时决定，不必现在重启内核。
-                }
-                match service.set_setting_leaf(&section, &key, Value::String(value)) {
+                match service.set_setting_leaf(&section, &key, value.clone()) {
                     Ok(_) => {
+                        if let Value::String(text) = value {
+                            push!(dirty, Update::ConfigSaved { section: section.clone(), key: key.clone(), text });
+                        }
+                        if section == "ui" {
+                            push!(dirty, thinking_update(service.environment()));
+                        }
                         push!(dirty, Update::Notice(format!("已写入 {section}.{key}。")));
                         push!(dirty, Update::Config(config_sections(&service)));
                         if section == "tools" {
@@ -1312,6 +1389,11 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                         }
                     );
                 }
+            }
+            let tools = if done { Vec::new() } else { service.running_tools(run_id) };
+            if tools != running_tools {
+                running_tools = tools;
+                push!(dirty, Update::RunningTools(running_tools.clone()));
             }
             if done {
                 push!(
@@ -1997,6 +2079,14 @@ fn followed_workspace(
     Some(path)
 }
 
+fn thinking_update(env: &ConfigEnvironment) -> Update {
+    use omnicrawl_config::core::settings::{load_show_thinking, load_thinking_collapsed};
+    Update::Thinking {
+        show: load_show_thinking(env, None).unwrap_or(true),
+        collapsed: load_thinking_collapsed(env, None).unwrap_or(true),
+    }
+}
+
 fn sessions_update(service: &AgentService) -> Update {
     match service.list_sessions(50, false) {
         Ok(entries) => {
@@ -2160,6 +2250,22 @@ fn replay(service: &AgentService, session_id: &str) -> Vec<HistoryItem> {
     )
 }
 
+fn undo_message(result: &Value) -> String {
+    let count = result["message_count"].as_u64().unwrap_or_default();
+    let scope = if result["kind"] == "incomplete" { "上一轮未完成的部分" } else { "上一轮" };
+    let mut message = format!("已撤销{scope}，回退 {count} 条消息。");
+    if result["side_effects_reverted"] == true {
+        message.push_str("工作区已恢复。");
+    }
+    if let Some(files) = result["unrestorable"].as_array() {
+        let paths = files.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        if !paths.is_empty() {
+            message.push_str(&format!("缺少内容副本，未能恢复 {}。", paths.join("、")));
+        }
+    }
+    message
+}
+
 /// 事件流 → 回放条目（纯函数，`replay` 只负责取事件）。
 fn fold_events<'a>(
     events: impl IntoIterator<Item = (&'a str, &'a Map<String, Value>)>,
@@ -2294,6 +2400,16 @@ fn task_row(value: &Value, cancellable: bool) -> TaskRow {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn undo_reports_partial_workspace_recovery() {
+        let notice = undo_message(&json!({"kind":"incomplete", "message_count":3,
+            "side_effects_reverted":true, "unrestorable":["a.txt", "b.txt"]}));
+        for expected in ["未完成", "3 条", "工作区已恢复", "未能恢复 a.txt、b.txt"] {
+            assert!(notice.contains(expected));
+        }
+        assert!(!undo_message(&json!({"message_count":1})).contains("工作区已恢复"));
+    }
 
     #[test]
     fn composer_models_keep_distinct_keys_and_work_offline() {
