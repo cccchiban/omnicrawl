@@ -44,7 +44,7 @@ impl App {
     /// 上下文取自「命令行/环境显式给定 > config.toml 的 llm 段」，压缩阈值优先用配置里记着的
     /// 百分比，没有就按阈值 Token 反推（与 Python 的 `_context_compaction_percent` 同口径）；
     /// 记忆开关取运行期现值（`registry_options.memory_enabled`）。
-    pub(super) fn settings_values(&mut self) -> Result<SettingsValues, String> {
+    pub(super) fn settings_values(&self) -> Result<SettingsValues, String> {
         let environment = ConfigEnvironment::from_process();
         // 面板本来就是补写凭据的地方：缺 API Key 时也要能打开，否则用户会陷入
         // 「没 Key 打不开设置、打不开设置就配不了 Key」的死锁。其余非法配置仍然报错。
@@ -108,17 +108,6 @@ impl App {
         let subagent_config = load_subagent_config(&environment, None).unwrap_or_default();
         let roles = discover_subagent_roles(&environment, &self.workspace);
         let subagent_rows = subagent_rows_for(&subagent_config, &roles);
-        if subagent_config.enabled && self.registry.subagent_roles() != roles {
-            self.registry_options.subagent_roles = roles;
-            self.rebuild_registry()?;
-            self.push_session_settings_raw(SessionSettingsParams {
-                model: Some(Box::new(SessionModelSettings {
-                    tools: Some(self.registry.declarations()),
-                    ..SessionModelSettings::default()
-                })),
-                compaction: None,
-            });
-        }
         // 视觉页：代理开关 + 故障转移列表 + 当前主模型的模型原生视觉三态值。
         let vision = load_vision_configuration(&environment, None).unwrap_or(VisionConfiguration {
             enabled: false,

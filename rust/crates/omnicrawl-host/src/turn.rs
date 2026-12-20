@@ -153,7 +153,7 @@ pub struct TurnOutcome {
 #[derive(Clone, Default)]
 pub struct TurnControl {
     cancelled: Arc<AtomicBool>,
-    running: Arc<Mutex<Vec<(String, crate::tools::command::CancelToken)>>>,
+    running: Arc<Mutex<Vec<(usize, String, crate::tools::command::CancelToken)>>>,
 }
 
 impl TurnControl {
@@ -162,19 +162,24 @@ impl TurnControl {
     }
 
     pub fn running_tools(&self) -> Vec<String> {
-        self.running.lock().map(|jobs| jobs.iter().map(|(id, _)| id.clone()).collect()).unwrap_or_default()
+        self.running.lock().map(|jobs| jobs.iter().map(|(_, id, _)| id.clone()).collect()).unwrap_or_default()
     }
 
     pub fn interrupt_tool(&self, call_id: &str) -> bool {
-        let Some(cancel) = self.remove_tool(call_id) else { return false };
-        cancel.cancel();
+        let Ok(mut jobs) = self.running.lock() else { return false };
+        let mut matches = jobs.iter().enumerate().filter(|(_, (_, id, _))| id == call_id);
+        let Some((index, _)) = matches.next() else { return false };
+        if matches.next().is_some() {
+            return false;
+        }
+        jobs.remove(index).2.cancel();
         true
     }
 
-    fn remove_tool(&self, call_id: &str) -> Option<crate::tools::command::CancelToken> {
-        let mut jobs = self.running.lock().ok()?;
-        let index = jobs.iter().position(|(id, _)| id == call_id)?;
-        Some(jobs.remove(index).1)
+    fn remove_tool(&self, job_index: usize) {
+        if let Ok(mut jobs) = self.running.lock() {
+            jobs.retain(|(index, _, _)| *index != job_index);
+        }
     }
 
     pub fn request_cancel(&self) {
@@ -192,12 +197,25 @@ fn interrupt_only_the_selected_running_tool() {
     let parent = crate::tools::command::CancelToken::new();
     let a = parent.fork();
     let b = parent.fork();
-    control.running.lock().unwrap().extend([("a".into(), a.clone()), ("b".into(), b.clone())]);
+    control.running.lock().unwrap().extend([(0, "a".into(), a.clone()), (1, "b".into(), b.clone())]);
     assert!(control.interrupt_tool("b"));
     assert!(!control.interrupt_tool("b"));
     assert_eq!(control.running_tools(), ["a"]);
     assert!(b.is_cancelled());
     assert!(!a.is_cancelled() && !control.is_cancelled());
+}
+
+#[test]
+fn duplicate_tool_ids_require_an_unambiguous_target() {
+    let control = TurnControl::new();
+    let a = crate::tools::command::CancelToken::new();
+    let b = a.fork();
+    control.running.lock().unwrap().extend([(0, "x".into(), a.clone()), (1, "x".into(), b.clone())]);
+    assert!(!control.interrupt_tool("x"));
+    assert!(!a.is_cancelled() && !b.is_cancelled());
+    control.remove_tool(1);
+    assert!(control.interrupt_tool("x"));
+    assert!(a.is_cancelled());
 }
 
 /// 一个调用执行完的通知。
@@ -1204,7 +1222,7 @@ impl TurnRunner {
             let cancel = self.registry.cancel_token().fork();
             if !call.id.is_empty() {
                 if let Ok(mut tracked) = control.running.lock() {
-                    tracked.push((call.id.clone(), cancel.clone()));
+                    tracked.push((index, call.id.clone(), cancel.clone()));
                 }
             }
             running.push(RunningJob {
@@ -1253,7 +1271,7 @@ impl TurnRunner {
                     continue;
                 }
                 if job.deadline.is_some_and(|deadline| now >= deadline) {
-                    control.remove_tool(&call.id);
+                    control.remove_tool(job.index);
                     job.resolved = true;
                     // 先取消对应调用令牌：shell 进程树会立即被回收，不等后台线程自然结束。
                     job.cancel.cancel();
@@ -1286,7 +1304,8 @@ impl TurnRunner {
                             continue;
                         }
                         let call = &pending.calls()[done.index];
-                        if !call.id.is_empty() && control.remove_tool(&call.id).is_none() {
+                        control.remove_tool(job.index);
+                        if job.cancel.is_cancelled() {
                             let result = crate::tools::tool_interrupted_result(&call.name);
                             pending.record_result(done.index, result, None);
                             job.resolved = true;

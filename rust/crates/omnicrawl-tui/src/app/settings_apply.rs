@@ -1110,6 +1110,18 @@ impl App {
             SubagentChange::Model { role, model } => {
                 let path = save_subagent_model_override(&environment, role, model.as_deref(), None)
                     .map_err(|error| format!("设置未完成：{}", error.message()))?;
+                let roles = subagent_roles(&self.workspace);
+                if self.registry.subagent_roles() != roles {
+                    self.registry_options.subagent_roles = roles;
+                    self.rebuild_registry()?;
+                    self.push_session_settings_raw(SessionSettingsParams {
+                        model: Some(Box::new(SessionModelSettings {
+                            tools: Some(self.registry.declarations()),
+                            ..SessionModelSettings::default()
+                        })),
+                        compaction: None,
+                    });
+                }
                 let label = model
                     .as_deref()
                     .map(str::trim)
