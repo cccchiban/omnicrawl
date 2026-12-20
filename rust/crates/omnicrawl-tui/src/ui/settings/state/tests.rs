@@ -3,6 +3,7 @@
 //! 从 `state.rs` 内联迁出（原文件测试占四成，生产代码被挤到检索视野之外）。
 
 use super::*;
+use crate::ui::settings::SUBAGENT_MODEL_SECTION;
 use omnicrawl_config::features::sandbox::{NetPolicy, SandboxConfig, SandboxMode};
 
 fn tool_rows() -> Vec<ToolSwitchRow> {
@@ -2170,6 +2171,178 @@ fn a_capability_row_toggles_through_switch() {
     assert!(!row.active, "回填后开关状态跟着翻");
     assert_eq!(row.value, "已禁止");
     assert_eq!(state.status(), "允许后台运行已禁止。");
+}
+
+/// 带模型行的子任务设置页：总开关关闭，渠道里有重复模型 ID。
+fn subagents_model_state() -> SettingsState {
+    SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows())
+            .with_channels(
+                vec![
+                    channel_row("gpt-main", "主渠道", "openai", "gpt-5.2"),
+                    channel_row("gpt-backup", "备用渠道", "openai", "gpt-4o"),
+                    channel_row("gpt-dup", "重复模型", "openai", "gpt-4o"),
+                ],
+                "gpt-main",
+                ChannelRow::default(),
+            )
+            .with_subagents(vec![
+                SubagentRow {
+                    key: "enabled".to_string(),
+                    label: "功能总开关".to_string(),
+                    value: "已关闭".to_string(),
+                    toggle: true,
+                    active: false,
+                    section: "子任务功能",
+                },
+                SubagentRow {
+                    key: "model_request_concurrency".to_string(),
+                    label: "请求并发数".to_string(),
+                    value: "2".to_string(),
+                    toggle: false,
+                    active: false,
+                    section: "高级参数",
+                },
+                SubagentRow {
+                    key: subagent_model_key("explore"),
+                    label: "explore".to_string(),
+                    value: SUBAGENT_MODEL_INHERIT.to_string(),
+                    toggle: false,
+                    active: false,
+                    section: SUBAGENT_MODEL_SECTION,
+                },
+                SubagentRow {
+                    key: subagent_model_key("my-helper"),
+                    label: "my-helper".to_string(),
+                    value: "custom-model".to_string(),
+                    toggle: false,
+                    active: false,
+                    section: SUBAGENT_MODEL_SECTION,
+                },
+            ]),
+    )
+}
+
+#[test]
+fn subagent_model_row_uses_model_dropdown_and_can_inherit_again() {
+    let mut state = subagents_model_state();
+    goto(&mut state, "subagents");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Down);
+    assert_eq!(state.subagent_selected(), 2, "落到 explore 模型行");
+
+    // 模型行确认后展开候选，而不是走高级参数循环。
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    assert_eq!(
+        state.dropdown().map(|dropdown| dropdown.field),
+        Some(DropdownField::SubagentModel)
+    );
+    let options = state.dropdown_options();
+    let labels: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(labels, vec![SUBAGENT_MODEL_INHERIT, "gpt-5.2 · gpt-main", "gpt-4o · gpt-backup", "gpt-4o · gpt-dup"]);
+    assert_eq!(options[0].1, OptionValue::Text(String::new()));
+    assert_eq!(options[1].1, OptionValue::Text("gpt-main".to_string()));
+    assert_eq!(state.dropdown().unwrap().selected, 0, "继承时停在首项");
+
+    state.handle_key(KeyCode::Down);
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(SettingsEvent::Apply(SettingsChange::Subagent(
+            SubagentChange::Model {
+                role: "explore".to_string(),
+                model: Some("gpt-main".to_string()),
+            }
+        )))
+    );
+    assert_eq!(state.dropdown(), None, "确认后收起下拉");
+    let saved = SubagentChange::Model {
+        role: "explore".to_string(),
+        model: Some("gpt-main".to_string()),
+    };
+    state.apply_succeeded(
+        &SettingsChange::Subagent(saved),
+        "子代理 explore 的模型已设为 gpt-main。".to_string(),
+    );
+    assert_eq!(state.subagent_rows()[2].value, "gpt-main");
+    assert_eq!(state.status(), "子代理 explore 的模型已设为 gpt-main。");
+
+    // 再展开游标停在当前模型；上移到继承项保存即清空覆盖。
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    assert_eq!(state.dropdown().unwrap().selected, 1);
+    state.handle_key(KeyCode::Up);
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(SettingsEvent::Apply(SettingsChange::Subagent(
+            SubagentChange::Model {
+                role: "explore".to_string(),
+                model: None,
+            }
+        )))
+    );
+    state.apply_succeeded(
+        &SettingsChange::Subagent(SubagentChange::Model {
+            role: "explore".to_string(),
+            model: None,
+        }),
+        "子代理 explore 的模型已设为 继承主模型。".to_string(),
+    );
+    assert_eq!(state.subagent_rows()[2].value, SUBAGENT_MODEL_INHERIT);
+
+    // 模型行下方的交互不影响已有的高级参数行。
+    state.handle_key(KeyCode::Up);
+    assert_eq!(
+        state.handle_key(KeyCode::Right),
+        Some(SettingsEvent::Apply(SettingsChange::Subagent(
+            SubagentChange::Advanced {
+                key: "model_request_concurrency".to_string(),
+                value: 3,
+            }
+        )))
+    );
+}
+
+#[test]
+fn custom_subagent_model_shows_current_value_and_saves_custom_role() {
+    let mut state = subagents_model_state();
+    goto(&mut state, "subagents");
+    state.handle_key(KeyCode::Enter);
+    for _ in 0..3 {
+        state.handle_key(KeyCode::Down);
+    }
+    assert_eq!(state.subagent_selected(), 3, "落到自定义角色 my-helper");
+
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    let options = state.dropdown_options();
+    let labels: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec![SUBAGENT_MODEL_INHERIT, "gpt-5.2 · gpt-main", "gpt-4o · gpt-backup", "gpt-4o · gpt-dup", "custom-model"],
+        "当前自定义模型值保留在候选中"
+    );
+    assert_eq!(options[4].1, OptionValue::Text("custom-model".to_string()));
+    assert_eq!(state.dropdown().unwrap().selected, 4, "游标停在当前值");
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        None,
+        "确认未变化的值不重复保存"
+    );
+
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    state.handle_key(KeyCode::Up); // 上一条渠道（gpt-dup）
+    let change = SubagentChange::Model {
+        role: "my-helper".to_string(),
+        model: Some("gpt-dup".to_string()),
+    };
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(SettingsEvent::Apply(SettingsChange::Subagent(change.clone())))
+    );
+    state.apply_succeeded(
+        &SettingsChange::Subagent(change),
+        "子代理 my-helper 的模型已设为 gpt-dup。".to_string(),
+    );
+    assert_eq!(state.subagent_rows()[3].value, "gpt-dup");
 }
 
 fn suggestion_skill(name: &str, description: &str) -> SuggestionSkillRow {

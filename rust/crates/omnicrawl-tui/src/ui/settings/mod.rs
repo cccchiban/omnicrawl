@@ -171,6 +171,23 @@ pub const SUBAGENT_SWITCH_LABELS: [(&str, &str); 6] = [
     ("enable_verify_agent", "启用验证代理"),
 ];
 
+/// 子代理模型行在行列表里的键前缀（`<role>` 为角色名，按运行期口径小写）。
+pub const SUBAGENT_MODEL_KEY_PREFIX: &str = "model:";
+/// 子代理模型行的分区标题。
+pub const SUBAGENT_MODEL_SECTION: &str = "子代理模型";
+/// 未覆盖模型时的显示文本（恢复继承）。
+pub const SUBAGENT_MODEL_INHERIT: &str = "继承主模型";
+
+/// 构造某个子代理角色的模型行 key。
+pub fn subagent_model_key(role: &str) -> String {
+    format!("{SUBAGENT_MODEL_KEY_PREFIX}{}", role.trim().to_lowercase())
+}
+
+/// 从行 key 取出子代理角色名；不是模型行时为 `None`。
+pub fn subagent_model_role(key: &str) -> Option<&str> {
+    key.strip_prefix(SUBAGENT_MODEL_KEY_PREFIX)
+}
+
 /// 能力开关的一行取值：开关名 → 当前是否开启。
 pub fn subagent_switch_value(config: &SubAgentConfig, key: &str) -> bool {
     match key {

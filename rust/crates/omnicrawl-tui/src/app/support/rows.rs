@@ -33,8 +33,11 @@ pub(crate) fn fetcher_row(environment: &ConfigEnvironment) -> FetcherRow {
     }
 }
 
-/// 子任务设置页的行：总开关 + 能力开关 + 高级参数。
-pub(crate) fn subagent_rows(config: &SubAgentConfig) -> Vec<SubagentRow> {
+/// 子任务设置页的行：总开关 + 能力开关 + 高级参数 + 每个已发现角色的模型覆盖。
+pub(crate) fn subagent_rows_for(
+    config: &SubAgentConfig,
+    roles: &[(String, String)],
+) -> Vec<SubagentRow> {
     let mut rows = vec![SubagentRow {
         key: "enabled".to_string(),
         label: "功能总开关".to_string(),
@@ -86,6 +89,28 @@ pub(crate) fn subagent_rows(config: &SubAgentConfig) -> Vec<SubagentRow> {
             toggle: false,
             active: false,
             section: "高级参数",
+        });
+    }
+    // 子代理模型覆盖不依赖总开关：关闭总开关时也允许提前配置；角色按当前工作区与 home
+    // 动态发现，去重后跳过由独立配置驱动的保留角色（computer-use）。
+    for (role, _) in roles {
+        if omnicrawl_controllers::subagents::coordinator::is_reserved_role(role) {
+            continue;
+        }
+        let value = config
+            .model_overrides
+            .get(role)
+            .map(|model| model.trim())
+            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"))
+            .unwrap_or(SUBAGENT_MODEL_INHERIT)
+            .to_string();
+        rows.push(SubagentRow {
+            key: subagent_model_key(role),
+            label: role.clone(),
+            value,
+            toggle: false,
+            active: false,
+            section: SUBAGENT_MODEL_SECTION,
         });
     }
     rows
@@ -290,7 +315,7 @@ pub(crate) fn registered_tool_names(registry: &ToolRegistry) -> std::collections
 ///
 /// 内置层按 [`AgentDefinitionRegistry::with_located_builtin`] 自行定位（与内核侧同一口径），
 /// 否则内置角色一个都扫不到，`subagent` 的参数枚举会是空的。
-pub(crate) fn subagent_roles() -> Vec<(String, String)> {
+pub(crate) fn subagent_roles(workspace: &Path) -> Vec<(String, String)> {
     let env = ConfigEnvironment::from_process();
     let Ok(config) = load_subagent_config(&env, None) else {
         return Vec::new();
@@ -298,10 +323,13 @@ pub(crate) fn subagent_roles() -> Vec<(String, String)> {
     if !config.enabled {
         return Vec::new();
     }
+    discover_subagent_roles(&env, workspace)
+}
+
+pub(crate) fn discover_subagent_roles(env: &ConfigEnvironment, workspace: &Path) -> Vec<(String, String)> {
     let mut registry =
         AgentDefinitionRegistry::with_located_builtin(Some(env.home().to_path_buf()));
-    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    registry.discover(&workspace);
+    registry.discover(workspace);
     registry
         .list_all()
         .iter()
@@ -312,12 +340,39 @@ pub(crate) fn subagent_roles() -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::settings::SUBAGENT_MODEL_KEY_PREFIX;
+
+    fn temp_environment(tag: &str) -> (ConfigEnvironment, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "oc-tui-subagent-rows-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(home.join(".OmniCrawl").join("agents")).expect("建立 home");
+        std::fs::create_dir_all(workspace.join(".omnicrawl").join("agents"))
+            .expect("建立工作区");
+        (
+            ConfigEnvironment::new(home, std::env::consts::OS),
+            workspace,
+        )
+    }
+
+    fn write_agent(directory: &Path, name: &str) {
+        std::fs::create_dir_all(directory).expect("建立 Agent 目录");
+        let text = format!(
+            "---\nname: {name}\ndescription: {name} 自定义角色\n---\n\n执行 {name} 任务。\n"
+        );
+        std::fs::write(directory.join(format!("{name}.md")), text).expect("写 Agent 定义");
+    }
 
     /// 页面上必须能看到配置里每一个可调项：漏一个就是「配置能改但界面改不到」。
     #[test]
     fn every_setting_key_reaches_a_row() {
+        let (env, workspace) = temp_environment("keys");
         let config = SubAgentConfig::default();
-        let rows = subagent_rows(&config);
+        let rows = subagent_rows_for(&config, &discover_subagent_roles(&env, &workspace));
         let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
 
         assert_eq!(keys[0], "enabled", "总开关在最上面");
@@ -327,23 +382,42 @@ mod tests {
         for spec in SUBAGENT_ADVANCED_SPECS {
             assert!(keys.contains(&spec.key), "缺少高级参数 {}：{keys:?}", spec.key);
         }
+        let base_count = 1
+            + omnicrawl_config::features::subagents::SUBAGENT_SWITCH_SETTING_KEYS.len()
+            + SUBAGENT_ADVANCED_SPECS.len();
+        let model_rows: Vec<&SubagentRow> = rows
+            .iter()
+            .filter(|row| row.key.starts_with(SUBAGENT_MODEL_KEY_PREFIX))
+            .collect();
+        assert!(!model_rows.is_empty(), "应发现内置子代理角色");
         assert_eq!(
             keys.len(),
-            1 + omnicrawl_config::features::subagents::SUBAGENT_SWITCH_SETTING_KEYS.len()
-                + SUBAGENT_ADVANCED_SPECS.len(),
+            base_count + model_rows.len(),
             "没有多余或重复的行：{keys:?}"
         );
+        let mut unique_keys = keys.clone();
+        unique_keys.sort_unstable();
+        unique_keys.dedup();
+        assert_eq!(unique_keys.len(), keys.len(), "角色行必须去重：{keys:?}");
+        for row in model_rows {
+            assert!(!row.toggle, "模型行不是开关行");
+            assert_eq!(row.section, SUBAGENT_MODEL_SECTION);
+            assert_ne!(row.key, subagent_model_key("computer-use"), "computer-use 走独立配置");
+            assert_eq!(row.value, SUBAGENT_MODEL_INHERIT);
+        }
+        let _ = std::fs::remove_dir_all(env.home().parent().unwrap());
     }
 
     /// 布尔行的显示值跟着配置走，且都标记成可就地切换。
     #[test]
     fn capability_rows_show_their_allowed_state() {
+        let (env, workspace) = temp_environment("capability");
         let config = SubAgentConfig {
             allow_background: false,
             allow_fork: true,
             ..SubAgentConfig::default()
         };
-        let rows = subagent_rows(&config);
+        let rows = subagent_rows_for(&config, &discover_subagent_roles(&env, &workspace));
         let find = |key: &str| rows.iter().find(|row| row.key == key).expect(key);
 
         let background = find("allow_background");
@@ -357,5 +431,54 @@ mod tests {
 
         assert_eq!(find("result_summary_chars").value, "6000");
         assert!(!find("result_summary_chars").toggle, "数字行不是布尔行");
+        let _ = std::fs::remove_dir_all(env.home().parent().unwrap());
+    }
+
+    /// 关闭总开关也展示模型行；用户级与项目级自定义角色都能发现且同名去重。
+    #[test]
+    fn model_rows_discover_user_and_project_roles_when_disabled() {
+        let (env, workspace) = temp_environment("discover");
+        let project_agents = workspace.join(".omnicrawl").join("agents");
+        let user_agents = env.home().join(".OmniCrawl").join("agents");
+        write_agent(&project_agents, "project-check");
+        write_agent(&user_agents, "project-check");
+        write_agent(&user_agents, "user-helper");
+
+        let mut config = SubAgentConfig {
+            enabled: false,
+            ..SubAgentConfig::default()
+        };
+        config
+            .model_overrides
+            .insert("explore".to_string(), "gpt-5.2".to_string());
+        config
+            .model_overrides
+            .insert("project-check".to_string(), "claude-4".to_string());
+        let rows = subagent_rows_for(&config, &discover_subagent_roles(&env, &workspace));
+        let find_model = |role: &str| {
+            let key = subagent_model_key(role);
+            rows.iter().find(|row| row.key == key)
+        };
+        assert_eq!(find_model("explore").map(|row| row.value.as_str()), Some("gpt-5.2"));
+        assert_eq!(
+            find_model("project-check").map(|row| row.value.as_str()),
+            Some("claude-4")
+        );
+        assert_eq!(
+            find_model("user-helper").map(|row| row.value.as_str()),
+            Some(SUBAGENT_MODEL_INHERIT)
+        );
+        let project_count = rows
+            .iter()
+            .filter(|row| row.key == subagent_model_key("project-check"))
+            .count();
+        assert_eq!(project_count, 1, "同名角色只展示一次");
+        assert!(find_model("computer-use").is_none(), "保留角色不进入模型行");
+        assert_eq!(
+            rows.iter().find(|row| row.key == "enabled").map(|row| row.value.as_str()),
+            Some("已关闭"),
+            "模型行不改变总开关显示"
+        );
+        let _ = std::fs::remove_dir_all(env.home().parent().unwrap());
     }
 }

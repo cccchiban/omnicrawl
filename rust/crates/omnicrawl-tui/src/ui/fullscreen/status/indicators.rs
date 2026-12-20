@@ -7,7 +7,7 @@
 
 use crate::ui::fullscreen::status::hud::{context_summary_text, token_telemetry_text};
 use crate::ui::fullscreen::terminal::theme::{
-    ACCENT_AMBER, ACCENT_PALE_AMBER, TEXT_MUTED, TEXT_PRIMARY,
+    ACCENT_AMBER, ACCENT_GREEN, ACCENT_PALE_AMBER, ACCENT_RED, TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::ui::fullscreen::text::StyledText;
 
@@ -21,9 +21,9 @@ pub const QUEUE_PREVIEW_ITEM_LINES: usize = 3;
 
 /// 底部单行 HUD 的数据源快照。
 ///
-/// 只保留仍会绘制的内容：上下文用量 / 吞吐 / 速率、工作区与版本号。模型与各开关已移到
-/// 欢迎 Logo 下方的会话徽标（见 [`crate::ui::fullscreen::rendering::welcome_logo`]），
-/// 底部不再轮播留言页。
+/// 只保留仍会绘制的内容：上下文用量 / 吞吐 / 速率、工作区、版本号与模型检测状态。
+/// 模型与各开关已移到欢迎 Logo 下方的会话徽标
+/// （见 [`crate::ui::fullscreen::rendering::welcome_logo`]），底部不再轮播留言页。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HudSource {
     pub workspace: String,
@@ -36,6 +36,8 @@ pub struct HudSource {
     pub version: String,
     /// registry 上是否存在更新版本：为真时版本号旁标 ↑。
     pub upgrade_available: bool,
+    /// 模型检测状态：0 正常（绿）、1 偏移（黄）、2 降智（红）。
+    pub model_health: u8,
 }
 
 /// 版本号段：`v0.4.6`，有新版本时前置淡黄色 ↑。
@@ -50,7 +52,36 @@ fn version_text(version: &str, upgrade_available: bool) -> StyledText {
     rendered
 }
 
-/// 底部单行 HUD 的整行文本：遥测 ⁕ 工作区名 ⁕ 版本号。
+/// 模型检测状态配色与文案：0 正常（绿）、1 偏移（黄）、2 降智（红）。
+///
+/// 约定外的取值按正常兜底，不让未知值把底栏显示成告警色。
+fn model_health_badge(model_health: u8) -> (&'static str, &'static str) {
+    match model_health {
+        1 => ("偏移", ACCENT_AMBER),
+        2 => ("降智", ACCENT_RED),
+        _ => ("正常", ACCENT_GREEN),
+    }
+}
+
+/// 模型检测状态段：` ● 正常` / ` ● 偏移` / ` ● 降智`，圆点与中文字同色。
+fn model_health_text(model_health: u8) -> StyledText {
+    let (label, color) = model_health_badge(model_health);
+    let mut rendered = StyledText::new();
+    rendered.push(" ", TEXT_MUTED);
+    rendered.push(&format!("● {label}"), color);
+    rendered
+}
+
+/// 底栏尾部：版本号（含升级箭头）紧接模型检测状态。
+///
+/// 单独暴露给渲染层：窄终端放不下整行时，这一段是优先保留的尾部。
+pub fn hud_status_text(version: &str, upgrade_available: bool, model_health: u8) -> StyledText {
+    let mut rendered = version_text(version, upgrade_available);
+    rendered.append_text(&model_health_text(model_health));
+    rendered
+}
+
+/// 底部单行 HUD 的整行文本：遥测 ⁕ 工作区名 ⁕ 版本号 ● 检测状态。
 ///
 /// 工作区名直接跟在 `⁕` 之后、不加「工作区」字样：它是可点的一段（悬停变淡黄、点击
 /// 打开文件夹），前缀会把可点区域撑到不该点的地方。这一段固定用纯白前景着色
@@ -67,9 +98,10 @@ pub fn hud_line_text(source: &HudSource) -> StyledText {
     rendered.append_text(&context_summary_text(&source.workspace));
     // `context_summary_text` 段尾自带 1 空格，这里直接接分隔符，不再叠空格。
     rendered.push("⁕ ", TEXT_MUTED);
-    rendered.append_text(&version_text(
+    rendered.append_text(&hud_status_text(
         &source.version,
         source.upgrade_available,
+        source.model_health,
     ));
     rendered
 }
@@ -169,6 +201,8 @@ pub fn can_toggle_queue_expanded(count: usize, max_visible: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::fullscreen::terminal::theme;
+    use ratatui::style::Color;
 
     fn source() -> HudSource {
         HudSource {
@@ -180,6 +214,7 @@ mod tests {
             tokens_per_second: 12.3,
             version: "v0.4.6".to_string(),
             upgrade_available: false,
+            model_health: 0,
         }
     }
 
@@ -194,9 +229,9 @@ mod tests {
             "工作区前缀已删：{}",
             text.plain()
         );
-        // 版本号紧跟在工作区右侧，用 ⁕ 隔开。
+        // 版本号紧跟在工作区右侧，用 ⁕ 隔开；检测状态紧挨在版本号右侧。
         assert!(
-            text.plain().contains("D:/work ⁕ v0.4.6"),
+            text.plain().contains("D:/work ⁕ v0.4.6 ● 正常"),
             "{}",
             text.plain()
         );
@@ -219,7 +254,11 @@ mod tests {
         let mut upgraded = source();
         upgraded.upgrade_available = true;
         let text = hud_line_text(&upgraded);
-        assert!(text.plain().contains("D:/work ⁕ ↑v0.4.6"), "{}", text.plain());
+        assert!(
+            text.plain().contains("D:/work ⁕ ↑v0.4.6 ● 正常"),
+            "{}",
+            text.plain()
+        );
         let arrow = text
             .spans()
             .iter()
@@ -233,6 +272,67 @@ mod tests {
             .find(|span| span.text == "v0.4.6")
             .expect("缺少版本号");
         assert_eq!(version.style, TEXT_PRIMARY);
+    }
+
+    #[test]
+    fn model_health_renders_three_states_with_theme_colors() {
+        for (health, badge, color, resolved) in [
+            (0u8, "● 正常", ACCENT_GREEN, Color::Green),
+            (1, "● 偏移", ACCENT_AMBER, Color::Yellow),
+            (2, "● 降智", ACCENT_RED, Color::Red),
+        ] {
+            let mut state = source();
+            state.model_health = health;
+            let text = hud_line_text(&state);
+            assert!(
+                text.plain().ends_with(&format!("v0.4.6 {badge}")),
+                "健康值 {health}：{}",
+                text.plain()
+            );
+            let span = text
+                .spans()
+                .iter()
+                .find(|span| span.text == badge)
+                .unwrap_or_else(|| panic!("缺少检测状态段 {badge}：{}", text.plain()));
+            assert_eq!(span.style, color);
+            assert_eq!(theme::rich_style(&span.style).fg, Some(resolved));
+        }
+    }
+
+    #[test]
+    fn health_badge_sits_right_of_the_upgrade_arrow_and_version() {
+        let mut upgraded = source();
+        upgraded.upgrade_available = true;
+        upgraded.model_health = 2;
+        let text = hud_line_text(&upgraded);
+        assert!(
+            text.plain().ends_with("D:/work ⁕ ↑v0.4.6 ● 降智"),
+            "{}",
+            text.plain()
+        );
+        // 升级箭头在前、版本号与检测状态依次在后，一段都不少。
+        let spans: Vec<&str> = text.spans().iter().map(|span| span.text.as_str()).collect();
+        assert!(
+            spans.windows(2).any(|pair| pair[0] == "↑" && pair[1] == "v0.4.6"),
+            "{spans:?}"
+        );
+        let last = text.spans().last().expect("末尾检测状态段");
+        assert_eq!(last.text, "● 降智");
+        assert_eq!(last.style, ACCENT_RED);
+    }
+
+    #[test]
+    fn unknown_health_value_falls_back_to_normal() {
+        let mut state = source();
+        state.model_health = 9;
+        let text = hud_line_text(&state);
+        assert!(text.plain().ends_with("v0.4.6 ● 正常"), "{}", text.plain());
+        let badge = text
+            .spans()
+            .iter()
+            .find(|span| span.text == "● 正常")
+            .expect("缺少兜底检测状态段");
+        assert_eq!(badge.style, ACCENT_GREEN);
     }
 
     #[test]

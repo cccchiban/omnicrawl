@@ -23,9 +23,15 @@ impl SettingsState {
                 }
                 _ => None,
             },
+            // 子任务页只有子代理模型行能展开候选；开关与高级参数行仍按各自语义生效。
+            Pane::Subagents => self
+                .subagents
+                .rows
+                .get(self.subagents.selected)
+                .filter(|row| row.key.starts_with(SUBAGENT_MODEL_KEY_PREFIX))
+                .map(|_| DropdownField::SubagentModel),
             Pane::Tools
             | Pane::Mcp
-            | Pane::Subagents
             | Pane::Suggestion
             | Pane::ModelManagement
             | Pane::DecisionModels
@@ -71,6 +77,8 @@ impl SettingsState {
                     .cloned()
                     .unwrap_or_default(),
             ),
+            // 子代理模型行：游标停在当前覆盖的模型；继承时停在首项「继承主模型」。
+            DropdownField::SubagentModel => OptionValue::Text(self.selected_subagent_model()),
             // 表单页的模型项与文本项都按字段值定位游标。
             DropdownField::Form(index) => {
                 let Some(form) = self.form() else {
@@ -131,6 +139,7 @@ impl SettingsState {
             }
             // 视觉页的候选是渠道列表，与「A 添加」的语义一致。
             DropdownField::VisionAdd => self.channel_options(),
+            DropdownField::SubagentModel => self.subagent_model_options(),
             DropdownField::Form(index) => match self.form().and_then(|form| form.field(index)) {
                 Some(FieldSpec {
                     kind: FieldKind::Enum(options),
@@ -181,6 +190,40 @@ impl SettingsState {
                 (label, OptionValue::Model(row.key.clone()))
             })
             .collect()
+    }
+
+    /// 当前选中的子代理模型行对应的模型覆盖；非模型行或继承时为空串。
+    pub(super) fn selected_subagent_model(&self) -> String {
+        self.subagents
+            .rows
+            .get(self.subagents.selected)
+            .filter(|row| row.key.starts_with(SUBAGENT_MODEL_KEY_PREFIX))
+            .map(subagent_row_model_value)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn subagent_model_options(&self) -> Vec<(String, OptionValue)> {
+        let mut options = vec![(
+            SUBAGENT_MODEL_INHERIT.to_string(),
+            OptionValue::Text(String::new()),
+        )];
+        let current = self.selected_subagent_model();
+        let mut found = current.is_empty();
+        for row in &self.model_management.rows {
+            if !row.enabled
+                || row.key.trim().is_empty()
+                || row.model_id.trim().is_empty()
+                || row.key.eq_ignore_ascii_case("inherit")
+            {
+                continue;
+            }
+            found |= row.key == current;
+            options.push((row.subagent_model_label(), OptionValue::Text(row.key.clone())));
+        }
+        if !found {
+            options.push((current.clone(), OptionValue::Text(current)));
+        }
+        options
     }
 
     /// 模型管理页参数行的候选。
@@ -325,6 +368,23 @@ impl SettingsState {
             (DropdownField::VisionAdd, OptionValue::Model(key)) => {
                 self.add_vision_model(&key);
                 None
+            }
+            // 子任务页的子代理模型行：选中即保存；空串表示恢复继承主模型。
+            (
+                DropdownField::SubagentModel,
+                OptionValue::Model(selection) | OptionValue::Text(selection),
+            ) => {
+                let row = self.subagents.rows.get(self.subagents.selected)?;
+                let role = subagent_model_role(&row.key)?.to_string();
+                let current = subagent_row_model_value(row);
+                let next = selection.trim().to_string();
+                if next == current {
+                    return None;
+                }
+                let model = (!next.is_empty()).then_some(next);
+                Some(SettingsEvent::Apply(SettingsChange::Subagent(
+                    SubagentChange::Model { role, model },
+                )))
             }
             _ => None,
         }

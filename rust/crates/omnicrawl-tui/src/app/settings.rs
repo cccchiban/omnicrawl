@@ -200,7 +200,8 @@ impl App {
                 context_messages: self.prompt.context_messages(!self.registry.declarations().is_empty()).ok(),
                 ..SessionModelSettings::default()
             }),
-            SettingsChange::ToolSwitch { .. } => Some(SessionModelSettings {
+            SettingsChange::ToolSwitch { .. }
+            | SettingsChange::Subagent(SubagentChange::Enabled(_) | SubagentChange::Switch { .. }) => Some(SessionModelSettings {
                 tools: Some(self.registry.declarations()),
                 ..SessionModelSettings::default()
             }),

@@ -913,7 +913,7 @@ fn subagents_page_renders_sections_and_values() {
     assert!(screen.contains("高级参数"), "{screen}");
     assert!(screen.contains("功能总开关：已关闭"), "{screen}");
     assert!(screen.contains("最大并发数：2"), "{screen}");
-    assert!(screen.contains("切换或换档"), "提示行：{screen}");
+    assert!(screen.contains("Enter 修改") && screen.contains("←→ 换档"), "提示行：{screen}");
     assert!(
         !screen.contains("该设置页尚未迁移到 Rust 宿主"),
         "子任务页已经迁移：{screen}"

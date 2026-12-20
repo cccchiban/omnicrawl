@@ -169,6 +169,18 @@ impl SettingsState {
                             row.value = value.to_string();
                         }
                     }
+                    SubagentChange::Model { role, model } => {
+                        let key = subagent_model_key(role);
+                        if let Some(row) = self.subagents.rows.iter_mut().find(|row| row.key == key)
+                        {
+                            row.value = model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                                .unwrap_or(SUBAGENT_MODEL_INHERIT)
+                                .to_string();
+                        }
+                    }
                 }
                 self.subagents.status = message;
             }

@@ -29,8 +29,8 @@ use omnicrawl_config::core::runtime::{resolve_config_path, user_config_dir, Conf
 use omnicrawl_config::core::settings::{
     load_feature_enabled, load_show_thinking, load_thinking_collapsed,
     save_context_compaction_trigger_percent, save_context_window_tokens, save_feature_enabled,
-    save_mcp_config, save_subagent_setting, save_subagent_switch, McpConfigData, McpPolicyData,
-    McpServerData,
+    save_mcp_config, save_subagent_model_override, save_subagent_setting, save_subagent_switch,
+    McpConfigData, McpPolicyData, McpServerData,
 };
 use omnicrawl_config::core::workspace::save_workspace_root;
 use omnicrawl_config::features::advisor::{
@@ -171,7 +171,7 @@ use crate::ui::fullscreen::input::sessions_menu::SessionMenuItem;
 use crate::ui::queue::{self, QueueHit};
 use crate::ui::settings::{
     nearest_compaction_percent, reasoning_label, resident_skills_label, split_token,
-    subagent_switch_value, BackgroundValues,
+    subagent_model_key, subagent_switch_value, BackgroundValues,
     ChannelRow,
     DecisionLocalChange,
     DecisionLocalValues, DecisionRow, DecisionSwitchRow, EmbeddingRow, FetcherRow, FieldValue,
@@ -179,7 +179,8 @@ use crate::ui::settings::{
     McpChange, McpServerDraft, McpServerRow, McpSettingsValues, SessionRow, SettingsChange,
     SettingsEvent, SettingsState, SettingsValues, SubagentChange, SubagentRow, SuggestionSkillRow,
     ToolSwitchRow, TtsChange, TtsChannelDraft, TtsChannelValues, TtsDraft, TtsValues, VisionChange,
-    VisionModelRef, WebSearchRow, MASKED_SECRET, SUBAGENT_ADVANCED_SPECS, SUBAGENT_SWITCH_LABELS,
+    VisionModelRef, WebSearchRow, MASKED_SECRET, SUBAGENT_ADVANCED_SPECS, SUBAGENT_MODEL_INHERIT,
+    SUBAGENT_MODEL_SECTION, SUBAGENT_SWITCH_LABELS,
 };
 use crate::ui::splash::{report_startup_log, LogLevel};
 
@@ -854,7 +855,7 @@ impl App {
             )),
             // 同一重排服务失败时，记忆、工作日志和 Skill 检索共用冷却期。
             search_embedding: embedding,
-            subagent_roles: subagent_roles(),
+            subagent_roles: subagent_roles(workspace),
             disabled_tools,
             // 联网搜索：默认引擎与 Tavily/Exa/Firecrawl 凭据来自 `[web_search]` 段。
             web_search: omnicrawl_host::tools::web_search_options_from_config(&environment),

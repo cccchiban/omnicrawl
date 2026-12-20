@@ -785,6 +785,23 @@ mod tests {
     }
 
     #[test]
+    fn model_health_only_updates_from_primary_responses_and_resets_with_session() {
+        let mut state = state();
+        for (health, expected) in [(Some(1), 1), (None, 1), (Some(2), 2), (Some(9), 2)] {
+            let response = HostEvent::ModelResponseAfter(omnicrawl_ipc::bridge::ModelResponseAfterPayload {
+                model: state.model.clone(),
+                content: String::new(),
+                tool_call_count: 0,
+                model_health: health,
+            });
+            state.apply(&HostEvent::from_frame(&response.to_frame()).unwrap(), Instant::now());
+            assert_eq!(state.telemetry.model_health, expected);
+        }
+        state.reset_telemetry();
+        assert_eq!(state.telemetry.model_health, 0);
+    }
+
+    #[test]
     fn token_usage_and_finish_reset_status() {
         let mut state = state();
         let now = Instant::now();

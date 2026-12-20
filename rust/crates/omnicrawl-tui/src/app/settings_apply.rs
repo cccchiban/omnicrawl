@@ -51,6 +51,8 @@ impl App {
             }
         }
         self.state.model = self.llm.model.clone();
+        self.state.telemetry.model_health = 0;
+        self.state.refresh_hud();
         // 关键词识别跟着新渠道走：它用的是主模型那条连接。
         self.suggest_keywords = Some(omnicrawl_host::tools::keyword_client(keyword_channel(
             &self.llm,
@@ -106,6 +108,8 @@ impl App {
                 .notice(format!("保存渠道后重新解析模型配置失败：{error}")),
         }
         self.state.model = self.llm.model.clone();
+        self.state.telemetry.model_health = 0;
+        self.state.refresh_hud();
         self.suggest_keywords = Some(omnicrawl_host::tools::keyword_client(keyword_channel(
             &self.llm,
         )));
@@ -1050,7 +1054,7 @@ impl App {
                     .map_err(|error| format!("设置未完成：{}", error.message()))?;
                 // 开关决定 `subagent` 是否进表（宿主按角色清单声明它），所以要重建工具表；
                 // 内核侧的子任务运行期本来就按每次调用现读 `subagents.toml`，不必重起。
-                self.registry_options.subagent_roles = subagent_roles();
+                self.registry_options.subagent_roles = subagent_roles(&self.workspace);
                 self.rebuild_registry()?;
                 if let Some(settings) = self.settings.as_mut() {
                     settings.refresh_tools(tool_switch_rows(&self.registry));
@@ -1071,7 +1075,7 @@ impl App {
                     .map_err(|error| format!("设置未完成：{}", error.message()))?;
                 // 后台运行开关决定 `subagent` 是否受理 background：工具声明随它变，
                 // 与总开关同一条重建路径，否则界面改完要等下次启动才生效。
-                self.registry_options.subagent_roles = subagent_roles();
+                self.registry_options.subagent_roles = subagent_roles(&self.workspace);
                 self.rebuild_registry()?;
                 if let Some(settings) = self.settings.as_mut() {
                     settings.refresh_tools(tool_switch_rows(&self.registry));
@@ -1100,6 +1104,19 @@ impl App {
                 Ok(format!(
                     "{}已设为 {value}，已保存到 {}。",
                     spec.label,
+                    path.display()
+                ))
+            }
+            SubagentChange::Model { role, model } => {
+                let path = save_subagent_model_override(&environment, role, model.as_deref(), None)
+                    .map_err(|error| format!("设置未完成：{}", error.message()))?;
+                let label = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(SUBAGENT_MODEL_INHERIT);
+                Ok(format!(
+                    "子代理 {role} 的模型已设为 {label}，已保存到 {}。",
                     path.display()
                 ))
             }

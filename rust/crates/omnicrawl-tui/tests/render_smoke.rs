@@ -255,6 +255,60 @@ fn bottom_hud_conversation_todos_and_composer_are_on_screen() {
 }
 
 #[test]
+fn bottom_hud_shows_model_health_after_version_and_keeps_it_when_narrow() {
+    for (health, badge, expected_color) in [
+        (0u8, "● 正常", ratatui::style::Color::Green),
+        (1, "● 偏移", ratatui::style::Color::Yellow),
+        (2, "● 降智", ratatui::style::Color::Red),
+    ] {
+        let mut state = chatting_state();
+        state.telemetry.model_health = health;
+        state.refresh_hud();
+        let lines = screen(&state, 110, 24);
+        let hud = lines.last().expect("应有一行底部 HUD");
+        let expected = format!("{} {badge}", state.version);
+        assert!(
+            hud.contains(&expected),
+            "状态 {health} 底栏应在版本号右侧显示检测状态：{hud:?}"
+        );
+        // 版本号与检测状态之间只隔一个空格，紧挨在右边。
+        assert!(
+            !hud.contains(&format!("{}  {badge}", state.version)),
+            "版本号与检测状态不该被拉开：{hud:?}"
+        );
+
+        // 实心圆点真的用主题色画到了单元格上。
+        let backend = TestBackend::new(110, 24);
+        let mut terminal = Terminal::new(backend).expect("测试终端应当可用");
+        terminal
+            .draw(|frame| ui::render(frame, &state, None))
+            .expect("渲染不应失败");
+        let buffer = terminal.backend().buffer();
+        let row = buffer.area.height as usize - 1;
+        let dot = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .nth(row)
+            .expect("底栏行")
+            .iter()
+            .find(|cell| cell.symbol() == "●")
+            .expect("底栏应画出实心圆点");
+        assert_eq!(dot.fg, expected_color, "状态 {health} 圆点颜色不对");
+    }
+
+    // 窄终端：左侧遥测与工作区让位，版本号与检测状态仍完整保留在底栏末尾。
+    let state = chatting_state();
+    let version = state.version.clone();
+    let lines = screen(&state, 40, 16);
+    let hud = lines.last().expect("应有一行底部 HUD");
+    assert!(
+        hud.contains(&format!("{version} ● 正常")),
+        "窄终端应优先保留版本与检测状态：{hud:?}"
+    );
+    assert!(hud.width() <= 40, "窄终端底栏不应超宽：{hud:?}");
+}
+
+#[test]
 fn approval_panel_and_question_panel_take_over_bottom_area() {
     let mut state = AppState::new(
         "omnicrawl".to_string(),

@@ -27,8 +27,9 @@ use super::picker::ModelDiscovery;
 use super::{
     context_compaction_options, context_window_options, cycle_subagent_option,
     nearest_compaction_percent, nearest_context_window_tokens,
-    normalize_reasoning, reasoning_label, row_label, REASONING_OPTIONS, ROW_ORDER,
-    SUBAGENT_ADVANCED_SPECS,
+    normalize_reasoning, reasoning_label, row_label, subagent_model_key, subagent_model_role,
+    REASONING_OPTIONS, ROW_ORDER, SUBAGENT_ADVANCED_SPECS, SUBAGENT_MODEL_INHERIT,
+    SUBAGENT_MODEL_KEY_PREFIX,
 };
 
 mod apply_sync;
@@ -305,6 +306,15 @@ pub struct SubagentRow {
     pub section: &'static str,
 }
 
+/// 子代理模型行当前覆盖的模型；显示为继承时返回空串。
+fn subagent_row_model_value(row: &SubagentRow) -> String {
+    if row.value.trim() == SUBAGENT_MODEL_INHERIT {
+        String::new()
+    } else {
+        row.value.trim().to_string()
+    }
+}
+
 /// 提问建议页下方列表里的一个 Skill（选中回车看详情）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuggestionSkillRow {
@@ -324,6 +334,8 @@ pub enum SubagentChange {
     Switch { key: String, enabled: bool },
     /// 某个高级参数的档位（整数；配置侧按该键的类型写成整数或浮点）。
     Advanced { key: String, value: i64 },
+    /// 某个子代理角色的模型覆盖；`model = None` 表示恢复继承主模型。
+    Model { role: String, model: Option<String> },
 }
 
 /// MCP 设置页的一个 Server 行（对映 Python 的 `MCPServerListPane` 行）。
@@ -527,6 +539,12 @@ pub struct ChannelRow {
     pub model_id: String,
     pub user_agent: String,
     pub enabled: bool,
+}
+
+impl ChannelRow {
+    pub(crate) fn subagent_model_label(&self) -> String {
+        format!("{} · {}", self.model_id, self.key)
+    }
 }
 
 /// 渠道表单的字段顺序（与渲染、`Tab` 顺序一致）。
@@ -954,6 +972,8 @@ pub enum DropdownField {
     /// 视觉页的「A 添加视觉模型」候选（渠道列表）。
     VisionAdd,
     ResidentSkill,
+    /// 子任务设置页某个子代理角色的模型覆盖候选。
+    SubagentModel,
 }
 
 /// 候选的取值：上下文页是整数，推理强度是文本，模型页是渠道标识。
@@ -1080,7 +1100,7 @@ const TOOLS_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换或换档  Es
 const MCP_HINT: &str = "↑↓ 选择  ←→/Enter/空格 修改  S 管理 Server  Esc 返回";
 const MCP_SERVERS_HINT: &str = "↑↓ 选择  Enter 编辑  Space 启用/禁用  A 添加  D 删除  Esc 返回";
 const MCP_EDITOR_HINT: &str = "↑↓/Tab 换字段  ←→ 换档  Enter 编辑  Ctrl+S 保存  Esc 取消";
-const SUBAGENTS_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换或换档  Esc 返回";
+const SUBAGENTS_HINT: &str = "↑↓ 选择  Enter 修改  ←→ 换档  Esc 返回";
 /// Skills 管理页：常驻可以多选，展开候选后用空格逐条勾选（浮层不收起）。
 const SUGGESTION_HINT: &str = "↑↓ 选择  Enter 展开候选或看详情  空格 勾选常驻  Esc 返回";
 const SUGGESTION_DETAIL_HINT: &str = "↑↓/滚轮 滚动  Esc 返回列表";

@@ -215,7 +215,7 @@ impl AppState {
             true
         }
 
-        /// 底部单行 HUD 的数据源快照（遥测 + 工作区 + 版本号）。
+        /// 底部单行 HUD 的数据源快照（遥测 + 模型检测状态 + 工作区 + 版本号）。
         pub(super) fn hud_source(&self) -> HudSource {
             HudSource {
                 workspace: self.project.clone(),
@@ -227,6 +227,7 @@ impl AppState {
                 tokens_per_second: self.telemetry.rate.value().unwrap_or(0.0),
                 version: self.version.clone(),
                 upgrade_available: self.upgrade_available,
+                model_health: self.telemetry.model_health,
             }
         }
 

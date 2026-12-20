@@ -57,8 +57,17 @@ impl SettingsState {
             ((self.subagents.selected as isize + delta).rem_euclid(count)) as usize;
     }
 
-    /// 改选中行：布尔行就地翻转，高级参数按档位表循环；写盘由宿主负责。
+    /// 改选中行：布尔行就地翻转，模型行展开候选，高级参数按档位表循环；写盘由宿主负责。
     pub(super) fn activate_subagent(&mut self, direction: isize) -> Option<SettingsEvent> {
+        let is_model_row = self
+            .subagents
+            .rows
+            .get(self.subagents.selected)
+            .is_some_and(|row| row.key.starts_with(SUBAGENT_MODEL_KEY_PREFIX));
+        if is_model_row {
+            self.open_dropdown();
+            return None;
+        }
         let row = self.subagents.rows.get(self.subagents.selected)?;
         if row.toggle {
             let enabled = !row.active;

@@ -219,6 +219,7 @@ impl App {
         options.monitors = None;
         options.cancel = Some(self.registry.cancel_token());
         options.mcp = mcp_manager(root);
+        options.subagent_roles = subagent_roles(root);
         (
             options,
             self.options.clone(),
@@ -244,6 +245,7 @@ impl App {
         options.monitors = None;
         options.cancel = Some(self.registry.cancel_token());
         options.mcp = mcp_manager(new_root);
+        options.subagent_roles = subagent_roles(new_root);
         // —— 提交：以下不再有可失败步骤 ——
         // 先暂停轮询并废弃旧工作区的游标（任务 ID 可能在新工作区复用），
         // 提交完再恢复；旧后台任务随旧工具表一起关闭。

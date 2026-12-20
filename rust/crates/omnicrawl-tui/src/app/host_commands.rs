@@ -150,6 +150,8 @@ impl App {
     pub(crate) fn command_apply_model_view(&mut self, llm: LlmConfig) {
         self.llm = llm;
         self.state.model = self.llm.model.clone();
+        self.state.telemetry.model_health = 0;
+        self.state.refresh_hud();
         // 关键词识别跟着新渠道走：`/model` 切完还没写盘，读配置会拿到旧渠道。
         self.suggest_keywords = Some(omnicrawl_host::tools::keyword_client(keyword_channel(
             &self.llm,

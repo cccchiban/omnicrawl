@@ -9,6 +9,9 @@ use crate::ui::fullscreen::terminal::theme;
 use super::draw::{body_text_style, menu_text_style, row_hit};
 use super::helpers::{fit, window_offset};
 use super::list::render_pane_tail;
+use super::pages_misc::{
+    subagent_entry_owners, subagent_list_height, subagent_window_start,
+};
 use super::pages_model::{model_owner_lines, model_window_start};
 use super::super::hit::HitAction;
 use super::super::picker::window_bounds;
@@ -320,6 +323,16 @@ pub(super) fn dropdown_overlay_y(
         // 视觉页：头部两行之后是列表，`A` 的候选贴在列表上方。
         (Pane::Vision, DropdownField::VisionAdd) => Some(area.y + 3),
         (Pane::Suggestion, DropdownField::ResidentSkill) => Some(area.y + 2),
+        // 子任务页：按分区标题与实际滚动窗口定位选中的模型行。
+        (Pane::Subagents, DropdownField::SubagentModel) => {
+            let rows = state.subagent_rows();
+            let selected = state.subagent_selected();
+            let height = subagent_list_height(area);
+            let owners = subagent_entry_owners(rows);
+            let start = subagent_window_start(rows, selected, height);
+            let line = owners.iter().position(|owner| *owner == Some(selected))?;
+            Some(area.y + (line.checked_sub(start)? as u16) + 1)
+        }
         // 表单页一行一个字段：字段表可能滚动，先减掉窗口起点。
         (Pane::Form(_), DropdownField::Form(index)) => {
             let offset = form_window_offset(state, area);

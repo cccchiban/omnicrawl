@@ -612,9 +612,13 @@ impl AppState {
                     self.touch_appended();
                 }
             }
-            // 压缩计量与模型观测点只用于宿主侧计量，不改动对话视图；
-            // 压缩的可见边界由内核另发的 `turn.notice`（「已压缩：N Token」）落到会话流。
-            HostEvent::ModelResponseAfter(_) | HostEvent::ModelRequestError(_) => {}
+            HostEvent::ModelResponseAfter(payload) => {
+                if let Some(health @ 0..=2) = payload.model_health {
+                    self.telemetry.model_health = health;
+                    self.refresh_hud();
+                }
+            }
+            HostEvent::ModelRequestError(_) => {}
         }
     }
 }
