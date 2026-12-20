@@ -41,4 +41,3 @@ crates/omnicrawl-controllers/src/context_compaction/policy.rs  1048
 crates/omnicrawl-api/src/shared_store.rs  1043
 crates/omnicrawl-api/src/connector.rs  1014
 crates/omnicrawl-host/src/review.rs  1012
-crates/omnicrawl-host/src/tools/grep.rs  1011
