@@ -5,7 +5,8 @@
 //! 类型化版本供内部调用，不重复做 JSON 类型判断。
 
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -48,7 +49,13 @@ const EVENT_TYPE_LIMIT: usize = 64;
 /// 生成会话 id：`YYYYMMDD-HHMMSS-xxxxxx`（时间取 UTC，与 Python 侧一致）。
 pub fn new_session_id(now: DateTime<Utc>) -> String {
     let stamp = now.with_timezone(&Utc).format("%Y%m%d-%H%M%S");
-    format!("{stamp}-{}", random_suffix())
+    // 随机起点区分进程，进程内按序分配，保留六位十六进制格式。
+    static NEXT: LazyLock<AtomicU32> = LazyLock::new(|| {
+        let seed = random_digest();
+        AtomicU32::new(u32::from_le_bytes([seed[0], seed[1], seed[2], 0]))
+    });
+    let suffix = NEXT.fetch_add(1, Ordering::Relaxed) & 0xff_ffff;
+    format!("{stamp}-{suffix:06x}")
 }
 
 pub fn session_id_from_json(value: &Value) -> Result<String, SessionStoreError> {

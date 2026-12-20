@@ -73,8 +73,16 @@ fn index_entry_round_trips() {
 #[test]
 fn generated_session_ids_are_unique() {
     let now = utc_now();
-    let ids: HashSet<String> = (0..512).map(|_| new_session_id(now)).collect();
-    assert_eq!(ids.len(), 512, "同一时刻生成的会话 id 也不能撞车");
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            std::thread::spawn(move || (0..4096).map(|_| new_session_id(now)).collect::<Vec<_>>())
+        })
+        .collect();
+    let ids: HashSet<_> = workers
+        .into_iter()
+        .flat_map(|worker| worker.join().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 4 * 4096, "同一时刻生成的会话 id 也不能撞车");
 }
 
 #[test]
