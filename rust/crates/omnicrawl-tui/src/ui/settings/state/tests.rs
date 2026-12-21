@@ -1745,12 +1745,7 @@ fn web_search_state() -> SettingsState {
     SettingsState::new(
         SettingsValues::new(128_000, 80, tool_rows()).with_web_search(WebSearchRow {
             engine: "tavily".to_string(),
-            tavily_configured: true,
-            exa_configured: false,
-            firecrawl_configured: false,
-            anysearch_configured: false,
-            tinyfish_configured: false,
-            github_configured: false,
+            tavily_api_key: "tvly-stored-key".to_string(),
             ..WebSearchRow::default()
         }),
     )
@@ -1844,7 +1839,7 @@ fn web_search_page_masks_credentials_and_keeps_the_mask_on_save() {
     assert_eq!(rows[5].value, "（未配置）", "TinyFish 未配（无匿名通道）");
     assert_eq!(rows[6].value, "（未配置）", "GitHub Token 未配");
 
-    // 掩码原样交给宿主 = 不改动：宿主只把「非掩码」当作要写入的值。
+    // 草稿带着明文交给宿主：未编辑时原值原样写回（宿主 trim 后落盘），未配置的仍是空串。
     let Some(SettingsEvent::Apply(SettingsChange::Form { kind, values })) =
         state.handle_ctrl_key(KeyCode::Char('s'))
     else {
@@ -1854,8 +1849,8 @@ fn web_search_page_masks_credentials_and_keeps_the_mask_on_save() {
     assert_eq!(values[0], FieldValue::Text("tavily".to_string()));
     assert_eq!(
         values[1],
-        FieldValue::Text(MASKED_SECRET.to_string()),
-        "掩码原样送出，宿主据此判定不改动"
+        FieldValue::Text("tvly-stored-key".to_string()),
+        "未编辑的已存凭据原样送出"
     );
     assert_eq!(values[2], FieldValue::Text(String::new()), "未配置的仍是空串");
     assert_eq!(values[3], FieldValue::Text(String::new()));
@@ -1895,19 +1890,46 @@ fn web_search_page_deletes_a_configured_credential() {
     );
 }
 
-/// 凭据字段进输入态后直接回车（缓冲为空）等于没改：草稿仍是掩码，不会被误删。
+/// 凭据字段进输入态会回填当前值；不改动直接回车，草稿仍保留原凭据。
 #[test]
-fn web_search_page_keeps_a_credential_when_the_empty_buffer_is_committed() {
+fn web_search_page_keeps_a_credential_when_the_prefilled_buffer_is_committed() {
     let mut state = web_search_state();
     goto(&mut state, "web_search");
     state.handle_key(KeyCode::Enter);
     state.handle_key(KeyCode::Down);
-    state.handle_key(KeyCode::Enter); // 进输入态（从空起步）
-    state.handle_key(KeyCode::Enter); // 空缓冲提交
+    state.handle_key(KeyCode::Enter); // 进输入态：回填当前值
+    assert_eq!(state.form_rows()[1].value, "tvly-stored-key▌");
+    state.handle_key(KeyCode::Enter); // 原样提交
     assert_eq!(
         state.form_rows()[1].value,
         MASKED_SECRET,
-        "空提交不改动已配置的凭据"
+        "未改动时凭据保持已配置"
+    );
+}
+
+/// 凭据字段进输入态后删空再提交并保存：空串写回配置，即删掉这把凭据。
+#[test]
+fn web_search_page_deletes_a_credential_by_clearing_its_input() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Enter); // 进输入态：回填当前值
+    for _ in 0.."tvly-stored-key".len() {
+        state.handle_key(KeyCode::Backspace);
+    }
+    assert_eq!(state.form_rows()[1].value, "▌", "输入态已删空");
+    state.handle_key(KeyCode::Enter);
+    assert_eq!(state.form_rows()[1].value, "（未配置）", "清空即删掉");
+    let Some(SettingsEvent::Apply(SettingsChange::Form { values, .. })) =
+        state.handle_ctrl_key(KeyCode::Char('s'))
+    else {
+        panic!("Ctrl+S 应产出保存事件");
+    };
+    assert_eq!(
+        values[1],
+        FieldValue::Text(String::new()),
+        "空串让宿主删掉这把凭据"
     );
 }
 
@@ -2031,12 +2053,12 @@ fn web_search_page_stays_put_after_save() {
     // 凭据状态由宿主按磁盘真实配置覆盖（这里模拟那一步）。
     state.set_web_search(WebSearchRow {
         engine: "exa".to_string(),
-        tavily_configured: true,
-        exa_configured: true,
-        firecrawl_configured: true,
-        anysearch_configured: true,
-        tinyfish_configured: true,
-        github_configured: true,
+        tavily_api_key: "tvly-stored-key".to_string(),
+        exa_api_key: "exa-key".to_string(),
+        firecrawl_api_key: "firecrawl-key".to_string(),
+        anysearch_api_key: "anysearch-key".to_string(),
+        tinyfish_api_key: "tinyfish-key".to_string(),
+        github_token: "github-token".to_string(),
         ..WebSearchRow::default()
     });
     let rows = state.form_rows();
@@ -2079,6 +2101,10 @@ fn web_search_page_typing_a_new_key_reaches_the_draft() {
     // 焦点停在引擎列：往下切到 Tavily 密钥，再进输入态重填。
     state.handle_key(KeyCode::Down);
     state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Home);
+    for _ in 0.."tvly-stored-key".len() {
+        state.handle_key(KeyCode::Delete);
+    }
     for character in "tvly-new".chars() {
         state.handle_key(KeyCode::Char(character));
     }
@@ -2100,7 +2126,10 @@ fn web_search_saved_key_ctrl_s_commits_typed_replacement() {
     goto(&mut state, "web_search");
     state.handle_key(KeyCode::Enter); // 进联网搜索页
     state.handle_key(KeyCode::Down); // → Tavily API Key（已保存，只显示掩码）
-    state.handle_key(KeyCode::Enter); // 进输入态：空白起步
+    state.handle_key(KeyCode::Enter); // 进输入态：回填当前值
+    for _ in 0.."tvly-stored-key".len() {
+        state.handle_key(KeyCode::Backspace);
+    }
     for character in "tvly-rotated".chars() {
         state.handle_key(KeyCode::Char(character));
     }
@@ -2122,14 +2151,14 @@ fn web_search_saved_key_ctrl_s_commits_typed_replacement() {
     );
 }
 
-/// 已保存的凭据进输入态但缓冲为空就直接 Ctrl+S：空缓冲算「不改动」，不能误删。
+/// 已保存的凭据进输入态、不改原值直接 Ctrl+S：原值随保存送出，不会被当成改动。
 #[test]
-fn web_search_saved_key_ctrl_s_with_empty_buffer_keeps_the_mask() {
+fn web_search_saved_key_ctrl_s_with_unchanged_buffer_keeps_the_key() {
     let mut state = web_search_state();
     goto(&mut state, "web_search");
     state.handle_key(KeyCode::Enter);
     state.handle_key(KeyCode::Down);
-    state.handle_key(KeyCode::Enter); // 进输入态（空）
+    state.handle_key(KeyCode::Enter); // 进输入态（回填原值）
     let Some(SettingsEvent::Apply(SettingsChange::Form { values, .. })) =
         state.handle_ctrl_key(KeyCode::Char('s'))
     else {
@@ -2137,8 +2166,8 @@ fn web_search_saved_key_ctrl_s_with_empty_buffer_keeps_the_mask() {
     };
     assert_eq!(
         values[1],
-        FieldValue::Text(MASKED_SECRET.to_string()),
-        "掩码原样送出，宿主据此判定不改动"
+        FieldValue::Text("tvly-stored-key".to_string()),
+        "未改动的凭据原样写回"
     );
     let rows = state.form_rows();
     assert_eq!(rows[1].value, MASKED_SECRET);
@@ -2167,8 +2196,8 @@ fn web_search_saved_key_escape_cancels_replacement() {
     };
     assert_eq!(
         values[1],
-        FieldValue::Text(MASKED_SECRET.to_string()),
-        "取消掉的明文不能被保存"
+        FieldValue::Text("tvly-stored-key".to_string()),
+        "取消掉的明文不能被保存，原凭据保持不变"
     );
 }
 
@@ -2180,6 +2209,9 @@ fn web_search_replaced_key_save_and_reopen_stays_masked() {
     state.handle_key(KeyCode::Enter);
     state.handle_key(KeyCode::Down);
     state.handle_key(KeyCode::Enter);
+    for _ in 0.."tvly-stored-key".len() {
+        state.handle_key(KeyCode::Backspace);
+    }
     for character in "tvly-secret-1".chars() {
         state.handle_key(KeyCode::Char(character));
     }
@@ -2189,7 +2221,7 @@ fn web_search_replaced_key_save_and_reopen_stays_masked() {
     state.apply_succeeded(&change, "联网搜索已设为 tavily，已保存到 config.toml。".to_string());
     let row = WebSearchRow {
         engine: "tavily".to_string(),
-        tavily_configured: true,
+        tavily_api_key: "tvly-secret-1".to_string(),
         ..WebSearchRow::default()
     };
     state.set_web_search(row.clone());
@@ -2207,7 +2239,7 @@ fn web_search_replaced_key_save_and_reopen_stays_masked() {
             .and_then(|form| form.value(1))
             .map(FieldValue::text)
             .unwrap_or("");
-        assert_eq!(draft, MASKED_SECRET, "草稿里也只留掩码");
+        assert_eq!(draft, "tvly-secret-1", "草稿里保存最新凭据供再次编辑");
     };
     assert_masked(&state);
 
@@ -2221,6 +2253,9 @@ fn web_search_replaced_key_save_and_reopen_stays_masked() {
     // 重开后仍能再次进入编辑并替换。
     reopened.handle_key(KeyCode::Down);
     reopened.handle_key(KeyCode::Enter);
+    for _ in 0.."tvly-secret-1".len() {
+        reopened.handle_key(KeyCode::Backspace);
+    }
     for character in "tvly-secret-2".chars() {
         reopened.handle_key(KeyCode::Char(character));
     }
@@ -2266,8 +2301,8 @@ fn web_search_leaving_pane_cancels_unsubmitted_secret() {
     state.back_to_list();
     assert_eq!(state.form_rows()[1].value, MASKED_SECRET);
     state.enter_pane();
-    state.handle_key(KeyCode::Enter); // 重新进输入态：从空起步
-    assert_eq!(state.form_rows()[1].value, "▌");
+    state.handle_key(KeyCode::Enter); // 重新进输入态：回填磁盘上的原值
+    assert_eq!(state.form_rows()[1].value, "tvly-stored-key▌");
 }
 
 #[test]
@@ -2278,9 +2313,12 @@ fn web_search_saves_active_key_unless_cancelled() {
         state.handle_key(KeyCode::Enter);
         state.handle_key(KeyCode::Down);
         state.handle_key(KeyCode::Enter);
+        for _ in 0.."tvly-stored-key".len() {
+            state.handle_key(KeyCode::Backspace);
+        }
         assert!(state.paste("new-key"));
         state.handle_key(KeyCode::Left);
-        assert_eq!(state.form_rows()[1].value, "••••••▌•");
+        assert_eq!(state.form_rows()[1].value, "new-ke▌y");
         if cancel {
             state.handle_key(KeyCode::Esc);
         }
@@ -2289,7 +2327,10 @@ fn web_search_saves_active_key_unless_cancelled() {
         else {
             panic!("Ctrl+S 应产出保存事件");
         };
-        assert_eq!(values[1].text(), if cancel { MASKED_SECRET } else { "new-key" });
+        assert_eq!(
+            values[1].text(),
+            if cancel { "tvly-stored-key" } else { "new-key" }
+        );
         assert!(!state.form_rows()[1].editing);
         assert_eq!(state.form_rows()[1].value, MASKED_SECRET);
     }
@@ -3506,7 +3547,11 @@ fn form_page_secret_accepts_pasted_text() {
     state.handle_key(KeyCode::Enter); // 进联网搜索页
     assert_eq!(state.pane(), Pane::Form(FormKind::WebSearch));
 
-    state.handle_key(KeyCode::Down); // → Tavily API Key
+    state.handle_key(KeyCode::Down); // → Tavily API Key（回填已存原值）
+    state.handle_key(KeyCode::Enter);
+    for _ in 0.."tvly-stored-key".len() {
+        state.handle_key(KeyCode::Backspace);
+    }
     assert!(state.paste("tvly-pasted"));
     state.handle_key(KeyCode::Enter);
 

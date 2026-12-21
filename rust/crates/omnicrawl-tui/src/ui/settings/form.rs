@@ -21,9 +21,9 @@ pub enum FieldKind {
     Float,
     /// 自由文本：逗号/分号分隔的列表也归这里，切分由宿主负责。
     Text,
-    /// 凭据文本：编辑方式同自由文本，但界面上只显示掩码，进输入态也从空起步
-    /// （留空表示不改动磁盘上的原值，避免误触把已存凭据抹掉）；
-    /// 要真的删掉已存凭据按 `Del`（见 [`FormState::clear_secret`]）。
+    /// 凭据文本：编辑方式同自由文本；非编辑态只显示掩码，进输入态回填当前值。
+    /// 清空输入缓冲后提交即表示删掉已存凭据；也可在字段行上直接按 `Del`
+    /// （见 [`FormState::clear_secret`]）。
     Secret,
     /// 模型渠道引用：候选是配置里的渠道列表（文案 = 渠道名，取值 = 渠道 key）。
     ModelChannel,
@@ -399,7 +399,8 @@ const WEB_SEARCH_ENGINE_OPTIONS: [(&str, &str); 14] = [
 
 /// 联网搜索页的字段；顺序与 `app.rs` 读值时的下标一一对应。
 ///
-/// 六把 API Key 是凭据：界面只显示掩码、进输入态也从空起步，留空表示保留磁盘原值。
+/// 六把 API Key 是凭据：界面非编辑态只显示掩码，进输入态回填当前值供修改；
+/// 清空后提交并保存即删除该凭据。
 ///
 /// GitHub Token、AnySearch Key 与 Keenable Key 都是可选项：GitHub 留空即维持未配置（GitHub
 /// 引擎照常抓公开搜索页），后两者留空即走匿名额度（Keenable 匿名按 IP 限流、共用公共池）。
@@ -765,7 +766,7 @@ impl FormState {
 
     /// 进输入态：缓冲区以当前值起步（对映 Python 的 `Input` 预填当前值）。
     ///
-    /// 凭据字段例外：从空起步，且留空提交表示「不改动」（与 TTS 页的密钥行同一口径）。
+    /// 凭据字段也回填当前值（非编辑态界面只显示掩码），这样可以直接在原值上修改或清空删除。
     pub fn begin_input(&mut self, index: usize) {
         if !matches!(
             self.field(index).map(|spec| spec.kind),
@@ -778,20 +779,14 @@ impl FormState {
         }
         let mut composer = Composer::default();
         if let Some(value) = self.value(index) {
-            if !matches!(
-                self.field(index).map(|spec| spec.kind),
-                Some(FieldKind::Secret)
-            ) {
-                composer.insert(value.text());
-            }
+            composer.insert(value.text());
         }
         self.input = Some(composer);
     }
 
     /// 编辑态键位：`Enter` 落进字段、`Esc` 放弃本次输入。
     ///
-    /// 凭据字段提交空缓冲等于「没改」：草稿保持原值（掩码），要删掉已存凭据按 `Del`
-    /// （见 [`Self::clear_secret`]），免得进了输入态随手回车就把密钥抹掉。
+    /// 凭据字段提交空缓冲即表示「删掉这把凭据」（保存后生效）；取消请按 `Esc`。
     pub fn input_key(&mut self, key: KeyCode) {
         match key {
             KeyCode::Enter => {
@@ -822,21 +817,14 @@ impl FormState {
     /// 把正在编辑的缓冲按 `Enter` 的规则落进当前字段并退出输入态。
     ///
     /// 保存（`Ctrl+S`）前也要调一次：用户填完新值常常直接按 `Ctrl+S` 而不再按回车，
-    /// 不落缓冲就会读到旧草稿（已配凭据是掩码）——新输入的明文被静默丢弃、保存像是
-    /// 没生效，且输入态连同明文继续挂在字段行上。返回 `true` 表示值确实被改写；
-    /// 凭据字段交空缓冲仍算「没改」，只退出输入态。
+    /// 不落缓冲就会读到旧草稿——新输入的明文被静默丢弃、保存像是没生效，且输入态
+    /// 连同明文继续挂在字段行上。返回 `true` 表示值确实被改写；凭据字段清空后提交
+    /// 同样会落成空串（表示删除），不改动请按 `Esc` 取消。
     pub fn commit_input(&mut self) -> bool {
         let Some(mut composer) = self.input.take() else {
             return false;
         };
         let text = composer.take();
-        let secret = matches!(
-            self.field(self.focused).map(|spec| spec.kind),
-            Some(FieldKind::Secret)
-        );
-        if secret && text.trim().is_empty() {
-            return false;
-        }
         self.set_value(self.focused, FieldValue::Text(text));
         true
     }
@@ -848,9 +836,8 @@ impl FormState {
 
     /// 清除第 N 个凭据字段的草稿：清空即「删掉磁盘上的这把凭据」。
     ///
-    /// 只有凭据字段有这个动作：进去输入态再从空起步是「不改动」，界面上就再也没有
-    /// 删掉一把已存密钥的办法，而按凭据是否非空决定可用的通路（联网搜索的 `mixed`）
-    /// 会一直把它算作可用渠道。返回 `true` 表示确实清掉了一把已配置的凭据。
+    /// 配合 `Ctrl+S` 把空串写回配置，删掉已存密钥；输入态里把缓冲删空再提交同样有效。
+    /// 返回 `true` 表示确实清掉了一把已配置的凭据。
     pub fn clear_secret(&mut self, index: usize) -> bool {
         if !matches!(
             self.field(index).map(|spec| spec.kind),

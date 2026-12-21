@@ -555,10 +555,10 @@ impl SettingsState {
         self.tools.selected = selected;
     }
 
-    /// 联网搜索设置保存后，用磁盘上的真实配置重排本页草稿（含凭据是否已配置）。
+    /// 联网搜索设置保存后，用磁盘上的真实配置重排本页草稿与凭据原值。
     ///
-    /// 草稿里的凭据一并换成掩码：刚录入的明文不应该继续留在界面上，
-    /// 「留空＝不改动」的语义也从这一刻起成立。
+    /// 草稿换回磁盘上的最新值：非编辑态渲染仍只显示掩码（明文不留在字段行上），
+    /// 再次进输入态时回填的也是最新值。
     pub fn set_web_search(&mut self, row: WebSearchRow) {
         let values = web_search::web_search_form_values(&row);
         if let Some(form) = self.forms.get_mut(FormKind::WebSearch.index()) {

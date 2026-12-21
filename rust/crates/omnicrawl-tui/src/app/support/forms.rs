@@ -90,9 +90,8 @@ pub(crate) fn keep_or_replace(draft: &str) -> Option<String> {
 
 /// 联网搜索页凭据字段的写回取值：`None` = 不动磁盘原值，`Some("")` = 删掉这把凭据。
 ///
-/// 与 [`keep_or_replace`] 的差别就在空串：那套口径下空串表示「不改动」，凭据一旦写入
-/// 就再也删不掉，而 `mixed` 只按「凭据非空」判定渠道可用，于是清空地址与模型后搜索
-/// 仍会请求该渠道。这里把「不动」的唯一标记收窄成界面掩码本身。
+/// 界面草稿现在保留凭据明文：空串即「删掉这把凭据」，非空即用新值；掩码仅作为
+/// 兼容旧草稿的「不改动」标记保留。
 pub(crate) fn secret_write(draft: &str) -> Option<String> {
     let trimmed = draft.trim();
     if trimmed == MASKED_SECRET {

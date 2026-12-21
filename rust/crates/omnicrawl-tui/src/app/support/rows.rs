@@ -2,23 +2,23 @@
 
 use super::super::*;
 
-/// 联网搜索页的初始投影：默认引擎 + 各凭据是否已配置（凭据本身不进界面状态）。
+/// 联网搜索页的初始投影：默认引擎与各凭据（凭据随行传递，供编辑态回填）。
 pub(crate) fn web_search_row(environment: &ConfigEnvironment) -> WebSearchRow {
     let configuration = load_web_search_configuration(environment, None).unwrap_or_default();
     WebSearchRow {
         engine: configuration.engine,
-        tavily_configured: !configuration.tavily_api_key.trim().is_empty(),
-        exa_configured: !configuration.exa_api_key.trim().is_empty(),
-        firecrawl_configured: !configuration.firecrawl_api_key.trim().is_empty(),
-        anysearch_configured: !configuration.anysearch_api_key.trim().is_empty(),
-        tinyfish_configured: !configuration.tinyfish_api_key.trim().is_empty(),
-        github_configured: !configuration.github_token.trim().is_empty(),
+        tavily_api_key: configuration.tavily_api_key,
+        exa_api_key: configuration.exa_api_key,
+        firecrawl_api_key: configuration.firecrawl_api_key,
+        anysearch_api_key: configuration.anysearch_api_key,
+        tinyfish_api_key: configuration.tinyfish_api_key,
+        github_token: configuration.github_token,
         deepseek_search_url: configuration.deepseek_search_url,
-        deepseek_configured: !configuration.deepseek_api_key.trim().is_empty(),
+        deepseek_api_key: configuration.deepseek_api_key,
         grok_search_url: configuration.grok_search_url,
-        grok_configured: !configuration.grok_api_key.trim().is_empty(),
+        grok_api_key: configuration.grok_api_key,
         grok_model: configuration.grok_model,
-        keenable_configured: !configuration.keenable_api_key.trim().is_empty(),
+        keenable_api_key: configuration.keenable_api_key,
     }
 }
 

@@ -208,11 +208,8 @@ impl SettingsState {
     ) -> String {
         if index == form.focused() {
             if let Some(composer) = form.input() {
-                let line = composer.line_with_caret(FORM_INPUT_WIDTH);
-                if matches!(spec.kind, FieldKind::Secret) {
-                    return line.chars().map(|ch| if ch == '▌' { ch } else { '•' }).collect();
-                }
-                return line;
+                // 编辑态显示回填后的当前值（含光标），方便直接修改或删空；非编辑态只见掩码。
+                return composer.line_with_caret(FORM_INPUT_WIDTH);
             }
         }
         let raw = form.value(index).map(|value| value.text()).unwrap_or("");

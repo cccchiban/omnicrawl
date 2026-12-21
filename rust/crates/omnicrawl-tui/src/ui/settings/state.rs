@@ -50,7 +50,7 @@ pub use form_bridge::*;
 
 mod shared;
 
-pub(crate) use shared::{mask_api_key, secret_draft, secret_draft_for};
+pub(crate) use shared::{mask_api_key, secret_draft};
 
 pub(super) use shared::cycle_text;
 

@@ -15,48 +15,50 @@ pub(super) struct ToolsState {
     pub(crate) status: String,
 }
 
-/// 联网搜索页的初始投影：默认引擎与各凭据的配置状态（凭据本身不进界面）。
+/// 联网搜索页的初始投影：默认引擎与各凭据明文。
+///
+/// 凭据随行传递只用于「进编辑态时回填」，非编辑态界面仍只显示掩码；空串表示未配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSearchRow {
     pub engine: String,
-    pub tavily_configured: bool,
-    pub exa_configured: bool,
-    pub firecrawl_configured: bool,
-    pub anysearch_configured: bool,
-    /// TinyFish API Key 是否已配置。它没有匿名通道，缺 Key 时引擎会如实报错。
-    pub tinyfish_configured: bool,
-    /// GitHub Token 是否已配置。它不影响引擎可用性，只影响额度。
-    pub github_configured: bool,
+    pub tavily_api_key: String,
+    pub exa_api_key: String,
+    pub firecrawl_api_key: String,
+    pub anysearch_api_key: String,
+    /// TinyFish API Key。它没有匿名通道，缺 Key 时引擎会如实报错。
+    pub tinyfish_api_key: String,
+    /// GitHub Token。它不影响引擎可用性，只影响额度。
+    pub github_token: String,
     /// DeepSeek 搜索接口地址（空串表示用内置默认地址）。
     pub deepseek_search_url: String,
-    /// DeepSeek API Key 是否已配置。
-    pub deepseek_configured: bool,
+    /// DeepSeek API Key。
+    pub deepseek_api_key: String,
     /// Grok 搜索接口地址（空串表示用内置默认地址）。
     pub grok_search_url: String,
-    /// Grok API Key 是否已配置。
-    pub grok_configured: bool,
+    /// Grok API Key。
+    pub grok_api_key: String,
     /// Grok 模型名（空串表示用内置默认模型）。
     pub grok_model: String,
-    /// Keenable API Key 是否已配置。留空时该引擎仍可用（走匿名通道）。
-    pub keenable_configured: bool,
+    /// Keenable API Key。留空时该引擎仍可用（走匿名通道）。
+    pub keenable_api_key: String,
 }
 
 impl Default for WebSearchRow {
     fn default() -> Self {
         Self {
             engine: "duckduckgo".to_string(),
-            tavily_configured: false,
-            exa_configured: false,
-            firecrawl_configured: false,
-            anysearch_configured: false,
-            tinyfish_configured: false,
-            github_configured: false,
+            tavily_api_key: String::new(),
+            exa_api_key: String::new(),
+            firecrawl_api_key: String::new(),
+            anysearch_api_key: String::new(),
+            tinyfish_api_key: String::new(),
+            github_token: String::new(),
             deepseek_search_url: String::new(),
-            deepseek_configured: false,
+            deepseek_api_key: String::new(),
             grok_search_url: String::new(),
-            grok_configured: false,
+            grok_api_key: String::new(),
             grok_model: String::new(),
-            keenable_configured: false,
+            keenable_api_key: String::new(),
         }
     }
 }
@@ -67,7 +69,7 @@ pub const TOOLS_APPROVAL_LABEL: &str = "工具调用审查";
 /// 逐工具开关在工具页里的起始行号（首行是审查模式）。
 pub const TOOLS_SWITCH_ROW_OFFSET: usize = 1;
 
-/// 凭据字段在界面上的掩码占位：已配置的凭据都用它显示，草稿值等于它表示「不改动」。
+/// 凭据字段在界面上的掩码占位：非编辑态已配置的凭据都用它显示。
 pub const MASKED_SECRET: &str = "••••••••";
 
 /// 审查模式的候选顺序（对映 Python 的 `_APPROVAL_OPTIONS`）。

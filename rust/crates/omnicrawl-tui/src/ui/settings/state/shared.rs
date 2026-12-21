@@ -14,15 +14,6 @@ pub(crate) fn secret_draft(draft: &str) -> String {
     }
 }
 
-/// 已配置的凭据以掩码进草稿；未配置的留空。
-pub(crate) fn secret_draft_for(configured: bool) -> String {
-    if configured {
-        MASKED_SECRET.to_string()
-    } else {
-        String::new()
-    }
-}
-
 /// 密钥在界面上的展示：只露末 4 位，其余打码；空值直接显示「（未配置）」。
 pub(crate) fn mask_api_key(api_key: &str) -> String {
     let trimmed = api_key.trim();
