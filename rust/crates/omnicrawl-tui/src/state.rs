@@ -4,7 +4,6 @@
 //! 用户输入（输入框与面板）。渲染只读，不修改状态。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -26,7 +25,6 @@ use crate::ui::fullscreen::text::StyledText;
 use crate::ui::image_preview::ImagePreviews;
 use crate::ui::startup_transition::StartupTransition;
 use crate::ui::RefreshVersions;
-use omnicrawl_config::core::runtime::{user_config_dir, ConfigEnvironment};
 use omnicrawl_controllers::types::ToolImageAttachment;
 use omnicrawl_ipc::bridge::TurnImageAttachment;
 
@@ -47,8 +45,7 @@ mod telemetry;
 pub use composer::{Composer, ComposerRow, PendingImage, PendingSubmission};
 pub use failure::{ContinueTurnState, TURN_INTERRUPTED_STATUS};
 pub use records::{
-    is_monitor_tool, subagent_status_is_terminal, Record, StreamingTool, SubagentWindowNotice,
-    ToolCard, ToolStatus, TurnOutcome, TurnState, UserRecord,
+    is_monitor_tool, Record, StreamingTool, ToolCard, ToolStatus, TurnOutcome, TurnState, UserRecord,
 };
 pub use selection::{
     EscapeApprovalPanel, NetApprovalPanel, ReasoningReveal, TextSelection,
@@ -56,7 +53,7 @@ pub use selection::{
 pub use telemetry::{estimated_tokens, RateEstimator, Telemetry};
 
 // 拆分前这些是同一文件内的私有辅助，兄弟子模块直接调得到；现在需要显式引入。
-pub(super) use records::{default_subagent_stream_root, monitor_status};
+pub(super) use records::monitor_status;
 pub(super) use replay::partial_arguments;
 
 /// 相邻增量间隔超过这个时长视为待机（工具执行、模型停顿），不计入输出时长。
@@ -147,15 +144,6 @@ pub struct AppState {
     /// 被点击展开的思考段（按记录下标），对映 Python `ReasoningDisclosure._expanded`。
     /// 下标随记录清空/回滚而变，展开态在那种情况下自然失效（服务端不会回填）。
     pub expanded_reasoning: HashSet<usize>,
-    /// 一个 SubAgent 批次在宿主侧开的独立窗口（`/review` 与 `subagent` 工具共用）。
-    ///
-    /// 过程文本与工具调用不进消息流：它们由 `subagent-window` 子进程渲染，这里只记一行
-    /// 受理提示（`Record::Notice`），因此主会话不再有进度树。
-    pub subagent_window: crate::subagent_window::SubagentWindows,
-    /// 子代理窗口流水的落盘目录（`~/.omnicrawl/logs/subagents`）。
-    pub subagent_stream_root: PathBuf,
-    /// 用来拉起窗口的可执行文件；`None` 时只落流水、不开窗（测试与无自身路径的场景）。
-    pub subagent_window_exe: Option<PathBuf>,
     batch: Option<host::PendingBatch>,
     /// 当前批次是否属于子代理回合：为真时不在主会话挂工具卡（只回填结果）。
     batch_quiet: bool,
@@ -192,16 +180,12 @@ pub struct AppState {
     welcome_badge_areas: std::cell::Cell<[Option<ratatui::layout::Rect>; BADGE_SEGMENT_COUNT]>,
     /// 正在被悬停的徽标段下标（悬停段染成淡黄色，点击跳到对应设置页）。
     welcome_badge_hover: Option<usize>,
-    /// 是否显示会话最上方的欢迎块（Logo + 徽标）；主会话恒为真，子代理窗口关掉它。
-    welcome_logo_visible: bool,
     /// 正在被悬停的后台任务卡「立即结束」按钮所属的 `call_id`（悬停时染成淡黄色）。
     ///
     /// 同一时刻只可能悬停一个按钮，用「命中的卡片」而不是布尔值，卡片重排后也不会串色。
     stop_button_hover: Option<String>,
     /// 正在被悬停的「重试」按钮所属的失败记录下标（悬停时染成淡黄色）。
     retry_button_hover: Option<usize>,
-    /// 正在被悬停的子代理「查看会话」按钮所属的工具卡 `call_id`（悬停时染成淡黄色）。
-    subagent_view_hover: Option<String>,
     /// 输入区方框上边框里 `[ ESC ]` 的屏幕矩形（渲染时登记，鼠标据此悬停/点击）。
     ///
     /// 状态行搬到方框边框后就不再走会话流的命中测试，只能由渲染路径把位置记下来：
@@ -282,11 +266,6 @@ impl AppState {
             pending_queue_expanded: false,
             expanded_tools: HashSet::new(),
             expanded_reasoning: HashSet::new(),
-            subagent_window: crate::subagent_window::SubagentWindows::new(),
-            subagent_stream_root: default_subagent_stream_root(),
-            // 窗口要拉起的可执行文件由宿主在构造后补上：`AppState` 自己猜会拿到测试
-            // 载荷（集成测试里 `current_exe()` 是测试二进制，不是工作台）。
-            subagent_window_exe: None,
             batch: None,
             batch_quiet: false,
             skip_approval: host::SkipApprovalSet::new(),
@@ -297,10 +276,8 @@ impl AppState {
             runtime_esc_hover: false,
             welcome_badge_areas: std::cell::Cell::new([None; BADGE_SEGMENT_COUNT]),
             welcome_badge_hover: None,
-            welcome_logo_visible: true,
             stop_button_hover: None,
             retry_button_hover: None,
-            subagent_view_hover: None,
             runtime_esc_area: std::cell::Cell::new(None),
             composer_caret: std::cell::Cell::new(None),
             caret_blink_epoch: Instant::now(),
@@ -341,8 +318,6 @@ impl AppState {
             HostEvent::ToolFinished(payload) => {
                 payload.call.name == omnicrawl_host::wake::NOTIFY_USER_TOOL
             }
-            // 后台回合派出的子代理仍要在独立窗口里显示进度；它们不是主会话正文。
-            HostEvent::SubagentEvent(_) => true,
             // 计划清单属于协调面状态，后台回合允许 `update_todos`，界面应照常更新。
             HostEvent::TodoUpdate(_) => true,
             HostEvent::TurnFinished(_) => true,
@@ -559,9 +534,9 @@ impl AppState {
                     self.touch_record(index);
                 }
             }
-            HostEvent::SubagentEvent(payload) => {
-                self.apply_subagent_event(&payload.name, &payload.payload);
-            }
+            // 子代理过程事件（`subagent.turn.*` / `subagent.tool.*` / `subagent.task.*`）：
+            // TUI 不再提供子代理会话窗口，这些事件既不进主会话消息流也不落盘，直接忽略。
+            HostEvent::SubagentEvent(_) => {}
             HostEvent::TodoUpdate(payload) => {
                 if let Some(items) = payload.todos.as_array() {
                     let mut map = serde_json::Map::new();

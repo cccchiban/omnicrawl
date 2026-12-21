@@ -25,18 +25,11 @@ mod tests {
     }
 
     fn state() -> AppState {
-        let mut state = AppState::new(
+        AppState::new(
             "demo".to_string(),
             "test-model".to_string(),
             ApprovalMode::Manual,
-        );
-        // 用例只验流水：目录指到临时区，且不给可执行文件（否则真会弹窗跑起工作台）。
-        // 每次新建一个子目录：用例并行跑，共用目录时清理会互相删掉对方的流水。
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        state.subagent_stream_root =
-            std::env::temp_dir().join(format!("oc-state-subwin-{}-{unique}", std::process::id()));
-        state
+        )
     }
 
     #[test]
@@ -1372,193 +1365,57 @@ mod tests {
         }
     }
 
+    /// 子代理过程事件在 TUI 里一律忽略：不进主会话记录，也不改变回合状态。
     #[test]
-    fn subagent_batch_waits_for_the_click_before_opening_a_window() {
+    fn subagent_events_are_ignored_and_leave_the_main_conversation_untouched() {
         let mut state = state();
         let now = Instant::now();
         let call = call("c1", "subagent_run");
         state.begin_tool_run(&call, now);
-        state.apply(
-            &subagent_event_with_call("subagent.task.queued", "t1", "batch-1", "c1"),
-            now,
-        );
-        state.apply(
-            &subagent_event("subagent.task.completed", "t1", "batch-1"),
-            now,
-        );
-
-        // 没有工具卡发起的批次（`/review` 那类）照旧直接开窗并留一行受理提示。
-        assert!(
-            state
-                .records
-                .iter()
-                .all(|record| !matches!(record, Record::SubagentWindow(_))),
-            "工具卡发起的批次不该自动开窗：{:?}",
-            state.records
-        );
-        assert!(!state.subagent_window.is_opened("batch-1"));
-        // 但按钮的归属已经绑定在那张卡上。
-        assert_eq!(state.subagent_view_batch("c1"), Some("batch-1"));
-
-        // 流水照旧按到达顺序记下两次状态。
-        let stream = state.subagent_stream_root.join("batch-1.jsonl");
-        let text = std::fs::read_to_string(&stream).expect("流水可读");
-        let statuses: Vec<String> = text
-            .lines()
-            .map(|line| {
-                serde_json::from_str::<serde_json::Value>(line).expect("每行都是 JSON")["status"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(statuses, vec!["queued", "completed"]);
-        cleanup_state(&state);
-    }
-
-    #[test]
-    fn a_host_driven_batch_still_opens_its_window_and_leaves_one_notice() {
-        let mut state = state();
-        let now = Instant::now();
-        state.apply(
-            &subagent_event("subagent.task.queued", "t1", "batch-1"),
-            now,
-        );
-        state.apply(
-            &subagent_event("subagent.task.running", "t2", "batch-2"),
-            now,
-        );
-
-        let notices: Vec<&SubagentWindowNotice> = state
-            .records
-            .iter()
-            .filter_map(|record| match record {
-                Record::SubagentWindow(notice) => Some(notice),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            notices.len(),
-            2,
-            "每个 batch_id 开一次窗口：{:?}",
-            state.records
-        );
-        assert!(notices[0].stream.ends_with("batch-1.jsonl"));
-        assert!(state.subagent_window.is_opened("batch-1"));
-        cleanup_state(&state);
-    }
-
-    #[test]
-    fn conversation_events_join_the_open_window_without_new_records() {
-        let mut state = state();
-        let now = Instant::now();
-        state.apply(
-            &subagent_event("subagent.task.started", "t1", "batch-1"),
-            now,
-        );
-        let before = state.records.len();
-        state.apply(
-            &conversation_event(
+        let before = state.records.clone();
+        for (name, payload) in [
+            (
+                "subagent.task.queued",
+                json!({"task_id": "t1", "batch_id": "batch-1", "agent_type": "reviewer", "status": "queued"}),
+            ),
+            (
                 "subagent.turn.text",
-                "t1",
-                "batch-1",
-                json!({"text": "正在看代码"}),
+                json!({"task_id": "t1", "batch_id": "batch-1", "text": "正在看代码"}),
             ),
-            now,
-        );
-        state.apply(
-            &conversation_event(
+            (
                 "subagent.tool.started",
-                "t1",
-                "batch-1",
-                json!({"tool": "read", "arguments": {"path": "a.py"}}),
+                json!({"task_id": "t1", "batch_id": "batch-1", "tool": "read", "arguments": {"path": "a.py"}}),
             ),
-            now,
-        );
-        assert_eq!(
-            state.records.len(),
-            before,
-            "过程事件只进窗口，不再往消息流里加记录"
-        );
-        let text = std::fs::read_to_string(state.subagent_stream_root.join("batch-1.jsonl"))
-            .expect("流水可读");
-        assert!(text.contains("正在看代码"), "{text}");
-        assert!(text.contains("\"tool\":\"read\""), "{text}");
-        cleanup_state(&state);
-    }
-
-    #[test]
-    fn batch_events_alone_do_not_open_a_window() {
-        let mut state = state();
-        let now = Instant::now();
-        state.apply(
-            &HostEvent::SubagentEvent(omnicrawl_ipc::bridge::SubagentEventPayload {
-                name: "subagent.batch.created".to_string(),
-                payload: json!({"batch_id": "batch-9", "task_count": 2}),
-            }),
-            now,
-        );
-        assert!(state.records.is_empty(), "{:?}", state.records);
-        assert!(!state.subagent_window.is_opened("batch-9"));
-    }
-
-    fn subagent_event(name: &str, task_id: &str, batch_id: &str) -> HostEvent {
-        HostEvent::SubagentEvent(omnicrawl_ipc::bridge::SubagentEventPayload {
-            name: name.to_string(),
-            payload: json!({
-                "task_id": task_id,
-                "batch_id": batch_id,
-                "agent_type": "reviewer",
-                "description": format!("审查 {task_id}"),
-            }),
-        })
-    }
-
-    fn conversation_event(
-        name: &str,
-        task_id: &str,
-        batch_id: &str,
-        extra: serde_json::Value,
-    ) -> HostEvent {
-        let mut payload = json!({
-            "task_id": task_id,
-            "batch_id": batch_id,
-            "agent_type": "reviewer",
-        });
-        if let (Some(target), Some(source)) = (payload.as_object_mut(), extra.as_object()) {
-            for (key, value) in source {
-                target.insert(key.clone(), value.clone());
-            }
+            (
+                "subagent.tool.completed",
+                json!({"task_id": "t1", "batch_id": "batch-1", "tool": "read", "ok": false, "output": "出错了"}),
+            ),
+            (
+                "subagent.task.completed",
+                json!({"task_id": "t1", "batch_id": "batch-1", "status": "completed"}),
+            ),
+            (
+                "subagent.batch.created",
+                json!({"batch_id": "batch-1", "origin_call_id": "c1", "task_count": 1}),
+            ),
+            ("subagent.batch.finished", json!({"batch_id": "batch-1"})),
+        ] {
+            state.apply(
+                &HostEvent::SubagentEvent(omnicrawl_ipc::bridge::SubagentEventPayload {
+                    name: name.to_string(),
+                    payload,
+                }),
+                now,
+            );
         }
-        HostEvent::SubagentEvent(omnicrawl_ipc::bridge::SubagentEventPayload {
-            name: name.to_string(),
-            payload,
-        })
+        assert_eq!(
+            state.records, before,
+            "子代理事件不该改动主会话：{:?}",
+            state.records
+        );
+        assert!(!state.turn.is_running(), "子代理事件不该翻转回合状态");
     }
 
-    /// 带发起调用 id 的子任务事件（模型自己调的 `subagent` / `computer_use`）。
-    fn subagent_event_with_call(
-        name: &str,
-        task_id: &str,
-        batch_id: &str,
-        call_id: &str,
-    ) -> HostEvent {
-        HostEvent::SubagentEvent(omnicrawl_ipc::bridge::SubagentEventPayload {
-            name: name.to_string(),
-            payload: json!({
-                "task_id": task_id,
-                "batch_id": batch_id,
-                "agent_type": "explore",
-                "description": format!("审查 {task_id}"),
-                "origin_call_id": call_id,
-            }),
-        })
-    }
-
-    /// 受理提示里带着流水路径：用例跑完把该目录删掉，别在临时目录留垃圾。
-    fn cleanup_state(state: &AppState) {
-        let _ = std::fs::remove_dir_all(&state.subagent_stream_root);
-    }
 
     #[test]
     fn composer_edits_by_character_not_byte() {
@@ -2176,15 +2033,11 @@ mod replay_tests {
     use serde_json::{json, Value};
 
     fn state() -> AppState {
-        let mut state = AppState::new(
+        AppState::new(
             "demo".to_string(),
             "test-model".to_string(),
             ApprovalMode::Manual,
-        );
-        // 用例只验流水：目录指到临时区，且不给可执行文件（否则真会弹窗跑起工作台）。
-        state.subagent_stream_root =
-            std::env::temp_dir().join(format!("oc-state-subwin-{}", std::process::id()));
-        state
+        )
     }
 
     fn event(event_type: &str, payload: Value) -> Value {
@@ -2272,7 +2125,7 @@ mod replay_tests {
     }
 
     #[test]
-    fn replay_events_restores_subagent_trees_and_compaction_boundary() {
+    fn replay_events_skips_subagent_transcripts_and_restores_compaction_boundary() {
         let mut state = state();
         state.replay_events(&[
             event(
@@ -2288,10 +2141,8 @@ mod replay_tests {
             event("turn_cancelled", json!({})),
         ]);
 
-        assert!(state
-            .records
-            .iter()
-            .any(|record| matches!(record, Record::SubagentWindow(_))));
+        // 子代理转录事件被跳过：记录里只有压缩摘要、中断提示与取消说明三条。
+        assert_eq!(state.records.len(), 3, "{:?}", state.records);
         assert!(state
             .records
             .iter()

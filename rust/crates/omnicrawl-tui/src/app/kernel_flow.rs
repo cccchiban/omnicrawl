@@ -320,7 +320,7 @@ impl App {
             _ => None,
         };
         // 子代理回合的调用不算主代理的动作：照旧执行，但不往主会话挂卡片，否则子代理的
-        // 过程会混进主代理的消息区（它们由子代理独立窗口渲染）。
+        // 过程会混进主代理的消息区（TUI 不展示子代理会话，过程事件一律忽略）。
         self.review_context.recent_context = batch.recent_context;
         let step = if quiet {
             self.state.start_subagent_batch(id.clone(), batch.calls)

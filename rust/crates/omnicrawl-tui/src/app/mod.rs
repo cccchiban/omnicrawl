@@ -921,8 +921,6 @@ impl App {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "omnicrawl".to_string());
         let mut state = AppState::new(project, options.model.clone(), options.approval);
-        // 子代理窗口由工作台自己拉起：可执行文件就是本进程，流水落在用户配置目录下。
-        state.subagent_window_exe = std::env::current_exe().ok();
         state.telemetry.context_window = options.context_window_tokens;
         // 思考显示是纯界面开关：启动期按 `ui.show_thinking` 定初值（只有配置文件能改）。
         state.set_show_thinking(

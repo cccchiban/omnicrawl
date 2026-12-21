@@ -849,35 +849,6 @@ fn an_image_tool_without_attachments_keeps_its_payload() {
 }
 
 #[test]
-fn subagent_window_page_matches_the_main_agent_layout() {
-    // 子代理窗口复用主代理那套页面：会话区（过程文本 + 工具卡）、输入区方框、
-    // 底部 HUD 都要出现，状态行里写的是批次与任务进度。
-    let mut state = AppState::new("子代理".to_string(), String::new(), ApprovalMode::Auto);
-    state.subagent_text("先看一眼仓库结构".to_string());
-    state.subagent_tool_started(
-        "c1".to_string(),
-        "read".to_string(),
-        serde_json::json!({"path": "src/lib.rs"}),
-    );
-    state.subagent_tool_completed("c1", true, "pub mod ui;", Some(0.12));
-    state.set_subagent_running(true);
-    state.set_status(Some("子代理 · batch-1 · 0/1".to_string()));
-
-    let lines = screen(&state, 80, 24);
-    let text = lines.join("\n");
-    // 会话区：过程文本与工具卡（与主代理同一套渲染，卡片默认折叠只显标题行）。
-    assert!(text.contains("先看一眼仓库结构"), "{text}");
-    assert!(text.contains("read src/lib.rs"), "{text}");
-    assert!(text.contains("✓ 成功"), "{text}");
-    // 输入区上下细横线：没有圆角，占位文案与状态行都在。
-    let thin_lines = lines.iter().filter(|line| line.starts_with('─')).count();
-    assert!(thin_lines >= 2, "缺少输入区上下横线：{text}");
-    assert!(text.contains("输入消息或"), "缺少占位文案：{text}");
-    // 状态行写在上横线上。
-    assert!(text.contains("子代理 · batch-1"), "{text}");
-}
-
-#[test]
 fn welcome_logo_shows_the_session_badge_beneath_it() {
     // 空会话首屏：块字播完后，下方那行徽标要带着当前模型与开关出现。
     let mut state = AppState::new(

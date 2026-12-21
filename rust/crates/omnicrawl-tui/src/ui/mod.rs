@@ -144,7 +144,7 @@ pub fn render(frame: &mut Frame, state: &AppState, settings: Option<&settings::S
     render_in(frame, frame.area(), state, settings);
 }
 
-/// 在指定区域内渲染主页（子代理窗口开左分栏时，右侧会话区走这里）。
+/// 在指定区域内渲染主页。
 pub fn render_in(
     frame: &mut Frame,
     area: Rect,
@@ -167,7 +167,7 @@ pub fn render_in(
     hud::render(frame, regions.hud, state);
 
     // 启动转场：先按正常最终布局画好整帧，再在缓冲上做字标遮罩与逐段淡入；
-    // 坐标、字形与样式全部复用最终帧，不产生第二套布局。子代理分栏不走这里。
+    // 坐标、字形与样式全部复用最终帧，不产生第二套布局。
     if area == frame.area() {
         if let Some(transition) = state.startup_transition_frame() {
             startup_transition::apply(frame.buffer_mut(), area, regions, state, transition);

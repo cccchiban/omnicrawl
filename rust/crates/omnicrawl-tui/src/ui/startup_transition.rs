@@ -168,7 +168,6 @@ impl AppState {
     /// 仅在空会话首屏启动转场；有记录、正在跑回合、输入框已有内容时直接跳过。
     pub fn start_startup_transition(&mut self, now: Instant, viewport: Rect) -> bool {
         if !self.records.is_empty()
-            || !self.welcome_logo_visible()
             || !self.composer.is_empty()
             || self.turn.is_running()
             || self.status.is_some()
@@ -185,7 +184,6 @@ impl AppState {
             return false;
         }
         if !self.records.is_empty()
-            || !self.welcome_logo_visible()
             || self.turn.is_running()
             || self.status.is_some()
         {
@@ -212,12 +210,9 @@ impl AppState {
         self.startup_transition.revision()
     }
 
-    /// 渲染层读取当前帧；会话内容变化或欢迎块不可见时绝不再套遮罩。
+    /// 渲染层读取当前帧；会话内容变化时绝不再套遮罩。
     pub(crate) fn startup_transition_frame(&self) -> Option<TransitionFrame> {
-        if !self.startup_transition.is_active()
-            || !self.records.is_empty()
-            || !self.welcome_logo_visible()
-        {
+        if !self.startup_transition.is_active() || !self.records.is_empty() {
             return None;
         }
         Some(self.startup_transition.frame())

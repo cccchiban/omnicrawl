@@ -109,22 +109,6 @@ impl App {
         self.state.show_notice_line(message, Instant::now());
     }
 
-    /// 某一行所属的子代理调用卡 `call_id`（只有派发过批次的卡才算）。
-    pub(in crate::app) fn subagent_view_call_id_at(
-        &self,
-        area: Rect,
-        relative: usize,
-    ) -> Option<String> {
-        match conversation::hit_test(&self.state, area, self.state.scroll_from_bottom, relative) {
-            Some(LineHit::ToolCard { call_id })
-                if self.state.subagent_view_batch(&call_id).is_some() =>
-            {
-                Some(call_id)
-            }
-            _ => None,
-        }
-    }
-
     /// 「立即结束」：打断该后台任务上正在跑的长轮询，让这一轮 poll 立刻带着当前结果返回。
     ///
     /// 只提前收口等待，不停任务、不动进程——`monitor` 任务的生死由模型侧的

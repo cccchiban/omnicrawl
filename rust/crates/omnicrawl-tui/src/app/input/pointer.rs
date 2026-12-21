@@ -290,7 +290,7 @@ impl App {
     }
 
     /// 鼠标移动：关心输入区方框上边框里的 `[ ESC ]` 与工具卡标题行上的行内按钮
-    /// （「立即结束」/「查看会话」），命中则点亮为淡黄色。
+    /// （「立即结束」/「[ 停止 ]」），命中则点亮为淡黄色。
     ///
     /// `[ ESC ]` 的位置由渲染路径登记（`AppState::runtime_esc_area`），所以这里不必重算显示行——
     /// 长会话下那是一次不便宜的折行。卡片按钮的列区间随显示行缓存一起算好，
@@ -299,7 +299,6 @@ impl App {
         self.update_welcome_badge_hover(column, row);
         self.update_hud_workspace_hover(column, row);
         self.update_stop_button_hover(column, row);
-        self.update_subagent_view_hover(column, row);
         self.update_continue_button_hover(column, row);
         self.update_retry_button_hover(column, row);
         if !self.state.turn.is_running() {
@@ -441,29 +440,6 @@ impl App {
         })
     }
 
-    /// 悬停判定：鼠标是否落在某个「查看会话」按钮上。
-    pub(in crate::app) fn update_subagent_view_hover(&mut self, column: u16, row: u16) {
-        let area = ui::layout(self.viewport, &self.state).conversation;
-        if !area.contains(Position::new(column, row)) {
-            self.state.set_subagent_view_hover(None);
-            return;
-        }
-        let relative = usize::from(row - area.y);
-        let hovered = if self.on_card_button(area, relative, column)
-            && conversation::card_button_kind(
-                &self.state,
-                area,
-                self.state.scroll_from_bottom,
-                relative,
-            ) == Some(conversation::CardButtonKind::ViewSession)
-        {
-            self.subagent_view_call_id_at(area, relative)
-        } else {
-            None
-        };
-        self.state.set_subagent_view_hover(hovered);
-    }
-
     /// 屏幕列是否落在该行卡片按钮的格子里。
     pub(in crate::app) fn on_card_button(&self, area: Rect, relative: usize, column: u16) -> bool {
         let text = conversation::text_area(area);
@@ -583,13 +559,6 @@ impl App {
                 Some(conversation::CardButtonKind::ToolStop) => {
                     if let Some(call_id) = self.tool_stop_call_id_at(areas.conversation, relative) {
                         self.stop_tool_call(&call_id);
-                    }
-                }
-                Some(conversation::CardButtonKind::ViewSession) => {
-                    if let Some(call_id) =
-                        self.subagent_view_call_id_at(areas.conversation, relative)
-                    {
-                        self.state.open_subagent_window(&call_id);
                     }
                 }
                 // 按钮格子命中但已没有对应按钮（缓存过期等）：直接返回，不误触发折叠/展开。

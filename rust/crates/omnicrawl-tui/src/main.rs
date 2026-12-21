@@ -103,16 +103,6 @@ fn run() -> Result<ExitCode, String> {
             println!("{text}");
             return Ok(ExitCode::SUCCESS);
         }
-        // 子代理窗口进程：不起内核、不进全屏，按主代理的版式渲染流水。
-        Parsed::SubagentWindow { stream, keep_open } => {
-            return match omnicrawl_tui::subagent_window::run_window(stream, keep_open) {
-                Ok(()) => Ok(ExitCode::SUCCESS),
-                Err(message) => {
-                    eprintln!("{message}");
-                    Ok(ExitCode::FAILURE)
-                }
-            }
-        }
         Parsed::Run(options) => *options,
     };
 

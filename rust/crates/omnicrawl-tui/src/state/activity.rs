@@ -296,17 +296,6 @@ impl AppState {
             self.touch_appended();
         }
 
-        /// 让第 `index` 条思考记录从当前长度起继续逐帧铺开 `appended` 个字符。
-        pub(super) fn start_reasoning_reveal(&mut self, index: usize, appended: usize) {
-            let reveal = self.reasoning_reveal.get_mut();
-            if reveal.index != Some(index) {
-                reveal.start(index, appended);
-            } else {
-                reveal.extend(index, appended);
-            }
-            self.touch_record(index);
-        }
-
         /// 是否在消息流里显示思考段（`ui.show_thinking`）。
         ///
         /// 这是个纯界面开关，但会改变会话区的显示行（思考段整段出现/消失），

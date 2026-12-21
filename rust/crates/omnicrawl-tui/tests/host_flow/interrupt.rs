@@ -382,11 +382,6 @@ fn stop_tool_button_is_scoped_to_its_own_call_and_f8_handles_earliest() {
         .app
         .handle_event(mouse(MouseEventKind::Moved, column, y));
     assert_eq!(harness.app.state.stop_button_hover(), Some("c2"));
-    assert_eq!(
-        harness.app.state.subagent_view_hover(),
-        None,
-        "停止按钮不能点亮查看会话按钮"
-    );
     harness
         .app
         .handle_event(mouse(MouseEventKind::Down(MouseButton::Left), column, y));

@@ -256,9 +256,8 @@ impl AppState {
                     }
                 }
                 other => {
-                    if let Some(name) = replay_subagent_event_name(other) {
-                        self.apply_subagent_event(name, &payload);
-                    } else if other == "turn_cancelled" {
+                    // 子代理转录事件（`subagent_task_*`）不进消息流：回放直接跳过。
+                    if other == "turn_cancelled" {
                         self.records.push(Record::Assistant(
                             replay_text(&payload, "summary").unwrap_or_else(|| {
                                 "（上一回合被取消，未生成最终回复）".to_string()
@@ -321,51 +320,6 @@ impl AppState {
             }
         }
         self.scroll_to_bottom();
-    }
-
-    /// 子任务事件 → 独立窗口：按 `batch_id` 记账，把事件转成窗口流水。
-    ///
-    /// 模型自己发起的批次（带 `call_id`）**不开窗**：它只在对应工具卡后面留一个
-    /// 「查看会话」入口，用户点了才开。宿主自发的入口（`/review`）没有工具卡可挂，
-    /// 收到首个事件时仍然直接开窗，并留一行受理提示。
-    pub(super) fn apply_subagent_event(&mut self, name: &str, payload: &serde_json::Value) {
-        let batch_id = payload_text(payload, "batch_id")
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!(
-                    "batch-{}",
-                    payload_text(payload, "task_id").unwrap_or("task")
-                )
-            });
-        let delivery = self.subagent_window.deliver(
-            &self.subagent_stream_root,
-            self.subagent_window_exe.as_deref(),
-            name,
-            payload,
-        );
-        // 这张卡上的「查看会话」可能刚出现（批次创建）或刚撤下（批次收尾）：
-        // 前者来自载荷里的发起调用 id，后者只能从批次绑定反查。
-        let call_id = payload_text(payload, "origin_call_id")
-            .map(str::to_string)
-            .or_else(|| self.subagent_window.call_of(&batch_id).map(str::to_string));
-        match delivery {
-            crate::subagent_window::Delivery::Opened { stream } => {
-                self.records
-                    .push(Record::SubagentWindow(SubagentWindowNotice {
-                        batch_id,
-                        stream: stream.display().to_string(),
-                    }));
-                self.touch_appended();
-            }
-            _ => {
-                if let Some(index) = call_id
-                    .as_deref()
-                    .and_then(|call_id| self.tool_card_slot(call_id))
-                {
-                    self.touch_record(index);
-                }
-            }
-        }
     }
 }
 
@@ -556,27 +510,4 @@ fn replay_output(payload: &serde_json::Value) -> String {
         }
     }
     "无输出".to_string()
-}
-
-/// 取非空字符串字段；缺失、类型不符或空串都按「未提供」处理（对映 Python 的 `x or 默认值`）。
-fn payload_text<'a>(payload: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    payload
-        .get(key)
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-}
-
-/// 转录里的 SubAgent 事件类型 → 实时通知名（对映 Python `subagent_event_names`）。
-fn replay_subagent_event_name(event_type: &str) -> Option<&'static str> {
-    match event_type {
-        "subagent_task_queued" => Some("subagent.task.queued"),
-        "subagent_task_started" => Some("subagent.task.started"),
-        "subagent_task_running" => Some("subagent.task.running"),
-        "subagent_task_waiting_approval" => Some("subagent.task.waiting_approval"),
-        "subagent_task_completed" => Some("subagent.task.completed"),
-        "subagent_task_failed" => Some("subagent.task.failed"),
-        "subagent_task_cancelled" => Some("subagent.task.cancelled"),
-        "subagent_task_approval_cancelled" => Some("subagent.task.approval_cancelled"),
-        _ => None,
-    }
 }

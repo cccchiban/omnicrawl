@@ -270,23 +270,6 @@ impl AppState {
                 .map(|segment| segment.link)
         }
 
-        /// 会话最上方是否显示欢迎块（主会话为真；子代理窗口这类宿主关掉它）。
-        pub fn welcome_logo_visible(&self) -> bool {
-            self.welcome_logo_visible
-        }
-
-        /// 开关欢迎块；变化时只让欢迎块重算并重画会话区。
-        pub fn set_welcome_logo_visible(&mut self, visible: bool) {
-            if self.welcome_logo_visible == visible {
-                return;
-            }
-            if !visible {
-                self.cancel_startup_transition();
-            }
-            self.welcome_logo_visible = visible;
-            self.touch_welcome();
-        }
-
         /// 记录徽标悬停段：颜色随显示行一起烘焙，变化时只需重算欢迎块。
         pub fn set_welcome_badge_hover(&mut self, hover: Option<usize>) {
             if self.welcome_badge_hover == hover {
@@ -549,37 +532,6 @@ pub enum Record {
         message: String,
         retryable: bool,
     },
-    /// 一个 SubAgent 批次在宿主侧的独立窗口受理提示。
-    ///
-    /// 子代理的过程文本与工具调用不再进消息流（它们由 `subagent-window` 子进程渲染），
-    /// 消息流里只留这一行，避免把主会话撑成进度树。
-    SubagentWindow(SubagentWindowNotice),
-}
-
-/// 窗口受理提示：批次号 + 流水文件（用户可据此自己重开窗口）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubagentWindowNotice {
-    pub batch_id: String,
-    pub stream: String,
-}
-
-impl SubagentWindowNotice {
-    /// 消息流里那一行（渲染成 `· ` 提示行）。
-    pub fn line(&self) -> String {
-        format!(
-            "子代理在独立窗口运行（批次 {}，结束自动关闭）；流水：{}",
-            self.batch_id, self.stream
-        )
-    }
-}
-
-/// 子代理窗口流水的默认落盘目录：与诊断日志同根（`~/.omnicrawl/logs/subagents`）。
-///
-/// 放在日志目录下是因为它和 `tui.log` 一样是「现场」，任务结束后仍值得回看。
-pub(crate) fn default_subagent_stream_root() -> PathBuf {
-    user_config_dir(&ConfigEnvironment::from_process())
-        .join("logs")
-        .join("subagents")
 }
 
 /// Monitor 任务状态 → 卡片状态：字符串取值与 `MonitorManager` 的快照同源。
@@ -624,12 +576,4 @@ pub enum TurnOutcome {
     Warning,
     /// 回合以失败结束：上游错误、取消、内核退出。
     Failed,
-}
-
-/// 子任务状态是否已是终态（独立窗口用它挡住迟到的活动事件）。
-pub fn subagent_status_is_terminal(status: &str) -> bool {
-    matches!(
-        status,
-        "completed" | "failed" | "cancelled" | "approval_cancelled"
-    )
 }

@@ -84,10 +84,6 @@ pub enum LineHit {
 /// 让模型侧那一轮 poll 立刻带着当前结果返回。按钮本身停在屏幕最右缘，与标题文本
 /// 共用一行，标题过长时让位（截断）给按钮，越窄的窗口越早放弃绘制按钮。
 const STOP_BUTTON: &str = "[立即结束]";
-/// 子代理调用卡标题行右侧的「查看会话」按钮：点击打开该批次的上下文窗口。
-///
-/// 与「立即结束」同一位置规则（贴右缘、窄了就不画），两种按钮不会同时出现在一张卡上。
-const VIEW_SESSION_BUTTON: &str = "[查看会话]";
 /// 运行中工具卡标题行右侧的「停止」按钮：点击只打断这张卡对应的工具调用。
 const STOP_TOOL_BUTTON: &str = "[ 停止 ]";
 /// 按钮与其左侧内容之间至少留一格。
@@ -108,8 +104,6 @@ pub enum CardButtonKind {
     MonitorStop,
     /// 运行中工具卡的「[ 停止 ]」：按 call_id 调用 interrupt_tool_by_id。
     ToolStop,
-    /// 子代理调用卡的「查看会话」：打开该批次的上下文窗口。
-    ViewSession,
 }
 /// 回合失败提示的正文色（暗红）：与「成功」区分，但不像纯红那样刺眼。
 const FAILURE_COLOR: Color = Color::Rgb(200, 90, 90);
@@ -704,11 +698,7 @@ impl ConversationCache {
             self.tail_growth = 0;
         }
         if self.welcome_dirty {
-            self.welcome = if state.welcome_logo_visible() {
-                welcome_logo_lines(state, width)
-            } else {
-                Vec::new()
-            };
+            self.welcome = welcome_logo_lines(state, width);
             self.welcome_dirty = false;
             self.reindex_starts();
         }
@@ -866,9 +856,6 @@ fn record_lines(state: &AppState, index: usize, width: u16) -> Vec<DisplayLine> 
             push_failure(&mut lines, message, *retryable, index, width, state)
         }
         Record::Tool(card) => push_tool(&mut lines, card, width, state),
-        Record::SubagentWindow(notice) => {
-            push_prefixed(&mut lines, "· ", &notice.line(), width, Color::DarkGray)
-        }
     }
     lines
 }
@@ -991,7 +978,7 @@ pub(crate) fn welcome_screen_geometry(
     conversation: Rect,
 ) -> WelcomeScreenGeometry {
     let text = text_area(conversation);
-    if text.width == 0 || text.height == 0 || !state.welcome_logo_visible() {
+    if text.width == 0 || text.height == 0 {
         return WelcomeScreenGeometry {
             wordmark: None,
             badge: None,
@@ -1095,7 +1082,7 @@ fn welcome_badge_areas(
     start: usize,
 ) -> [Option<Rect>; BADGE_SEGMENT_COUNT] {
     let mut areas = [None; BADGE_SEGMENT_COUNT];
-    if !state.welcome_logo_visible() || total == 0 {
+    if total == 0 {
         return areas;
     }
     let Some(badge) = state.logo.subtitle() else {
@@ -1329,7 +1316,7 @@ pub fn hit_test(
 /// 会话区第 `row` 行（区内相对行号）上标题按钮占的列区间；那行没有按钮时 `None`。
 ///
 /// 列区间由渲染路径随显示行一起算好（`DisplayLine::button`），这里只做窗口换算，
-/// 因此悬停判定与真正画出来的格子永远一致。两种按钮（「立即结束」/「查看会话」）
+/// 因此悬停判定与真正画出来的格子永远一致。两种按钮（「立即结束」/「[ 停止 ]」）
 /// 共用这条登记，点哪个由 [`LineHit`] 与按钮归属共同决定。
 ///
 /// 只管工具卡标题行右缘的行内按钮：整行可点的按钮（失败的「重试」）走 [`LineHit`] 判定，
@@ -1357,7 +1344,7 @@ pub fn card_button_columns(
 /// 会话区第 `row` 行（区内相对行号）上卡片行内按钮的种类；那行没有按钮时 `None`。
 ///
 /// 与 [`card_button_columns`] 走同一套缓存与窗口换算，悬停/点击据此区分同一张卡上的
-/// 「[ 停止 ]」与「查看会话」，不会把查看会话的点击误判成停止工具。
+/// 「立即结束」与「[ 停止 ]」，不会把停止工具的点击误判成结束后台任务。
 pub fn card_button_kind(
     state: &AppState,
     area: Rect,
@@ -1947,7 +1934,6 @@ fn push_tool(lines: &mut Vec<DisplayLine>, card: &ToolCard, width: usize, state:
     // 例外是带图片的工具（`read_image` / `windows_screenshot`）：文本载荷对用户没有
     // 展示价值（一份是紧凑 JSON，一份是截图元信息），正文位置让给缩略图。
     if push_image_block(lines, card, width, state) {
-        push_subagent_view_button(lines, card, state);
         return;
     }
     let body = tool_diff::tool_disclosure_body(&card.name, arguments, result_text);
@@ -1987,39 +1973,6 @@ fn push_tool(lines: &mut Vec<DisplayLine>, card: &ToolCard, width: usize, state:
             ));
         }
     }
-    push_subagent_view_button(lines, card, state);
-}
-
-/// 子代理调用卡的「查看会话」入口：工具调用正文之后单独一行。
-///
-/// 灰色按钮，鼠标放上去转淡黄；点击打开这张卡所属批次的上下文窗口。整行仍登记
-/// `ToolCard` 命中（点空白处照旧收起卡片），按钮那几格单独标列区间，
-/// 悬停与点击因此都只认按钮本身。
-fn push_subagent_view_button(lines: &mut Vec<DisplayLine>, card: &ToolCard, state: &AppState) {
-    if state.subagent_view_batch(&card.call_id).is_none() {
-        return;
-    }
-    let hovered = state.subagent_view_hover() == Some(card.call_id.as_str());
-    let style = if hovered {
-        theme::rich_style(theme::ACCENT_AMBER).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD)
-    };
-    let indent = format!("{MESSAGE_PAD}{TOOL_BODY_INDENT}");
-    let column = display_width(&indent) as u16;
-    lines.push(DisplayLine::with_button(
-        Line::from(vec![
-            Span::raw(indent),
-            Span::styled(VIEW_SESSION_BUTTON.to_string(), style),
-        ]),
-        LineHit::ToolCard {
-            call_id: card.call_id.clone(),
-        },
-        (column, display_width(VIEW_SESSION_BUTTON) as u16),
-        CardButtonKind::ViewSession,
-    ));
 }
 
 /// 带图片的工具卡的正文：铺一块图片占位区，并在该区里标出图片块的位置。
@@ -3659,42 +3612,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn subagent_window_record_renders_one_notice_line() {
-        let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
-        // 不拉真窗口：用例只验消息流里那一行提示。
-        state.subagent_stream_root =
-            std::env::temp_dir().join(format!("oc-conv-subwin-{}", std::process::id()));
-        state.apply(
-            &omnicrawl_ipc::bridge::HostEvent::SubagentEvent(
-                omnicrawl_ipc::bridge::SubagentEventPayload {
-                    name: "subagent.task.running".to_string(),
-                    payload: serde_json::json!({
-                        "task_id": "t1",
-                        "batch_id": "batch-1",
-                        "agent_type": "reviewer",
-                        "description": "审查改动",
-                    }),
-                },
-            ),
-            Instant::now(),
-        );
-        // 宽度留够：提示行带着完整流水路径，折行会切断文件名。
-        let rendered = plain(&display_lines(&state, 200));
-        let line = rendered
-            .iter()
-            .find(|line| line.contains("子代理在独立窗口运行"))
-            .unwrap_or_else(|| panic!("应有窗口受理提示：{rendered:?}"));
-        assert!(line.contains("batch-1"), "{line}");
-        assert!(line.contains("batch-1.jsonl"), "{line}");
-        // 主会话不再画进度树，也不接受点击命中。
-        assert!(!rendered.iter().any(|line| line.contains("子任务进度")));
-        assert!(display_lines(&state, 200)
-            .iter()
-            .all(|line| line.hit.is_none()));
-        let _ = std::fs::remove_dir_all(&state.subagent_stream_root);
-    }
-
     /// 显现截断只影响渲染：`visible` 之内的文字会画出来，未显现的部分不会提前出现。
     #[test]
     fn reasoning_reveal_truncates_rendered_text_only() {
@@ -3971,80 +3888,6 @@ mod tests {
             now + std::time::Duration::from_millis(1500),
         );
         state
-    }
-
-    /// 子代理调用卡的「查看会话」入口：跟在工具调用后面单独一行，灰色、悬停转淡黄。
-    #[test]
-    fn a_subagent_card_gets_a_grey_view_session_button_after_the_call() {
-        let mut state = state_with_named_tool("subagent_run", serde_json::json!({}), "完成");
-        state.subagent_stream_root =
-            std::env::temp_dir().join(format!("oc-conv-view-{}", std::process::id()));
-        state.apply(
-            &omnicrawl_ipc::bridge::HostEvent::SubagentEvent(
-                omnicrawl_ipc::bridge::SubagentEventPayload {
-                    name: "subagent.batch.created".to_string(),
-                    payload: serde_json::json!({
-                        "batch_id": "batch-1",
-                        "origin_call_id": "c1",
-                    }),
-                },
-            ),
-            Instant::now(),
-        );
-
-        let display = display_lines(&state, 60);
-        let row = display
-            .iter()
-            .find(|line| line.button.is_some())
-            .expect("子代理调用卡要有「查看会话」按钮");
-        assert_eq!(text_of(&row.line).trim(), "[查看会话]");
-        assert_eq!(
-            row.line.spans.last().map(|span| span.style.fg),
-            Some(Some(Color::DarkGray)),
-            "未悬停时按钮是灰色"
-        );
-
-        // 悬停：同一张卡的按钮转淡黄。
-        state.set_subagent_view_hover(Some("c1".to_string()));
-        let row = display_lines(&state, 60)
-            .into_iter()
-            .find(|line| line.button.is_some())
-            .expect("按钮还在");
-        assert_eq!(
-            row.line.spans.last().map(|span| span.style.fg),
-            Some(Some(Color::Yellow)),
-            "悬停时按钮要变黄"
-        );
-        let _ = std::fs::remove_dir_all(&state.subagent_stream_root);
-    }
-
-    /// 批次收尾后入口撤下：窗口进程会自己关，按钮留着只能点出一个马上退出的空窗。
-    #[test]
-    fn a_finished_subagent_batch_removes_the_button() {
-        let mut state = state_with_named_tool("subagent_run", serde_json::json!({}), "完成");
-        state.subagent_stream_root =
-            std::env::temp_dir().join(format!("oc-conv-view-done-{}", std::process::id()));
-        for name in ["subagent.batch.created", "subagent.batch.finished"] {
-            state.apply(
-                &omnicrawl_ipc::bridge::HostEvent::SubagentEvent(
-                    omnicrawl_ipc::bridge::SubagentEventPayload {
-                        name: name.to_string(),
-                        payload: serde_json::json!({
-                            "batch_id": "batch-2",
-                            "origin_call_id": "c1",
-                        }),
-                    },
-                ),
-                Instant::now(),
-            );
-        }
-        assert!(
-            display_lines(&state, 60)
-                .iter()
-                .all(|line| line.button.is_none()),
-            "收尾后不该再有「查看会话」"
-        );
-        let _ = std::fs::remove_dir_all(&state.subagent_stream_root);
     }
 
     #[test]
@@ -4546,10 +4389,8 @@ mod tests {
     /// 增量重算没有漏掉任何一条记录的改动。
     fn display_lines_uncached(state: &AppState, width: u16) -> Vec<DisplayLine> {
         let mut lines: Vec<DisplayLine> = Vec::new();
-        if state.welcome_logo_visible() {
-            // 欢迎块永远在显示流最前面（与缓存里的排法一致）。
-            lines.extend(welcome_logo_lines(state, width));
-        }
+        // 欢迎块永远在显示流最前面（与缓存里的排法一致）。
+        lines.extend(welcome_logo_lines(state, width));
         for index in 0..state.records.len() {
             lines.extend(record_lines(state, index, width));
         }
@@ -4894,7 +4735,7 @@ mod tests {
         );
         assert_cache_matches(&state, width, "任务清单更新");
 
-        // 子代理：首个事件开窗口并在消息流留一行受理提示，后续事件只进流水。
+        // 子代理过程事件：TUI 不展示子代理会话，一律忽略——不进消息流、不落流水、不弄脏缓存。
         for (name, status) in [
             ("subagent.task.queued", "queued"),
             ("subagent.task.started", "running"),
@@ -4913,9 +4754,8 @@ mod tests {
                 }),
                 now,
             );
-            assert_cache_matches(&state, width, "子代理窗口受理提示");
+            assert_cache_matches(&state, width, "子代理任务事件被忽略");
         }
-        // 过程事件只进窗口流水，消息流不再变化。
         for name in [
             "subagent.turn.text",
             "subagent.tool.started",
@@ -4938,7 +4778,7 @@ mod tests {
                 }),
                 now,
             );
-            assert_cache_matches(&state, width, "子代理窗口受理提示");
+            assert_cache_matches(&state, width, "子代理过程事件被忽略");
         }
 
         // 活跃卡片的活动耗时：每帧重算也不允许跑偏。
