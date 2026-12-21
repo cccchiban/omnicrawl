@@ -12,7 +12,7 @@ TUI 与本地 API 共用这一层——界面状态留在 TUI，HTTP/SSE 留在 
 | --- | --- |
 | `src/kernel.rs` | 内核进程客户端：起子进程、NDJSON 帧读写、读线程、请求/响应配对；凭据以明文随协议帧交给内核（`KernelModelConfig.api_key`），不需要子进程环境注入 |
 | `src/host.rs` | 工具批次：整批定调（`update_todos` / `pause_work` / `ask_user` 就地办，敏感工具等审批）、执行派发、观察构造 |
-| `src/tools/` | 工具执行体与注册表：`paths`（保护路径）、`read`、`read_image`、`image_gen`、`write`、`edit`、`command`、`monitor`、`skills`（`skill_search`：按作用域与关键词检索 Skill 索引）、`worklog`、`memory`、`web_transport`（ureq 阻塞式传输）、`tls_transport`（浏览器指纹传输：`omnicrawl-tls` 自研 TLS/HTTP2/HTTP1.1，`fetcher` 与 `web_search` 共用）、`web_search`（抓页面与 Tavily/Exa/Firecrawl/AnySearch/TinyFish/DeepSeek/Grok/Keenable 两条通路，AnySearch 无凭据走匿名额度、TinyFish 走 `GET` + `X-API-Key`、Keenable 无凭据改打 `/v1/search/public` 并附 `X-Keenable-Title`；GitHub 在配了 `github_token` 时改走 REST 检索接口，未配时仍抓公开搜索页；走哪个引擎只看 `[web_search] engine`，工具参数里的 `engine` 不生效；综合搜索默认只跑 DuckDuckGo 与已配凭据的接口型渠道（AnySearch 无凭据也参与；Keenable 匿名额度是出口 IP 共享池，参与综合搜索需配 Key），GitHub/arXiv/Hugging Face 属垂直站点，需用 `sources` 参数点名才加入）、`fetcher`（网页抓取：本地直连或经 `fetch_engines` 交给第三方抓取接口，见下）、`fetch_engines`（六家抓取接口的请求与回包适配 + 负载均衡轮转 + 失败回落）、`sample`、`tts`（本地 Kokoro-82M 推理，宿主固定开启 `omnicrawl-tts/onnx`）、`advisor`、`config_tool`（读写主配置 `config.toml`）、`windows/*`（非 Windows 只保留「仅支持 Windows」分支；`windows::clipboard::write_clipboard_text` 额外供 TUI 的「鼠标拖选即复制」复用）、`declarations`、`registry` |
+| `src/tools/` | 工具执行体与注册表：`paths`（保护路径）、`read`、`read_image`、`image_gen`、`write`、`edit`、`command`、`monitor`、`skills`（`skill_search`：按作用域与关键词检索 Skill 索引）、`worklog`、`memory`、`web_transport`（ureq 阻塞式传输）、`tls_transport`（浏览器指纹传输：`omnicrawl-tls` 自研 TLS/HTTP2/HTTP1.1，`fetcher` 与 `web_search` 共用）、`web_search`（抓页面与 Tavily/Exa/Firecrawl/AnySearch/TinyFish/DeepSeek/Grok/Keenable 两条通路，AnySearch 无凭据走匿名额度、TinyFish 走 `GET` + `X-API-Key`、Keenable 无凭据改打 `/v1/search/public` 并附 `X-Keenable-Title`；GitHub 在配了 `github_token` 时改走 REST 检索接口，未配时仍抓公开搜索页；走哪个引擎只看 `[web_search] engine`，工具参数里的 `engine` 不生效；综合搜索默认只跑 DuckDuckGo 与已配凭据的接口型渠道（AnySearch 无凭据也参与；Keenable 匿名额度是出口 IP 共享池，参与综合搜索需配 Key），GitHub/arXiv/Hugging Face 属垂直站点，需用 `sources` 参数点名才加入；`balanced` 负载均衡复用同一套可用渠道集合与进程内轮转游标，每次只按轮转挑一家请求，失败或空结果按候选顺序回落到下一家，单次调用绝不并发全发）、`fetcher`（网页抓取：本地直连或经 `fetch_engines` 交给第三方抓取接口，见下）、`fetch_engines`（六家抓取接口的请求与回包适配 + 负载均衡轮转 + 失败回落）、`sample`、`tts`（本地 Kokoro-82M 推理，宿主固定开启 `omnicrawl-tts/onnx`）、`advisor`、`config_tool`（读写主配置 `config.toml`）、`windows/*`（非 Windows 只保留「仅支持 Windows」分支；`windows::clipboard::write_clipboard_text` 额外供 TUI 的「鼠标拖选即复制」复用）、`declarations`、`registry` |
 | `src/approval.rs` | 审批模式（`manual` / `auto`）与字面量解析 |
 | `src/turn.rs` | 无头回合运行器：握手、整批定调、并发执行、超时收口、取消与事件出口 |
 | `src/process_control.rs` | 跨平台进程树控制（对映 Python `workspace/process_control.py`）：Windows 的 kill-on-close Job Object、Unix 的进程组整组回收、进程组创建与 `process_group_of` 诊断；`spawn_shared_service` 拉起**独立于宿主生命周期**的常驻进程（脱离宿主 Job / 自成一组），`pid_is_running` 供跨实例的「服务还活着吗」判定 |
@@ -169,6 +169,8 @@ TUI 和本地 API 通过 `rerank_options_from_config` 装配 `RegistryOptions.sk
   才收窄总数。单引擎调用就是「唯一一路」，因此同样只回 5 条。
 - **参与渠道**：`engine=mixed` 默认只跑 DuckDuckGo 与已配凭据的接口型渠道（AnySearch 无凭据也参与；Keenable 匿名额度是出口 IP 共享的公共池，混进综合搜索会持续摊薄它，因此参与综合搜索需配 Key）；
   GitHub / arXiv / Hugging Face 是垂直站点，用 `sources` 参数点名才加进来，单独选它们作引擎时不受影响。
+  `engine=balanced` 复用同一套参与渠道（不含垂直站点与 `mixed`/`balanced` 自身），按进程内原子游标轮转选一家，
+  只发这一家的请求；该家失败或没有结果就按候选顺序依次回落到下一家，全部失败才报错。
 - 候选不比保留数多时不排序（没有可筛选的余地），条数交回 `max_results`。
 - 出网内容同样走 `[desensitization]` 旁路；脱敏构造失败按「判定不可用」处理，绝不外发原文。
 
@@ -191,9 +193,10 @@ TUI 和本地 API 通过 `rerank_options_from_config` 装配 `RegistryOptions.sk
 
 ## 新提问建议（可选，默认关闭）
 
-`tools/suggestion.rs` 在你每发一条新提问时先由**主模型**识别一组「技能词」，再用本地 BM25 检索
-本机 Skill 索引，把命中的前几名拼进 user 尾部。开关是 `config.toml` 的 `[suggestion] skills`，
-默认关闭；候选与建议行：
+开启 `config.toml` 的 `[suggestion] skills` 后，每次提问都会把提问、操作系统、架构、工作目录、时区、
+已发现的 Skill 名称、描述及每份 `SKILL.md` 的前 1000 个 Unicode 字符发给建议模型。请确认所选渠道可接收这些内容。
+指定普通模型时按返回顺序筛选已安装的 Skill，指定决策模型时按 `choice` 逐项判断并排序。渠道不可用时跳过建议。
+跟随主模型时，宿主从提问中提取关键词后进行本地 BM25 检索。三种方式都只向提问末尾追加最多三个名称。
 
 | 开关（`[suggestion]`） | 检索词 | 检索单元 | 建议行 |
 | --- | --- | --- | --- |
@@ -202,8 +205,7 @@ TUI 和本地 API 通过 `rerank_options_from_config` 装配 `RegistryOptions.sk
 - **为什么不是纯 BM25**：整句「帮我修改这份文档里的标题」里的「帮我」「这份」对候选表毫无
   区分度，而「文档」恰好就是 Skill 描述与正文里的词。识别一次、检索一次，比分词整句更准。
 - 关键词识别走**主模型渠道**（`MainModelKeywordClient`，提示词 `suggestion_keywords_system.md`，
-  输出 `{"skills": [...]}`），推理强度**固定 `low`**（`KEYWORDS_REASONING_EFFORT`）：那条渠道
-  本来就要收到这条提问，不额外扩大暴露面；这一步只做一次词性归纳，不该花掉几秒。最多取 6 个词
+  输出 `{"skills": [...]}`），推理强度**固定 `low`**（`KEYWORDS_REASONING_EFFORT`）：最多取 6 个词
   （`KEYWORDS_LIMIT`）。
 - **识别失败一律 fail-open**：退化为「整条提问当检索词」（`SuggestKeywords::Raw`），建议照旧能
   出，只是不如识别精确；渠道没配齐时同样走这条退化路径，不会把建议整条关掉。
@@ -211,8 +213,7 @@ TUI 和本地 API 通过 `rerank_options_from_config` 装配 `RegistryOptions.sk
   扫一次索引（覆盖本会话内新装的 Skill）、按技能词对「名称 + 描述 + 正文」做 BM25 检索挑出池子
   （`SKILL_SUGGESTION_POOL = 8`）。池子的顺序**就是**最终名单顺序，直接截到 3 个名字注入
   （`SUGGESTION_LIMIT`）：候选项只带描述，再拿它重算一次 BM25 会丢掉正文的贡献，靠正文命中的
-  Skill 在二次打分里与检索词没有交集，整条建议会被清零。技能词为空时不扫索引——那一步要读每个
-  `SKILL.md` 的正文。
+  Skill 在二次打分里与检索词没有交集，整条建议会被清零。技能词为空时跳过检索。
 - 名单非空时在 user 尾部追加一行（`insert_suggestions`）；没有建议时原文照发。展示层用
   `split_suggestion` 把尾部连续的建议行拆出来（**按行原样返回**，不拼成一句），在 `user：`
   标签之后单独渲染。

@@ -29,8 +29,8 @@ impl Default for ReasoningGuardConfig {
             substr_len: 32,
             repeat_ratio: 0.7,
             check_every: 50,
-            max_blocks: 10_000,
-            max_chars: 500_000,
+            max_blocks: 100_000,
+            max_chars: 5_000_000,
             max_guard_retries: 2,
             auto_retry_errors: vec!["SERVICE_UNAVAILABLE".to_string()],
         }
@@ -106,7 +106,8 @@ impl Default for RunGuardConfig {
 }
 
 impl RunGuardConfig {
-    /// 与 Python 的 dataclass 默认值同义（总开关默认开启）。
+    /// 缺省值与 `config.example.toml` 的持续运转标准模板一致（总开关默认开启）；
+    /// 用户显式写入 `[run_guard.guard]` 的 max_blocks / max_chars 原样保留。
     pub fn new() -> Self {
         Self::default()
     }

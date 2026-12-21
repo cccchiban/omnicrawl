@@ -170,8 +170,7 @@ pub struct ServiceOptions {
     /// 工具调用淘汰运行期（`[decision_models.features] tool_call_prune`）；`None` 表示不淘汰，
     /// 「刚变老」的那一批调用照旧全部留在上下文里。
     pub prune: Option<omnicrawl_host::tools::PruneOptions>,
-    /// Skill 建议运行期（`[suggestion] skills`）：开启后由主模型识别技能词、检索本机 Skill
-    /// 索引，把命中的前几名注入 user 尾部；`None` 表示不建议。
+    /// Skill 建议模型和开关。`None` 表示不建议。
     pub skill_suggest: Option<omnicrawl_host::tools::SuggestOptions>,
     /// 模型发现缓存：跨请求存活，`POST /models/refresh` 清空它。
     pub discovery_cache: Arc<DiscoveryCache>,

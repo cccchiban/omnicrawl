@@ -76,8 +76,7 @@ pub struct RunnerOptions {
     /// 的那一批」调用交回来裁决，判为无用的整组移出上下文；`None` 或不可用时一律保留原文
     /// （fail-open）。
     pub prune: Option<PruneOptions>,
-    /// 提问建议（`[suggestion] skills`）：开启后由主模型识别技能词，再用本地 BM25 检索本机
-    /// Skill 索引，把命中的前几名拼进 user 尾部；`None` 或没有命中时原文照发（fail-open）。
+    /// Skill 建议模型和开关。`None` 或没有命中时原文照发。
     pub skill_suggest: Option<SuggestOptions>,
     /// Skill 建议的候选池覆盖：`None`（默认）表示按技能词实时检索本机 Skill 索引。
     ///
@@ -690,8 +689,7 @@ impl TurnRunner {
 
     /// 在 user 尾部拼上 Skill 建议；开关没开或没有命中时原文照发。
     ///
-    /// 候选来自本机 Skill 索引（按技能词检索出的前几名），检索词由主模型识别一次；识别不可用
-    /// 时退化为整条提问。
+    /// 指定渠道直接选择 Skill，跟随主模型时使用关键词做本地检索。
     fn with_suggestions(&self, user_text: String) -> String {
         let skills = self.options.skill_suggest.clone().unwrap_or_default();
         let skill_source = match self.options.skill_suggest_pinned.clone() {

@@ -75,10 +75,11 @@ pub(super) fn render_dropdown_overlay(frame: &mut Frame, area: Rect, state: &Set
     Paragraph::new(lines).render(inner, frame.buffer_mut());
 }
 
-/// Skills 管理页：建议开关、常驻选择与本机 Skill 描述列表。
+/// Skills 管理页：建议开关、建议模型、常驻选择与本机 Skill 描述列表。
 ///
 /// ```text
 /// › 建议 Skill：开启
+///   建议模型：跟随主模型（内置关键词检索）
 ///   常驻 Skill：kimi-docx、kimi-pdf
 ///
 ///   Skills
@@ -102,7 +103,7 @@ pub(super) fn render_suggestion(frame: &mut Frame, area: Rect, state: &SettingsS
     let skills = state.suggestion_skills();
     let selected = state.suggestion_selected();
     let mut lines: Vec<Line<'static>> = Vec::new();
-    // 开关行与「Skills」分区标题固定在上方，滚动只作用在 Skill 行上。
+    // 开关、建议模型、常驻选择与「Skills」分区标题固定在上方，滚动只作用在 Skill 行上。
     let value = if state.suggestion_enabled() {
         "开启"
     } else {
@@ -128,10 +129,29 @@ pub(super) fn render_suggestion(frame: &mut Frame, area: Rect, state: &SettingsS
         state.record_hit(row_hit(list_area, 1), HitAction::PaneRow(1));
     }
     lines.push(Line::styled(
-        fit(&format!("{} 常驻 Skill：{}",
-            if selected == 1 { "›" } else { " " },
-            crate::ui::settings::resident_skills_label(state.resident_skill_names())), width),
+        fit(
+            &format!(
+                "{} {}：{}",
+                if selected == 1 { "›" } else { " " },
+                omnicrawl_config::features::suggestion::SUGGESTION_MODEL_LABEL,
+                state.suggestion_model_label()
+            ),
+            width,
+        ),
         if selected == 1 && focused {
+            theme::rich_style(theme::ACCENT_AMBER).add_modifier(Modifier::BOLD)
+        } else {
+            menu_text_style()
+        },
+    ));
+    if list_area.height > 2 {
+        state.record_hit(row_hit(list_area, 2), HitAction::PaneRow(2));
+    }
+    lines.push(Line::styled(
+        fit(&format!("{} 常驻 Skill：{}",
+            if selected == 2 { "›" } else { " " },
+            crate::ui::settings::resident_skills_label(state.resident_skill_names())), width),
+        if selected == 2 && focused {
             theme::rich_style(theme::ACCENT_AMBER).add_modifier(Modifier::BOLD)
         } else {
             menu_text_style()
@@ -143,13 +163,13 @@ pub(super) fn render_suggestion(frame: &mut Frame, area: Rect, state: &SettingsS
         theme::rich_style(theme::TEXT_MUTED).add_modifier(Modifier::BOLD),
     ));
     let body_height = list_height.saturating_sub(lines.len());
-    let selected_skill = selected.saturating_sub(2);
+    let selected_skill = selected.saturating_sub(3);
     let offset = window_offset(selected_skill, skills.len(), body_height);
     for (index, row) in skills.iter().enumerate().skip(offset).take(body_height) {
-        let current = index + 2 == selected;
+        let current = index + 3 == selected;
         state.record_hit(
             row_hit(list_area, lines.len()),
-            HitAction::PaneRow(index + 2),
+            HitAction::PaneRow(index + 3),
         );
         lines.push(Line::styled(
             fit(

@@ -14,6 +14,9 @@ impl SettingsState {
                 .param_selected()
                 .filter(|row| *row != ModelParamRow::CodexAutoReview)
                 .map(DropdownField::ModelParam),
+            Pane::Suggestion if self.suggestion.selected == suggestion::SUGGESTION_MODEL_ROW => {
+                Some(DropdownField::SuggestionModel)
+            }
             Pane::Suggestion if self.suggestion.selected == suggestion::RESIDENT_SKILL_ROW => {
                 Some(DropdownField::ResidentSkill)
             }
@@ -77,6 +80,9 @@ impl SettingsState {
                     .cloned()
                     .unwrap_or_default(),
             ),
+            DropdownField::SuggestionModel => {
+                OptionValue::Text(self.suggestion_model_value())
+            }
             // 子代理模型行：游标停在当前覆盖的模型；继承时停在首项「继承主模型」。
             DropdownField::SubagentModel => OptionValue::Text(self.selected_subagent_model()),
             // 表单页的模型项与文本项都按字段值定位游标。
@@ -121,6 +127,7 @@ impl SettingsState {
     pub(super) fn options_for(&self, field: DropdownField) -> Vec<(String, OptionValue)> {
         match field {
             DropdownField::ModelParam(row) => self.model_param_options(row),
+            DropdownField::SuggestionModel => self.suggestion_model_options(),
             DropdownField::ResidentSkill => {
                 // 多选：第一行是「全部取消」（取值空串），其余每项带勾选标记。
                 let mut options = vec![("全部取消".to_string(), OptionValue::Text(String::new()))];
@@ -190,6 +197,57 @@ impl SettingsState {
                 (label, OptionValue::Model(row.key.clone()))
             })
             .collect()
+    }
+
+    /// 建议模型候选：主模型（内置关键词检索）+ 模型管理里已启用的渠道 + 决策模型页已启用的渠道。
+    pub(super) fn suggestion_model_options(&self) -> Vec<(String, OptionValue)> {
+        use omnicrawl_config::features::suggestion::SUGGESTION_MODEL_MAIN_LABEL;
+        let current = self.suggestion_model_value();
+        let mut options = vec![(
+            SUGGESTION_MODEL_MAIN_LABEL.to_string(),
+            OptionValue::Text("main".to_string()),
+        )];
+        let mut found = current == "main";
+        for row in &self.model_management.rows {
+            if !row.enabled || row.key.trim().is_empty() || row.model_id.trim().is_empty() {
+                continue;
+            }
+            let value = format!("model:{}", row.key);
+            found |= value == current;
+            let label = if row.name.trim().is_empty() {
+                row.key.clone()
+            } else {
+                row.name.clone()
+            };
+            options.push((
+                format!("模型：{label} · {}", row.model_id),
+                OptionValue::Text(value),
+            ));
+        }
+        for row in &self.decision_models.rows {
+            if !row.enabled || row.key.trim().is_empty() {
+                continue;
+            }
+            let value = format!("decision:{}", row.key);
+            found |= value == current;
+            let label = if row.name.trim().is_empty() {
+                row.key.clone()
+            } else {
+                row.name.clone()
+            };
+            options.push((
+                format!("决策模型：{label} · {}", row.key),
+                OptionValue::Text(value),
+            ));
+        }
+        // 配置里选了但当前列表没有（被禁用/删除）：仍显示当前项，便于用户看见并改回去。
+        if !found {
+            options.push((
+                self.suggestion_model_label(),
+                OptionValue::Text(current),
+            ));
+        }
+        options
     }
 
     /// 当前选中的子代理模型行对应的模型覆盖；非模型行或继承时为空串。
@@ -300,6 +358,18 @@ impl SettingsState {
         let options = self.options_for(dropdown.field);
         let (_, value) = options.get(dropdown.selected)?.clone();
         match (dropdown.field, value) {
+            // 建议模型行：选中即保存；`main` / `model:<key>` / `decision:<key>` 写回配置。
+            (DropdownField::SuggestionModel, OptionValue::Text(selection))
+            | (DropdownField::SuggestionModel, OptionValue::Model(selection)) => {
+                if selection == self.suggestion_model_value() {
+                    return None;
+                }
+                let (kind, key) = parse_suggestion_model_selection(&selection);
+                Some(SettingsEvent::Apply(SettingsChange::SuggestionModel {
+                    kind: kind.to_string(),
+                    key: key.to_string(),
+                }))
+            }
             // 模型管理页的参数行：选中即保存。
             (DropdownField::ModelParam(ModelParamRow::Channel), OptionValue::Model(key)) => {
                 if key == self.model_management.model_key {
@@ -388,5 +458,21 @@ impl SettingsState {
             }
             _ => None,
         }
+    }
+}
+
+/// 解析建议模型下拉取值：`main` / `model:<key>` / `decision:<key>`。
+fn parse_suggestion_model_selection(value: &str) -> (&'static str, &str) {
+    use omnicrawl_config::features::suggestion::{
+        SUGGESTION_MODEL_KIND_DECISION, SUGGESTION_MODEL_KIND_MAIN,
+        SUGGESTION_MODEL_KIND_MODEL,
+    };
+    let value = value.trim();
+    if let Some(key) = value.strip_prefix("model:") {
+        (SUGGESTION_MODEL_KIND_MODEL, key)
+    } else if let Some(key) = value.strip_prefix("decision:") {
+        (SUGGESTION_MODEL_KIND_DECISION, key)
+    } else {
+        (SUGGESTION_MODEL_KIND_MAIN, "")
     }
 }

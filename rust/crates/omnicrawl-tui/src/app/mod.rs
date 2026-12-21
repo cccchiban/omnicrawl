@@ -539,8 +539,7 @@ pub struct App {
     /// 与 `options` 一样对外可见：用例需要把这一步钉成「裁决不可用」，否则结果会随本机
     /// 配置（开关开没开、决策服务在不在）漂移。
     pub prune: Option<omnicrawl_host::tools::PruneOptions>,
-    /// Skill 建议运行期（`[suggestion] skills`）：开启后由主模型识别技能词，再用本地 BM25 检索
-    /// 本机 Skill 索引，把命中的前几名注入 user 尾部；`None` 或没有命中时原文照发。
+    /// Skill 建议可跟随主模型或指定普通、决策渠道。没有建议时原文照发。
     ///
     /// 与 `prune` 一样对外可见：用例需要把它钉成「不可用」，否则结果会随本机配置漂移。
     pub skill_suggest: Option<omnicrawl_host::tools::SuggestOptions>,
@@ -978,8 +977,6 @@ impl App {
         let prune = Some(omnicrawl_host::tools::prune_options_from_config(
             &environment,
         ));
-        // 建议运行期：开关在 `config.toml` 的 `[suggestion]`，关键词由主模型识别一次，
-        // 匹配本身纯本地（BM25），不走决策模型。
         let skill_suggest = Some(omnicrawl_host::tools::suggest_options_from_config(
             &environment,
         ));

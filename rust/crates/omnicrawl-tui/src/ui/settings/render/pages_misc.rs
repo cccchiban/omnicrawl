@@ -180,7 +180,7 @@ pub(super) fn render_subagents(frame: &mut Frame, area: Rect, state: &SettingsSt
     );
 }
 
-/// TTS 页：行（`› 标签：值`）；可执行行以琥珀强调。
+/// TTS 页：行（`› 标签：值`）；未选中的选择项统一用 sRGB 纯白，避免 ANSI white 在部分终端发灰。
 pub(super) fn render_tts(frame: &mut Frame, area: Rect, state: &SettingsState, focused: bool) {
     let rows = state.tts_rows();
     let reserved = 4u16.min(area.height);
@@ -191,8 +191,6 @@ pub(super) fn render_tts(frame: &mut Frame, area: Rect, state: &SettingsState, f
         let marker = if selected { "›" } else { " " };
         let style = if selected && focused {
             theme::rich_style(theme::ACCENT_AMBER).add_modifier(Modifier::BOLD)
-        } else if row.action {
-            theme::rich_style(theme::ACCENT_WHITE)
         } else {
             menu_text_style()
         };

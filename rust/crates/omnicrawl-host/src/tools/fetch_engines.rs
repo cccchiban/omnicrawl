@@ -247,7 +247,7 @@ fn prepare(request: &RemoteRequest<'_>) -> Prepared {
             headers.push(("x-api-key".to_string(), key.to_string()));
             // `text` 只要正文；只要一种视图就不会被按视图分别计费。
             json!({
-                "ids": [request.url],
+                "urls": [request.url],
                 "text": { "maxCharacters": MAX_BODY_CHARS },
             })
         }
@@ -364,7 +364,7 @@ fn parse_page(engine: &str, url: &str, body: &str) -> Result<RemotePage, RemoteE
         "firecrawl" => parse_firecrawl(&parsed),
         "anysearch" => parse_anysearch(&parsed),
         "tinyfish" => parse_tinyfish(url, &parsed),
-        "keenable" => parse_keenable(&parsed),
+        "keenable" => parse_keenable(url, &parsed),
         _ => parse_deepseek(&parsed),
     }
 }
@@ -547,18 +547,37 @@ fn parse_deepseek(parsed: &Value) -> Result<RemotePage, RemoteError> {
     })
 }
 
-fn parse_keenable(parsed: &Value) -> Result<RemotePage, RemoteError> {
-    let content = parsed.get("content").and_then(Value::as_str).unwrap_or("");
-    if !text_of(parsed.get("error")).is_empty() || content.trim().is_empty() {
-        let reason = if parsed.get("error").is_some() {
-            detail_of(&parsed.to_string())
+fn parse_keenable(url: &str, parsed: &Value) -> Result<RemotePage, RemoteError> {
+    let missing = || RemoteError("Keenable 未能取出内容：回包里没有正文".to_string());
+    let check_error = |value: &Value| {
+        let reason = text_of(value.get("error"));
+        if reason.trim().is_empty() {
+            Ok(())
         } else {
-            "回包里没有正文".to_string()
+            Err(RemoteError(format!("Keenable 未能取出内容：{}", take(&reason, 400))))
+        }
+    };
+    check_error(parsed)?;
+    let page = if let Some(results) = parsed.get("results") {
+        let items = results.as_array().ok_or_else(missing)?;
+        let page = match items.as_slice() {
+            [single] => single,
+            _ => items
+                .iter()
+                .find(|item| same_url(item.get("url"), url))
+                .ok_or_else(missing)?,
         };
-        return Err(RemoteError(format!("Keenable 未能取出内容：{reason}")));
-    }
+        check_error(page)?;
+        page
+    } else {
+        parsed
+    };
+    let content = page["content"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(missing)?;
     Ok(RemotePage {
-        title: text_of(parsed.get("title")),
+        title: text_of(page.get("title")),
         content: take(content, MAX_BODY_CHARS),
     })
 }
@@ -944,6 +963,16 @@ mod tests {
                 body.to_string().contains("example.com"),
                 "{engine} 的请求体应带上目标地址：{body}"
             );
+            if engine == "exa" {
+                assert_eq!(
+                    body,
+                    json!({
+                        "urls": ["https://example.com/article"],
+                        "text": { "maxCharacters": MAX_BODY_CHARS },
+                    }),
+                    "Exa 的 /contents 用 urls 传网址，ids 只用于搜索结果 ID"
+                );
+            }
         }
     }
 
@@ -1133,6 +1162,7 @@ mod tests {
                 "Upstream forbidden",
             ),
             (200, json!({"content": "  "}), "没有正文"),
+            (200, json!({"error": null, "content": ""}), "没有正文"),
             (
                 200,
                 json!({"content": {"text": "not markdown"}}),
@@ -1143,6 +1173,29 @@ mod tests {
             let error =
                 fetch_remote(&request("keenable", &transport)).expect_err("应当拒绝失败回包");
             assert!(error.0.contains("Keenable"), "{}", error.0);
+            assert!(error.0.contains(expected), "{}", error.0);
+        }
+    }
+
+    #[test]
+    fn keenable_results_format_supports_success_and_reports_failures() {
+        let url = "https://example.com/article";
+        let page = json!({"url": url, "title": "结果标题", "content": "结果正文"});
+        let success = json!({"results": [page]});
+        let result = parse_page("keenable", url, &success.to_string()).unwrap();
+        assert_eq!(result.title, "结果标题");
+        assert_eq!(result.content, "结果正文");
+
+        let failure = json!({"status": 403, "code": "forbidden", "message": "Upstream forbidden"});
+        for (body, expected) in [
+            (json!({"results": [{"url": url, "error": failure}]}), "Upstream forbidden"),
+            (json!({"error": "denied", "results": [page]}), "denied"),
+            (json!({"results": []}), "没有正文"),
+            (json!({"results": [{"content": " "}]}), "没有正文"),
+            (json!({"results": [{"content": {}}]}), "没有正文"),
+            (json!({"results": "invalid"}), "没有正文"),
+        ] {
+            let error = parse_page("keenable", url, &body.to_string()).unwrap_err();
             assert!(error.0.contains(expected), "{}", error.0);
         }
     }

@@ -104,7 +104,7 @@ impl SettingsState {
         }
     }
 
-    /// 滚轮：等价于按一次 `↑` / `↓`。
+    /// 滚轮：每个滚动事件等价于按一次 `↑` / `↓`，固定只移动一个选项。
     ///
     /// 各页的可见窗口本来就跟着选中项走（`window_offset`），因此滚动只需移动选中项：
     /// 按方向键走哪条分支，滚轮就走哪条，不另开一套滚动偏移——否则键盘与滚轮会各滚各的。
@@ -118,11 +118,7 @@ impl SettingsState {
         } else {
             KeyCode::Down
         };
-        // 一格滚轮最多折算 `SCROLL_MAX_STEPS` 行：长列表里一次猛滚不该跳过整屏。
-        let repeats = delta.unsigned_abs().min(SCROLL_MAX_STEPS);
-        for _ in 0..repeats {
-            self.handle_key(key);
-        }
+        self.handle_key(key);
     }
 
     /// 当前是否正在某个文本字段里编辑。

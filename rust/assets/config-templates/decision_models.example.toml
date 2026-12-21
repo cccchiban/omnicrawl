@@ -103,8 +103,8 @@ ask_user_custody = false
 # 重启后按同一份投影重建同一份上下文。
 tool_call_prune = false
 
-# 提问建议（`[suggestion] skills`）已迁出本文件：它现在由主模型识别技能词 + 本地 BM25 检索
-# 本机 Skill 索引完成，不再经过决策模型，开关与说明见 `config.toml` 的 `[suggestion]` 段。
+# 在 config.toml 的 [suggestion] 段启用 Skill 建议后，可将 model_kind 设为 decision_model，
+# 将 model_key 设为此文件中已启用的决策渠道键。
 # 旧的 `tool_suggestion` / `subagent_suggestion` / `skill_suggestion` 三个键已删除，只有
 # `skill_suggestion` 的取值会被读一次，用来把老的「已开启」状态迁到新段。
 

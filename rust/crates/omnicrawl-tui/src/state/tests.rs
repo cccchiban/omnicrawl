@@ -1749,6 +1749,94 @@ mod tests {
         assert_eq!(composer.wrapped_lines(1), vec!["中", "文", "测", "试"]);
     }
 
+    /// 上下键在多行输入里按显示行移动：显式换行、宽字符、短行截尾，
+    /// 连续经过短行仍保持最初的目标显示列；只有首行再上 / 尾行再下才交还历史。
+    #[test]
+    fn composer_vertical_movement_keeps_display_column_across_short_lines() {
+        let mut composer = Composer::default();
+        composer.set_text("abcdef\n短\n中文测试\n末尾");
+        composer.cursor = 4;
+        assert!(composer.move_vertical(1, 40));
+        assert_eq!(composer.cursor_position(40), (1, 2), "短行截到行尾");
+        assert!(composer.move_vertical(1, 40));
+        assert_eq!(composer.cursor_position(40), (2, 4), "宽字符行按显示列落点");
+        assert_eq!(composer.cursor, 11, "落在「中文」之后");
+        assert!(composer.move_vertical(1, 40));
+        assert_eq!(composer.cursor_position(40), (3, 4), "尾行短也截到行尾");
+        assert!(!composer.move_vertical(1, 40), "尾行再下交还历史/滚动");
+        assert!(composer.move_vertical(-1, 40));
+        assert_eq!(composer.cursor_position(40), (2, 4));
+        assert!(composer.move_vertical(-1, 40));
+        assert_eq!(composer.cursor_position(40), (1, 2), "短行仍截到行尾");
+        assert!(composer.move_vertical(-1, 40));
+        assert_eq!(composer.cursor_position(40), (0, 4), "回到原显示列");
+        assert_eq!(composer.cursor, 4);
+        assert!(!composer.move_vertical(-1, 40), "首行再上交还历史/滚动");
+        assert_eq!(composer.cursor, 4, "到边界不移动光标");
+    }
+
+    /// 自动折行与空行都按独立的显示行处理，宽字符按显示宽度计列。
+    #[test]
+    fn composer_vertical_movement_follows_wrapped_chinese_and_empty_lines() {
+        let mut composer = Composer::default();
+        // 自动折行切到第 0 列时要显示为下一行行首：连续下下上上不能卡在上一行行尾。
+        composer.set_text("abcdefghijkl");
+        composer.move_home();
+        assert!(composer.move_vertical(1, 4));
+        assert_eq!((composer.cursor, composer.cursor_position(4)), (4, (1, 0)));
+        assert!(composer.move_vertical(1, 4));
+        assert_eq!((composer.cursor, composer.cursor_position(4)), (8, (2, 0)));
+        assert!(!composer.move_vertical(1, 4));
+        assert_eq!(composer.cursor_position(4), (2, 0));
+        assert!(composer.move_vertical(-1, 4));
+        assert_eq!((composer.cursor, composer.cursor_position(4)), (4, (1, 0)));
+        assert!(composer.move_vertical(-1, 4));
+        assert_eq!((composer.cursor, composer.cursor_position(4)), (0, (0, 0)));
+
+        composer.set_text("abcdefgh");
+        assert_eq!(composer.cursor_position(4), (1, 4));
+        assert!(composer.move_vertical(-1, 4));
+        assert_eq!(composer.cursor, 4);
+        assert_eq!(composer.cursor_position(4), (0, 4));
+        assert!(!composer.move_vertical(-1, 4), "顶行再上");
+        assert!(composer.move_vertical(1, 4));
+        assert_eq!(composer.cursor, 8);
+
+        // 宽 4 时「中文测试」折成两行，每行两个全角字。
+        composer.set_text("中文测试");
+        assert_eq!(composer.wrapped_lines(4), vec!["中文", "测试"]);
+        assert_eq!(composer.cursor_position(4), (1, 4));
+        assert!(composer.move_vertical(-1, 4));
+        assert_eq!(composer.cursor, 2);
+        assert_eq!(composer.cursor_position(4), (0, 4));
+        assert!(composer.move_vertical(1, 4));
+        assert_eq!(composer.cursor, 4);
+
+        // 空行也是独立的显示行；行区间不能把连续换行一次吞掉。
+        composer.set_text("abcd\n\n中文\nx");
+        let (rows, _, _, _) = composer.visible_rows(40);
+        assert_eq!((rows[1].start, rows[1].end), (5, 5), "空行的字符区间");
+        assert_eq!((rows[2].start, rows[2].end), (6, 8));
+        composer.cursor = 3;
+        assert!(composer.move_vertical(1, 40));
+        assert_eq!(composer.cursor, 5, "空行落在两个换行之间");
+        assert_eq!(composer.cursor_position(40), (1, 0));
+        assert!(composer.move_vertical(1, 40));
+        assert_eq!(composer.cursor, 8);
+        assert_eq!(composer.cursor_position(40), (2, 4));
+        assert!(composer.move_vertical(1, 40));
+        assert_eq!(composer.cursor_position(40), (3, 1));
+        assert!(composer.move_vertical(-1, 40));
+        assert_eq!(composer.cursor_position(40), (2, 4));
+        assert!(composer.move_vertical(-1, 40));
+        assert_eq!(composer.cursor, 5);
+        assert_eq!(composer.cursor_position(40), (1, 0), "空行截到行首");
+        assert!(composer.move_vertical(-1, 40));
+        assert_eq!(composer.cursor, 3);
+        assert_eq!(composer.cursor_position(40), (0, 3));
+        assert!(!composer.move_vertical(-1, 40));
+    }
+
     #[test]
     fn composer_line_with_caret_follows_the_cursor() {
         let mut composer = Composer::default();

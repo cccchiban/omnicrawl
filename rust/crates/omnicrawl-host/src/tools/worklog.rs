@@ -261,7 +261,7 @@ impl WorklogBase {
     /// 遍历工作日志里的 Markdown 文件，返回 `(绝对路径, 根目录相对路径)`。
     ///
     /// 只做路径发现，不读文件内容；列表与搜索各自决定读多少。
-    fn scan_note_files(&self) -> Vec<(PathBuf, String)> {
+    pub(crate) fn scan_note_files(&self) -> Vec<(PathBuf, String)> {
         let root = resolve_lenient(&self.root);
         if !root.is_dir() {
             return Vec::new();
@@ -504,7 +504,10 @@ impl WorklogBase {
         })?;
         self.refresh_index()?;
         self.record_change();
-        self.meta_for(&target)
+        let meta = self.meta_for(&target)?;
+        // 旧向量条目立即失效：新正文由后续同步或下一次检索按文件戳重建。
+        super::worklog_vector::invalidate_entry(&self.root, &meta.rel_path);
+        Ok(meta)
     }
 
     /// 向已有笔记追加正文（只更新 `updated`）。
@@ -551,6 +554,7 @@ impl WorklogBase {
         })?;
         self.refresh_index()?;
         self.record_change();
+        super::worklog_vector::invalidate_entry(&self.root, &meta.rel_path);
         Ok(meta)
     }
 
@@ -567,6 +571,13 @@ impl WorklogBase {
             match fs::remove_file(&path) {
                 Ok(()) => removed.push(rel_path),
                 Err(error) => failures.push(format!("{}：{}", rel_path, python_os_error(&error))),
+            }
+        }
+        if failures.is_empty() {
+            super::worklog_vector::clear_index(&self.root);
+        } else {
+            for rel_path in &removed {
+                super::worklog_vector::invalidate_entry(&self.root, rel_path);
             }
         }
         if !failures.is_empty() {
@@ -723,7 +734,7 @@ fn limit(max_results: i64, maximum: i64) -> usize {
     std::cmp::max(1, std::cmp::min(max_results, maximum)) as usize
 }
 
-fn matches_filters(
+pub(crate) fn matches_filters(
     note: &NoteMeta,
     project: Option<&str>,
     note_type: Option<&str>,
@@ -800,7 +811,7 @@ fn read_note_frontmatter(path: &Path) -> Option<Map<String, Value>> {
     Some(meta)
 }
 
-fn parse_frontmatter(text: &str) -> (Map<String, Value>, String, Vec<(String, Value)>) {
+pub(crate) fn parse_frontmatter(text: &str) -> (Map<String, Value>, String, Vec<(String, Value)>) {
     if !text.starts_with("---\n") {
         return (Map::new(), text.to_string(), Vec::new());
     }
@@ -1008,7 +1019,7 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-fn meta_from_dict(rel_path: &str, meta: &Map<String, Value>) -> NoteMeta {
+pub(crate) fn meta_from_dict(rel_path: &str, meta: &Map<String, Value>) -> NoteMeta {
     let field = |key: &str| match meta.get(key) {
         Some(value) if truthy(value) => scalar_text(value),
         _ => String::new(),
@@ -1049,7 +1060,7 @@ fn meta_tags(value: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-fn make_snippet(body: &str, terms: &[String]) -> String {
+pub(crate) fn make_snippet(body: &str, terms: &[String]) -> String {
     if body.trim().is_empty() {
         return String::new();
     }
@@ -1167,23 +1178,51 @@ pub fn worklog_search(
     let note_type = optional_text(arguments, "type");
     let status = optional_text(arguments, "status");
     let max_results = read_limited_int(arguments, "max_results", 10, MAX_SEARCH_RESULTS);
-    // 重排开启时先取更宽的一池候选：本地排序只用于挑池子，最终顺序由 [memory_rerank] 决定。
+    // 重排开启时，向量与本地召回都先取更宽的候选池。
     let pooling = embedding.rerank_active();
     let pool = if pooling {
         max_results.max(RERANK_POOL_LIMIT as i64)
     } else {
         max_results
     };
-    let mut hits = base.search(
-        &query,
-        project.as_deref(),
-        tags.as_deref(),
-        note_type.as_deref(),
-        status.as_deref(),
-        pool,
-    )?;
-    if pooling {
-        // 第二阶段精排：重排序模型逐条打分。
+    let mut hits = if embedding.active() && !embedding.cooling_down() {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
+            .collect();
+        match super::worklog_vector::semantic_search(
+            base,
+            embedding,
+            &query,
+            &terms,
+            project.as_deref(),
+            tags.as_deref(),
+            note_type.as_deref(),
+            status.as_deref(),
+            pool as usize,
+        ) {
+            // 与 memory_store::search 同序：向量召回可用就直接采用其结果，不再全文扫描。
+            Some(vector_hits) => vector_hits,
+            None => base.search(
+                &query,
+                project.as_deref(),
+                tags.as_deref(),
+                note_type.as_deref(),
+                status.as_deref(),
+                pool,
+            )?,
+        }
+    } else {
+        base.search(
+            &query,
+            project.as_deref(),
+            tags.as_deref(),
+            note_type.as_deref(),
+            status.as_deref(),
+            pool,
+        )?
+    };
+    if pooling && !embedding.rerank_cooling_down() {
         let texts: Vec<String> = hits.iter().map(rerank_candidate_text).collect();
         if let Some(scored) = rerank_scores(embedding, &query, &texts) {
             let order: Vec<usize> = scored.into_iter().map(|(index, _)| index).collect();
@@ -1424,10 +1463,22 @@ pub fn worklog_dispatch(
     match action.as_str() {
         "search" => worklog_search(base, embedding, arguments),
         "read" => worklog_read(base, arguments),
-        "write" => worklog_write(base, arguments),
-        "append" => worklog_append(base, arguments),
+        "write" => {
+            let outcome = worklog_write(base, arguments)?;
+            super::worklog_vector::sync_vectors(base, embedding);
+            Ok(outcome)
+        }
+        "append" => {
+            let outcome = worklog_append(base, arguments)?;
+            super::worklog_vector::sync_vectors(base, embedding);
+            Ok(outcome)
+        }
         "list" => worklog_list(base, arguments),
-        "delete" => worklog_delete(base, arguments),
+        "delete" => {
+            let outcome = worklog_delete(base, arguments)?;
+            super::worklog_vector::sync_vectors(base, embedding);
+            Ok(outcome)
+        }
         _ => Err(ToolError::new("未知工作日志操作。")),
     }
 }

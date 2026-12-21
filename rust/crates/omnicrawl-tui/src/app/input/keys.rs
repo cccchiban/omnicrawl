@@ -99,16 +99,9 @@ impl App {
             KeyCode::Right => self.state.composer.move_right(),
             KeyCode::Home => self.state.composer.move_home(),
             KeyCode::End => self.state.composer.move_end(),
-            // 上下键最后才轮到输入框的历史回看：待决面板、`/sessions` 菜单与命令候选
-            // 都已在上方吃掉它们，这里只服务「输入框」——没有历史（或下键时未在浏览）
-            // 就退回原来的会话滚动（对映 Python `Composer.on_key` 的 `navigate_history`
-            // 失败回退分支）。
-            KeyCode::Up if !self.state.composer.navigate_history(-1) => {
-                self.state.scroll_by(-SCROLL_STEP)
-            }
-            KeyCode::Down if !self.state.composer.navigate_history(1) => {
-                self.state.scroll_by(SCROLL_STEP)
-            }
+            // 上下键：先在多行输入内按显示行移动，顶/尾行或单行再走历史，未消费才滚动。
+            KeyCode::Up if !self.composer_up_down(-1) => self.state.scroll_by(-SCROLL_STEP),
+            KeyCode::Down if !self.composer_up_down(1) => self.state.scroll_by(SCROLL_STEP),
             KeyCode::PageUp => self.state.scroll_by(-PAGE_STEP),
             KeyCode::PageDown => self.state.scroll_by(PAGE_STEP),
             _ => {}
@@ -332,11 +325,9 @@ impl App {
                         }
                         true
                     }
-                    // 没有选项可服务（自由输入型提问）时，上下键轮到输入框的历史回看：
-                    // 提问作答复用同一个输入框，回看规则与常态一致（对映 Python
-                    // `Composer.on_key` 在 `option_navigation` 为假时继续走 `navigate_history`）。
-                    KeyCode::Up if self.state.composer.navigate_history(-1) => true,
-                    KeyCode::Down if self.state.composer.navigate_history(1) => true,
+                    // 自由输入型提问复用输入框：上下键同样先走框内显示行再回看历史。
+                    KeyCode::Up if self.composer_up_down(-1) => true,
+                    KeyCode::Down if self.composer_up_down(1) => true,
                     _ => {
                         // 自由输入型提问复用输入框，其余按键继续交给它编辑。
                         self.edit_composer(key, ctrl);
@@ -362,5 +353,12 @@ impl App {
             KeyCode::End => self.state.composer.move_end(),
             _ => {}
         }
+    }
+
+    /// 多行输入先按显示行在框内移动（宽度与渲染/鼠标命中同源），顶/尾行或单行再回看历史。
+    fn composer_up_down(&mut self, direction: isize) -> bool {
+        let width = self.composer_text_rect().width;
+        (width > 0 && self.state.composer.move_vertical(direction, width))
+            || self.state.composer.navigate_history(direction)
     }
 }

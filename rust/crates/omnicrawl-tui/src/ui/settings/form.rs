@@ -380,7 +380,7 @@ const IMAGE_GEN_FIELDS: [FieldSpec; 12] = [
 ];
 
 /// 联网搜索的引擎候选（文案 = 取值，都是引擎名；清单来自配置域）。
-const WEB_SEARCH_ENGINE_OPTIONS: [(&str, &str); 13] = [
+const WEB_SEARCH_ENGINE_OPTIONS: [(&str, &str); 14] = [
     ("duckduckgo", "duckduckgo"),
     ("github", "github"),
     ("arxiv", "arxiv"),
@@ -394,6 +394,7 @@ const WEB_SEARCH_ENGINE_OPTIONS: [(&str, &str); 13] = [
     ("grok", "grok"),
     ("keenable", "keenable"),
     ("mixed", "mixed"),
+    ("负载均衡", "balanced"),
 ];
 
 /// 联网搜索页的字段；顺序与 `app.rs` 读值时的下标一一对应。
@@ -682,6 +683,11 @@ impl FormState {
     /// 直接把焦点移到第 N 个字段（鼠标点击用）；越界或该字段隐藏时不动。
     pub fn set_focused(&mut self, index: usize) {
         if index < self.specs().len() && self.field_visible(index) {
+            // 换字段等同 `move_focus`：丢掉旧字段的输入缓冲，凭据明文不会跟着焦点
+            // 跳到另一行、也不会被回车提交进另一行。
+            if self.focused != index {
+                self.input = None;
+            }
             self.focused = index;
         }
     }
@@ -787,23 +793,21 @@ impl FormState {
     /// 凭据字段提交空缓冲等于「没改」：草稿保持原值（掩码），要删掉已存凭据按 `Del`
     /// （见 [`Self::clear_secret`]），免得进了输入态随手回车就把密钥抹掉。
     pub fn input_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Enter => {
+                self.commit_input();
+                return;
+            }
+            KeyCode::Esc => {
+                self.cancel_input();
+                return;
+            }
+            _ => {}
+        }
         let Some(composer) = self.input.as_mut() else {
             return;
         };
         match key {
-            KeyCode::Enter => {
-                let text = composer.take();
-                self.input = None;
-                let secret = matches!(
-                    self.field(self.focused).map(|spec| spec.kind),
-                    Some(FieldKind::Secret)
-                );
-                if secret && text.trim().is_empty() {
-                    return;
-                }
-                self.set_value(self.focused, FieldValue::Text(text));
-            }
-            KeyCode::Esc => self.input = None,
             KeyCode::Char(character) => composer.insert(&character.to_string()),
             KeyCode::Backspace => composer.backspace(),
             KeyCode::Delete => composer.delete(),
@@ -813,6 +817,33 @@ impl FormState {
             KeyCode::End => composer.move_end(),
             _ => {}
         }
+    }
+
+    /// 把正在编辑的缓冲按 `Enter` 的规则落进当前字段并退出输入态。
+    ///
+    /// 保存（`Ctrl+S`）前也要调一次：用户填完新值常常直接按 `Ctrl+S` 而不再按回车，
+    /// 不落缓冲就会读到旧草稿（已配凭据是掩码）——新输入的明文被静默丢弃、保存像是
+    /// 没生效，且输入态连同明文继续挂在字段行上。返回 `true` 表示值确实被改写；
+    /// 凭据字段交空缓冲仍算「没改」，只退出输入态。
+    pub fn commit_input(&mut self) -> bool {
+        let Some(mut composer) = self.input.take() else {
+            return false;
+        };
+        let text = composer.take();
+        let secret = matches!(
+            self.field(self.focused).map(|spec| spec.kind),
+            Some(FieldKind::Secret)
+        );
+        if secret && text.trim().is_empty() {
+            return false;
+        }
+        self.set_value(self.focused, FieldValue::Text(text));
+        true
+    }
+
+    /// 放弃正在进行的编辑：丢掉缓冲，草稿保持原值。
+    pub fn cancel_input(&mut self) {
+        self.input = None;
     }
 
     /// 清除第 N 个凭据字段的草稿：清空即「删掉磁盘上的这把凭据」。

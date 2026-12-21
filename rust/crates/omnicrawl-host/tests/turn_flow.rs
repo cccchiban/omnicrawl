@@ -566,7 +566,10 @@ impl omnicrawl_host::tools::KeywordClient for FixedKeywords {
 fn skill_suggestion_appends_its_own_line_to_the_user_text() {
     let (client, recorder, pipe) = kernel();
     let root = workspace("suggest-skills");
-    let skill_suggest = omnicrawl_host::tools::SuggestOptions { enabled: true };
+    let skill_suggest = omnicrawl_host::tools::SuggestOptions {
+        enabled: true,
+        ..Default::default()
+    };
     let options = RunnerOptions {
         workspace_root: root.clone(),
         model: model(),

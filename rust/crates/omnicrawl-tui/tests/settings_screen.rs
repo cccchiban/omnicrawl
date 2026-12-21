@@ -13,7 +13,7 @@ use omnicrawl_tui::ui::settings::render::helpers::left_column_width;
 use omnicrawl_tui::ui::settings::{
     BackgroundValues, ChannelRow, DecisionRow, DecisionSwitchRow, DropdownField, FieldValue, Focus,
     FormKind, HitAction, WorklogRow, MemoryRow, ModelParamRow, Pane, SettingsChange,
-    SettingsEvent, SettingsState, SettingsValues, SubagentRow, ToolSwitchRow, VisionModelRef,
+    SettingsEvent, SettingsState, SettingsValues, SubagentRow, ToolSwitchRow, TtsValues, VisionModelRef,
 };
 
 const WIDTH: u16 = 100;
@@ -1177,7 +1177,7 @@ fn expanded_dropdown_overlay_covers_the_rows_beneath_it() {
     assert!(line.contains("duckduckgo"), "高亮行是候选本身：{line}");
     assert!(!line.contains("API Key"), "高亮行不许有残留：{line}");
 
-    // 候选比浮层高时靠滚动看全：末项是综合搜索，游标走到最后也要能画出来。
+    // 候选比浮层高时靠滚动看全：末项是负载均衡，游标走到最后也要能画出来。
     let labels: Vec<String> = state
         .dropdown_options()
         .into_iter()
@@ -1187,12 +1187,16 @@ fn expanded_dropdown_overlay_covers_the_rows_beneath_it() {
         labels.iter().any(|label| label == "mixed"),
         "综合搜索也要在候选里：{labels:?}"
     );
+    assert!(
+        labels.iter().any(|label| label == "负载均衡"),
+        "负载均衡也要在候选里：{labels:?}"
+    );
     for _ in 1..labels.len() {
         state.handle_key(KeyCode::Down);
     }
     let tail = text(&draw(&state, WIDTH, HEIGHT));
     assert!(
-        tail.contains("mixed"),
+        tail.contains("负载均衡"),
         "游标移到最后一项时它必须可见：{tail}"
     );
 
@@ -1356,12 +1360,13 @@ fn skills_management_renders_resident_selector_and_mouse_options() {
     let buffer = draw(&state, WIDTH, HEIGHT);
     let screen = text(&buffer);
     assert!(screen.contains("skills管理"));
+    assert!(screen.contains("建议模型：跟随主模型"));
     assert!(screen.contains("常驻 Skill：无"));
     assert!(screen.contains("sample-skill"));
     let mut resident_hit = None;
     for y in 0..HEIGHT {
         for x in LEFT_COLUMN_WIDTH..WIDTH {
-            if state.hit_at(x, y) == Some(HitAction::PaneRow(1)) {
+            if state.hit_at(x, y) == Some(HitAction::PaneRow(2)) {
                 resident_hit = Some((x, y));
                 break;
             }
@@ -1369,7 +1374,7 @@ fn skills_management_renders_resident_selector_and_mouse_options() {
     }
     let (x, y) = resident_hit.expect("常驻行的鼠标命中区");
     state.click(state.hit_at(x, y).unwrap());
-    state.click(HitAction::PaneRow(1));
+    state.click(HitAction::PaneRow(2));
     assert_eq!(state.dropdown().unwrap().field, DropdownField::ResidentSkill);
     let buffer = draw(&state, WIDTH, HEIGHT);
     let overlay = text(&buffer);
@@ -1422,4 +1427,43 @@ fn background_page_renders_both_switches() {
     assert!(screen.contains("常驻后台"), "{screen}");
     assert!(screen.contains("开机自启动"), "{screen}");
     assert!(screen.contains("已关闭"), "默认两项都关闭：{screen}");
+}
+
+/// TTS 页「服务商 provider」行与普通选择项同为 sRGB 纯白（不能是会被终端画灰的 ANSI white），
+/// 且页内不再出现额外的「保存」按钮行。
+#[test]
+fn tts_provider_row_uses_normal_selectable_color_without_extra_save_row() {
+    let mut state = SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows()).with_tts(TtsValues::default()),
+    );
+    state.select_key("tts");
+    state.handle_key(KeyCode::Enter);
+    let buffer = draw(&state, WIDTH, HEIGHT);
+    let right = text_of(&buffer, LEFT_COLUMN_WIDTH, WIDTH);
+    assert!(
+        !right.lines().any(|line| line.trim_start().starts_with("保存")),
+        "TTS 页不应再有额外保存行：{right}"
+    );
+    let mut checked = 0;
+    for (y, line) in text_of(&buffer, LEFT_COLUMN_WIDTH, WIDTH)
+        .lines()
+        .enumerate()
+    {
+        if !line.contains("服务商 provider") && !line.contains("模型 model") {
+            continue;
+        }
+        for x in LEFT_COLUMN_WIDTH..WIDTH {
+            let cell = &buffer[(x, y as u16)];
+            if cell.symbol().trim().is_empty() || matches!(cell.symbol(), "│" | "─" | "›") {
+                continue;
+            }
+            assert_eq!(
+                cell.style().fg,
+                Some(Color::Rgb(255, 255, 255)),
+                "服务商行应与普通选择项同色（纯白）：{line}"
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked >= 2, "服务商与模型两行都应当被检查");
 }

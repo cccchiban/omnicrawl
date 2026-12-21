@@ -228,9 +228,9 @@ try_read_clipboard_image_png`：`CF_DIBV5` / `CF_DIB` → RGBA → PNG），本 
 | `bash` / `powershell` | 已实现 | 显式解释器（Windows 上 Bash 优先 Git Bash）；默认 120 秒超时，正整数 `timeout_seconds`（示例 1800）可覆盖默认与统一工具超时，按调用独立计时，长服务用 `monitor`；超时或停止终止进程树并回收结果，调用后核查副作用、不自动重试；每条输出流最多暂存 8 MiB（超长留首尾），超长采样落盘 |
 | `skill_search` | 已实现 | 按作用域（`all`/`project`/`user`/`enterprise`/`path`）与关键词检索 Skill 索引，只回元数据（`name`、`description`、`scope`、`location`、`score`、`reason`），正文仍用 `read` 打开 `location`；每次调用重扫索引；可选走决策模型重排（`skill_search_rerank`，只对带关键词的检索送审） |
 | `monitor` | 已实现 | `start` / `poll` / `stop` / `list`（含 `status`/`log`/`logs`/`read` 别名）后台命令：内存环形缓冲（1000 条、单条 4000 字符切块）、游标增量轮询、最多 20 个并发任务、进程树回收；任务随宿主关闭与回合取消终止 |
-| `worklog` | 已实现 | 单一入口 `worklog(action=search/read/write/append/list/delete)`，扁平参数按动作校验：Markdown + frontmatter 工作日志：路径安全（拒绝 `..` 与越界）、读写/覆盖/追加、删除并重建索引（`INDEX.md` 与 `README.md` 拒绝删除）、关键词与字段检索、`INDEX.md` 自动维护；`delete` 进入删除行为审查；默认根 `~/.OmniCrawl/worklog` |
+| `worklog` | 已实现 | 单一入口 `worklog(action=search/read/write/append/list/delete)`，扁平参数按动作校验：Markdown + frontmatter 工作日志：路径安全（拒绝 `..` 与越界）、读写/覆盖/追加、删除并重建索引（`INDEX.md` 与 `README.md` 拒绝删除）、按字段过滤、分块向量召回与可选重排、向量不可用时回退关键词检索、`INDEX.md` 自动维护；`delete` 进入删除行为审查；默认根 `~/.OmniCrawl/worklog` |
 | `memory_search` / `memory_read` / `memory_expand_related` / `memory_write` / `memory_delete` | 已实现（按配置进出表） | 按 `scope` 路由到三处记忆目录，读写与删除交给 `omnicrawl-session` 的 `MemoryStore`（`memory_delete` 删文件并摘除索引条目，未知 id 静默跳过）；`memory_enabled` 缺省开启（与 Python `entry.py` 的 `default=True` 一致），未启用的作用域回「X 级记忆系统未启用。」 |
-| `web_search` | 已实现 | 十二引擎：DuckDuckGo / GitHub / arXiv / Hugging Face（抓各自站点的公开搜索页，统一走与 `fetcher` 同款的有头浏览器环境——`omnicrawl-tls` 自研栈的 TLS/HTTP2 指纹与 UA、Client Hints 同源；端点与查询参数逐字对齐、正则解析结果页含 DDG `uddg=` 跳转还原、验证码与 JS 挑战如实报错、网络错误重试）、Tavily / Exa / Firecrawl / AnySearch / TinyFish / DeepSeek / Grok / Keenable（检索接口，Bearer、`x-api-key`、`X-API-Key` 鉴权、缺凭据/鉴权失败如实报错；AnySearch 的 Key 可选，留空按 IP 走匿名额度且请求不带 `Authorization`；TinyFish 走 `GET` 检索接口、Key 必填；Keenable 填不填 Key 都能搜索——填了走 `/v1/search` 按组织限速（10 次/秒、无小时上限），留空走 `/v1/search/public` 并按 IP 限流（1000 次/小时、10 次/秒，与同出口 IP 共享公共池），匿名时请求带 `X-Keenable-Title`）与 `mixed`（混合搜索：并发查询全部可用渠道并按 URL 去重合并，接口型渠道只在配了凭据时参与、AnySearch 始终参与，单路失败如实回报但不影响其余渠道）。引擎与各把 API Key 取 `[web_search]` 段；工具参数里的 `engine` 不生效，改引擎只能改设置 |
+| `web_search` | 已实现 | 十二家单一引擎 + 混合/均衡：DuckDuckGo / GitHub / arXiv / Hugging Face（抓各自站点的公开搜索页，统一走与 `fetcher` 同款的有头浏览器环境——`omnicrawl-tls` 自研栈的 TLS/HTTP2 指纹与 UA、Client Hints 同源；端点与查询参数逐字对齐、正则解析结果页含 DDG `uddg=` 跳转还原、验证码与 JS 挑战如实报错、网络错误重试）、Tavily / Exa / Firecrawl / AnySearch / TinyFish / DeepSeek / Grok / Keenable（检索接口，Bearer、`x-api-key`、`X-API-Key` 鉴权、缺凭据/鉴权失败如实报错；AnySearch 的 Key 可选，留空按 IP 走匿名额度且请求不带 `Authorization`；TinyFish 走 `GET` 检索接口、Key 必填；Keenable 填不填 Key 都能搜索——填了走 `/v1/search` 按组织限速（10 次/秒、无小时上限），留空走 `/v1/search/public` 并按 IP 限流（1000 次/小时、10 次/秒，与同出口 IP 共享公共池），匿名时请求带 `X-Keenable-Title`）与 `mixed`（混合搜索：并发查询全部可用渠道并按 URL 去重合并，接口型渠道只在配了凭据时参与、AnySearch 始终参与，单路失败如实回报但不影响其余渠道）与 `balanced`（负载均衡：复用 `mixed` 的可用渠道集合，按进程内轮转每次只请求一家，失败或空结果按候选顺序回落下一家，不并发全发）。引擎与各把 API Key 取 `[web_search]` 段；工具参数里的 `engine` 不生效，改引擎只能改设置 |
 | `fetcher` | 已实现 | 多 URL 并行抓取、手动跟随 301/302/307/308 与 `<meta refresh>`、内网/本机目标直连、`insecure=true` 跳过证书校验、正文提取（`main` → `article` → `body`，剔除脚本样式）且 HTML5 容错解析 |
 | `windows_window` / `windows_control` / `windows_input` / `windows_clipboard` / `windows_screenshot` | 已实现（**不进主代理工具表**） | 桌面模拟操作由专职 Computer Use 子代理全权负责，主代理只持有 `computer_use` 入口（`prompt` 必填，`inherit_context` 可选、缺省继承父对话）；这五个工具由子代理按白名单（`omnicrawl-cli/src/computer_use.rs` 的 `CHILD_TOOLS`）在自己的子回合里声明。能力：窗口枚举/详情/前台激活、控件 UI Automation（Windows PowerShell，含 `action=tree` 整窗控件树：紧凑缩进文本 + 每节点的可用 pattern、值、勾选态、禁用/离屏，一次看清语义结构）、受约束的 SendInput 键鼠、剪贴板文本读写、桌面/区域/窗口截图（GDI 抓屏 + 缩放 + PNG，>5MiB 继续缩小）并作为视觉附件回模型；会改画面的操作（`windows_input`、`windows_window` 的 activate）另附一张操作后前台窗口截图，`windows_control` 的操作改为回读 `state`（值/勾选态/可用操作），只有显式传 `screenshot=true` 才附图 |
 | `advisor` | 已实现 | 零参数顾问：判定与分支裁剪复用内核 `controllers::advisor`，运行期用独立 LLM Runtime 做单轮无工具补全（系统提示词取自 `templates/advisor_system.md`），返回 plan/correction/stop 指导；只在 `--advisor-model` 给出、或 `[advisor]` 段配置启用时进表 |
@@ -412,10 +412,11 @@ Python 的「工具子进程结束就立刻核对」相当于把这一秒的窗�
 已知差异：
 
 - 鼠标滚轮一格按 3 行推进（Textual 的滚轮步长）；设置面板的点击与悬停已接线（见下文「设置批」）；
-- `rgba(...)` 令牌（用户消息背景）只取 RGB 分量：ratatui 无 alpha 混合，Python 侧由 Textual 与终端底色混合；
+- `rgba(...)` 令牌只取 RGB 分量：ratatui 无 alpha 混合，Python 侧由 Textual 与终端底色混合；
 - `difflib` 等价层自实现（不引入 diff crate）：与 CPython 在 7 组对照用例上 opcodes 逐段一致，未覆盖 `isjunk` / `autojunk` 路径（Python 侧两处均传 `autojunk=False` 且无 junk 函数）；
 - Markdown 渲染为**近似样式映射**：走 `pulldown-cmark` 事件流 + 本项目主题令牌，不复刻 Rich 的 Markdown 主题（各段精确色值、标题色相不同）；代码块已做逐 token 高亮（`rendering/highlight.rs`，色值取 monokai 原值），但分词是手写扫描器、不是 pygments 等价：只覆盖 8 门常见语言（其余语言保持整块灰底），且不处理 f-string 内部表达式、Rust 宏体内部、正则字面量等嵌套分词，未知 token 一律落回纯文本；
 - Markdown 表格使用单线外框、列分隔线和表头分隔线。每格左右各留一格，按终端显示宽度排版，优先收窄长列并折行。空间不足时先去掉内边距，仍放不下时按行逐格显示。`ENABLE_GFM` 未开，因此 `> [!NOTE]` 这类告警框按普通引用渲染。脚注、定义列表、上下标同样未开，按普通文本落盘。
+- Markdown 链接除蓝色下划线外，还把目标地址以 OSC 8 超链接序列写进已渲染的终端缓冲（按列区间注入每行链接文字的首尾格，折行与表格折行各自成段）。终端据此把链接文字当作可点击目标，Pebrel 下 CTRL+左键可直接打开浏览器；`ratatui` 的 `Span` 会过滤控制字符，因此注入发生在缓冲层而非样式文本里。
 - 段内软换行（段内单换行）在两侧都是宽字符（CJK/全角）时**不补空格**：汉字之间本无词距，插一个空格会让中文正文看起来像被拆成两段。Rich 与 CommonMark 都一律补空格，这是本项目相对 Python 侧的一处**有意差异**；中英混排仍保留英文那一侧的空格，硬换行（行尾两个空格或 `\`）仍是真的换行；
 - 列表项与引用块的续行按行首结构前缀做**悬挂缩进**（圆点/序号换成等宽空白、引用竖线照抄），代码块正文不吃这套缩进；
 - **LaTeX 转换层已接入**（`rendering/latex.rs`）：AI 回复与思考在渲染前都走 `latex_to_text`。两处 Unicode 细节与 Python 有出入，且都只作用于启发式判定：裸公式行的 `str.isdigit()` 用 `char::is_numeric()` 近似、`str.isalpha()` 用 `char::is_alphabetic()`，`str.strip()` 用 `str::trim()`；
@@ -423,7 +424,7 @@ Python 的「工具子进程结束就立刻核对」相当于把这一秒的窗�
 - 终端尺寸不做环境变量回退：`shutil.get_terminal_size` 会先读 `COLUMNS`/`LINES`，Rust 直接问终端（`crossterm::terminal::size`），取不到时同样回落 80x24；
 - 欢迎 Logo 动画按「起始时刻 → 经过时间」换算帧号（Python 用 Textual 定时器计次推进）：总帧数（24）与落定时刻（1.2s）一致，首帧是进度 0 的纯乱码帧（Python 首帧为 1/24）；
 - 渲染入口（`src/ui/mod.rs::render`）已是工作台本体：消息流 / 任务清单 / 面板 / 底部单行 HUD / 输入卡与补全菜单各一模块，设置页与文件选择弹层另行接管整屏。
-- **页面版式已按 Python 当前版对齐**（主页面，不含设置屏）：底部单行 HUD（遥测 + 工作区路径；模型与开关改在欢迎 Logo 下方的会话徽标里）、悬浮圆角输入卡（占位文案 `› 输入消息或 / 命令`）、用户消息的 `user：` 标签 + 青色竖条、思考块暗底、无边框工具卡（`●` 状态点 + 缩进正文）与会话流内的运行状态行；设置屏与审批/提问面板沿用原样式。
+- **页面版式已按 Python 当前版对齐**（主页面，不含设置屏）：底部单行 HUD（遥测 + 工作区路径；模型与开关改在欢迎 Logo 下方的会话徽标里）、悬浮圆角输入卡（占位文案 `› 输入消息或 / 命令`）、用户消息的青色 `◆` 与续行细线、思考块暗底、无边框工具卡（`●` 状态点 + 缩进正文）与会话流内的运行状态行；设置屏与审批/提问面板沿用原样式。
 - **工具卡正文与 Python 同一来源**：正文不再用「工具输出拆行」，而是走对映层 `tool_diff::tool_disclosure_body` —— `write_file`/`Edit_file` 从**参数**画出旁注行号 diff（运行中就能看到）且豁免五行折叠，`fetcher` 只留 URL/状态/标题，`read` 与记忆/工作日志类工具正文**为空且不出现提示行**，其余工具原样输出；超宽行按显示宽度**软折行**（对映 Textual 的默认 `text-wrap`，不再截断加 `…`），空行不加缩进（对映 `_indent_body_lines`），**续行保持同一结构缩进**（带旁注行号的正文折行后不落回行首、始终对齐在行号右边），缩略态点卡片不再展开（只提醒示行展开，与 Python `ToolDisclosure.on_click` 一致）。
 - 工具卡的两处非视觉差异：Python 在终态后按 12 块 × 30ms 释放正文（逐行出现的观感），Rust 一次铺满；Python 渲染完会清空 `arguments`/`result_text` 省内存，Rust 保留（展开/收起需要正文源）。
 
@@ -589,13 +590,13 @@ assistant 消息。决策模型可用时由它裁决淘汰，不可用时自动�
 **标题换行**：工具卡标题（`● bash ls -la …`）超宽时**换行**而不是省略号截断，续行缩进到
 参数起始列（`ls` 正下方），参数列表能对齐着读。
 
-**建议独立成块**：`[suggestion] tools` 把「当前请求建议调用tool：…」、`subagents` 把
-「当前请求建议使用子代理：…」、`skills` 把「建议使用skills：…」拼在 user 文本尾部，
-会话区由 `split_suggestion` 把尾部连续的建议行**按行**拆出来，在 `user：` 标签之后各占一块渲染
-（提问正文仍另起行铺开）。
+**用户消息**以青色 `◆` 起行，正文沿用终端前景色。文档路径与图片缩略图紧接正文，点击缩略图打开原图。拖选复制会跳过左侧的菱形和细线，保留正文缩进。
 
-早期版本把多条建议用空格拼成一句挂在标签右侧，三条建议叠起来会挤成一团、读不全；现在每条建议
-从行首起排、用整行宽度（只留一格内边距），内容再多也只是多折几行。
+会话区用 `split_suggestion` 从原始消息末尾拆出 Skill 建议，排在附件之后。名称用 `·` 分隔，优先整项换行，超长单项才按显示列折行。实时消息和历史回放使用同一版式。
+
+![用户消息在 66 列和 39 列下的排版](docs/user-message.png)
+
+预览根据 Ratatui 测试缓冲区绘制，使用示例图片和深色配色。实际字体和 ANSI 颜色由终端决定。
 
 **输入区方框**：任务清单 / 排队预览 / 瞬时提示 / 命令菜单 / 输入本体**共用一个圆角方框**
 （对映 Python `#composer-wrap`），不再裸在屏幕上；运行状态 `⠋ 正在调用 [ ESC ]` 写在方框的
@@ -674,7 +675,7 @@ assistant 消息。决策模型可用时由它裁决淘汰，不可用时自动�
 **已实现**：底部单行 HUD（`上下文占用 ⁕ ↑/↓/† CH% ⁕ t/s ⁕ <工作区名>`，**不带 ` QUE n`**，见下文刻意差异；
 不再轮播、也不显示版本号与模型——模型与开关改在空会话首屏的欢迎 Logo 下方：
 `模型 * THINKING 推理强度 APPROVAL 审批模式 MCP n`，与块字同一段解密动画入场）、
-消息流（用户 `user：` 灰斜标签 + 白色正文 + 左侧青色竖条、思考段暗底灰字斜体并折叠为最新五行、
+消息流（用户 `◆` 与正文同行，续行沿左侧细线对齐、思考段暗底灰字斜体并折叠为最新五行、
 助手正文 `◇` 且**走对映层 Markdown + LaTeX 渲染**（标题/加粗/列表/围栏代码高亮/行内代码青字暗底，
 `$E=mc^2$` 一律先归一成 Unicode；刻意差异：`◇ ` 前缀在渲染后捕到首行行首，Python 是把它拼进
 Markdown 源码，因此 Python 那边「首行就是标题」解析不出来，Rust 这边能）、**底部遥测不再显示 ` QUE n`**
@@ -770,9 +771,10 @@ system prompt（末尾追加 `<active_mode_prompt name="plan">`）与上下文�
 | 会话管理 | 已实现 | 列出当前工作区最近会话（标题 + 条数），`↑↓` 选、`D` **连按两次**确认删除、`R` 刷新、`Esc` 返回。删除走内核 `session.delete`（转录 + 关联 artifact + 索引条目一并移除），**不可逆**；当前会话标 `（当前）` 且拒绝删除，界面先给出原因而不是按了没反应。列表在进入该页时按需读取一次（`session.list`），删除成功后就地摘行并回执，失败原因写在状态行。**列表读取是异步的**：请求发出即返回，响应帧按 id 回填（索引动辄上千条会话，内核还要逐条判定空占位会话，同步往返会把按键到重绘整条链路卡住）；在途时不重复下发，已载入过一次后按键也不再重复读取 |
 | 记忆功能 | 已实现 | 开关；写回 `memory.enabled` 并立刻重建工具表（记忆四件套整组进/出表） |
 | 工具设置 | 已实现 | 首行「工具调用审查」按 `←`/`→` 在 `人工确认`/`自动审查`/`完全自动批准` 三档间循环（写回 `[approval] mode`，并对本会话立即生效）；其余行逐工具启用/关闭（只画工具英文名与 `已启用`/`已关闭`，不带括号说明），写回 config.toml 的 `tools` 段，随即重建宿主工具表（禁用的工具不进声明，模型不可见即不可调） |
-| 联网搜索 | 已实现 | 左栏独立一级项（不再挂在工具设置页里）：`搜索引擎`（duckduckgo / github / arxiv / huggingface / tavily / exa / firecrawl / anysearch / tinyfish / deepseek / grok / keenable / mixed 候选）+ `Tavily API Key` + `Exa API Key` + `Firecrawl API Key` + `AnySearch API Key` + `TinyFish API Key` + `GitHub Token` + `DeepSeek 接口地址` / `DeepSeek API Key` + `Grok 接口地址` / `Grok API Key` / `Grok 模型` + `Keenable API Key`，`Ctrl+S` 写回 `[web_search]` 段并立刻换掉宿主侧搜索运行期，保存后留在本页；凭据只渲染掩码（未配显示 `（未配置）`），**保持掩码＝不改动**，选中凭据行按 `Del` 清空后 `Ctrl+S` 即删除磁盘上的该把凭据（`mixed` 随之不再请求这个渠道），刚录入的明文在保存回填时立即换回掩码 |
+| 联网搜索 | 已实现 | 左栏独立一级项（不再挂在工具设置页里）：`搜索引擎`（duckduckgo / github / arxiv / huggingface / tavily / exa / firecrawl / anysearch / tinyfish / deepseek / grok / keenable / mixed / balanced 候选；`balanced` 为多引擎负载均衡，复用 `mixed` 的可用渠道按进程内轮转每次只请求一家，失败顺序回落）+ `Tavily API Key` + `Exa API Key` + `Firecrawl API Key` + `AnySearch API Key` + `TinyFish API Key` + `GitHub Token` + `DeepSeek 接口地址` / `DeepSeek API Key` + `Grok 接口地址` / `Grok API Key` / `Grok 模型` + `Keenable API Key`，`Ctrl+S` 写回 `[web_search]` 段并立刻换掉宿主侧搜索运行期，保存后留在本页；凭据只渲染掩码（未配显示 `（未配置）`），**保持掩码＝不改动**，选中凭据行按 `Del` 清空后 `Ctrl+S` 即删除磁盘上的该把凭据（`mixed` 与 `balanced` 随之不再请求这个渠道），刚录入的明文在保存回填时立即换回掩码 |
 | 抓取引擎 | 已实现（Rust 专有） | 左栏独立一级项「抓取引擎」：`抓取引擎` 候选（`local（本地直连）` / `tavily` / `exa` / `firecrawl` / `anysearch` / `tinyfish` / `deepseek` / `balanced（多引擎负载均衡）`）+ `接口失败时回落本地` 开关，`Ctrl+S` 写回 `[fetcher]` 段并立刻换掉宿主侧 `fetcher` 运行期（保存后留在本页）。本页不存凭据：抓取接口与联网搜索打的是同一批服务，API Key 仍填在「联网搜索」页，避免同一把 Key 在两页各存一份；`balanced` 只轮转有凭据的引擎，`anysearch` 无 Key 也参与（匿名额度）；回落默认开启——抓取按次计费，一次额度耗尽不该让整次抓取失败 |
-| 结构化决策模型 | 已实现（Rust 专有） | 决策渠道列表 + 单条决策渠道表单（渠道名称 / 请求方式 / Base URL 或 Account ID / **API Key** / 模型 ID / 失败重试次数 / 启用），键位与「模型渠道」页一致：列表 `↑↓` 选、`Enter` 编辑、`N` 新建（草稿在 `Ctrl+S` 前不落列表）、`D` 删除（至少留一条）；表单 `↑↓`/`Tab` 换字段、`Enter` 文本字段进输入态 / 「请求方式」展开候选 / 开关就地翻转、`Ctrl+S` 保存、`Esc` 丢弃。保存走 `save_decision_model_configuration` 写 `decision_models.toml`（默认一条 Jev 渠道：`https://api.typesafe.ai` + `jev-latest`），密钥同样只渲染掩码且**留空＝不改动**。「请求方式」候选与配置域 `DECISION_MODES` 同源，四项：`jev`（官方 TypeSafe System One 接口，`POST {base_url}/v1/systemone`）、`onejev`（同一形状的本机自部署，回环地址走管道）、`chat_completions`（OpenAI 兼容，`POST {base_url}/chat/completions`，`base_url` 按 OpenAI 兼容口径填到 `/v1`，`state` + `questions` 作为 user 消息发出并从返回内容里解析 `answers`）与 `cloudflare_workers_ai`（Cloudflare Workers AI 上的决策模型：请求形状与 `jev` 一致——`model` + `state` + `questions` 进、顶层 `answers` 出——但**不显示 Base URL**：地址由官方前缀 + 表单里的 `Account ID` 拼成原生 Run 端点 `{account_id}/ai/run`，调用时追加模型 ID，写盘即折算，用户无从填错；模型名形如 `@cf/cloudflare/clef-flash`，**不要**改用 OpenAI 兼容的 `/ai/v1/chat/completions`，那条路径只服务文本生成模型）。**本页只提供配置与接入点**：决策渠道不推给内核（`initialize` 没有对映字段），接入方按 `decide_url()` / `resolve_api_key()` / `active_channel()` 取用；请求的构造与发送留给后续功能。**下方「功能开关」分区**（渠道列表之后）：`↑↓` 选行、`←`/`→`/`Enter`/空格 就地切换（选中即保存，写 `[features]` 段，不写 `Ctrl+S`）；当前五项，均默认关闭：`tool_call_review`（工具调用审查使用决策模型）开启后 `approval.mode = review` 的审查请求改走决策模型（见 `omnicrawl-host/src/review.rs` 的 `ReviewChannel`），开关变更即时重建审查运行期；`skill_search_rerank`（Skill 检索使用决策模型排序）开启后检索先取更宽候选池（最多 20 条），由决策模型按置信度排序，最多返回 10 条，决策服务不可用时回退本地排序（见 `omnicrawl-host/src/tools/decision_search.rs`；Skill 检索只在带关键词时送审，按作用域列出全部不送）；`web_search_rerank`（联网搜索使用决策模型重排序）开启后每一路渠道结果单独重排序：名次由两路加权得出——搜索原始排序与决策模型的综合置信度（是否相关 → 相关程度 → 是否符合提问目的，三级相乘），判定一个网站一个请求并发发出，每路保留前 5 条；`engine=mixed` 时总量随渠道数增长（N 路 × 5 条），无固定总量上限，只有显式 `max_results` 才收窄；某个站点判定失败按已判定站点的均值参与，全部失败或决策服务不可用时回退到「搜索原始排序加权」，搜索不会失败（见 `omnicrawl-host/src/tools/web_rank.rs`），开关变更重建工具表；`ask_user_custody`（提问由决策模型自动作答）开启后 `ask_user` 带选项的提问不再弹面板，而是把提问正文、你本回合的请求与本回合已有的顾问答复交给决策模型选一项，选中即作答并在会话流里留一条可见提示；候选项末尾固定带一项「我有自己的想法...」，需要你自己填写答案时决策模型会选它，提问退回面板由你选或输入自己的回答；没有选项的提问照旧交给你，决策服务不可用时回退人工提问（见 `omnicrawl-host/src/tools/decision_choice.rs`），开关变更即时重建托管运行期；`tool_call_prune`（旧一轮工具调用按需淘汰）开启后「刚变老」的那批调用交决策模型裁决，判为无用的整组移出上下文，最新一批永远保留，裁决不可用时全部保留原文（见 `omnicrawl-host/src/tools/decision_prune.rs`），开关变更重建淘汰运行期并把新的能力声明下发给内核；「提问建议」页（`[suggestion] skills`，默认关）上方一个建议开关、下方一个 Skills 列表：开关选中即写盘并重建建议运行期；列表列出本机已索引的 Skill（名称 + 作用域），`↑↓` 选、`Enter` 打开描述详情（一次显示四行，`↑↓`/滚轮翻看，`Esc` 回列表）。建议本身是你每发一条新提问时，宿主先由主模型识别「技能词」（`suggestion_keywords_system.md`，思考强度固定 low，最多 6 词），再用本地 BM25 检索 Skill 索引（名称 + 描述 + 正文），命中的前三个拼成「建议使用skills：…」注入提问尾部；关键词识别不可用时退化为整句检索，失败一律 fail-open（见 `omnicrawl-host/src/tools/suggestion.rs`） |
+| 结构化决策模型 | 已实现（Rust 专有） | 决策渠道列表 + 单条决策渠道表单（渠道名称 / 请求方式 / Base URL 或 Account ID / **API Key** / 模型 ID / 失败重试次数 / 启用），键位与「模型渠道」页一致：列表 `↑↓` 选、`Enter` 编辑、`N` 新建（草稿在 `Ctrl+S` 前不落列表）、`D` 删除（至少留一条）；表单 `↑↓`/`Tab` 换字段、`Enter` 文本字段进输入态 / 「请求方式」展开候选 / 开关就地翻转、`Ctrl+S` 保存、`Esc` 丢弃。保存走 `save_decision_model_configuration` 写 `decision_models.toml`（默认一条 Jev 渠道：`https://api.typesafe.ai` + `jev-latest`），密钥同样只渲染掩码且**留空＝不改动**。「请求方式」候选与配置域 `DECISION_MODES` 同源，四项：`jev`（官方 TypeSafe System One 接口，`POST {base_url}/v1/systemone`）、`onejev`（同一形状的本机自部署，回环地址走管道）、`chat_completions`（OpenAI 兼容，`POST {base_url}/chat/completions`，`base_url` 按 OpenAI 兼容口径填到 `/v1`，`state` + `questions` 作为 user 消息发出并从返回内容里解析 `answers`）与 `cloudflare_workers_ai`（Cloudflare Workers AI 上的决策模型：请求形状与 `jev` 一致——`model` + `state` + `questions` 进、顶层 `answers` 出——但**不显示 Base URL**：地址由官方前缀 + 表单里的 `Account ID` 拼成原生 Run 端点 `{account_id}/ai/run`，调用时追加模型 ID，写盘即折算，用户无从填错；模型名形如 `@cf/cloudflare/clef-flash`，**不要**改用 OpenAI 兼容的 `/ai/v1/chat/completions`，那条路径只服务文本生成模型）。**本页只提供配置与接入点**：决策渠道不推给内核（`initialize` 没有对映字段），接入方按 `decide_url()` / `resolve_api_key()` / `active_channel()` 取用；请求的构造与发送留给后续功能。**下方「功能开关」分区**（渠道列表之后）：`↑↓` 选行、`←`/`→`/`Enter`/空格 就地切换（选中即保存，写 `[features]` 段，不写 `Ctrl+S`）；当前五项，均默认关闭：`tool_call_review`（工具调用审查使用决策模型）开启后 `approval.mode = review` 的审查请求改走决策模型（见 `omnicrawl-host/src/review.rs` 的 `ReviewChannel`），开关变更即时重建审查运行期；`skill_search_rerank`（Skill 检索使用决策模型排序）开启后检索先取更宽候选池（最多 20 条），由决策模型按置信度排序，最多返回 10 条，决策服务不可用时回退本地排序（见 `omnicrawl-host/src/tools/decision_search.rs`；Skill 检索只在带关键词时送审，按作用域列出全部不送）；`web_search_rerank`（联网搜索使用决策模型重排序）开启后每一路渠道结果单独重排序：名次由两路加权得出——搜索原始排序与决策模型的综合置信度（是否相关 → 相关程度 → 是否符合提问目的，三级相乘），判定一个网站一个请求并发发出，每路保留前 5 条；`engine=mixed` 时总量随渠道数增长（N 路 × 5 条），无固定总量上限，只有显式 `max_results` 才收窄；某个站点判定失败按已判定站点的均值参与，全部失败或决策服务不可用时回退到「搜索原始排序加权」，搜索不会失败（见 `omnicrawl-host/src/tools/web_rank.rs`），开关变更重建工具表；`ask_user_custody`（提问由决策模型自动作答）开启后 `ask_user` 带选项的提问不再弹面板，而是把提问正文、你本回合的请求与本回合已有的顾问答复交给决策模型选一项，选中即作答并在会话流里留一条可见提示；候选项末尾固定带一项「我有自己的想法...」，需要你自己填写答案时决策模型会选它，提问退回面板由你选或输入自己的回答；没有选项的提问照旧交给你，决策服务不可用时回退人工提问（见 `omnicrawl-host/src/tools/decision_choice.rs`），开关变更即时重建托管运行期；`tool_call_prune`（旧一轮工具调用按需淘汰）开启后「刚变老」的那批调用交决策模型裁决，判为无用的整组移出上下文，最新一批永远保留，裁决不可用时全部保留原文（见 `omnicrawl-host/src/tools/decision_prune.rs`），开关变更重建淘汰运行期并把新的能力声明下发给内核。 |
+| skills管理 | 已实现 | 打开「建议 Skill」后，在「建议模型」行按 `Enter` 选择跟随主模型、普通模型或决策模型，选中即保存。每次提问会发送问题、运行环境、时区、Skill 清单及介绍，每份 `SKILL.md` 最多发送前 1000 个字符。下方可多选常驻 Skill，或在列表中按 `Enter` 查看详情。 |
 | 向量模型 | 已实现（Rust 专有） | 顶部两个开关 `启用嵌入模型`（写 `config.toml` 的 `[memory_embedding] enabled`）与 `启用重排序模型`（写 `[memory_rerank] enabled`），`Enter`/空格/`→` 翻转后立刻写盘并重建召回与重排运行期。开关下方分两段：`嵌入模型` 与 `重排序模型`，各是一组两行行式渠道（`› [x] 渠道名 [默认]` + `模型 ID  Base URL`）与单条渠道表单（渠道名称 / Base URL / **API Key** / 模型 ID / 向量维度 / 超时秒数 / 启用；重排渠道不显示「向量维度」）。嵌入渠道走 `POST {base_url}/embeddings` 做第一阶段粗筛召回，重排渠道走 `POST {base_url}/rerank` 做第二阶段精排，各自写 `embedding_models.toml` 的 `[channels.*]` 与 `[rerank_channels.*]`。键位与决策渠道页一致：列表 `↑↓` 选、`Enter`/`→` 编辑渠道、`N` 新建（落在游标所在那一段）、`D` 删除，表单 `↑↓`/`Tab` 换字段、`Enter` 编辑、`Ctrl+S` 保存、`Esc` 丢弃；凭据只渲染掩码且**留空＝不改动** |
 | 顾问设置 / 工具输出压缩 / 消息脱敏 / 持续运转 / 隔离工作区 / 图像生成 / TTS / 视觉 / 子任务设置 / MCP | 已实现 | 各面板的落点与键位见 `src/ui/settings/mod.rs` 的模块注释与各面板实现；MCP 另有一条写端点（`PUT /settings/mcp`）可在运行期重连 |
 
@@ -785,15 +787,16 @@ system prompt（末尾追加 `<active_mode_prompt name="plan">`）与上下文�
 
 TTS 页的行按服务商变：前四行（开关 / 服务商 / 自动播放 / 自动朗读回复）固定，
 后面是当前服务商的接口字段——`接口地址` / `模型` / `音色` / `语气指令` / `API Key`，
-OpenAI 多一行 `语速`，最后是 `保存`（OpenAI 11 行、Gemini 10 行）。`API Key` 行直接填写明文，
-界面只显示掩码、进输入态从空起步（留空＝不改动磁盘原值），保存时写进当前服务商段的 `api_key`。
+OpenAI 多一行 `语速`，DeepSeek 多一行 `传输方式`（OpenAI 10 行、Gemini 9 行、DeepSeek 9 行）。
+TTS 页不再有单独的「保存」行，统一用 `Ctrl+S` 保存（编辑文本行时直接按 `Ctrl+S` 会先提交输入缓冲）。
+`API Key` 行直接填写明文，界面只显示掩码、进输入态从空起步（留空＝不改动磁盘原值），保存时写进当前服务商段的 `api_key`。
 
 面板写 `[tts]`、`[tts_cloud]` 与当前服务商那一段，保存后重建工具表让新配置即时生效。三条约束值得记住：
 
 - 切换 `服务商 provider` 只换界面显示的字段集，**另一家的配置原样保留**；音色候选也跟着换
   （OpenAI 13 个内置名、Gemini 30 个预置名）；
-- `音色` 与 `语速` 用 `←`/`→` 换档，其余字段（含 `API Key`）`Enter` 进输入态编辑，
-  `保存` 行产出一次写盘；密钥留空表示不改动磁盘原值；
+- `音色`、`语速` 与 `传输方式` 用 `←`/`→` 换档，其余字段（含 `API Key`）`Enter` 进输入态编辑；
+  `Ctrl+S` 产出一次写盘（整页唯一保存入口）；密钥留空表示不改动磁盘原值；
 - 「自动朗读回复」与「合成完成后自动播放」互不相干：前者在回合结束时直接朗读助手回复
   （走 `speak_reply`，**不经工具面、不触发审批**），后者只管 `tts_synthesize` 工具合成完的播放。
 
@@ -867,10 +870,8 @@ Provider、协议、基地址、凭据变量名、生成选项（推理强度/�
 - 浮层候选：单击即选中并确认（浮层本来就是为这一次选择展开的），包括渠道表单的内联候选；
 - 悬停：`App::handle_settings_mouse` 只记录动作，加亮在渲染末尾统一涂（按行而不是按格：中文标签
   的续格 `skip` 为真、刷新时会被跳过）；
-- 滚轮：等价于按一次 `↑` / `↓`。落点在左栏就滚一级项列表，落在右栏就滚当前页（焦点随之
-   移过去，后续按键与滚轮都落在同一栏）；候选浮层展开时滚的是候选项。一格最多折算
-   `SCROLL_MAX_STEPS`（3）行。正在编辑文本字段时不接管：那里 `↑`/`↓` 是挪光标，把光标滚走
-   不是预期；提问建议页的 Skill 详情仍然直接滚正文（那段描述比窗口长）。
+- 滚轮每格移动一个选项，刷新后再处理下一格。左栏滚动一级列表，右栏滚动当前页，展开候选时滚动候选列表。
+  编辑文本时滚轮不移动选中项。提问建议页的 Skill 详情直接滚动正文。
 
 **工具执行**：已接入三十个真实执行体（`read` / `read_image` / `image_gen` / `tts_synthesize` /
 `write_file` / `Edit_file` / `bash` / `powershell` / `monitor` / `worklog` /

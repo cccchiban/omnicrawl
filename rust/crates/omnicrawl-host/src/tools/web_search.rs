@@ -10,12 +10,16 @@
 //! （DuckDuckGo + 已配置凭据的接口型引擎，AnySearch 无凭据也参与）；GitHub / arXiv / Hugging Face
 //! 是垂直站点，需在调用时用 `sources` 参数显式点名才会加入。
 //!
+//! `balanced` 是负载均衡：复用 `mixed` 的可用渠道集合与进程内轮转游标，每次只挑选并请求一家；
+//! 选中那家失败（含空结果）时按候选顺序回落到下一家，直到有一家返回结果，绝不并发全发。
+//!
 //! 请求走 [`super::tls_transport::TlsWebTransport`]（omnicrawl-tls 自研栈的浏览器档案），
 //! 与 `fetcher` 同一个「模拟有头浏览器」环境：TLS/HTTP2 指纹与 UA、Client Hints 同源，
 //! 不做手写头拼接——两者对不上反而暴露成非浏览器流量。
 
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -42,7 +46,7 @@ pub const MAX_RESULTS_PER_ENGINE: i64 = 50;
 /// 总条数因此随渠道数增长（渠道数 × 该值），没有固定总量上限。
 pub const MIXED_RESULTS_PER_CHANNEL: i64 = 10;
 /// 支持的全部引擎；清单的唯一来源在配置域（界面候选与配置值归一化读同一张表）。
-pub const SUPPORTED_ENGINES: [&str; 13] = WEB_SEARCH_ENGINES;
+pub const SUPPORTED_ENGINES: [&str; 14] = WEB_SEARCH_ENGINES;
 
 /// 单路排序后每路渠道保留的条数，也是路内最终返回的条数。
 pub use super::web_rank::RERANK_KEEP_PER_CHANNEL;
@@ -51,6 +55,9 @@ const RERANK_CHANNEL_POOL: usize = super::web_rank::RERANK_CHANNEL_POOL;
 
 /// 混合搜索的引擎名（并发多路 + 去重合并）。
 pub const MIXED_ENGINE: &str = omnicrawl_config::features::web_search::MIXED_WEB_SEARCH_ENGINE;
+/// 负载均衡的引擎名（每次轮转只请求一家，失败顺序回落）。
+pub const BALANCED_ENGINE: &str =
+    omnicrawl_config::features::web_search::BALANCED_WEB_SEARCH_ENGINE;
 
 /// 综合搜索默认参与的抓页面渠道：只有无需凭据、面向通用的 DuckDuckGo。
 ///
@@ -172,7 +179,7 @@ pub struct WebSearchOptions {
     pub request_delay_seconds: f64,
     /// `None`：自动检测 Windows 系统代理；`Some("")`：不使用代理；其他为显式地址。
     pub proxy: Option<String>,
-    /// 用哪个引擎（`[web_search] engine`）；配成 `mixed` 即综合搜索。
+    /// 用哪个引擎（`[web_search] engine`）；配成 `mixed` 即综合搜索，配成 `balanced` 即多引擎负载均衡。
     /// 工具参数不能覆盖它：引擎由使用者在设置里决定。
     pub default_engine: String,
     /// Tavily API Key（空串表示未配置）。
@@ -289,6 +296,10 @@ impl WebSearchOptions {
             .copied()
             .find(|candidate| *candidate == engine.as_str())
             .unwrap_or(DEFAULT_ENGINE)
+    }
+
+    fn balanced_candidates(&self) -> Vec<&'static str> {
+        mixed_engines(self, &[])
     }
 }
 
@@ -862,6 +873,10 @@ pub fn web_search(options: &WebSearchOptions, arguments: &Map<String, Value>) ->
         );
     }
 
+    if engine == BALANCED_ENGINE {
+        return balanced_search(options, &query, max_results, language.as_deref());
+    }
+
     if API_ENGINES.contains(&engine.as_str()) {
         return api_search(options, &engine, &query, max_results, language.as_deref());
     }
@@ -949,6 +964,68 @@ fn channel_results(
         return api_results(options, engine, query, max_results);
     }
     page_or_github_results(options, engine, query, language)
+}
+
+/// 负载均衡的轮转游标：进程内计数，不落盘；与抓取引擎的游标相互独立。
+static BALANCED_SEARCH_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+/// 负载均衡搜索：每次按轮转挑一家候选发起请求，成功即返回；失败（含空结果）按候选顺序
+/// 回落到下一家。全程串行，同一时刻至多一家在途，绝不并发全发。
+fn balanced_search(
+    options: &WebSearchOptions,
+    query: &str,
+    max_results: i64,
+    language: Option<&str>,
+) -> ToolOutcome {
+    let mut candidates = options.balanced_candidates();
+    if candidates.is_empty() {
+        return Err(ToolError::new(
+            "负载均衡搜索失败：没有可用的搜索渠道".to_string(),
+        ));
+    }
+    let start = BALANCED_SEARCH_CURSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        % candidates.len();
+    candidates.rotate_left(start);
+    let started = Instant::now();
+    let mut failures: Vec<String> = Vec::new();
+    for engine in candidates {
+        match balanced_engine_results(options, engine, query, max_results, language) {
+            Ok(Some(results)) => {
+                let elapsed = started.elapsed().as_secs_f64();
+                let limit = results.len().min(max_results.max(0) as usize);
+                return Ok(format_results(engine, query, &results[..limit], elapsed));
+            }
+            Ok(None) => failures.push(format!("{engine}：未找到相关搜索结果")),
+            Err(error) => failures.push(failure_note(engine, &error.message)),
+        }
+    }
+    Err(ToolError::new(format!(
+        "负载均衡全部引擎均未返回结果：{}",
+        failures.join("；")
+    )))
+}
+
+/// 单家引擎的一次检索 + 路内排序；`Ok(None)` 表示空结果，交给上层顺序回落。
+fn balanced_engine_results(
+    options: &WebSearchOptions,
+    engine: &str,
+    query: &str,
+    max_results: i64,
+    language: Option<&str>,
+) -> Result<Option<Vec<WebSearchResult>>, ToolError> {
+    let pool = max_results.max(RERANK_CHANNEL_POOL as i64);
+    let results = channel_results(options, engine, query, pool, language)?;
+    if results.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(reranked_channel(
+        options,
+        query,
+        language,
+        results,
+        candidate_text,
+        |result| result.published,
+    )))
 }
 
 /// 混合搜索：并发查询全部可用渠道，按 URL 去重后合并。
@@ -3905,5 +3982,220 @@ mod tests {
             url_key("https://example.com/a/b"),
             url_key("https://example.com/a")
         );
+    }
+
+    /// 负载均衡的选项：走轮转，其他同 route_options。
+    fn balanced_options(transport: Arc<RouteTransport>) -> WebSearchOptions {
+        WebSearchOptions {
+            default_engine: BALANCED_ENGINE.to_string(),
+            ..route_options(transport)
+        }
+    }
+
+    const ANYSEARCH_HIT: &str = r#"{"code":0,"message":"success","data":{"results":[
+        {"title":"甲","url":"https://any.example","snippet":"摘要甲"}
+    ]}}"#;
+
+    /// 轮转游标是进程级静态量：同文件里依赖交替顺序的用例用这把锁串行化。
+    static BALANCED_CURSOR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn balanced_candidates_reuse_mixed_engines_and_filter_invalid_entries() {
+        let bare = WebSearchOptions::default();
+        assert_eq!(
+            bare.balanced_candidates(),
+            vec!["duckduckgo", "anysearch"],
+            "复用综合搜索的可用渠道集合，不含 mixed/balanced 自身"
+        );
+        let configured = WebSearchOptions {
+            tavily_api_key: "tvly-x".to_string(),
+            firecrawl_api_key: "fc-x".to_string(),
+            keenable_api_key: "keen-x".to_string(),
+            ..WebSearchOptions::default()
+        };
+        let candidates = configured.balanced_candidates();
+        assert_eq!(
+            candidates,
+            vec!["duckduckgo", "tavily", "firecrawl", "anysearch", "keenable"]
+        );
+        assert!(
+            candidates
+                .iter()
+                .all(|engine| SUPPORTED_ENGINES.contains(engine)
+                    && *engine != MIXED_ENGINE
+                    && *engine != BALANCED_ENGINE),
+            "候选必须是可独立检索的有效引擎：{candidates:?}"
+        );
+        assert!(
+            !candidates.contains(&"exa") && !candidates.contains(&"tinyfish"),
+            "未配凭据的接口型引擎不参与：{candidates:?}"
+        );
+        // 重复调用不应产生重复候选。
+        let mut sorted = candidates.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), candidates.len());
+    }
+
+    #[test]
+    fn balanced_rotates_one_engine_per_call_and_stops_after_first_success() {
+        let _guard = BALANCED_CURSOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let transport = Arc::new(RouteTransport::new(&[
+            (
+                "duckduckgo.com",
+                r#"<a class="result__a" href="https://a.example">甲</a>"#,
+            ),
+            ("api.anysearch.com", ANYSEARCH_HIT),
+        ]));
+        let options = balanced_options(Arc::clone(&transport));
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let output = web_search(&options, &arguments(json!({"query": "rust"})))
+                .expect("负载均衡应当成功");
+            let normalized = normalize(&output);
+            let source = if normalized.starts_with("来源：duckduckgo｜") {
+                "duckduckgo"
+            } else if normalized.starts_with("来源：anysearch｜") {
+                "anysearch"
+            } else {
+                panic!("输出应标明实际命中的那一家的来源：{normalized}");
+            };
+            let requests = transport.take_requests();
+            assert_eq!(requests.len(), 1, "每次只请求一家，成功即止：{requests:?}");
+            seen.push(source);
+        }
+        // 连续四次覆盖一个完整轮转周期：两家各命中两次，且相邻两次不同。
+        for engine in ["duckduckgo", "anysearch"] {
+            assert_eq!(
+                seen.iter().filter(|item| **item == engine).count(),
+                2,
+                "轮转应当均匀覆盖：{seen:?}"
+            );
+        }
+        for pair in seen.windows(2) {
+            assert_ne!(pair[0], pair[1], "相邻两次应轮转到不同引擎：{seen:?}");
+        }
+    }
+
+    #[test]
+    fn balanced_falls_back_in_order_when_the_picked_engine_fails() {
+        let _guard = BALANCED_CURSOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // 只让 duckduckgo 有路由；anysearch 必然失败。四次调用覆盖两个起点，
+        // 其中从 anysearch 起步的那两次必须先失败再顺序回落到 duckduckgo。
+        let transport = Arc::new(RouteTransport::new(&[(
+            "duckduckgo.com",
+            r#"<a class="result__a" href="https://a.example">甲</a>"#,
+        )]));
+        let options = balanced_options(Arc::clone(&transport));
+        let mut fallback_calls = 0;
+        for _ in 0..4 {
+            let output = web_search(&options, &arguments(json!({"query": "rust"})))
+                .expect("轮到失败的那家时应回落到下一家");
+            assert!(
+                normalize(&output).starts_with("来源：duckduckgo｜"),
+                "{output}"
+            );
+            let requests = transport.take_requests();
+            assert!(
+                requests.len() == 1 || requests.len() == 2,
+                "最多按顺序尝试全部候选：{requests:?}"
+            );
+            if requests.len() == 2 {
+                fallback_calls += 1;
+                assert!(
+                    requests[0].contains("api.anysearch.com")
+                        && requests[1].contains("duckduckgo.com"),
+                    "失败后按候选顺序回落到下一家：{requests:?}"
+                );
+            }
+        }
+        assert_eq!(fallback_calls, 2, "两个起点各触发一次顺序回落");
+    }
+
+    #[test]
+    fn balanced_treats_empty_results_as_failure_and_falls_back() {
+        let _guard = BALANCED_CURSOR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let transport = Arc::new(RouteTransport::new(&[
+            ("duckduckgo.com", EMPTY_PAGE),
+            (
+                "api.anysearch.com",
+                r#"{"code":0,"message":"success","data":{"results":[]}}"#,
+            ),
+        ]));
+        let options = balanced_options(transport);
+        let error = web_search(&options, &arguments(json!({"query": "rust"})))
+            .expect_err("所有候选都没有结果时应当报错");
+        assert!(
+            error.message.starts_with("负载均衡全部引擎均未返回结果："),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("duckduckgo"), "{}", error.message);
+        assert!(error.message.contains("anysearch"), "{}", error.message);
+    }
+
+    /// 记录同时在途请求数的传输桩：所有请求都失败，用来验证回落过程严格串行。
+    struct SerialProbeTransport {
+        active: std::sync::atomic::AtomicUsize,
+        max_active: std::sync::atomic::AtomicUsize,
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl WebTransport for SerialProbeTransport {
+        fn send(&self, request: &WebRequest) -> Result<WebResponse, WebError> {
+            use std::sync::atomic::Ordering;
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(now, Ordering::SeqCst);
+            self.requests
+                .lock()
+                .expect("请求锁")
+                .push(request.url.clone());
+            std::thread::sleep(Duration::from_millis(5));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Err(WebError::new(WebErrorKind::Connect, "串行探针失败"))
+        }
+    }
+
+    #[test]
+    fn balanced_never_requests_all_candidates_concurrently() {
+        let _guard = BALANCED_CURSOR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let transport = Arc::new(SerialProbeTransport {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
+        });
+        let as_transport: Arc<dyn WebTransport> = transport.clone();
+        let options = WebSearchOptions {
+            default_engine: BALANCED_ENGINE.to_string(),
+            transport: as_transport,
+            proxy: Some(String::new()),
+            max_retries: 0,
+            ..WebSearchOptions::default()
+        };
+        let error = web_search(&options, &arguments(json!({"query": "rust"})))
+            .expect_err("全部失败应当报错");
+        assert!(
+            error.message.contains("duckduckgo") && error.message.contains("anysearch"),
+            "失败清单应包含尝试过的候选：{}",
+            error.message
+        );
+        assert_eq!(
+            transport
+                .max_active
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "同一时刻只能有一家在途，禁止并发全发"
+        );
+        let requests = transport.requests.lock().expect("请求锁");
+        assert_eq!(requests.len(), 2, "依次尝试完两个候选就停止：{requests:?}");
+        let ordered = (requests[0].contains("duckduckgo.com")
+            && requests[1].contains("api.anysearch.com"))
+            || (requests[0].contains("api.anysearch.com")
+                && requests[1].contains("duckduckgo.com"));
+        assert!(ordered, "回落顺序必须是候选顺序的轮转：{requests:?}");
     }
 }

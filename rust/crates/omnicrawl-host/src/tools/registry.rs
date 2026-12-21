@@ -293,6 +293,9 @@ impl ToolRegistry {
                 .clone()
                 .unwrap_or_else(worklog::default_root),
         );
+        if options.worklog_enabled && options.search_embedding.active() {
+            super::worklog_vector::prepare_worklog_vectors(&worklog, &options.search_embedding);
+        }
         let memory = MemoryOptions {
             workspace_root: paths.root().to_path_buf(),
             ..options.memory.clone()

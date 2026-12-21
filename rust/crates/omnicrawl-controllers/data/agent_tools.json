@@ -31,7 +31,7 @@
       },
       {
         "name": "web_search",
-        "description": "是什么：在 DuckDuckGo、GitHub、arXiv、Hugging Face、Tavily、Exa、Firecrawl、AnySearch、TinyFish、DeepSeek、Grok 或 Keenable 搜索公开资料；具体走哪个引擎由使用者在设置里选定，配成 mixed 时并发查询多个渠道并去重合并。怎么做：需要发现公开资料时使用；已知 URL 要读页面时用 fetcher；遇验证码或异常流量不继续尝试。Tavily、Exa、Firecrawl、AnySearch、TinyFish、DeepSeek、Grok 与 Keenable 走检索接口，凭据在 [web_search] 段（AnySearch 与 Keenable 可不配，走匿名额度；TinyFish 必配）；其余引擎抓各自站点的公开搜索页，统一走浏览器指纹环境。怎样做：成功返回来源、查询、耗时、数量，以及编号标题、URL 和可选摘要；失败返回文本错误。mixed 的条数：每路取 10 条、总量随渠道数增长（开启决策模型排序时每路保留排序靠前的 5 条），传了 max_results 才收窄总数。引擎不可由参数指定：传 engine 无效，需要换引擎只能改设置。建议：搜索结果是线索，需用 fetcher 获取正文并核实来源。",
+        "description": "是什么：在 DuckDuckGo、GitHub、arXiv、Hugging Face、Tavily、Exa、Firecrawl、AnySearch、TinyFish、DeepSeek、Grok 或 Keenable 搜索公开资料；具体走哪个引擎由使用者在设置里选定，balanced 轮流使用可用渠道，失败或无结果时依次切换，mixed 并发查询多个渠道并去重合并。怎么做：需要发现公开资料时使用；已知 URL 要读页面时用 fetcher；遇验证码或异常流量不继续尝试。Tavily、Exa、Firecrawl、AnySearch、TinyFish、DeepSeek、Grok 与 Keenable 走检索接口，凭据在 [web_search] 段（AnySearch 与 Keenable 可不配，走匿名额度；TinyFish 必配）；其余引擎抓各自站点的公开搜索页，统一走浏览器指纹环境。怎样做：成功返回来源、查询、耗时、数量，以及编号标题、URL 和可选摘要；失败返回文本错误。mixed 的条数：每路取 10 条、总量随渠道数增长（开启决策模型排序时每路保留排序靠前的 5 条），传了 max_results 才收窄总数。引擎不可由参数指定：传 engine 无效，需要换引擎只能改设置。建议：搜索结果是线索，需用 fetcher 获取正文并核实来源。",
         "argument_schema": "{\"query\": \"关键词\", \"max_results\": 20, \"language\": \"zh-CN\"}",
         "requires_confirmation": true,
         "model_output_is_bounded": false,
@@ -103,7 +103,7 @@
       },
       {
         "name": "monitor",
-        "description": "是什么：启动、轮询、列出或停止由 Agent 管理的后台命令。怎么做：需要服务持续运行或观察长命令时使用；短命令直接用 bash/powershell；poll/stop 必须使用 start 返回的 monitor_id。怎样做：start 返回 monitor_id、Shell、状态和下一游标；poll/stop 返回状态、退出码、下一游标和事件，poll 可传 wait_seconds 长轮询（有新输出或任务结束即返回，否则等到超时）；每次 poll 各自按本次传入的 wait_seconds 计时，不沿用上一轮的时长；list 返回任务摘要；失败返回错误文本。建议：start 后用 poll(cursor) 增量读取并保存下一游标；任务会随 Agent 关闭或工作区切换终止，避免依赖长期存活。",
+        "description": "是什么：启动、轮询、列出或停止由 Agent 管理的后台命令。怎么做：需要服务持续运行或观察长命令时使用；短命令直接用 bash/powershell；poll/stop 必须使用 start 返回的 monitor_id。怎样做：start 返回 monitor_id、Shell、状态和下一游标；poll/stop 返回状态、退出码、下一游标和事件，poll 可传 wait_seconds 长轮询（有新输出或任务结束即返回，否则等到超时）；每次 poll 各自按本次传入的 wait_seconds 计时，不沿用上一轮的时长；list 返回任务摘要；失败返回错误文本。建议：start 后用 poll(cursor) 增量读取并保存下一游标；poll 等待结果时，普通任务建议等待 5 分钟（wait_seconds=300），编译类任务建议等待 10 分钟（wait_seconds=600）；任务会随 Agent 关闭或工作区切换终止，避免依赖长期存活。",
         "argument_schema": "{\"action\":\"start\",\"command\":\"python -m http.server\",\"shell\":\"powershell\",\"monitor_id\":\"monitor-...\",\"cursor\":0,\"max_events\":100,\"wait_seconds\":30}",
         "requires_confirmation": true,
         "model_output_is_bounded": false,
@@ -302,7 +302,7 @@
     "subagent": [
       {
         "name": "subagent_run",
-        "description": "是什么：把一个或多个任务交给受限角色的子代理，前台等待或后台运行。怎么做：需要独立探索、规划、实现或验证时使用；多个互不依赖的任务一次派发，各跑各的子回合。怎样做：tasks 数组每项一个任务，最多 8 项，一次调用同批执行；background=false 默认等全部落定返回各任务结果，true 立即返回 batch_id/task_ids，主代理可继续工作，通过 subagent_list 查询结果；后台受 allow_background 控制。建议：prompt 写完整任务；写入型任务优先隔离，无 Git 时使用本地副本，审查后用 subagent_apply_worktree 回写。",
+        "description": "是什么：把一个或多个任务交给受限角色的子代理，前台等待或后台运行。怎么做：需要独立探索、规划、实现或验证时使用；多个互不依赖的任务一次派发，各跑各的子回合。怎样做：tasks 数组每项一个任务，最多 8 项，一次调用同批执行；background=false 默认等全部落定返回各任务结果，true 立即返回 batch_id/task_ids，主代理可继续工作，通过 subagent_list 查询结果；后台受 allow_background 控制。建议：prompt 写完整任务；写入型任务优先隔离，无 Git 时使用本地副本，审查后用 subagent_apply_worktree 回写；background=true 后用 subagent_wait 等待结果，普通任务建议等待 5 分钟，编译类任务建议等待 10 分钟。",
         "argument_schema": "{\"type\": \"object\", \"properties\": {\"tasks\": {\"type\": \"array\", \"minItems\": 1, \"maxItems\": 8, \"items\": {\"type\": \"object\", \"properties\": {\"description\": {\"type\": \"string\", \"minLength\": 1}, \"prompt\": {\"type\": \"string\", \"minLength\": 1}, \"subagent_type\": {\"type\": \"string\", \"enum\": [\"__subagent_types__\"]}, \"context\": {\"type\": \"string\", \"enum\": [\"fresh\", \"fork\"]}, \"thread_id\": {\"type\": \"string\", \"pattern\": \"^thread-[0-9]+$\"}}, \"required\": [\"description\", \"prompt\", \"subagent_type\"], \"additionalProperties\": false}, \"description\": \"要派发的任务；每项各自成子回合，共用同一个批次号。\"}, \"background\": {\"type\": \"boolean\", \"description\": \"false 等待全部落定；true 后台运行并立即返回任务编号，默认 false。\"}}, \"required\": [\"tasks\"], \"additionalProperties\": false}",
         "requires_confirmation": false,
         "model_output_is_bounded": false,
@@ -311,7 +311,7 @@
       },
       {
         "name": "subagent_wait",
-        "description": "是什么：等待后台子代理批次或任务落定，再返回任务快照与论坛欠账。怎么做：后台派发后还要接着处理结果时用；前台已等待返回的调用不需要它。怎样做：batch_id 或 task_id 至少给一个；timeout_seconds 默认 300，范围 1-1800；返回与 subagent_list 同形状，超时会多一个 timed_out=true 标记。建议：先做手头其他事，再 wait；超时后看返回里已完成的任务，别空转重试。",
+        "description": "是什么：等待后台子代理批次或任务落定，再返回任务快照与论坛欠账。怎么做：后台派发后还要接着处理结果时用；前台已等待返回的调用不需要它。怎样做：batch_id 或 task_id 至少给一个；timeout_seconds 默认 300，范围 1-1800；返回与 subagent_list 同形状，超时会多一个 timed_out=true 标记。建议：普通任务建议等待 5 分钟（timeout_seconds=300，默认值），编译类任务建议等待 10 分钟（timeout_seconds=600）；先做手头其他事，再 wait；超时后看返回里已完成的任务，别空转重试。",
         "argument_schema": "{\"type\": \"object\", \"properties\": {\"batch_id\": {\"type\": \"string\", \"minLength\": 1}, \"task_id\": {\"type\": \"string\", \"minLength\": 1}, \"timeout_seconds\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 1800}}, \"additionalProperties\": false}",
         "requires_confirmation": false,
         "model_output_is_bounded": false,

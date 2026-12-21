@@ -14,6 +14,8 @@ pub struct StyledSpan {
     pub text: String,
     /// Rich 风格串；空串表示继承所在文本的基样式。
     pub style: String,
+    /// 链接目标（OSC 8）；普通文本为 `None`。
+    pub link: Option<String>,
 }
 
 /// 对映 `rich.text.Text`：基样式 + 依次追加的分段。
@@ -55,6 +57,19 @@ impl StyledText {
         self.spans.push(StyledSpan {
             text: text.to_string(),
             style: style.to_string(),
+            link: None,
+        });
+    }
+
+    /// 追加一段带链接目标的文本。
+    pub fn push_link(&mut self, text: &str, style: &str, link: Option<&str>) {
+        if text.is_empty() {
+            return;
+        }
+        self.spans.push(StyledSpan {
+            text: text.to_string(),
+            style: style.to_string(),
+            link: link.map(str::to_string),
         });
     }
 
@@ -143,14 +158,14 @@ impl StyledText {
             let mut parts = span.text.split('\n');
             if let Some(first) = parts.next() {
                 if !first.is_empty() {
-                    current.push(first, &span.style);
+                    current.push_link(first, &span.style, span.link.as_deref());
                 }
             }
             for part in parts {
                 lines.push(std::mem::take(&mut current));
                 current = StyledText::with_base_style(&self.base_style);
                 if !part.is_empty() {
-                    current.push(part, &span.style);
+                    current.push_link(part, &span.style, span.link.as_deref());
                 }
             }
         }

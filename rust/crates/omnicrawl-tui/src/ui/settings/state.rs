@@ -114,7 +114,7 @@ pub use tts_page::{
 
 // 行号只被同目录的 `tts.rs` 与 `tests.rs` 读，不进 `state` 的对外名字空间。
 pub(super) use tts_page::{
-    TTS_ROW_AUTO_PLAY, TTS_ROW_ENABLED, TTS_ROW_PROVIDER, TTS_ROW_SAVE, TTS_ROW_SPEAK_REPLIES,
+    TTS_ROW_AUTO_PLAY, TTS_ROW_ENABLED, TTS_ROW_PROVIDER, TTS_ROW_SPEAK_REPLIES,
     TTS_ROW_SPEED, TTS_ROW_TRANSPORT, TTS_ROW_VOICE,
 };
 // 只有 `tests.rs` 读这两行，非测试构建下不引入。
@@ -167,9 +167,6 @@ pub enum Focus {
     /// 右侧二级面板。
     Pane,
 }
-
-/// 一格滚轮最多折算多少行：长列表里一次猛滚不该跳过整屏内容。
-pub const SCROLL_MAX_STEPS: usize = 3;
 
 /// 右侧当前挂载的二级面板。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,6 +636,10 @@ pub struct SettingsValues {
     pub decision_local: DecisionLocalValues,
     /// 提问建议页的开关初值（`[suggestion] skills`）。
     pub suggestion_enabled: bool,
+    /// 提问建议页的建议模型类型（`main` / `model` / `decision_model`）。
+    pub suggestion_model_kind: String,
+    /// 提问建议页的建议模型 key（模型渠道或决策渠道 key）。
+    pub suggestion_model_key: String,
     /// 提问建议页下方列表里的 Skill（本机已索引的那些）。
     pub suggestion_skills: Vec<SuggestionSkillRow>,
     /// 常驻 Skill 名称（可多选，按注入顺序）。
@@ -732,6 +733,9 @@ impl SettingsValues {
             decision_switches: Vec::new(),
             decision_local: DecisionLocalValues::default(),
             suggestion_enabled: false,
+            suggestion_model_kind:
+                omnicrawl_config::features::suggestion::SUGGESTION_MODEL_KIND_MAIN.to_string(),
+            suggestion_model_key: String::new(),
             suggestion_skills: Vec::new(),
             resident_skills: Vec::new(),
             memory_enabled: false,
@@ -807,6 +811,17 @@ impl SettingsValues {
     pub fn with_suggestion(mut self, enabled: bool, skills: Vec<SuggestionSkillRow>) -> Self {
         self.suggestion_enabled = enabled;
         self.suggestion_skills = skills;
+        self
+    }
+
+    /// 覆盖提问建议页的建议模型选择。
+    pub fn with_suggestion_model(mut self, kind: &str, key: &str) -> Self {
+        self.suggestion_model_kind = if kind.trim().is_empty() {
+            omnicrawl_config::features::suggestion::SUGGESTION_MODEL_KIND_MAIN.to_string()
+        } else {
+            kind.trim().to_string()
+        };
+        self.suggestion_model_key = key.trim().to_string();
         self
     }
 
@@ -972,6 +987,8 @@ pub enum DropdownField {
     /// 视觉页的「A 添加视觉模型」候选（渠道列表）。
     VisionAdd,
     ResidentSkill,
+    /// 提问建议页的「建议模型」候选（主模型 / 模型渠道 / 决策渠道）。
+    SuggestionModel,
     /// 子任务设置页某个子代理角色的模型覆盖候选。
     SubagentModel,
 }
@@ -1051,6 +1068,8 @@ pub enum SettingsChange {
     DecisionSwitch { key: String, enabled: bool },
     /// 提问建议页的开关（写回 `config.toml` 的 `[suggestion] skills`）。
     SuggestionSwitch { enabled: bool },
+    /// 提问建议页的建议模型（写回 `[suggestion] model_kind/model_key`）。
+    SuggestionModel { kind: String, key: String },
     /// 常驻 Skill 列表（写回 `[skills] resident_skills`；空列表＝不常驻）。
     ResidentSkills { names: Vec<String> },
     /// 决策模型页的自部署分区：写尺寸/设备、准备环境、下载/删除尺寸、切渠道、启停服务。
@@ -1111,7 +1130,7 @@ const VISION_HINT: &str =
 const MODEL_LIST_HINT: &str =
     "↑↓ 选择渠道或参数  Enter/→/空格 选择或切换  N 新建  D 删除  Esc 返回";
 const MODEL_FORM_HINT: &str = "↑↓/Tab 换字段  Enter 编辑或展开候选  Ctrl+S 保存  Esc 返回列表";
-const TTS_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换  Enter 执行  Ctrl+S 保存  Esc 返回";
+const TTS_HINT: &str = "↑↓ 选择  ←→/Enter/空格 切换或编辑  Ctrl+S 保存  Esc 返回";
 const FORM_HINT: &str = "↑↓/Tab 换字段  Enter 编辑或展开候选  Ctrl+S 保存  Esc 返回";
 /// 工具输出压缩页的提示（模型选择与其余表单页同款，都是两个下拉）。
 const COMPRESSION_HINT: &str = "↑↓/Tab 换字段  Enter 展开候选  Ctrl+S 保存  Esc 返回";
@@ -1341,6 +1360,8 @@ impl SettingsState {
             },
             suggestion: SuggestionState {
                 enabled: values.suggestion_enabled,
+                model_kind: values.suggestion_model_kind,
+                model_key: values.suggestion_model_key,
                 skills: values.suggestion_skills,
                 resident_skills: values.resident_skills,
                 selected: 0,

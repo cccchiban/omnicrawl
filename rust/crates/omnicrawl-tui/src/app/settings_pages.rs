@@ -245,6 +245,53 @@ impl App {
         ))
     }
 
+    /// 写回建议模型选择（选中即保存），校验所选渠道存在且启用，并重建建议运行期。
+    pub(super) fn apply_suggestion_model(
+        &mut self,
+        kind: &str,
+        key: &str,
+    ) -> Result<String, String> {
+        use omnicrawl_config::features::suggestion::{
+            save_suggestion_selection, SuggestionModelSelection, SUGGESTION_MODEL_KIND_DECISION,
+            SUGGESTION_MODEL_KIND_MAIN, SUGGESTION_MODEL_KIND_MODEL,
+        };
+        let selection = match kind.trim() {
+            SUGGESTION_MODEL_KIND_MAIN => SuggestionModelSelection::Main,
+            SUGGESTION_MODEL_KIND_MODEL => {
+                if key.trim().is_empty() {
+                    return Err("设置未完成：请选择具体的建议模型。".to_string());
+                }
+                SuggestionModelSelection::Model(key.trim().to_string())
+            }
+            SUGGESTION_MODEL_KIND_DECISION => {
+                if key.trim().is_empty() {
+                    return Err("设置未完成：请选择具体的建议决策模型。".to_string());
+                }
+                SuggestionModelSelection::DecisionModel(key.trim().to_string())
+            }
+            other => {
+                return Err(format!("设置未完成：未知的建议模型类型 {other}。"));
+            }
+        };
+        let environment = ConfigEnvironment::from_process();
+        let path = save_suggestion_selection(&environment, &selection, None)
+            .map_err(|error| format!("设置未完成：{}", error.message()))?;
+        self.rebuild_suggest(&environment);
+        let label = match &selection {
+            SuggestionModelSelection::Main => {
+                omnicrawl_config::features::suggestion::SUGGESTION_MODEL_MAIN_LABEL.to_string()
+            }
+            SuggestionModelSelection::Model(key) => format!("模型 {key}"),
+            SuggestionModelSelection::DecisionModel(key) => format!("决策模型 {key}"),
+        };
+        Ok(format!(
+            "{}：{}，已保存到 {}。",
+            omnicrawl_config::features::suggestion::SUGGESTION_MODEL_LABEL,
+            label,
+            path.display()
+        ))
+    }
+
     /// 写回常驻 Skill 列表（勾选即保存），并让本会话的上下文消息立刻跟着换。
     ///
     /// 常驻正文进的是每轮都带的上下文消息，所以改完必须推一次 `session.settings`；

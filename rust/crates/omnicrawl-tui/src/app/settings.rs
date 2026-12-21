@@ -57,6 +57,9 @@ impl App {
             SettingsChange::SuggestionSwitch { enabled } => {
                 self.apply_suggestion_switch(*enabled)?
             }
+            SettingsChange::SuggestionModel { kind, key } => {
+                self.apply_suggestion_model(kind, key)?
+            }
             SettingsChange::DecisionLocal(change) => self.apply_decision_local(change)?,
             SettingsChange::ToolApproval { mode } => self.apply_tool_approval(mode)?,
             SettingsChange::ToolSwitch { name, enabled } => {

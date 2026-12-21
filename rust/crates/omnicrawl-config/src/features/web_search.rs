@@ -12,11 +12,14 @@ use crate::toml::{Table, Value};
 use crate::value::python_str;
 
 /// 可选引擎：抓页面型（DuckDuckGo/GitHub/arXiv/Hugging Face）、
-/// 接口型（Tavily/Exa/Firecrawl/AnySearch/TinyFish/DeepSeek/Grok/Keenable）与混合搜索。
+/// 接口型（Tavily/Exa/Firecrawl/AnySearch/TinyFish/DeepSeek/Grok/Keenable）、
+/// 混合搜索（`mixed`）与负载均衡（`balanced`）。
 ///
 /// `mixed` 不是单一通路，而是一次并发查询多个渠道并把结果去重合并。
+/// `balanced` 也不是某一家：按进程内轮转游标在有凭据的可用渠道中挑一家检索，
+/// 失败时按顺序回落到下一家（每次只请求一家，不并发全发）。
 /// 这里是引擎清单的唯一来源：宿主用它校验工具参数，设置界面用它铺候选。
-pub const WEB_SEARCH_ENGINES: [&str; 13] = [
+pub const WEB_SEARCH_ENGINES: [&str; 14] = [
     "duckduckgo",
     "github",
     "arxiv",
@@ -30,6 +33,7 @@ pub const WEB_SEARCH_ENGINES: [&str; 13] = [
     "grok",
     "keenable",
     "mixed",
+    "balanced",
 ];
 
 /// DeepSeek 搜索接口的默认地址（`POST /v1/tools/search`）。
@@ -42,6 +46,8 @@ pub const DEFAULT_GROK_SEARCH_URL: &str = "https://api.x.ai/v1/responses";
 pub const DEFAULT_GROK_SEARCH_MODEL: &str = "grok-4.7";
 /// 混合搜索的引擎名。
 pub const MIXED_WEB_SEARCH_ENGINE: &str = "mixed";
+/// 负载均衡的引擎名。
+pub const BALANCED_WEB_SEARCH_ENGINE: &str = "balanced";
 
 /// 默认引擎：无需凭据即可使用。
 pub const DEFAULT_WEB_SEARCH_ENGINE: &str = "duckduckgo";
@@ -49,7 +55,7 @@ pub const DEFAULT_WEB_SEARCH_ENGINE: &str = "duckduckgo";
 /// 联网搜索选用的引擎与接口型引擎的凭据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSearchConfiguration {
-    /// 用哪个引擎（`[web_search] engine`）；配成 `mixed` 即综合搜索。
+    /// 用哪个引擎（`[web_search] engine`）；配成 `mixed` 即综合搜索，配成 `balanced` 即多引擎负载均衡。
     /// 工具参数不能覆盖它：引擎由使用者在设置里决定。
     pub engine: String,
     /// Tavily API Key（明文）。空串表示未配置。
@@ -174,10 +180,15 @@ impl WebSearchConfiguration {
 
     /// DeepSeek 抓取接口地址：与搜索共用同一份自定义地址，路径换成 `/v1/tools/fetch`。
     ///
-    /// 同一把 Key 只在同一个主机上有效，抓取若固定走官方地址，网关的 Key 必然 401。
-    /// 已带路由的自定义地址原样使用；只写到主机名的补上抓取路径。
+    /// 仅替换标准搜索路径，保留网关前缀、查询串和其他自定义路由。
     pub fn deepseek_fetch_endpoint(&self) -> String {
-        complete_search_endpoint(&self.deepseek_search_url, DEFAULT_DEEPSEEK_FETCH_URL)
+        let url = self.deepseek_search_url.trim();
+        let (base, suffix) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
+        let path = base.strip_suffix('/').unwrap_or(base);
+        if let Some(prefix) = path.strip_suffix(endpoint_path(DEFAULT_DEEPSEEK_SEARCH_URL)) {
+            return format!("{prefix}{}{suffix}", endpoint_path(DEFAULT_DEEPSEEK_FETCH_URL));
+        }
+        complete_search_endpoint(url, DEFAULT_DEEPSEEK_FETCH_URL)
     }
 
     /// Grok 引擎实际使用的接口地址：配了就用配的，否则用内置默认值。

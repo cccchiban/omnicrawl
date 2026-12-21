@@ -1937,10 +1937,40 @@ fn web_search_page_offers_every_engine_but_not_retired_ones() {
             "deepseek",
             "grok",
             "keenable",
-            "mixed"
+            "mixed",
+            "负载均衡"
         ],
         "候选来自 WEB_SEARCH_ENGINES：雅虎与 bing 已下线"
     );
+}
+
+/// 联网搜索页可以选中并保存 `balanced`（负载均衡），候选与配置域清单对齐。
+#[test]
+fn web_search_page_selects_and_saves_balanced_engine() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    state.handle_key(KeyCode::Enter);
+    assert_eq!(state.handle_key(KeyCode::Enter), None); // 展开「搜索引擎」候选
+    let options = state.dropdown_options();
+    let balanced = options
+        .iter()
+        .position(|(_, value)| matches!(value, OptionValue::Text(engine) if engine == "balanced"))
+        .expect("balanced 应当在联网搜索候选里");
+    for _ in 0..state.dropdown().map(|dropdown| dropdown.selected).unwrap_or(0) {
+        state.handle_key(KeyCode::Up);
+    }
+    for _ in 0..balanced {
+        state.handle_key(KeyCode::Down);
+    }
+    state.handle_key(KeyCode::Enter);
+    assert_eq!(state.form_rows()[0].value, "负载均衡");
+    let Some(SettingsEvent::Apply(SettingsChange::Form { kind, values })) =
+        state.handle_ctrl_key(KeyCode::Char('s'))
+    else {
+        panic!("Ctrl+S 应保存 balanced");
+    };
+    assert_eq!(kind, FormKind::WebSearch);
+    assert_eq!(values[0], FieldValue::Text("balanced".to_string()));
 }
 
 #[test]
@@ -2059,6 +2089,210 @@ fn web_search_page_typing_a_new_key_reaches_the_draft() {
         panic!("Ctrl+S 应产出保存事件");
     };
     assert_eq!(values[1], FieldValue::Text("tvly-new".to_string()));
+}
+
+/// 已保存的凭据进输入态填完新值，不先回车、直接 Ctrl+S：缓冲必须随保存一起提交。
+///
+/// 不提交就会读到旧草稿（掩码），刚输入的明文被静默丢弃，保存看起来像没生效。
+#[test]
+fn web_search_saved_key_ctrl_s_commits_typed_replacement() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    state.handle_key(KeyCode::Enter); // 进联网搜索页
+    state.handle_key(KeyCode::Down); // → Tavily API Key（已保存，只显示掩码）
+    state.handle_key(KeyCode::Enter); // 进输入态：空白起步
+    for character in "tvly-rotated".chars() {
+        state.handle_key(KeyCode::Char(character));
+    }
+    let Some(SettingsEvent::Apply(SettingsChange::Form { kind, values })) =
+        state.handle_ctrl_key(KeyCode::Char('s'))
+    else {
+        panic!("Ctrl+S 应产出保存事件");
+    };
+    assert_eq!(kind, FormKind::WebSearch);
+    assert_eq!(values[1], FieldValue::Text("tvly-rotated".to_string()));
+
+    // 保存后输入态收口：行上立刻换回掩码，明文不留在界面上。
+    let rows = state.form_rows();
+    assert_eq!(rows[1].value, MASKED_SECRET);
+    assert!(!rows[1].editing, "保存后应退出输入态");
+    assert!(
+        rows.iter().all(|row| !row.value.contains("tvly-rotated")),
+        "明文不该留在界面：{rows:?}"
+    );
+}
+
+/// 已保存的凭据进输入态但缓冲为空就直接 Ctrl+S：空缓冲算「不改动」，不能误删。
+#[test]
+fn web_search_saved_key_ctrl_s_with_empty_buffer_keeps_the_mask() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Enter); // 进输入态（空）
+    let Some(SettingsEvent::Apply(SettingsChange::Form { values, .. })) =
+        state.handle_ctrl_key(KeyCode::Char('s'))
+    else {
+        panic!("Ctrl+S 应产出保存事件");
+    };
+    assert_eq!(
+        values[1],
+        FieldValue::Text(MASKED_SECRET.to_string()),
+        "掩码原样送出，宿主据此判定不改动"
+    );
+    let rows = state.form_rows();
+    assert_eq!(rows[1].value, MASKED_SECRET);
+    assert!(!rows[1].editing, "保存后应退出输入态");
+}
+
+/// 替换已保存凭据时按 Esc 取消：输入缓冲丢掉，草稿仍是掩码，保存送掩码不改动。
+#[test]
+fn web_search_saved_key_escape_cancels_replacement() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Enter);
+    for character in "tvly-abandoned".chars() {
+        state.handle_key(KeyCode::Char(character));
+    }
+    state.handle_key(KeyCode::Esc);
+    let rows = state.form_rows();
+    assert_eq!(rows[1].value, MASKED_SECRET, "取消后回到掩码");
+    assert!(!rows[1].editing);
+    let Some(SettingsEvent::Apply(SettingsChange::Form { values, .. })) =
+        state.handle_ctrl_key(KeyCode::Char('s'))
+    else {
+        panic!("Ctrl+S 应产出保存事件");
+    };
+    assert_eq!(
+        values[1],
+        FieldValue::Text(MASKED_SECRET.to_string()),
+        "取消掉的明文不能被保存"
+    );
+}
+
+/// 替换保存 → 宿主按磁盘回填 → 关闭重开：界面与草稿都只剩掩码，且重开后还能再改。
+#[test]
+fn web_search_replaced_key_save_and_reopen_stays_masked() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Enter);
+    for character in "tvly-secret-1".chars() {
+        state.handle_key(KeyCode::Char(character));
+    }
+    let Some(SettingsEvent::Apply(change)) = state.handle_ctrl_key(KeyCode::Char('s')) else {
+        panic!("Ctrl+S 应产出保存事件");
+    };
+    state.apply_succeeded(&change, "联网搜索已设为 tavily，已保存到 config.toml。".to_string());
+    let row = WebSearchRow {
+        engine: "tavily".to_string(),
+        tavily_configured: true,
+        ..WebSearchRow::default()
+    };
+    state.set_web_search(row.clone());
+
+    let assert_masked = |state: &SettingsState| {
+        let rows = state.form_rows();
+        assert_eq!(rows[1].value, MASKED_SECRET);
+        assert!(!rows[1].editing);
+        assert!(
+            rows.iter().all(|row| !row.value.contains("tvly-secret-1")),
+            "明文不该出现在界面：{rows:?}"
+        );
+        let draft = state
+            .form()
+            .and_then(|form| form.value(1))
+            .map(FieldValue::text)
+            .unwrap_or("");
+        assert_eq!(draft, MASKED_SECRET, "草稿里也只留掩码");
+    };
+    assert_masked(&state);
+
+    // 关闭重开：宿主按磁盘配置只报「已配置」，面板重新投影。
+    let mut reopened =
+        SettingsState::new(SettingsValues::new(128_000, 80, tool_rows()).with_web_search(row));
+    goto(&mut reopened, "web_search");
+    reopened.handle_key(KeyCode::Enter);
+    assert_masked(&reopened);
+
+    // 重开后仍能再次进入编辑并替换。
+    reopened.handle_key(KeyCode::Down);
+    reopened.handle_key(KeyCode::Enter);
+    for character in "tvly-secret-2".chars() {
+        reopened.handle_key(KeyCode::Char(character));
+    }
+    let Some(SettingsEvent::Apply(SettingsChange::Form { values, .. })) =
+        reopened.handle_ctrl_key(KeyCode::Char('s'))
+    else {
+        panic!("Ctrl+S 应产出保存事件");
+    };
+    assert_eq!(values[1], FieldValue::Text("tvly-secret-2".to_string()));
+}
+
+/// 编辑凭据途中点另一行：未提交的明文不能跟着焦点跳到别的字段。
+#[test]
+fn web_search_clicking_another_field_drops_the_secret_buffer() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Enter);
+    for character in "tvly-leak".chars() {
+        state.handle_key(KeyCode::Char(character));
+    }
+    // 点第 8 行「DeepSeek 接口地址」（下标 7）。
+    assert!(state.click(HitAction::PaneRow(7)).is_none());
+    let rows = state.form_rows();
+    assert!(rows[7].focused);
+    assert_eq!(rows[7].value, "", "明文不会跟着焦点跳到 URL 行");
+    assert_eq!(rows[1].value, MASKED_SECRET, "原字段仍显示掩码");
+    assert!(rows.iter().all(|row| !row.value.contains("tvly-leak")));
+}
+
+/// 编辑凭据途中退回左栏：输入缓冲作废，重新进页时不会把明文带回字段行。
+#[test]
+fn web_search_leaving_pane_cancels_unsubmitted_secret() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Enter);
+    for character in "tvly-bg".chars() {
+        state.handle_key(KeyCode::Char(character));
+    }
+    state.back_to_list();
+    assert_eq!(state.form_rows()[1].value, MASKED_SECRET);
+    state.enter_pane();
+    state.handle_key(KeyCode::Enter); // 重新进输入态：从空起步
+    assert_eq!(state.form_rows()[1].value, "▌");
+}
+
+#[test]
+fn web_search_saves_active_key_unless_cancelled() {
+    for cancel in [false, true] {
+        let mut state = web_search_state();
+        goto(&mut state, "web_search");
+        state.handle_key(KeyCode::Enter);
+        state.handle_key(KeyCode::Down);
+        state.handle_key(KeyCode::Enter);
+        assert!(state.paste("new-key"));
+        state.handle_key(KeyCode::Left);
+        assert_eq!(state.form_rows()[1].value, "••••••▌•");
+        if cancel {
+            state.handle_key(KeyCode::Esc);
+        }
+        let Some(SettingsEvent::Apply(SettingsChange::Form { values, .. })) =
+            state.handle_ctrl_key(KeyCode::Char('s'))
+        else {
+            panic!("Ctrl+S 应产出保存事件");
+        };
+        assert_eq!(values[1].text(), if cancel { MASKED_SECRET } else { "new-key" });
+        assert!(!state.form_rows()[1].editing);
+        assert_eq!(state.form_rows()[1].value, MASKED_SECRET);
+    }
 }
 
 /// 子任务设置页的初始行：总开关关闭 + 一个能力开关 + 一个高级参数。
@@ -2366,6 +2600,42 @@ fn suggestion_state() -> SettingsState {
     )
 }
 
+#[test]
+fn suggestion_model_selector_distinguishes_channels_with_the_same_key() {
+    let model = channel_row("shared", "对话", "openai", "chat");
+    let decision = DecisionRow {
+        key: "shared".into(),
+        name: "决策".into(),
+        enabled: true,
+        ..DecisionRow::default()
+    };
+    let mut state = SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows())
+            .with_channels(vec![model.clone()], "shared", model)
+            .with_decision_models(vec![decision.clone()], "shared", decision),
+    );
+    goto(&mut state, "suggestion");
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Down);
+    for (index, kind, key) in [
+        (1, "model", "shared"),
+        (2, "decision_model", "shared"),
+        (0, "main", ""),
+    ] {
+        state.handle_key(KeyCode::Enter);
+        assert_eq!(state.dropdown().unwrap().field, DropdownField::SuggestionModel);
+        let change = SettingsChange::SuggestionModel {
+            kind: kind.into(),
+            key: key.into(),
+        };
+        assert_eq!(state.click(HitAction::Option(index)), Some(SettingsEvent::Apply(change.clone())));
+        state.apply_succeeded(&change, String::new());
+        assert_eq!(state.suggestion.model_kind, kind);
+        assert_eq!(state.suggestion.model_key, key);
+        assert!(!state.suggestion_enabled());
+    }
+}
+
 /// 开关行选中即切换；下方 Skill 行不参与开关。
 #[test]
 fn the_suggestion_switch_toggles_from_its_own_row() {
@@ -2373,7 +2643,7 @@ fn the_suggestion_switch_toggles_from_its_own_row() {
     goto(&mut state, "suggestion");
     assert_eq!(state.pane(), Pane::Suggestion);
     state.handle_key(KeyCode::Enter);
-    assert_eq!(state.suggestion_row_count(), 4, "开关行 + 常驻行 + 两个 Skill");
+    assert_eq!(state.suggestion_row_count(), 5);
     assert_eq!(
         state.handle_key(KeyCode::Enter),
         Some(SettingsEvent::Apply(SettingsChange::SuggestionSwitch {
@@ -2381,8 +2651,9 @@ fn the_suggestion_switch_toggles_from_its_own_row() {
         }))
     );
     // Skill 行上按左右键不该改开关。
-    state.handle_key(KeyCode::Down);
-    state.handle_key(KeyCode::Down);
+    for _ in 0..3 {
+        state.handle_key(KeyCode::Down);
+    }
     assert!(state.handle_key(KeyCode::Right).is_none());
 
     state.apply_succeeded(
@@ -2399,8 +2670,9 @@ fn a_skill_row_opens_its_description() {
     let mut state = suggestion_state();
     goto(&mut state, "suggestion");
     state.handle_key(KeyCode::Enter);
-    state.handle_key(KeyCode::Down);
-    state.handle_key(KeyCode::Down);
+    for _ in 0..3 {
+        state.handle_key(KeyCode::Down);
+    }
     assert!(
         state.handle_key(KeyCode::Enter).is_none(),
         "只看详情，不改配置"
@@ -2421,8 +2693,9 @@ fn the_detail_scroll_stops_at_the_last_line() {
     let mut state = suggestion_state();
     goto(&mut state, "suggestion");
     state.handle_key(KeyCode::Enter);
-    state.handle_key(KeyCode::Down);
-    state.handle_key(KeyCode::Down);
+    for _ in 0..3 {
+        state.handle_key(KeyCode::Down);
+    }
     state.handle_key(KeyCode::Enter);
     // 渲染层在画的时候回报总行数；这里直接模拟一次 7 行。
     state.set_suggestion_detail_total(7);
@@ -2698,7 +2971,7 @@ fn mcp_apply_succeeded_updates_server_rows() {
     assert_eq!(state.mcp_server_rows()[0].name, "net");
 }
 
-/// 行号表与行数必须与标签表对齐；可执行行只有服务商与保存。
+/// 行号表与行数必须与标签表对齐；保存行已移除，所有行都是普通选择项。
 #[test]
 fn tts_rows_line_up_with_their_labels() {
     assert_eq!(TTS_ROW_LABELS.len(), TTS_ROW_COUNT);
@@ -2715,12 +2988,10 @@ fn tts_rows_line_up_with_their_labels() {
     };
     assert_eq!(rows[index(TTS_ROW_ENABLED)].label, "启用 TTS");
     assert_eq!(rows[index(TTS_ROW_PROVIDER)].label, "服务商 provider");
-    assert_eq!(rows[index(TTS_ROW_SAVE)].label, "保存");
-    assert!(rows[index(TTS_ROW_SAVE)].action && rows[index(TTS_ROW_PROVIDER)].action);
-    assert!(!rows[index(TTS_ROW_MODEL)].action);
-    // 两家共用的字段区里不再有朗读语言行。
+    // 两家共用的字段区里不再有朗读语言行，也不再有额外的保存行。
     let labels: Vec<&str> = rows.iter().map(|row| row.label).collect();
     assert!(!labels.iter().any(|label| label.contains("language_code")));
+    assert!(!labels.contains(&"保存"), "保存统一走 Ctrl+S");
 }
 
 /// 切换服务商：可见行随之变化（Gemini 没有语速行）。
@@ -2861,26 +3132,82 @@ fn channel_text_rows_are_editable() {
     state.tts.input = None;
 }
 
-/// 保存行产出草稿事件，草稿带着当前服务商的字段。
+/// 唯一的保存入口是 `Ctrl+S`：产出草稿事件，草稿带着当前服务商的字段。
 #[test]
-fn save_row_emits_a_draft_with_the_active_channel() {
+fn ctrl_s_saves_the_tts_draft_without_a_save_row() {
     let mut state = SettingsState::new(
         SettingsValues::new(128_000, 80, tool_rows()).with_tts(TtsValues::default()),
     );
     goto(&mut state, "tts");
     state.handle_key(KeyCode::Enter);
-    let steps = state.tts_row_index(TTS_ROW_SAVE).expect("保存行应当可见");
-    for _ in 0..steps {
-        state.handle_key(KeyCode::Down);
-    }
-    assert_eq!(state.tts_focused(), TTS_ROW_SAVE);
     let Some(SettingsEvent::Apply(SettingsChange::Tts(TtsChange::Save(draft)))) =
-        state.handle_key(KeyCode::Enter)
+        state.handle_ctrl_key(KeyCode::Char('s'))
     else {
-        panic!("保存行应当产出 Save(Save(draft))");
+        panic!("Ctrl+S 应当产出 Save(draft)");
     };
     assert_eq!(draft.provider, "openai");
     assert!(matches!(draft.channel, TtsChannelDraft::OpenAi { .. }));
+}
+
+/// 正在编辑文本行时直接 `Ctrl+S`：缓冲先提交再保存，不能丢刚输入的值。
+#[test]
+fn ctrl_s_commits_the_tts_text_buffer_before_saving() {
+    let mut state = SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows()).with_tts(TtsValues::default()),
+    );
+    goto(&mut state, "tts");
+    state.handle_key(KeyCode::Enter);
+    let steps = state.tts_row_index(TTS_ROW_MODEL).expect("模型行应当可见");
+    for _ in 0..steps {
+        state.handle_key(KeyCode::Down);
+    }
+    state.handle_key(KeyCode::Enter);
+    assert!(state.tts.input.is_some());
+    if let Some((_, composer)) = state.tts.input.as_mut() {
+        composer.set_text("custom-tts-model");
+    }
+    let Some(SettingsEvent::Apply(SettingsChange::Tts(TtsChange::Save(draft)))) =
+        state.handle_ctrl_key(KeyCode::Char('s'))
+    else {
+        panic!("Ctrl+S 应当产出保存事件");
+    };
+    match draft.channel {
+        TtsChannelDraft::OpenAi { model, .. } => assert_eq!(model, "custom-tts-model"),
+        other => panic!("应当是 OpenAI 草稿：{other:?}"),
+    }
+    assert!(state.tts.input.is_none(), "保存后退出输入态");
+}
+
+/// 鼠标点「服务商 provider」行：首次点击聚焦该行，再点等同 Enter 切换服务商。
+#[test]
+fn tts_provider_row_mouse_focus_and_keyboard_still_work() {
+    let mut state = SettingsState::new(
+        SettingsValues::new(128_000, 80, tool_rows()).with_tts(TtsValues::default()),
+    );
+    goto(&mut state, "tts");
+    state.handle_key(KeyCode::Enter);
+    let provider_index = state
+        .tts_row_index(TTS_ROW_PROVIDER)
+        .expect("服务商行可见");
+    state.begin_frame();
+    state.record_hit(
+        ratatui::layout::Rect {
+            x: 40,
+            y: 2,
+            width: 20,
+            height: 1,
+        },
+        super::super::HitAction::PaneRow(provider_index),
+    );
+    let action = state.hit_at(40, 2).expect("服务商行可点");
+    assert!(state.click(action).is_none(), "首次点击只移动焦点");
+    assert_eq!(state.tts_focused(), TTS_ROW_PROVIDER);
+    assert!(state.click(action).is_none(), "再点当前行等同 Enter 切换");
+    assert_eq!(state.tts.provider, "gemini");
+    assert!(matches!(
+        state.handle_ctrl_key(KeyCode::Char('s')),
+        Some(SettingsEvent::Apply(SettingsChange::Tts(_)))
+    ));
 }
 
 /// 音色候选按服务商切换，且都能循环（说明表不是空的）。
@@ -3390,15 +3717,55 @@ fn scroll_wheel_moves_the_left_list() {
     assert_eq!(state.selected_key(), first);
 }
 
-/// 一格滚轮最多折算 `SCROLL_MAX_STEPS` 行，避免长列表一次猛滚跳过整屏。
+/// 一格滚轮只折算一行：任意幅度的单次滚动事件都按顺序移动一个选项，避免跳跃。
 #[test]
-fn scroll_wheel_is_capped_per_click() {
+fn scroll_wheel_moves_exactly_one_option_per_event() {
     let mut state = page_state();
     state.select_key("tts");
     let before = state.tts_focused();
     state.scroll(10_000);
-    let moved = state.tts_focused().saturating_sub(before);
-    assert!(moved <= SCROLL_MAX_STEPS, "一次滚轮滚了 {moved} 行");
+    assert_eq!(
+        state.tts_focused(),
+        before + 1,
+        "一次滚动事件只移动一个选项，不能按幅度跳跃"
+    );
+    state.scroll(-10_000);
+    assert_eq!(state.tts_focused(), before);
+}
+
+/// 滚轮单步覆盖：左栏导航、表单行、动态候选浮层，按一次移动严格相邻的一项。
+#[test]
+fn scroll_wheel_steps_one_on_navigation_form_and_dynamic_options() {
+    let mut state = web_search_state();
+    goto(&mut state, "web_search");
+    let index = ROW_ORDER
+        .iter()
+        .position(|key| *key == "web_search")
+        .expect("联网搜索在左栏");
+    let next = ROW_ORDER[(index + 1) % ROW_ORDER.len()];
+    state.scroll(9999);
+    assert_eq!(state.selected_key(), next, "左栏导航一次只走一项");
+    state.scroll(-9999);
+    assert_eq!(state.selected_key(), "web_search", "反向同样只回一项");
+
+    state.handle_key(KeyCode::Enter);
+    assert!(state.form_rows()[0].focused);
+    state.scroll(9999);
+    assert!(state.form_rows()[1].focused, "表单一次只移动一个字段");
+    state.scroll(-9999);
+    assert!(state.form_rows()[0].focused);
+
+    assert!(state.handle_key(KeyCode::Enter).is_none());
+    let options = state.dropdown_options().len();
+    let start = state.dropdown().expect("候选浮层已展开").selected;
+    state.scroll(9999);
+    assert_eq!(
+        state.dropdown().unwrap().selected,
+        (start + 1) % options,
+        "动态候选一次只移动一个选项"
+    );
+    state.scroll(-9999);
+    assert_eq!(state.dropdown().unwrap().selected, start);
 }
 
 /// 候选浮层展开时，滚轮移动的是候选项本身。
@@ -3490,6 +3857,7 @@ fn resident_skill_selector_is_multi_choice_and_can_clear() {
     goto(&mut state, "suggestion");
     state.handle_key(KeyCode::Enter);
     state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Down);
     assert!(state.resident_skill_names().is_empty());
     state.handle_key(KeyCode::Enter);
     assert_eq!(state.dropdown().unwrap().field, DropdownField::ResidentSkill);
@@ -3547,6 +3915,7 @@ fn resident_skill_selector_supports_empty_installation_and_stale_selection() {
     );
     goto(&mut state, "suggestion");
     state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Down);
     state.handle_key(KeyCode::Down);
     state.handle_key(KeyCode::Enter);
     // 一个 Skill 都没装时只剩「全部取消」一行。

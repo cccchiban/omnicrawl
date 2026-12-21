@@ -320,6 +320,11 @@ impl SettingsState {
             },
             Pane::Form(kind) => match key {
                 KeyCode::Char('s') | KeyCode::Char('S') => {
+                    // 先提交正在编辑的缓冲（与 Enter 同规则）：用户填完新值/新凭据常直接按
+                    // `Ctrl+S`，不先回车；不提交就会保存旧草稿并把明文留在输入态里。
+                    if let Some(form) = self.form_mut() {
+                        form.commit_input();
+                    }
                     // 联网搜索页要先折叠凭据掩码，单独走一条保存路径。
                     if kind == FormKind::WebSearch {
                         return self.save_web_search_form();
@@ -337,9 +342,14 @@ impl SettingsState {
                 _ => None,
             },
             Pane::Tts => match key {
-                KeyCode::Char('s') | KeyCode::Char('S') => Some(SettingsEvent::Apply(
-                    SettingsChange::Tts(TtsChange::Save(self.tts.draft())),
-                )),
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    // 与表单页同口径：先提交正在编辑的缓冲，再生成保存草稿，
+                    // 否则直接 Ctrl+S 会保存旧值并把输入留在输入态里。
+                    self.tts.commit_input();
+                    Some(SettingsEvent::Apply(SettingsChange::Tts(
+                        TtsChange::Save(self.tts.draft()),
+                    )))
+                }
                 _ => None,
             },
             Pane::Vision => match key {

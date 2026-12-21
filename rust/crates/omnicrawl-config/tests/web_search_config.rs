@@ -108,14 +108,15 @@ fn unknown_engine_is_rejected_with_the_full_list() {
             WEB_SEARCH_ENGINES.join("、")
         )
     );
-    assert_eq!(WEB_SEARCH_ENGINES.len(), 13);
-    // 雅虎与 bing 已下线；混合搜索与站点检索引擎都是合法值。
+    assert_eq!(WEB_SEARCH_ENGINES.len(), 14);
+    // 雅虎与 bing 已下线；混合搜索、负载均衡与站点检索引擎都是合法值。
     assert!(!WEB_SEARCH_ENGINES.contains(&"yahoo"));
     assert!(!WEB_SEARCH_ENGINES.contains(&"bing"));
     // Google 与 Semantic Scholar 已下线：拿不到结果，不再作为引擎名保留。
     assert!(!WEB_SEARCH_ENGINES.contains(&"google"));
     assert!(!WEB_SEARCH_ENGINES.contains(&"semantic_scholar"));
     assert!(WEB_SEARCH_ENGINES.contains(&"mixed"));
+    assert!(WEB_SEARCH_ENGINES.contains(&"balanced"));
     assert!(WEB_SEARCH_ENGINES.contains(&"firecrawl"));
     assert!(WEB_SEARCH_ENGINES.contains(&"anysearch"));
     assert!(WEB_SEARCH_ENGINES.contains(&"tinyfish"));
@@ -153,6 +154,7 @@ fn api_key_resolution_is_per_engine() {
     assert_eq!(config.api_key_for("keenable"), "keen-1");
     assert_eq!(config.api_key_for("duckduckgo"), "");
     assert_eq!(config.api_key_for("mixed"), "", "混合搜索本身没有凭据");
+    assert_eq!(config.api_key_for("balanced"), "", "负载均衡本身没有凭据");
     // GitHub Token 不参与「缺凭据即报错」的判定：没有它引擎也照常可用。
     assert_eq!(config.api_key_for("github"), "");
 }
@@ -222,7 +224,7 @@ fn deepseek_fetch_endpoint_follows_the_configured_gateway() {
     assert_eq!(host_only.deepseek_fetch_endpoint(), "https://gw.example/v1/tools/fetch");
     assert_eq!(host_only.deepseek_endpoint(), "https://gw.example/v1/tools/search");
 
-    // 已带路由的网关地址原样使用：对方的抓取路径不一定叫 /v1/tools/fetch。
+    // 非标准路由的网关地址原样使用：对方的抓取路径不一定叫 /v1/tools/fetch。
     let routed = WebSearchConfiguration {
         deepseek_search_url: "https://gw.example/openai/deploy/x".to_string(),
         ..WebSearchConfiguration::default()
@@ -230,6 +232,41 @@ fn deepseek_fetch_endpoint_follows_the_configured_gateway() {
     .normalize()
     .expect("自定义路由应当通过校验");
     assert_eq!(routed.deepseek_fetch_endpoint(), "https://gw.example/openai/deploy/x");
+}
+
+#[test]
+fn deepseek_fetch_rewrites_only_the_standard_search_route_suffix() {
+    use omnicrawl_config::features::web_search::{
+        DEFAULT_DEEPSEEK_FETCH_URL, DEFAULT_DEEPSEEK_SEARCH_URL,
+    };
+
+    for (url, fetch) in [
+        (DEFAULT_DEEPSEEK_SEARCH_URL, DEFAULT_DEEPSEEK_FETCH_URL),
+        (
+            "http://gw.example:8080/ds/v1/tools/search/?k=v#frag",
+            "http://gw.example:8080/ds/v1/tools/fetch?k=v#frag",
+        ),
+    ] {
+        let config = WebSearchConfiguration {
+            deepseek_search_url: url.to_string(),
+            ..WebSearchConfiguration::default()
+        };
+        assert_eq!(config.deepseek_endpoint(), url);
+        assert_eq!(config.deepseek_fetch_endpoint(), fetch);
+    }
+
+    for url in [
+        "https://gw.example/v1/tools/search/extra",
+        "https://gw.example/v1/tools/searching",
+        "https://gw.example?next=/v1/tools/search",
+        "https://gw.example/v1/tools/fetch",
+    ] {
+        let config = WebSearchConfiguration {
+            deepseek_search_url: url.to_string(),
+            ..WebSearchConfiguration::default()
+        };
+        assert_eq!(config.deepseek_fetch_endpoint(), url);
+    }
 }
 
 /// 末尾斜杠、端口、查询串与已带路由的写法都要各归各位。
@@ -357,5 +394,26 @@ fn clearing_a_credential_writes_an_empty_value() {
     );
     assert!(reloaded.grok_search_url.is_empty());
     assert!(reloaded.grok_model.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `balanced` 负载均衡：读取时大小写与空白归一，保存后原样写回 `engine = "balanced"`。
+#[test]
+fn balanced_engine_round_trips_through_config() {
+    let root = temp_root("balanced");
+    let user = user_dir(&root);
+    let config_path = user.join("config.toml");
+    write_text(&config_path, "[web_search]\nengine = \"  Balanced  \"\n");
+    let env = R::ConfigEnvironment::new(root.to_string_lossy().to_string(), "win32");
+
+    let configuration = load_web_search_configuration(&env, None).expect("balanced 应当合法");
+    assert_eq!(configuration.engine, "balanced");
+    assert_eq!(configuration.api_key_for("balanced"), "");
+
+    save_web_search_configuration(&env, &configuration, None).expect("写回 balanced");
+    let text = std::fs::read_to_string(&config_path).expect("读回配置");
+    assert!(text.contains("engine = \"balanced\""), "{text}");
+    let reloaded = load_web_search_configuration(&env, None).expect("重新读取");
+    assert_eq!(reloaded.engine, "balanced");
     let _ = std::fs::remove_dir_all(&root);
 }

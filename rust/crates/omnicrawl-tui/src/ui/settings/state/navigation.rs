@@ -248,6 +248,11 @@ impl SettingsState {
     }
 
     pub(crate) fn back_to_list(&mut self) {
+        // 离开右栏就取消未提交的字段编辑：否则凭据输入缓冲会留在后台，回到该页时
+        // 明文又冒出来。
+        if let Some(form) = self.form_mut() {
+            form.cancel_input();
+        }
         self.focus = Focus::List;
         self.dropdown = None;
     }

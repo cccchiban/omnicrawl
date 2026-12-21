@@ -109,9 +109,7 @@ impl App {
             self.state.queue_pending(text, images, documents);
             return;
         }
-        // 建议：先由主模型把这条提问识别成「技能词」，再用本地 BM25 检索本机 Skill 索引
-        // （识别要出网，不能占 UI 线程），结果回来再提交；识别不可用或没有建议时立即提交，
-        // 原文照发（fail-open）。
+        // 启用建议时在后台读取 Skill 并请求所选模型，结果回来再提交。
         if let Some((text, images, documents)) = self.start_suggestion(text, images, documents) {
             self.submit_to_kernel(text, images, documents);
         }

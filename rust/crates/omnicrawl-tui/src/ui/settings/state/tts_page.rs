@@ -25,9 +25,8 @@ pub const TTS_ROW_SPEED: usize = 8;
 pub const TTS_ROW_TRANSPORT: usize = 9;
 /// 当前服务商的 API Key：直接填明文，保存时写进对应段的 `api_key`。
 pub const TTS_ROW_API_KEY: usize = 10;
-pub const TTS_ROW_SAVE: usize = 11;
-/// TTS 页的行数。
-pub const TTS_ROW_COUNT: usize = 12;
+/// TTS 页的行数（保存统一走 `Ctrl+S`，不再占一行）。
+pub const TTS_ROW_COUNT: usize = 11;
 
 /// 与通道无关的行标签（顺序与行号一致）。
 pub const TTS_ROW_LABELS: [&str; TTS_ROW_COUNT] = [
@@ -42,7 +41,6 @@ pub const TTS_ROW_LABELS: [&str; TTS_ROW_COUNT] = [
     "语速 speed",
     "传输方式 transport",
     "API Key",
-    "保存",
 ];
 
 /// 服务商候选（取值即配置值，与 `[tts_cloud].provider` 一一对应）。
@@ -222,8 +220,6 @@ impl TtsChannelValues {
 pub struct TtsRowView {
     pub label: &'static str,
     pub value: String,
-    /// 该行是可执行的动作用（渲染成按钮样式）。
-    pub action: bool,
     /// 该行在**当前可见行**里的下标（屏幕行号）；选中判据与它比，不与配置行号比。
     pub index: usize,
     /// 该行是否是当前选中行。
@@ -387,7 +383,6 @@ impl TtsState {
             .map(|(index, row)| TtsRowView {
                 label: TTS_ROW_LABELS[row],
                 value: self.row_text(row),
-                action: row == TTS_ROW_SAVE || row == TTS_ROW_PROVIDER,
                 index,
                 focused: row == self.focused,
             })

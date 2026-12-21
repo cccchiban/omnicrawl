@@ -27,6 +27,8 @@ pub struct ComposerRow {
 pub struct Composer {
     pub(super) text: String,
     pub(super) cursor: usize,
+    /// 上下键连续跨显示行移动时记住的目标显示列；任何其它移动或文本改动都会清掉。
+    pub(super) vertical_goal: Option<usize>,
     /// 鼠标在输入框里拖出来的选区：两个**字符下标**（锚点、拖动端），不保证大小顺序。
     ///
     /// 只在鼠标按下到松手之间活着：松手即复制并清掉（同消息区拖选），文本一改也作废——
@@ -519,6 +521,7 @@ impl Composer {
     /// 否则插入点会停在窗口之外，用户打字看不到自己刚敲的字。
     pub(super) fn follow_caret(&mut self) {
         self.scroll = None;
+        self.vertical_goal = None;
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -646,6 +649,38 @@ impl Composer {
             .unwrap_or(chars.len());
     }
 
+    /// 上下键在输入框内按**显示行**移动光标（显式换行与自动折行都算一行）。
+    ///
+    /// 返回 `true` 表示光标已在框内移动；返回 `false` 表示已是首行之上 / 尾行之下，
+    /// 或文本只有一行，调用方继续走历史回看（单行保持原有行为）。跨行时尽量保持当前
+    /// 显示列，短行与空行截到行尾；连续上下经过短行时仍记住最初的目标列。
+    pub fn move_vertical(&mut self, direction: isize, width: u16) -> bool {
+        if direction == 0 {
+            return false;
+        }
+        let rows = self.wrapped_lines(width).len();
+        if rows <= 1 {
+            self.vertical_goal = None;
+            return false;
+        }
+        let (row, column) = self.cursor_position(width);
+        let target = if direction < 0 {
+            row.checked_sub(direction.unsigned_abs())
+        } else {
+            row.checked_add(direction as usize)
+        };
+        let Some(target) = target.filter(|target| *target < rows) else {
+            return false;
+        };
+        let goal = self.vertical_goal.unwrap_or(column);
+        self.clear_mouse_selection();
+        self.follow_caret();
+        self.end_run();
+        self.cursor = self.char_index_at_display_row(width, target, goal);
+        self.vertical_goal = Some(goal);
+        true
+    }
+
     /// 鼠标选区（**归一化**后的字符区间）；空选区（刚按下还没拖）返回 `None`。
     pub fn selection(&self) -> Option<(usize, usize)> {
         let (anchor, head) = self.selection?;
@@ -701,17 +736,21 @@ impl Composer {
     /// （块在输入框里是一整块，光标不停在块里，与左右键同一套语义）。
     pub fn char_index_at(&self, width: u16, row: usize, column: usize) -> usize {
         let (_, _, start_row, _) = self.visible_rows(width);
+        self.char_index_at_display_row(width, start_row + row, column)
+    }
+
+    /// 按全文显示行号（从 0 起，不扣可见窗口起点）把（行, 显示列）映射回字符下标。
+    fn char_index_at_display_row(&self, width: u16, target: usize, column: usize) -> usize {
         let width = width.max(1) as usize;
-        let target = start_row + row;
         let chars: Vec<char> = self.text.chars().collect();
         let mut row_now = 0usize;
         let mut cell = 0usize;
         let mut found = chars.len();
         for (index, ch) in chars.iter().enumerate() {
             if *ch == '\n' {
-                // 行尾：点在这一行最后一个字符之后，插入点落在这个换行符之前（渲染出来
-                // 就在本行末尾；落到 `index + 1` 会画到下一行行首）。
-                if row_now == target && column >= cell {
+                // 行尾：列落在本行最后一个字符之后（或落在宽字符中间无法再细分）时，
+                // 插入点停在换行符之前；继续往后找会把光标错放到下一行。
+                if row_now == target {
                     found = index;
                     break;
                 }
@@ -777,12 +816,22 @@ impl Composer {
     }
 
     /// 光标所在的行号与列（列按显示宽度，行按 `width` 软折行后的行）。
+    ///
+    /// 普通情况下光标落在自动折行的边界字符上仍算上一行行尾；上下键把目标列设为 0
+    /// （`vertical_goal == Some(0)`）落到行首时，若下一个字符会溢出本行，则算下一行行首。
     pub fn cursor_position(&self, width: u16) -> (usize, usize) {
         let width = width.max(1) as usize;
         let mut row = 0usize;
         let mut column = 0usize;
         for (index, ch) in self.text.chars().enumerate() {
             if index >= self.cursor {
+                if index == self.cursor && self.vertical_goal == Some(0) && ch != '\n' {
+                    let cell = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if column > 0 && column + cell > width {
+                        row += 1;
+                        column = 0;
+                    }
+                }
                 break;
             }
             if ch == '\n' {
@@ -884,7 +933,9 @@ impl Composer {
         let mut index = 0usize;
         let mut rows: Vec<ComposerRow> = Vec::with_capacity(count);
         for (position, text) in lines.into_iter().enumerate() {
-            while chars.get(index) == Some(&'\n') {
+            // 只有第一行从全文开头起；之后每一行最多跨过一个显式换行符。
+            // 连续换行中间是空行，不能用 while 一次吞光（否则空行的区间会落到下一行上）。
+            if position > 0 && chars.get(index) == Some(&'\n') {
                 index += 1;
             }
             let row_start = index;

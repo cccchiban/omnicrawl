@@ -1,8 +1,8 @@
 //! 消息流：把记录渲染成显示行，并按滚动位置取出可见窗口。
 //!
 //! 版式对映 Python `#conversation` 与 `.message*` 系列：区内左右各 1 格内边距、
-//! 右缘 1 格细滚动条；用户消息是灰色斜体 `user：` 标签行 + 显式白色正文 + 左侧青色
-//! 竖条，思考段是暗底灰字斜体，工具卡无边框（`●` 状态点 + 缩进正文），运行状态行
+//! 右缘 1 格细滚动条。用户消息用实心 ◆ 对应助手的 ◇，附件与 Skill 建议随正文排版。
+//! 思考段是暗底灰字斜体，工具卡无边框（`●` 状态点 + 缩进正文），运行状态行
 //! 作为会话流里最后一条临时消息渲染（不再单占底部条带）。
 //!
 //! 记录先按真实列宽软折行，再进入窗口计算，因此终端自己的换行不会打乱滚动位置。
@@ -15,6 +15,7 @@
 use std::cell::Ref;
 
 use ratatui::layout::Rect;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -50,8 +51,7 @@ pub const CONVERSATION_PAD: u16 = 1;
 pub const SCROLLBAR_WIDTH: u16 = 1;
 /// 单条消息的内边距（对映 CSS `.message { padding: 0 1 }`）。
 const MESSAGE_PAD: &str = " ";
-/// 用户消息左侧竖条：一格填青色背景（对映 CSS `border-left: solid $terminal-cyan`）。
-const USER_STRIPE: &str = " ";
+const USER_PREFIX: &str = " ◆ ";
 /// 欢迎 Logo 的垂直下移行数（对映 CSS `#welcome-logo { offset: 0 4 }`）。
 const LOGO_OFFSET_ROWS: usize = 4;
 
@@ -125,10 +125,19 @@ pub struct ImageRow {
     pub offset: u16,
 }
 
+/// 显示行上一段链接文字：占显示列 `[start, start + width)`，点击目标为 `url`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSpan {
+    pub start: usize,
+    pub width: usize,
+    pub url: String,
+}
+
 /// 显示行 + 它承载的点击目标、图片标记与按钮格子。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayLine {
     pub line: Line<'static>,
+    content_start: u16,
     pub hit: Option<LineHit>,
     /// 图片块的占位行；`None` 表示普通文本行。
     pub image: Option<ImageRow>,
@@ -137,26 +146,34 @@ pub struct DisplayLine {
     pub button: Option<(u16, u16)>,
     /// 该按钮的种类（仅 `button` 为 `Some` 时有意义）。
     pub button_kind: Option<CardButtonKind>,
+    /// 本行的链接文字区间（OSC 8 超链接用；普通行为空）。
+    pub links: Vec<LinkSpan>,
 }
 
 impl DisplayLine {
     fn plain(line: Line<'static>) -> Self {
         Self {
+            content_start: 0,
             line,
             hit: None,
             image: None,
             button: None,
             button_kind: None,
+            links: Vec::new(),
+        }
+    }
+
+    fn with_links(line: Line<'static>, links: Vec<LinkSpan>) -> Self {
+        Self {
+            links,
+            ..Self::plain(line)
         }
     }
 
     fn with_hit(line: Line<'static>, hit: LineHit) -> Self {
         Self {
-            line,
             hit: Some(hit),
-            image: None,
-            button: None,
-            button_kind: None,
+            ..Self::plain(line)
         }
     }
 
@@ -171,11 +188,9 @@ impl DisplayLine {
         kind: CardButtonKind,
     ) -> Self {
         Self {
-            line,
-            hit: Some(hit),
-            image: None,
             button: Some(button),
             button_kind: Some(kind),
+            ..Self::with_hit(line, hit)
         }
     }
 
@@ -184,35 +199,15 @@ impl DisplayLine {
     /// 图片自己吃掉这一行的点击（原先与卡片其余部分同效、点一下收起卡片）：缩略图只有半个
     /// 字符格的分辨率，用户在这里最想做的事是「给我看原图」；要收起卡片点标题行即可。
     fn image_placeholder(call_id: &str, offset: u16) -> Self {
+        let hit = LineHit::OpenImage {
+            key: call_id.to_string(),
+        };
         Self {
-            line: Line::raw(""),
-            hit: Some(LineHit::OpenImage {
-                key: call_id.to_string(),
-            }),
             image: Some(ImageRow {
                 call_id: call_id.to_string(),
                 offset,
             }),
-            button: None,
-            button_kind: None,
-        }
-    }
-
-    /// 用户消息的图片块占位行：与工具卡同样的空白格 + 图片标记，点击同样打开原图。
-    ///
-    /// 用户消息本身不可折叠，所以这里不存在「点击与折叠撞车」的问题。
-    fn user_image_placeholder(image_key: &str, offset: u16) -> Self {
-        Self {
-            line: Line::raw(""),
-            hit: Some(LineHit::OpenImage {
-                key: image_key.to_string(),
-            }),
-            image: Some(ImageRow {
-                call_id: image_key.to_string(),
-                offset,
-            }),
-            button: None,
-            button_kind: None,
+            ..Self::with_hit(Line::raw(""), hit)
         }
     }
 }
@@ -234,18 +229,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     // 图片块的占位行要在文本之后覆盖上去，所以先把它们在窗口里的位置记下来再消费行。
     let blocks = image_blocks(&visible.lines);
     // 可见窗口内套上选区反显（鼠标拖选）；没有选区时直接搬走原行（按值消费，不再克隆一次）。
-    let window: Vec<Line<'static>> = visible
-        .lines
-        .into_iter()
-        .enumerate()
-        .map(
-            |(offset, rendered)| match selection_columns(state, start + offset) {
-                Some((from, to)) => highlight_columns(rendered.line, from, to),
-                None => rendered.line,
-            },
-        )
-        .collect();
+    let mut window: Vec<Line<'static>> = Vec::with_capacity(visible.lines.len());
+    let mut window_links: Vec<Vec<LinkSpan>> = Vec::with_capacity(visible.lines.len());
+    for (offset, rendered) in visible.lines.into_iter().enumerate() {
+        let line = match selection_columns(state, start + offset) {
+            Some((from, to)) => highlight_columns(rendered.line, from, to),
+            None => rendered.line,
+        };
+        window.push(line);
+        window_links.push(rendered.links);
+    }
     frame.render_widget(Paragraph::new(window), text);
+    apply_link_overlays(frame.buffer_mut(), text, &window_links);
     // 欢迎页徽标的三段跳转：渲染时把各段的屏幕矩形登记给鼠标命中（面板不画徽标时清空）。
     state.set_welcome_badge_areas(welcome_badge_areas(state, text, total, start));
     // 图片必须画在文本之后：占位行是空白格，先铺白再把图片写进同一批格子。
@@ -264,6 +259,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
 /// 窗口里一个可见的图片块：哪张图、块的顶边落在窗口第几行。
 struct VisibleImageBlock {
     call_id: String,
+    left: u16,
     /// 块的首行（offset 0）在窗口里的行号。窗口只露出块的中段时它是**负数或零以上的推算值**，
     /// 由「所见行号 − 该行在块内的偏移」反推，图片因此能整块画出去而不用管裁切。
     top: i32,
@@ -285,6 +281,7 @@ fn image_blocks(lines: &[DisplayLine]) -> Vec<VisibleImageBlock> {
             Some(block) => block.top = block.top.min(top),
             None => blocks.push(VisibleImageBlock {
                 call_id: image.call_id.clone(),
+                left: line.content_start,
                 top,
             }),
         }
@@ -301,13 +298,85 @@ fn render_image_block(frame: &mut Frame, area: Rect, state: &AppState, block: &V
     let Some(protocol) = previews.protocol(&block.call_id) else {
         return;
     };
-    // 与正文同一左缩进：图片与标题/正文左对齐，不贴到会话区边框上。
-    let x = display_width(MESSAGE_PAD) as i16;
     let position = SignedPosition {
-        x,
+        x: block.left as i16,
         y: block.top.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
     };
     frame.render_widget(SlicedImage::new(protocol, position), area);
+}
+
+/// 把每行上的链接文字包进 OSC 8 超链接序列，写进已渲染的终端缓冲。
+///
+/// Ratatui 的 `Span` 过滤控制字符，因此只能在 `Paragraph` 写完缓冲后再改 `Cell::symbol`：
+/// 起始序列放进第一个被占用的格子、结束序列放进最后一个被占用的格子（宽字符只改承载字形的
+/// 那一格），并用 `CellDiffOption::ForcedWidth` 声明原始列宽。先在未改写的缓冲上量好每行
+/// 的占用列宽，再逐段写入，避免同一行后续链接把已写入的转义序列算进字符宽度。
+fn apply_link_overlays(buffer: &mut Buffer, text: Rect, links: &[Vec<LinkSpan>]) {
+    for (row, row_links) in links.iter().enumerate() {
+        if row >= usize::from(text.height) {
+            break;
+        }
+        // 绝大多数行没有链接：不为它们逐格扫描缓冲，避免每帧做一遍整块区域的宽度测量。
+        if row_links.is_empty() {
+            continue;
+        }
+        let y = text.y.saturating_add(row as u16);
+        let right = usize::from(text.width);
+        let mut cells: Vec<(usize, u16, u16)> = Vec::new();
+        let mut column = 0usize;
+        while column < right {
+            let x = text.x.saturating_add(column as u16);
+            let cell = &buffer[(x, y)];
+            let width = unicode_width::UnicodeWidthStr::width(cell.symbol()).max(1);
+            cells.push((column, x, width.min(u16::MAX as usize) as u16));
+            column += width;
+        }
+        for link in row_links {
+            let Some(url) = sanitize_osc8_url(&link.url) else {
+                continue;
+            };
+            let end = link.start.saturating_add(link.width);
+            if link.width == 0 || end <= link.start {
+                continue;
+            }
+            let start_col = link.start.min(right);
+            let end_col = end.min(right);
+            if start_col >= end_col {
+                continue;
+            }
+            let occupied: Vec<(u16, u16)> = cells
+                .iter()
+                .filter(|(column, _, _)| *column >= start_col && *column < end_col)
+                .map(|&(_, x, width)| (x, width))
+                .collect();
+            let Some(&(first_x, _)) = occupied.first() else {
+                continue;
+            };
+            let last_x = occupied.last().map(|&(x, _)| x).unwrap_or(first_x);
+            let start_seq = format!("\x1b]8;;{url}\x1b\\");
+            let end_seq = "\x1b]8;;\x1b\\";
+            for &(x, width) in &occupied {
+                let cell = &mut buffer[(x, y)];
+                let mut symbol = cell.symbol().to_string();
+                if x == first_x {
+                    symbol.insert_str(0, &start_seq);
+                }
+                if x == last_x {
+                    symbol.push_str(end_seq);
+                }
+                cell.set_symbol(&symbol);
+                cell.set_diff_option(CellDiffOption::ForcedWidth(
+                    std::num::NonZeroU16::new(width).unwrap_or(std::num::NonZeroU16::MIN),
+                ));
+            }
+        }
+    }
+}
+
+/// OSC 8 目标地址白名单校验：空串或含任何控制字符（ESC/BEL/换行等）的地址一律放弃该链接。
+fn sanitize_osc8_url(url: &str) -> Option<String> {
+    let cleaned: String = url.chars().filter(|ch| !ch.is_control()).collect();
+    (!cleaned.is_empty() && cleaned == url).then_some(cleaned)
 }
 
 /// 把行内 `[from, to)` 显示列区间染上反显样式（选区高亮）。
@@ -425,6 +494,7 @@ pub fn selection_text(state: &AppState, width: u16) -> Option<String> {
         } else {
             usize::MAX
         };
+        let from = from.max(usize::from(line.content_start));
         parts.push(slice_columns(&line.line, from, to));
     }
     while parts.first().is_some_and(|line| line.trim().is_empty()) {
@@ -699,12 +769,6 @@ impl ConversationCache {
 /// `sync` 只读 `records` / 展开态等字段，不会回头再借用缓存本身，因此这里
 /// 「先 `borrow_mut` 同步、再 `borrow` 读出」不会重入。
 fn cache_of(state: &AppState, width: u16) -> Ref<'_, ConversationCache> {
-    // 图片缩略图按本次宽度先补到最新：显示行的占位块行数由它决定，两者必须在同一次调用里
-    // 对齐（分开做的话，宽度刚变的这一帧会按旧行数排版）。
-    state
-        .image_previews()
-        .borrow_mut()
-        .ensure_protocols(image_width(width));
     let cell = state.conversation_cache();
     {
         let mut cache = cell.borrow_mut();
@@ -713,14 +777,17 @@ fn cache_of(state: &AppState, width: u16) -> Ref<'_, ConversationCache> {
     cell.borrow()
 }
 
-/// 图片可用的显示列宽：扣掉正文左内边距。
-///
-/// 图片与标题/正文左对齐（不额外缩进），因此这个宽度比卡片文字窄一格；占位块的行数
-/// 与 [`render_image_block`] 的横坐标都从它推出来，两处必须同源。
-fn image_width(width: u16) -> u16 {
-    width
-        .saturating_sub(display_width(MESSAGE_PAD) as u16)
-        .max(1)
+fn image_rows(state: &AppState, key: &str, width: usize) -> Option<u16> {
+    let mut previews = state.image_previews().borrow_mut();
+    if !previews.shows_image(key) {
+        return None;
+    }
+    previews.ensure_protocol(key, width as u16);
+    Some(
+        previews
+            .block_size(key, width as u16)
+            .map_or(0, |(_, height)| height),
+    )
 }
 
 /// 全部记录的显示行（已按宽度折行，保留完整历史）。
@@ -1392,118 +1459,123 @@ pub fn collapsed_body(
     (head, hidden, tail)
 }
 
-/// 用户消息：顶部灰色斜体 `user：` 标签行 + 显式白色正文，左侧一格青色竖条。
-///
-/// 对映 CSS `.user-message { color: $terminal-white; border-left: solid $terminal-cyan }`
-/// 与 `pipeline.py` 的 `_append_message`（去掉旧版的 `$ ` 前缀）。
-///
-/// 建议行（`当前请求建议调用tool：` / `当前请求建议使用子代理：` / `建议使用skills：`）拼在文本
-/// 尾部，不属于用户的提问正文，这里按 [`omnicrawl_host::tools::split_suggestion`] 拆出来，
-/// **每条各占一块、用整行宽度**渲染在 `user：` 标签之后、正文之前。
-///
-/// 三行建议每行都可能很长（工具名、子代理角色名、Skill 名并列），挤在标签右侧的剩余宽度里会
-/// 折成一团；独立成块后每行从行首起排，可用宽度就是整行减去内边距，内容再多也只是多折几行。
 fn push_user(lines: &mut Vec<DisplayLine>, message: &UserRecord, width: usize, state: &AppState) {
-    let stripe = Style::new().bg(Color::Cyan);
-    let body_style = theme::rich_style(theme::ACCENT_WHITE);
-    // 行首是竖条 + 一格内边距：只扣内边距会让整行超宽一格，终端把越界列裁掉，
-    // 每行末尾正好丢一个宽字符（CJK 占两列，放不下就整个不画）。
-    let body_width = width
-        .saturating_sub(display_width(USER_STRIPE) + display_width(MESSAGE_PAD))
-        .max(1);
-    let (body, suggestions) = omnicrawl_host::tools::split_suggestion(&message.text);
-    lines.push(DisplayLine::plain(striped_line(
-        &format!("{MESSAGE_PAD}user："),
-        theme::rich_style(theme::TOOL_TEXT).italic(),
-        stripe,
-    )));
-    // 建议块：每条建议独立起行，续行与首行左对齐（同样只留一格内边距）。
-    for suggestion in &suggestions {
-        for chunk in wrap_display(suggestion, body_width) {
-            lines.push(DisplayLine::plain(striped_line(
-                &format!("{MESSAGE_PAD}{chunk}"),
-                theme::rich_style(theme::TEXT_MUTED),
-                stripe,
-            )));
+    let start = lines.len();
+    let indent = display_width(USER_PREFIX);
+    let indent = if width >= indent + 2 { indent } else { 0 };
+    let available = width - indent;
+    let muted = theme::rich_style(theme::TEXT_MUTED);
+    let (text, documents) = message
+        .text
+        .rsplit_once("\n\n粘贴的文档：\n")
+        .filter(|(_, paths)| {
+            message.documents.is_empty()
+                && !paths.is_empty()
+                && paths
+                    .lines()
+                    .all(|path| std::path::Path::new(path).is_absolute())
+        })
+        .unwrap_or((&message.text, ""));
+    let (body, suggestions) = omnicrawl_host::tools::split_suggestion(text);
+    let (body, images) = body
+        .rsplit_once("\n\n粘贴的图片已保存：\n")
+        .filter(|(_, paths)| {
+            !paths.is_empty()
+                && paths
+                    .lines()
+                    .all(|line| line.starts_with("[ #") && line.contains("] → "))
+        })
+        .unwrap_or((&body, ""));
+    if !body.is_empty() {
+        for row in wrap_display(&body.replace('\r', ""), available) {
+            lines.push(DisplayLine::plain(Line::raw(row)));
         }
     }
-    for chunk in wrap_display(&body.replace('\r', ""), body_width) {
-        lines.push(DisplayLine::plain(striped_line(
-            &format!("{MESSAGE_PAD}{chunk}"),
-            body_style,
-            stripe,
-        )));
-    }
-    push_user_documents(lines, message, body_width, stripe);
-    push_user_images(lines, message, width, state);
-}
-
-/// 用户消息随行的文档：正文之后逐行铺完整路径，多个文档上下叠加。
-///
-/// 只显示路径本身（与用户要求的那张 `…\pebrel-paste-xxxx.png` 同形）：模型拿到的正文
-/// 注脚里有同一批路径，这里给用户核对的是「到底发了哪个文件」。
-fn push_user_documents(
-    lines: &mut Vec<DisplayLine>,
-    message: &UserRecord,
-    body_width: usize,
-    stripe: Style,
-) {
-    for path in message.documents.iter() {
-        for chunk in wrap_display(path, body_width) {
-            lines.push(DisplayLine::plain(striped_line(
-                &format!("{MESSAGE_PAD}{chunk}"),
-                theme::rich_style(theme::TEXT_MUTED),
-                stripe,
-            )));
+    let paths = message
+        .documents
+        .iter()
+        .map(String::as_str)
+        .chain(documents.lines());
+    for path in paths.chain(images.lines()) {
+        for row in wrap_display(path, available) {
+            lines.push(DisplayLine::plain(Line::styled(row, muted)));
         }
     }
+    if message.has_images() {
+        match image_rows(state, &message.image_key, available) {
+            Some(rows @ 1..) => {
+                for offset in 0..rows {
+                    lines.push(DisplayLine::image_placeholder(&message.image_key, offset));
+                }
+            }
+            status => {
+                let text = if status.is_some() {
+                    "正在准备图片…"
+                } else {
+                    "图片预览不可用"
+                };
+                for row in wrap_display(text, available) {
+                    lines.push(DisplayLine::plain(Line::styled(row, muted)));
+                }
+            }
+        }
+    }
+    for suggestion in suggestions {
+        push_skill_suggestion(lines, &suggestion, available);
+    }
+    if indent == 0 {
+        return;
+    }
+    let accent = Style::new().fg(Color::Cyan);
+    let last = lines.len().saturating_sub(1);
+    for (index, row) in lines.iter_mut().enumerate().skip(start) {
+        let marker = if index == start {
+            Span::styled(USER_PREFIX, accent.add_modifier(Modifier::BOLD))
+        } else {
+            let rail = if index == last { " ╰ " } else { " │ " };
+            Span::styled(rail, accent.add_modifier(Modifier::DIM))
+        };
+        row.content_start = indent as u16;
+        row.line.spans.insert(0, marker);
+    }
 }
 
-/// 用户消息随行的图片：正文之后铺一块缩略图区，走与工具卡相同的那条图片通路。
-///
-/// 图片与文本同属一条消息，因此渲染在同一块记录里；解码未完成时先铺一行提示，
-/// 行数由 [`ImagePreviews::block_size`] 给出（与工具卡同源，不自己算取整）。
-fn push_user_images(
-    lines: &mut Vec<DisplayLine>,
-    message: &UserRecord,
-    width: usize,
-    state: &AppState,
-) {
-    if !message.has_images() {
-        return;
+fn push_skill_suggestion(lines: &mut Vec<DisplayLine>, suggestion: &str, width: usize) {
+    let names = suggestion
+        .trim_start_matches(omnicrawl_host::tools::SKILL_SUGGESTION_PREFIX)
+        .trim_end_matches('。');
+    let longest = names.split('、').map(display_width).max().unwrap_or(0);
+    let label = if width >= display_width("建议 Skill  ") + longest {
+        "建议 Skill  "
+    } else {
+        "建议  "
+    };
+    let muted = theme::rich_style(theme::TEXT_MUTED);
+    let mut indent = display_width(label);
+    let mut row = Line::default();
+    if width < indent + longest {
+        for chunk in wrap_display(label.trim_end(), width) {
+            lines.push(DisplayLine::plain(Line::styled(chunk, muted)));
+        }
+        indent = 0;
+    } else {
+        row.push_span(Span::styled(label, muted));
     }
-    let previews = state.image_previews().borrow();
-    if !previews.shows_image(&message.image_key) {
-        return;
+    let separator = " · ";
+    for name in names.split('、') {
+        for chunk in wrap_display(name, width - indent) {
+            if row.width() > indent {
+                if row.width() + display_width(separator) + display_width(&chunk) > width {
+                    lines.push(DisplayLine::plain(row));
+                    row = Line::raw(" ".repeat(indent));
+                } else {
+                    row.push_span(Span::styled(separator, muted));
+                }
+            }
+            row.push_span(Span::styled(chunk, Style::new().fg(Color::Cyan)));
+        }
     }
-    let available = image_width(width as u16);
-    let rows = previews
-        .block_size(&message.image_key, available)
-        .map(|(_, height)| height)
-        .unwrap_or(0);
-    if rows == 0 {
-        // 解码还没完成：先占一行提示，图片到了再换成整块（与工具卡同款）。
-        lines.push(DisplayLine::plain(striped_line(
-            &format!("{MESSAGE_PAD}正在准备图片…"),
-            theme::rich_style(theme::TEXT_MUTED),
-            Style::new().bg(Color::Cyan),
-        )));
-        return;
-    }
-    for offset in 0..rows {
-        lines.push(DisplayLine::user_image_placeholder(
-            &message.image_key,
-            offset,
-        ));
-    }
-}
-
-/// 用户消息的一行：左侧一格填色竖条 + 内容。
-fn striped_line(text: &str, style: Style, stripe: Style) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(USER_STRIPE, stripe),
-        Span::styled(text.to_string(), style),
-    ])
+    lines.push(DisplayLine::plain(row));
 }
 
 /// 助手正文：先 LaTeX 归一到 Unicode，再走对映层 Markdown 渲染，完整铺开不截断。
@@ -1551,7 +1623,7 @@ fn push_markdown(lines: &mut Vec<DisplayLine>, block: &StyledText, width: usize,
         };
         let first = if index == 0 { head } else { body };
         let rest = body.saturating_sub(indent).max(1);
-        for (row_index, row) in wrap_spans(&line.to_spans(), first, rest).iter().enumerate() {
+        for (row_index, row) in wrap_markdown_line(line, first, rest).into_iter().enumerate() {
             let mut cells: Vec<Span<'static>> = vec![Span::raw(MESSAGE_PAD.to_string())];
             if index == 0 && row_index == 0 && !prefix.is_empty() {
                 cells.push(Span::raw(prefix.to_string()));
@@ -1560,8 +1632,20 @@ fn push_markdown(lines: &mut Vec<DisplayLine>, block: &StyledText, width: usize,
             } else if row_index > 0 && indent > 0 {
                 cells.push(Span::raw(" ".repeat(indent)));
             }
-            cells.extend(row.spans.iter().cloned());
-            lines.push(DisplayLine::plain(Line::from(cells)));
+            let prefix_width: usize = cells
+                .iter()
+                .map(|span| display_width(span.content.as_ref()))
+                .sum();
+            cells.extend(row.spans);
+            let links: Vec<LinkSpan> = row
+                .links
+                .into_iter()
+                .map(|mut link| {
+                    link.start += prefix_width;
+                    link
+                })
+                .collect();
+            lines.push(DisplayLine::with_links(Line::from(cells), links));
         }
     }
 }
@@ -1952,18 +2036,13 @@ fn push_image_block(
     width: usize,
     state: &AppState,
 ) -> bool {
+    let indent = display_width(MESSAGE_PAD).min(width.saturating_sub(1));
+    let Some(rows) = image_rows(state, &card.call_id, width - indent) else {
+        return false;
+    };
     if !image_preview::has_image_preview(&card.name) {
         return false;
     }
-    let previews = state.image_previews().borrow();
-    if !previews.shows_image(&card.call_id) {
-        return false;
-    }
-    let available = image_width(width as u16);
-    let rows = previews
-        .block_size(&card.call_id, available)
-        .map(|(_, height)| height)
-        .unwrap_or(0);
     if rows == 0 {
         // 解码还没完成：先铺一个「正在准备」的提示行，图片到了再换成整块。
         for row in tool_body_rows(
@@ -1981,7 +2060,9 @@ fn push_image_block(
         return true;
     }
     for offset in 0..rows {
-        lines.push(DisplayLine::image_placeholder(&card.call_id, offset));
+        let mut row = DisplayLine::image_placeholder(&card.call_id, offset);
+        row.content_start = indent as u16;
+        lines.push(row);
     }
     true
 }
@@ -2178,6 +2259,83 @@ fn split_gutter_prefix(
         return None;
     }
     Some((spans[..2].to_vec(), spans[2..].to_vec()))
+}
+
+/// 折行结果：一行 ratatui 分段 + 落在这一行上的链接区间（列号相对行首）。
+struct WrappedMarkdownRow {
+    spans: Vec<Span<'static>>,
+    links: Vec<LinkSpan>,
+}
+
+/// 按显示宽度把一行富文本拆成多行，同时把链接文字切成按行的链接区间。
+///
+/// 链接文字跨行时每一行各自带一份目标，同一行内被硬断开的链接也只保留仍在行内的列区间。
+fn wrap_markdown_line(line: &StyledText, first: usize, rest: usize) -> Vec<WrappedMarkdownRow> {
+    let mut rows: Vec<WrappedMarkdownRow> = vec![WrappedMarkdownRow {
+        spans: Vec::new(),
+        links: Vec::new(),
+    }];
+    let mut used = 0usize;
+    let mut active_link: Option<(usize, usize, String)> = None;
+    let flush_link = |row: &mut WrappedMarkdownRow, active: &mut Option<(usize, usize, String)>| {
+        if let Some((start, width, url)) = active.take() {
+            if width > 0 {
+                row.links.push(LinkSpan { start, width, url });
+            }
+        }
+    };
+    for span in line.spans() {
+        let style = if span.style.is_empty() {
+            theme::rich_style(line.base_style())
+        } else {
+            theme::rich_style(&span.style)
+        };
+        let mut chunk = String::new();
+        for ch in span.text.chars() {
+            let budget = if rows.len() == 1 { first } else { rest };
+            let cell = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + cell > budget && used > 0 {
+                let row = rows.last_mut().expect("至少有一行");
+                if !chunk.is_empty() {
+                    row.spans
+                        .push(Span::styled(std::mem::take(&mut chunk), style));
+                }
+                flush_link(row, &mut active_link);
+                rows.push(WrappedMarkdownRow {
+                    spans: Vec::new(),
+                    links: Vec::new(),
+                });
+                used = 0;
+            }
+            let column = used;
+            chunk.push(ch);
+            used += cell;
+            let row = rows.last_mut().expect("至少有一行");
+            match span.link.as_deref() {
+                Some(url) if !url.is_empty() => {
+                    let same = active_link
+                        .as_ref()
+                        .is_some_and(|(_, _, active_url)| active_url == url);
+                    if same {
+                        if let Some((_, width, _)) = active_link.as_mut() {
+                            *width += cell;
+                        }
+                    } else {
+                        flush_link(row, &mut active_link);
+                        active_link = Some((column, cell, url.to_string()));
+                    }
+                }
+                _ => flush_link(row, &mut active_link),
+            }
+        }
+        if !chunk.is_empty() {
+            let row = rows.last_mut().expect("至少有一行");
+            row.spans.push(Span::styled(chunk, style));
+        }
+    }
+    let row = rows.last_mut().expect("至少有一行");
+    flush_link(row, &mut active_link);
+    rows
 }
 
 /// 按显示宽度把一行富文本拆成多行：首行预算 `first`（扣掉缩进），续行预算 `rest`。
@@ -2458,6 +2616,48 @@ mod tests {
                 "{width} 列下表格行溢出：{rendered:?}"
             );
         }
+    }
+
+    #[test]
+    fn assistant_markdown_links_keep_their_targets_for_clicking() {
+        let (_state, display) = assistant_lines("查看 [GitHub Actions 记录](https://example.com/actions)\n");
+        let body: Vec<&DisplayLine> = display
+            .iter()
+            .filter(|line| line.links.iter().any(|link| link.url == "https://example.com/actions"))
+            .collect();
+        assert_eq!(body.len(), 1, "链接文字应只落在一行上：{:?}", plain(&display));
+        let line = body[0];
+        let link = &line.links[0];
+        assert_eq!(link.start, 8, "缩进 + `◇ ` + `查看 ` 共 8 列：{:?}", line.links);
+        assert_eq!(
+            link.width,
+            display_width("GitHub Actions 记录"),
+            "链接宽度应覆盖完整链接文字：{:?}",
+            line.links
+        );
+        let text = text_of(&line.line);
+        assert!(text.contains("GitHub Actions 记录"), "{text:?}");
+        assert!(!text.contains("https://"), "屏幕只显示链接文字，不显示目标地址：{text:?}");
+    }
+
+    #[test]
+    fn wrapped_markdown_links_are_split_per_row() {
+        let mut state = AppState::new("prj".to_string(), "m".to_string(), ApprovalMode::Manual);
+        let label = "这是一个会跨行折开的很长链接文字";
+        state.records.push(Record::Assistant(format!(
+            "[{label}](https://example.com/very/long)\n"
+        )));
+        state.touch_conversation();
+        let display = display_lines(&state, 20);
+        let links: Vec<&LinkSpan> = display
+            .iter()
+            .flat_map(|line| line.links.iter())
+            .collect();
+        assert!(links.len() >= 2, "长链接应被折到多行：{links:?}");
+        assert!(links.iter().all(|link| link.url == "https://example.com/very/long"));
+        assert!(links.iter().all(|link| link.width > 0));
+        let covered: usize = links.iter().map(|link| link.width).sum();
+        assert_eq!(covered, display_width(label), "各行链接宽度之和应覆盖完整链接文字：{links:?}");
     }
 
     #[test]
@@ -3379,21 +3579,8 @@ mod tests {
         );
         let all = plain(&display_lines(&state, 20));
         let rendered = &all[welcome_block_len(&state)..];
-        // 用户消息：`user：` 标签行（灰斜）+ 白色正文，不再有 `$ ` 前缀。
-        assert!(
-            rendered.iter().any(|line| line.contains("user：")),
-            "{rendered:?}"
-        );
-        assert!(
-            rendered
-                .iter()
-                .any(|line| line.trim_start().starts_with("这是一个很长")),
-            "用户正文应另起一行：{rendered:?}"
-        );
-        assert!(
-            !rendered.iter().any(|line| line.contains("$ 这是")),
-            "旧版的 `$ ` 前缀应已移除：{rendered:?}"
-        );
+        assert!(rendered[1].starts_with(" ◆ 这是一个很长"), "{rendered:?}");
+        assert!(rendered[2].starts_with(" ╰ "), "{rendered:?}");
         assert!(
             rendered
                 .iter()
@@ -3406,98 +3593,70 @@ mod tests {
     }
 
     /// 用户正文折行后每行都必须落在文本区内，且一个字都不能少。
-    ///
-    /// 行首是青色竖条 + 一格内边距两列，预算只扣内边距时整行会超宽一格；
-    /// 终端把越界的那列裁掉，末尾若是 CJK（两列）就整个字不画——表现是每行少一个字。
     #[test]
     fn user_text_wraps_without_dropping_characters() {
         let text = "修改提问建议功能：把纯BM25改成先让主模型识别操作关键词与技能关键词再分组检索。"
             .repeat(3);
         let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
         state.begin_turn("t1".to_string(), text.clone(), Vec::new(), Vec::new());
-        let all = plain(&display_lines(&state, 41));
-        let rendered = &all[welcome_block_len(&state)..];
-        for line in rendered {
-            assert!(
-                display_width(line) <= 41,
-                "行超宽会被终端裁掉末尾字符：{line:?}"
-            );
+        for width in [2, 4, 5, 12, 41, 80, 120] {
+            let rows = record_lines(&state, 0, width);
+            let mut body = String::new();
+            for row in &rows[1..] {
+                assert!(row.line.width() <= usize::from(width), "{:?}", row.line);
+                let from = usize::from(row.content_start);
+                body.push_str(&slice_columns(&row.line, from, usize::MAX));
+            }
+            assert_eq!(body, text, "折行不得吞字，宽度 {width}");
         }
-        let label = rendered
-            .iter()
-            .position(|line| line.contains("user："))
-            .unwrap_or_else(|| panic!("应当有 `user：` 标签行：{rendered:?}"));
-        let body: String = rendered[label + 1..]
-            .iter()
-            .map(|line| line.trim_start().to_string())
-            .collect();
-        assert_eq!(body.trim_end(), text, "折行不得吞字");
     }
 
     #[test]
-    fn suggestions_get_their_own_block_above_the_user_text() {
-        let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
-        state.begin_turn(
-            "t1".to_string(),
-            "改一下显示\n\n建议使用skills：kimi-docx、agent-browser-cli。".to_string(),
-            Vec::new(),
-            Vec::new(),
-        );
-        let rendered = plain(&display_lines(&state, 60));
-        let label = rendered
+    fn user_selection_skips_the_rail_but_preserves_indentation() {
+        let mut state = AppState::new("demo".into(), "m".into(), ApprovalMode::Manual);
+        let body = "第一行\n\n    ◆ 代码";
+        state.begin_turn("t1".into(), body.into(), Vec::new(), Vec::new());
+        let rows = display_lines(&state, 40);
+        let start = rows
             .iter()
-            .position(|line| line.contains("user："))
-            .unwrap_or_else(|| panic!("应当有 `user：` 标签行：{rendered:?}"));
-        // 标签行只放标签本身：建议不再挤在同一行。
-        assert!(
-            !rendered[label].contains("建议使用skills："),
-            "建议行不再挂在标签行上：{:?}",
-            rendered[label]
-        );
-        let suggestion = rendered
-            .iter()
-            .position(|line| line.trim_start().starts_with("建议使用skills："))
-            .unwrap_or_else(|| panic!("建议行应当独立成行：{rendered:?}"));
-        assert_eq!(suggestion, label + 1, "建议块紧跟在标签之后：{rendered:?}");
-        assert!(
-            rendered[suggestion].contains("kimi-docx、agent-browser-cli"),
-            "建议内容完整：{:?}",
-            rendered[suggestion]
-        );
-        assert!(
-            rendered
-                .iter()
-                .any(|line| line.trim_start().starts_with("改一下显示")),
-            "提问正文照旧另起一行：{rendered:?}"
-        );
+            .position(|row| text_of(&row.line).contains("第一行"))
+            .unwrap();
+        state.begin_selection(start, 0);
+        state.extend_selection(start + 2, 40);
+        assert_eq!(selection_text(&state, 40).as_deref(), Some(body));
     }
 
-    /// 建议行用整行宽度（不被 `user：` 标签挤压），长名字也不折行。
     #[test]
-    fn a_suggestion_line_takes_the_full_width() {
-        let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
-        state.begin_turn(
-            "t1".to_string(),
-            "把 pdf 转成文本\n\n建议使用skills：kimi-docx、kimi-pdf、agent-browser-cli。"
-                .to_string(),
-            Vec::new(),
-            Vec::new(),
+    fn skill_names_wrap_as_units_under_the_request() {
+        let mut state = AppState::new("demo".into(), "m".into(), ApprovalMode::Manual);
+        let text = "调整会话页\n\n建议使用skills：ui-design、prototype、codebase-design。";
+        state.begin_turn("t1".into(), text.into(), Vec::new(), Vec::new());
+        let wide = record_lines(&state, 0, 80);
+        assert_eq!(
+            plain(&wide),
+            [
+                "",
+                " ◆ 调整会话页",
+                " ╰ 建议 Skill  ui-design · prototype · codebase-design",
+            ]
         );
-        let rendered = plain(&display_lines(&state, 100));
-        let prefix = "建议使用skills：";
-        let line = rendered
-            .iter()
-            .find(|line| line.trim_start().starts_with(prefix))
-            .unwrap_or_else(|| panic!("缺少建议行 {prefix}：{rendered:?}"));
-        // 整行宽度可用：100 列宽下这条应在一行里排完，不被标签挤成多行。
-        assert!(line.contains('。'), "建议行应当在一行内排完：{line:?}");
-        assert!(line.contains("agent-browser-cli"), "{line:?}");
-        assert!(
-            rendered
+        assert_eq!(wide[1].line.spans[0].style.fg, Some(Color::Cyan));
+        assert_eq!(wide[1].line.spans[1].style.bg, None);
+        assert_eq!(wide[2].line.spans[2].style.fg, Some(Color::Cyan));
+        let narrow = plain(&record_lines(&state, 0, 36));
+        assert_eq!(narrow[2], " │ 建议 Skill  ui-design · prototype");
+        assert_eq!(narrow[3], " ╰             codebase-design");
+        for width in 5..80 {
+            let rows = record_lines(&state, 0, width);
+            assert!(rows.iter().all(|row| row.line.width() <= width as usize));
+            let content: String = rows
                 .iter()
-                .any(|line| line.trim_start().starts_with("把 pdf 转成文本")),
-            "提问正文仍在：{rendered:?}"
-        );
+                .skip(1)
+                .map(|row| slice_columns(&row.line, row.content_start.into(), usize::MAX))
+                .collect();
+            let names = content.replace([' ', '·'], "").replace("Skill", "");
+            assert_eq!(names, "调整会话页建议ui-designprototypecodebase-design");
+        }
     }
 
     #[test]
@@ -4022,27 +4181,54 @@ mod tests {
     }
 
     #[test]
+    fn archived_attachments_keep_suggestions_separate_on_replay() {
+        let state = AppState::new("demo".into(), "m".into(), ApprovalMode::Manual);
+        let text =
+            "看图\n\n建议使用skills：ui-design。\n\n粘贴的图片已保存：\n[ #1 Image ] → a.png";
+        let path = std::env::temp_dir()
+            .join("a.pdf")
+            .to_string_lossy()
+            .into_owned();
+        let mut live = UserRecord::text_only(text);
+        live.documents.push(path.clone());
+        let replay = UserRecord::text_only(crate::document_note::append_document_paths(
+            text.into(),
+            vec![path],
+        ));
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        push_user(&mut expected, &live, 48, &state);
+        push_user(&mut actual, &replay, 48, &state);
+        assert_eq!(actual, expected);
+        let rows = plain(&actual);
+        assert_eq!(rows[rows.len() - 2], " │ [ #1 Image ] → a.png");
+        assert_eq!(rows.last().unwrap(), " ╰ 建议 Skill  ui-design");
+    }
+
+    #[test]
     fn a_user_message_with_images_renders_a_thumbnail_block() {
         // 用户粘贴的图片和工具附件走同一条图片通路：正文之后铺一块缩略图占位区。
         let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
         state.begin_turn(
             "t1".to_string(),
-            "看一下".to_string(),
+            "看一下 [ #1 Image ]\n\n建议使用skills：ui-design。".to_string(),
             vec![omnicrawl_ipc::bridge::TurnImageAttachment {
                 media_type: "image/png".to_string(),
                 data_base64: PNG_1X1.to_string(),
                 detail: "auto".to_string(),
             }],
-            Vec::new(),
+            vec!["C:/a/报告.pdf".into()],
         );
         let rendered = plain(&display_lines(&state, 80));
+        let expected = [
+            " ◆ 看一下 [ #1 Image ]",
+            " │ C:/a/报告.pdf",
+            " │ 正在准备图片…",
+            " ╰ 建议 Skill  ui-design",
+        ];
         assert!(
-            rendered.iter().any(|line| line.contains("user：")),
-            "用户消息标题照旧：{rendered:?}"
-        );
-        assert!(
-            rendered.iter().any(|line| line.contains("正在准备图片")),
-            "解码期间应有提示行：{rendered:?}"
+            rendered.windows(4).any(|rows| rows == expected),
+            "{rendered:?}"
         );
 
         // 解码完成后换成整块占位行，且点击命中是「打开原图」（用户消息不可折叠）。
@@ -4060,7 +4246,26 @@ mod tests {
                 Some(LineHit::OpenImage { key: key.clone() }),
                 "用户消息的图片同样点开原图"
             );
-            assert_eq!(text_of(&line.line).trim(), "", "占位行本身是空白格");
+            assert_eq!(text_of(&line.line), " │ ");
+        }
+        let backend = ratatui::backend::TestBackend::new(83, 6);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), &state))
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        assert_eq!(screen[(2, 1)].symbol(), "◆");
+        assert_eq!(screen[(4, 1)].symbol(), "看");
+        assert_eq!(screen[(2, 3)].symbol(), "│");
+        assert_ne!(screen[(4, 3)].symbol(), " ");
+        assert_eq!(screen[(2, 4)].symbol(), "╰");
+        for width in [80, 20, 4, 80] {
+            let lines = display_lines(&state, width);
+            let blocks = image_blocks(&lines);
+            let left = if width == 4 { 0 } else { 3 };
+            assert_eq!(blocks[0].left, left);
+            let previews = state.image_previews().borrow();
+            assert_eq!(previews.block_size(&key, width - left), Some((1, 1)));
         }
     }
 

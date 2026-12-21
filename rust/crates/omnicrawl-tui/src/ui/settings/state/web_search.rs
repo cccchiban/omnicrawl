@@ -33,16 +33,11 @@ impl SettingsState {
     /// 凭据字段的掩码必须保留着送出去：宿主据此判断「不动磁盘原值」，
     /// 而空串表示「把这把凭据删掉」（见 `App::apply_web_search_form`）。
     pub(super) fn save_web_search_form(&mut self) -> Option<SettingsEvent> {
-        let form = self.form()?;
-        let values: Vec<FieldValue> = (0..form.specs().len())
-            .map(|index| {
-                let raw = form.value(index).map(|value| value.text()).unwrap_or("");
-                FieldValue::Text(raw.to_string())
-            })
-            .collect();
+        let form = self.form_mut()?;
+        form.input_key(KeyCode::Enter);
         Some(SettingsEvent::Apply(SettingsChange::Form {
             kind: FormKind::WebSearch,
-            values,
+            values: form.values().to_vec(),
         }))
     }
 }

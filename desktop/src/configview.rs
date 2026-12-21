@@ -121,6 +121,7 @@ const WEB_ENGINES: &[(&str, &str)] = &[
     ("grok", "Grok"),
     ("keenable", "Keenable"),
     ("mixed", "混合（多引擎并发合并）"),
+    ("balanced", "负载均衡"),
 ];
 
 const FETCH_ENGINES: &[(&str, &str)] = &[
@@ -507,10 +508,10 @@ pub const SECTIONS: &[SectionSpec] = &[
     SectionSpec {
         key: "web_search",
         label: "联网搜索",
-        note: "只配 Key 不会自动切过去：还要在上面选「搜索引擎」（mixed 会并发多路再合并）。",
+        note: "负载均衡轮流使用可用引擎，失败或无结果时切换。混合搜索并发查询并合并结果。",
         elsewhere: "",
         fields: &[
-            choice("engine", "搜索引擎", "免密钥的只有前四项；接口型要先填对应 Key。", WEB_ENGINES),
+            choice("engine", "搜索引擎", "", WEB_ENGINES),
             secret("tavily_api_key", "Tavily Key", ""),
             secret("exa_api_key", "Exa Key", ""),
             secret("firecrawl_api_key", "Firecrawl Key", ""),

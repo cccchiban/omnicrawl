@@ -32,7 +32,7 @@ pub mod session_release;
 pub mod sandbox;
 pub mod skills;
 pub mod subagents;
-// 提问建议（`[suggestion]`）：Skill 建议的开关；关键词由主模型识别，检索纯本地 BM25，与决策模型解耦。
+// 提问建议（`[suggestion]`）：Skill 建议开关与建议模型选择（主模型 / 指定模型 / 决策模型）。
 pub mod suggestion;
 pub mod tls_resumption;
 pub mod tool_output_compression;

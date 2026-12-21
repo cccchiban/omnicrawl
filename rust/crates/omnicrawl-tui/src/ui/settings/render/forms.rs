@@ -322,7 +322,9 @@ pub(super) fn dropdown_overlay_y(
         }
         // 视觉页：头部两行之后是列表，`A` 的候选贴在列表上方。
         (Pane::Vision, DropdownField::VisionAdd) => Some(area.y + 3),
-        (Pane::Suggestion, DropdownField::ResidentSkill) => Some(area.y + 2),
+        // 提问建议页：建议模型行在第二行，常驻 Skill 行在第三行。
+        (Pane::Suggestion, DropdownField::SuggestionModel) => Some(area.y + 2),
+        (Pane::Suggestion, DropdownField::ResidentSkill) => Some(area.y + 3),
         // 子任务页：按分区标题与实际滚动窗口定位选中的模型行。
         (Pane::Subagents, DropdownField::SubagentModel) => {
             let rows = state.subagent_rows();

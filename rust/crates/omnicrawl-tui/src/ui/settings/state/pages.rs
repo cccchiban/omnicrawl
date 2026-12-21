@@ -372,10 +372,12 @@ pub(super) struct SubagentsState {
     pub(crate) status: String,
 }
 
-/// Skills 管理页的建议开关、常驻选择与描述列表。
+/// Skills 管理页的建议开关、建议模型、常驻选择与描述列表。
 #[derive(Debug, Clone)]
 pub(super) struct SuggestionState {
     pub(crate) enabled: bool,
+    pub(crate) model_kind: String,
+    pub(crate) model_key: String,
     pub(crate) skills: Vec<SuggestionSkillRow>,
     /// 常驻 Skill 名称（多选，按配置顺序）。
     pub(crate) resident_skills: Vec<String>,

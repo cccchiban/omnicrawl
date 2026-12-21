@@ -209,33 +209,28 @@ impl ImagePreviews {
         self.pending > 0
     }
 
-    /// 把缩略图补到当前可用宽度；返回是否有条目被重建（渲染前调用，编码只在这里发生）。
-    ///
-    /// 宽度不变时整条跳过：滚动、鼠标移动这些每帧都会走到的路径因此不重复编码。
-    pub fn ensure_protocols(&mut self, available_width: u16) -> bool {
-        let mut rebuilt = false;
-        for entry in self.entries.iter_mut() {
-            if entry.width == Some(available_width) {
-                continue;
-            }
-            entry.width = Some(available_width);
-            // 目标尺寸就是「可用宽度 × 行数上限」，由库按 `Fit` 收进这个框并回报实际尺寸。
-            let target = Size::new(available_width.max(1), MAX_PREVIEW_ROWS);
-            let protocol = SlicedProtocol::new_with_resize(
-                &self.picker,
-                entry.source.clone(),
-                target,
-                Resize::Fit(Some(FilterType::Triangle)),
-            )
-            .ok();
-            entry.cells = protocol.as_ref().map(|protocol| {
-                let size = protocol.size();
-                (size.width, size.height)
-            });
-            entry.protocol = protocol;
-            rebuilt = true;
+    /// 用户消息与工具卡缩进不同，按各自的正文宽度缓存缩略图。
+    pub fn ensure_protocol(&mut self, call_id: &str, available_width: u16) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.call_id == call_id) else {
+            return false;
+        };
+        if entry.width == Some(available_width) {
+            return false;
         }
-        rebuilt
+        entry.width = Some(available_width);
+        let target = Size::new(available_width.max(1), MAX_PREVIEW_ROWS);
+        entry.protocol = SlicedProtocol::new_with_resize(
+            &self.picker,
+            entry.source.clone(),
+            target,
+            Resize::Fit(Some(FilterType::Triangle)),
+        )
+        .ok();
+        entry.cells = entry.protocol.as_ref().map(|protocol| {
+            let size = protocol.size();
+            (size.width, size.height)
+        });
+        true
     }
 
     /// 缩略图在该可用宽度下占用的单元格尺寸；还没建好时为 `None`。
@@ -449,12 +444,12 @@ mod tests {
 
         // 编码只在预处理时发生：宽度还没确认之前仍然没有块。
         assert_eq!(previews.block_size("call-1", 80), None);
-        assert!(previews.ensure_protocols(80));
+        assert!(previews.ensure_protocol("call-1", 80));
         let (width, height) = previews.block_size("call-1", 80).expect("块尺寸");
         assert_eq!((width, height), (1, 1), "1x1 的源图不该被放大");
         assert!(previews.protocol("call-1").is_some());
         // 宽度没变时不重复编码。
-        assert!(!previews.ensure_protocols(80));
+        assert!(!previews.ensure_protocol("call-1", 80));
     }
 
     #[test]
@@ -465,7 +460,7 @@ mod tests {
             image::ImageBuffer::from_pixel(100, 1000, image::Rgba([9u8, 9, 9, 255])).into();
         let mut previews = ImagePreviews::new();
         previews.entries.push_back(raw_preview("tall", source));
-        previews.ensure_protocols(200);
+        previews.ensure_protocol("tall", 200);
         let (width, height) = previews.block_size("tall", 200).expect("块尺寸");
         assert_eq!(height, MAX_PREVIEW_ROWS, "高度收到上限");
         assert!(width < 200, "宽度跟着比例缩：{width}");
@@ -479,7 +474,7 @@ mod tests {
             image::ImageBuffer::from_pixel(4000, 200, image::Rgba([3u8, 3, 3, 255])).into();
         let mut previews = ImagePreviews::new();
         previews.entries.push_back(raw_preview("wide", source));
-        previews.ensure_protocols(40);
+        previews.ensure_protocol("wide", 40);
         let (width, height) = previews.block_size("wide", 40).expect("块尺寸");
         assert_eq!(width, 40, "宽度收到可用宽度");
         assert!(height <= MAX_PREVIEW_ROWS, "高度不超过上限：{height}");
@@ -491,7 +486,7 @@ mod tests {
             image::ImageBuffer::from_pixel(10, 10, image::Rgba([7u8, 7, 7, 255])).into();
         let mut previews = ImagePreviews::new();
         previews.entries.push_back(raw_preview("small", source));
-        previews.ensure_protocols(120);
+        previews.ensure_protocol("small", 120);
         let (width, height) = previews.block_size("small", 120).expect("块尺寸");
         assert_eq!((width, height), (1, 1), "放大只会糊掉像素");
     }
@@ -501,7 +496,7 @@ mod tests {
         let mut previews = ImagePreviews::new();
         previews.register("call-1", &[attachment(PNG_PIXEL)]);
         assert!(wait_for_previews(&mut previews));
-        previews.ensure_protocols(80);
+        previews.ensure_protocol("call-1", 80);
         assert!(previews.protocol("call-1").is_some());
         previews.clear();
         assert!(previews.protocol("call-1").is_none());
@@ -515,7 +510,7 @@ mod tests {
         assert!(wait_for_previews(&mut previews));
         previews.register("call-1", &[attachment(PNG_PIXEL)]);
         assert!(wait_for_previews(&mut previews));
-        previews.ensure_protocols(80);
+        previews.ensure_protocol("call-1", 80);
         assert_eq!(previews.entries.len(), 1);
     }
 

@@ -192,6 +192,11 @@ impl SettingsState {
                 self.suggestion.enabled = *enabled;
                 self.suggestion.status = message;
             }
+            SettingsChange::SuggestionModel { kind, key } => {
+                self.suggestion.model_kind = kind.clone();
+                self.suggestion.model_key = key.clone();
+                self.suggestion.status = message;
+            }
             SettingsChange::Vision(change) => {
                 self.vision.enabled = change.enabled;
                 self.vision.models = change.models.clone();
@@ -410,6 +415,7 @@ impl SettingsState {
             SettingsChange::Mcp(_) => self.mcp.status.push_str(note),
             SettingsChange::Subagent(_) => self.subagents.status.push_str(note),
             SettingsChange::SuggestionSwitch { .. }
+            | SettingsChange::SuggestionModel { .. }
             | SettingsChange::ResidentSkills { .. } => self.suggestion.status.push_str(note),
             SettingsChange::Vision(_) => self.vision.status.push_str(note),
             SettingsChange::Feature { key, .. } => {

@@ -59,6 +59,8 @@ custom 的 model/api_key）、`thinking_enabled`、`ActiveModelRef`、推理强�
 
 **`features/run_guard`**：`[run_guard]` 三段（总开关 / `guard` / `continue`）的区间校验、
 错误码白名单去重与上限 32、未知字段拒绝（三个前缀分别报错）、`save_run_guard_config` 写回。
+缺省值与本机持续运转标准模板 `config.example.toml` 一致（`max_blocks = 100000`、
+`max_chars = 5000000`）；配置文件里显式写出的取值原样保留。
 
 ## 与 Python 的差异
 
@@ -111,11 +113,13 @@ DALL·E 3 另按固定三档尺寸与 `standard|hd` 校验）、
 **`features/web_search`（Rust 专有）**：联网搜索段（`[web_search]`），默认引擎
 （`duckduckgo` / `github` / `arxiv` / `huggingface` /
 `tavily` / `exa` / `firecrawl` / `anysearch` / `tinyfish` / `deepseek` / `grok` / `keenable` /
-`mixed`，清单由 `WEB_SEARCH_ENGINES` 唯一提供）与各接口型引擎的 API Key（AnySearch 的 Key 可选：
+`mixed` / `balanced`，清单由 `WEB_SEARCH_ENGINES` 唯一提供）与各接口型引擎的 API Key（AnySearch 的 Key 可选：
 留空即按 IP 走匿名免费额度；TinyFish 必配，走 `X-API-Key` 的 `GET` 检索接口；Keenable 的 Key 同样
 可选——填了走 `/v1/search` 按组织限速，留空走 `/v1/search/public` 按 IP 限流且与同出口 IP 共享公共池，
 两种都能搜索，差别只在速率）。`mixed` 是混合搜索
-（并发查询多个渠道并去重合并，执行体在宿主侧）。引擎只由本段决定：工具参数里的 `engine` 无效，
+（并发查询多个渠道并去重合并，执行体在宿主侧）；`balanced` 是多引擎负载均衡
+（复用综合搜索的可用渠道集合，每次按进程内轮转只请求一家，失败按顺序回落下一家，不并发全发）。
+引擎只由本段决定：工具参数里的 `engine` 无效，
 agent 不能按单次任务改搜索通路。与前几段分开是刻意的：`[tools]` 只管工具
 是否进表，本段管「这台机器走哪条搜索通路、接口型引擎用什么凭据」。因此不进 parity 数据集，
 自带 `tests/web_search_config.rs`：默认值（默认引擎无凭据、各把 Key 为空）、引擎名大小写与
@@ -172,9 +176,9 @@ agent 不能按单次任务改搜索通路。与前几段分开是刻意的：`[
 排序、决策模型综合置信度、发布时间的时间远近），决策这一路由本开关控制，关掉即只剩原始
 排序加权时间。
 
-提问建议（`[suggestion] skills`）已从这张表迁出，落在 `config.toml` 的 `[suggestion]` 段：
-它由主模型识别技能词 + 本地 BM25 检索本机 Skill 索引完成，不再经过决策模型，因此也不该
-跟决策渠道的可用性绑在一起。旧的 `tool_suggestion` / `subagent_suggestion` /
+`config.toml` 的 `[suggestion] skills` 控制 Skill 建议。`model_kind` 默认 `main`，跟随当前主模型。
+选择 `model` 或 `decision_model` 时，`model_key` 分别指定已启用的普通渠道或决策渠道。
+旧的 `tool_suggestion` / `subagent_suggestion` /
 `skill_suggestion` 三个键已删除，只有 `skill_suggestion` 会按旧位置读一次，把老的「已开启」
 状态迁到新段。
 

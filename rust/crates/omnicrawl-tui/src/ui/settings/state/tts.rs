@@ -91,9 +91,6 @@ impl SettingsState {
                 self.tts.cycle(row, 1);
                 None
             }
-            TTS_ROW_SAVE => Some(SettingsEvent::Apply(SettingsChange::Tts(TtsChange::Save(
-                self.tts.draft(),
-            )))),
             // 其余可见行（地址/模型/指令/API Key）是文本行：进输入态编辑。
             _ => {
                 self.tts.begin_input(row);

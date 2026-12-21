@@ -829,8 +829,8 @@
           "substr_len": 32,
           "repeat_ratio": 0.7,
           "check_every": 50,
-          "max_blocks": 10000,
-          "max_chars": 500000,
+          "max_blocks": 100000,
+          "max_chars": 5000000,
           "max_guard_retries": 2,
           "auto_retry_errors": [
             "SERVICE_UNAVAILABLE"
@@ -853,8 +853,8 @@
           "substr_len": 32,
           "repeat_ratio": 0.7,
           "check_every": 50,
-          "max_blocks": 10000,
-          "max_chars": 500000,
+          "max_blocks": 100000,
+          "max_chars": 5000000,
           "max_guard_retries": 2,
           "auto_retry_errors": [
             "SERVICE_UNAVAILABLE"
@@ -868,6 +868,37 @@
       "name": "空段",
       "config": {
         "run_guard": {}
+      }
+    },
+    {
+      "expected": {
+        "enabled": true,
+        "guard": {
+          "enabled": true,
+          "window_chars": 2000,
+          "substr_len": 32,
+          "repeat_ratio": 0.7,
+          "check_every": 50,
+          "max_blocks": 10000,
+          "max_chars": 500000,
+          "max_guard_retries": 2,
+          "auto_retry_errors": [
+            "SERVICE_UNAVAILABLE"
+          ]
+        },
+        "continue": {
+          "enabled": true,
+          "max_auto_followups": 3
+        }
+      },
+      "name": "显式旧默认值保留",
+      "config": {
+        "run_guard": {
+          "guard": {
+            "max_blocks": 10000,
+            "max_chars": 500000
+          }
+        }
       }
     },
     {
@@ -1184,7 +1215,7 @@
   "run_guard_save": [
     {
       "name": "写回完整段",
-      "text": "[ui]\nshow_thinking = true\n\n[run_guard]\nenabled = false\n\n[run_guard.guard]\nenabled = true\nwindow_chars = 3000\nsubstr_len = 32\nrepeat_ratio = 0.7\ncheck_every = 50\nmax_blocks = 10000\nmax_chars = 500000\nmax_guard_retries = 2\nauto_retry_errors = [\n    \"RATE_LIMIT\",\n]\n\n[run_guard.continue]\nenabled = true\nmax_auto_followups = 7\n"
+      "text": "[ui]\nshow_thinking = true\n\n[run_guard]\nenabled = false\n\n[run_guard.guard]\nenabled = true\nwindow_chars = 3000\nsubstr_len = 32\nrepeat_ratio = 0.7\ncheck_every = 50\nmax_blocks = 100000\nmax_chars = 5000000\nmax_guard_retries = 2\nauto_retry_errors = [\n    \"RATE_LIMIT\",\n]\n\n[run_guard.continue]\nenabled = true\nmax_auto_followups = 7\n"
     }
   ]
 }

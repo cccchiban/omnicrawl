@@ -507,10 +507,12 @@ impl App {
                 };
                 // 滚轮作用在哪一栏由落点决定：落在左栏就滚一级项列表，落在右栏就滚当前页。
                 // 焦点随之移过去，后续按键与滚轮就都落在同一栏（与点击的语义一致）。
-                match settings.hit_at(mouse.column, mouse.row) {
-                    Some(crate::ui::settings::HitAction::Row(_)) => settings.back_to_list(),
-                    Some(_) => settings.enter_pane(),
-                    None => {}
+                if settings.dropdown().is_none() {
+                    match settings.hit_at(mouse.column, mouse.row) {
+                        Some(crate::ui::settings::HitAction::Row(_)) => settings.back_to_list(),
+                        Some(_) => settings.enter_pane(),
+                        None => {}
+                    }
                 }
                 settings.scroll(if mouse.kind == MouseEventKind::ScrollUp {
                     -1

@@ -53,10 +53,8 @@ impl App {
         self.state.model = self.llm.model.clone();
         self.state.telemetry.model_health = 0;
         self.state.refresh_hud();
-        // 关键词识别跟着新渠道走：它用的是主模型那条连接。
-        self.suggest_keywords = Some(omnicrawl_host::tools::keyword_client(keyword_channel(
-            &self.llm,
-        )));
+        // 关键词识别与建议运行期跟着新渠道/新模型配置走。
+        self.rebuild_suggest(&environment);
         // 自动审查的 codex-auto-review 也走当前渠道：渠道换完立刻按新模型视图重建审查运行期。
         self.rebuild_review(&environment);
         Ok(format!(
@@ -110,9 +108,7 @@ impl App {
         self.state.model = self.llm.model.clone();
         self.state.telemetry.model_health = 0;
         self.state.refresh_hud();
-        self.suggest_keywords = Some(omnicrawl_host::tools::keyword_client(keyword_channel(
-            &self.llm,
-        )));
+        self.rebuild_suggest(&environment);
         self.rebuild_review(&environment);
         let (reloaded, reloaded_default) = self.channel_views(&environment);
         if let Some(settings) = self.settings.as_mut() {

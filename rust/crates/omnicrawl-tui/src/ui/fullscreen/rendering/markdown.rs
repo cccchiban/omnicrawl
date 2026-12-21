@@ -184,6 +184,8 @@ struct Renderer {
     lists: Vec<Option<u64>>,
     counters: Vec<u64>,
     link_depth: usize,
+    /// 当前打开的链接目标栈（Markdown 链接可嵌套）。
+    link_urls: Vec<String>,
     in_code_block: bool,
     code_language: String,
     code_scan: ScanState,
@@ -216,6 +218,7 @@ impl Default for Renderer {
             lists: Vec::new(),
             counters: Vec::new(),
             link_depth: 0,
+            link_urls: Vec::new(),
             in_code_block: false,
             code_language: String::new(),
             code_scan: ScanState::default(),
@@ -320,12 +323,13 @@ impl Renderer {
             let prefix_style = if self.table.is_some() { "" } else { style };
             self.target().push(&prefix, prefix_style);
         }
+        let link = self.link_urls.last().cloned();
         // 非表格路径保持借用，不为每段正文多分配一个样式串。
         if self.table.as_ref().is_some_and(|table| table.in_header) {
             let header = format!("{style} bold").trim().to_string();
-            self.target().push(text, &header);
+            self.target().push_link(text, &header, link.as_deref());
         } else {
-            self.target().push(text, style);
+            self.target().push_link(text, style, link.as_deref());
         }
         self.at_line_start = false;
     }
@@ -456,7 +460,10 @@ impl Renderer {
             Tag::Emphasis => self.modifiers.push("italic"),
             Tag::Strong => self.modifiers.push("bold"),
             Tag::Strikethrough => self.modifiers.push("strike"),
-            Tag::Link { .. } => self.link_depth += 1,
+            Tag::Link { dest_url, .. } => {
+                self.link_depth += 1;
+                self.link_urls.push(dest_url.to_string());
+            }
             _ => {}
         }
     }
@@ -526,7 +533,10 @@ impl Renderer {
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.modifiers.pop();
             }
-            TagEnd::Link => self.link_depth = self.link_depth.saturating_sub(1),
+            TagEnd::Link => {
+                self.link_depth = self.link_depth.saturating_sub(1);
+                self.link_urls.pop();
+            }
             _ => {}
         }
     }
@@ -708,8 +718,8 @@ fn wrap_styled(cell: &StyledText, width: usize) -> Vec<StyledText> {
     if cell.display_width() <= width {
         return vec![cell.clone()];
     }
-    // 先摊平成 `(字符, 样式)`：断行要同时切字符和样式，用字符流算最省心。
-    let mut chars: Vec<(char, String)> = Vec::new();
+    // 先摊平成 `(字符, 样式, 链接)`：断行要同时切字符和样式，用字符流算最省心。
+    let mut chars: Vec<(char, String, Option<String>)> = Vec::new();
     for span in cell.spans() {
         let style = if span.style.is_empty() {
             cell.base_style().to_string()
@@ -717,7 +727,7 @@ fn wrap_styled(cell: &StyledText, width: usize) -> Vec<StyledText> {
             span.style.clone()
         };
         for ch in span.text.chars() {
-            chars.push((ch, style.clone()));
+            chars.push((ch, style.clone(), span.link.clone()));
         }
     }
 
@@ -734,7 +744,7 @@ fn wrap_styled(cell: &StyledText, width: usize) -> Vec<StyledText> {
         let mut break_after = None;
         let mut overflow = false;
         while end < chars.len() {
-            let (ch, _) = &chars[end];
+            let (ch, _, _) = &chars[end];
             if *ch == '\n' {
                 break;
             }
@@ -748,7 +758,9 @@ fn wrap_styled(cell: &StyledText, width: usize) -> Vec<StyledText> {
             if ch.is_whitespace()
                 || (cells == 2
                     && !"（《「『【“‘".contains(*ch)
-                    && !chars.get(end).is_some_and(|(next, _)| "，。！？、：；）》」』】”’".contains(*next)))
+                    && !chars
+                        .get(end)
+                        .is_some_and(|(next, _, _)| "，。！？、：；）》」』】”’".contains(*next)))
             {
                 break_after = Some(end);
             }
@@ -759,8 +771,28 @@ fn wrap_styled(cell: &StyledText, width: usize) -> Vec<StyledText> {
         }
         let cut = if overflow { break_after.unwrap_or(end) } else { end };
         let mut piece = StyledText::new();
-        for (ch, style) in &chars[start..cut] {
-            piece.push(&ch.to_string(), style);
+        // 把样式与链接都相同的相邻字符并回一段，避免按字符拆分后在长文本里产生海量碎片 span。
+        let mut run = String::new();
+        let mut run_style = "";
+        let mut run_link: Option<&str> = None;
+        let mut has_run = false;
+        for (ch, style, link) in &chars[start..cut] {
+            let link = link.as_deref();
+            if has_run && run_style == style.as_str() && run_link == link {
+                run.push(*ch);
+                continue;
+            }
+            if has_run {
+                piece.push_link(&run, run_style, run_link);
+                run.clear();
+            }
+            run.push(*ch);
+            run_style = style.as_str();
+            run_link = link;
+            has_run = true;
+        }
+        if has_run {
+            piece.push_link(&run, run_style, run_link);
         }
         lines.push(piece);
         start = cut;
@@ -806,7 +838,7 @@ pub fn uniform_gray_with_width(markdown: &str, width: usize) -> StyledText {
         } else {
             format!("{} bright_black", span.style)
         };
-        rendered.push(&span.text, &style);
+        rendered.push_link(&span.text, &style, span.link.as_deref());
     }
     rendered
 }
@@ -1029,10 +1061,40 @@ mod tests {
     fn links_are_underlined_and_blue() {
         let rendered = render_markdown("见 [文档](https://example.com)");
         assert!(rendered.plain().contains("文档"));
-        assert!(rendered
+        let span = rendered
             .spans()
             .iter()
-            .any(|span| span.style.contains("underline") && span.style.contains("blue")));
+            .find(|span| span.text.contains("文档"))
+            .expect("链接文字应有对应分段");
+        assert!(span.style.contains("underline") && span.style.contains("blue"));
+        assert_eq!(span.link.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn link_targets_survive_emphasis_and_line_splitting() {
+        let rendered = render_markdown("看 **[文档](https://example.com)** 完");
+        let link = rendered
+            .spans()
+            .iter()
+            .find(|span| span.text.contains("文档"))
+            .expect("链接文字应有对应分段");
+        assert_eq!(link.link.as_deref(), Some("https://example.com"));
+        assert!(link.style.contains("bold"), "{link:?}");
+        let plain = rendered
+            .spans()
+            .iter()
+            .find(|span| span.text == "看 ")
+            .expect("链接前的普通文字");
+        assert_eq!(plain.link, None);
+
+        let split = render_markdown("[一行](https://example.com/a)");
+        let lines = split.split_lines();
+        let link_line = lines
+            .iter()
+            .flat_map(|line| line.spans())
+            .find(|span| span.text.contains("一行"))
+            .expect("拆分后链接文字仍在");
+        assert_eq!(link_line.link.as_deref(), Some("https://example.com/a"));
     }
 
     #[test]

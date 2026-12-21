@@ -239,8 +239,7 @@ fn bottom_hud_conversation_todos_and_composer_are_on_screen() {
         lines[0]
     );
 
-    assert!(text.contains("user："), "缺少用户标签行：{text}");
-    assert!(text.contains("你好，帮我看看"), "缺少用户正文：{text}");
+    assert!(text.contains("◆ 你好，帮我看看"), "缺少用户消息：{text}");
     assert!(text.contains("◇ 测试通过。"), "缺少正文：{text}");
     assert!(text.contains("思考"), "缺少思考段：{text}");
     assert!(text.contains("bash"), "缺少工具卡：{text}");
@@ -929,5 +928,110 @@ fn welcome_logo_shows_the_session_badge_beneath_it() {
         state.welcome_badge_link_at(0, 0),
         None,
         "徽标之外不触发跳转"
+    );
+}
+
+#[test]
+fn assistant_markdown_links_are_written_as_osc8_hyperlinks() {
+    let mut state = AppState::new(
+        "omnicrawl".to_string(),
+        "stub-model".to_string(),
+        ApprovalMode::Manual,
+    );
+    state.begin_turn("t1".to_string(), "问题".to_string(), Vec::new(), Vec::new());
+    state.apply(
+        &HostEvent::Delta(TextPayload {
+            text: "查看 [GitHub Actions 完整运行记录](https://example.com/actions)\n".to_string(),
+        }),
+        Instant::now(),
+    );
+    let terminal = draw(&state, 80, 30);
+    let buffer = terminal.backend().buffer();
+    let symbols: Vec<&str> = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    assert!(
+        symbols
+            .iter()
+            .any(|symbol| symbol.contains("\x1b]8;;https://example.com/actions\x1b\\")),
+        "链接起始格应带 OSC 8 目标：{symbols:?}"
+    );
+    assert!(
+        symbols.iter().any(|symbol| symbol.contains("\x1b]8;;\x1b\\")),
+        "链接末格应关闭 OSC 8：{symbols:?}"
+    );
+    let joined: String = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .filter(|symbol| *symbol != " ")
+        .collect();
+    assert!(
+        joined.contains("查看") && joined.contains("完整运行记录"),
+        "链接文字仍须正常显示：{joined:?}"
+    );
+    assert!(
+        joined.contains("GitHub") && joined.contains("Actions"),
+        "链接文字应完整拼出：{joined:?}"
+    );
+}
+
+#[test]
+fn assistant_markdown_links_survive_wrapping_and_wide_characters() {
+    let mut state = AppState::new(
+        "omnicrawl".to_string(),
+        "stub-model".to_string(),
+        ApprovalMode::Manual,
+    );
+    state.begin_turn("t1".to_string(), "问题".to_string(), Vec::new(), Vec::new());
+    state.apply(
+        &HostEvent::Delta(TextPayload {
+            text: "[这是一个很长的中文链接文字用来测试折行](https://example.com/wrapped)\n"
+                .to_string(),
+        }),
+        Instant::now(),
+    );
+    let terminal = draw(&state, 24, 30);
+    let buffer = terminal.backend().buffer();
+    let symbols: Vec<&str> = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    let opens = symbols
+        .iter()
+        .filter(|symbol| symbol.contains("\x1b]8;;https://example.com/wrapped\x1b\\"))
+        .count();
+    let closes = symbols
+        .iter()
+        .filter(|symbol| symbol.contains("\x1b]8;;\x1b\\"))
+        .count();
+    assert!(opens >= 2, "折成多行的链接每行都要重新开始 OSC 8：{symbols:?}");
+    assert_eq!(opens, closes, "每个 OSC 8 起始都要有结束：{symbols:?}");
+}
+
+#[test]
+fn multiple_markdown_links_on_one_row_get_their_own_targets() {
+    let mut state = AppState::new(
+        "omnicrawl".to_string(),
+        "stub-model".to_string(),
+        ApprovalMode::Manual,
+    );
+    state.begin_turn("t1".to_string(), "问题".to_string(), Vec::new(), Vec::new());
+    state.apply(
+        &HostEvent::Delta(TextPayload {
+            text: "先看 [记录](https://example.com/actions) 再看 [提交](https://example.com/commit)\n"
+                .to_string(),
+        }),
+        Instant::now(),
+    );
+    let terminal = draw(&state, 100, 30);
+    let buffer = terminal.backend().buffer();
+    let symbols: Vec<&str> = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    assert!(
+        symbols
+            .iter()
+            .any(|symbol| symbol.contains("\x1b]8;;https://example.com/actions\x1b\\")),
+        "第一条链接应带自己的目标：{symbols:?}"
+    );
+    assert!(
+        symbols
+            .iter()
+            .any(|symbol| symbol.contains("\x1b]8;;https://example.com/commit\x1b\\")),
+        "同一行第二条链接也要能写入：{symbols:?}"
     );
 }

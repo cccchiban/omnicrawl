@@ -1079,7 +1079,7 @@ impl omnicrawl_tui::tools::KeywordClient for StubKeywords {
 fn skill_suggestion_lands_in_the_submitted_text() {
     let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
     harness.app.handshake().expect("握手应当成功");
-    harness.app.skill_suggest = Some(omnicrawl_tui::tools::SuggestOptions { enabled: true });
+    harness.app.skill_suggest = Some(omnicrawl_tui::tools::SuggestOptions { enabled: true, ..Default::default() });
     // 关键词钉死：生产路径会先问主模型，结果随模型渠道漂移。
     harness.app.suggest_keywords = Some(Arc::new(StubKeywords::new(&["pdf", "word"])));
     // Skill 候选钉死：生产路径会先扫本机 Skill 索引，结果随环境漂移。
@@ -1143,7 +1143,7 @@ fn suggestion_runs_off_the_ui_thread_and_lands_in_the_submitted_text() {
     let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
     harness.app.handshake().expect("握手应当成功");
     // 开关打开：建议真的会被执行（`active()` 只看开关，本地匹配不需要渠道）。
-    harness.app.skill_suggest = Some(omnicrawl_tui::tools::SuggestOptions { enabled: true });
+    harness.app.skill_suggest = Some(omnicrawl_tui::tools::SuggestOptions { enabled: true, ..Default::default() });
     harness.app.suggest_keywords = Some(Arc::new(SlowKeywords {
         delay: Duration::from_millis(1500),
         skills: vec!["pdf".to_string()],
@@ -1210,7 +1210,7 @@ fn the_keywords_become_the_suggestion_names() {
 
     let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
     harness.app.handshake().expect("握手应当成功");
-    harness.app.skill_suggest = Some(omnicrawl_tui::tools::SuggestOptions { enabled: true });
+    harness.app.skill_suggest = Some(omnicrawl_tui::tools::SuggestOptions { enabled: true, ..Default::default() });
     harness.app.suggest_keywords = Some(Arc::new(EchoSuggest));
     harness.app.suggest_skills = Some(vec![("kimi-docx".to_string(), "处理 Word".to_string())]);
 
@@ -3232,6 +3232,52 @@ fn composer_up_down_browses_sent_messages_and_restores_the_draft() {
     );
 }
 
+/// 多行输入框里的上下键先在显示行间移动，触顶/触底才切换历史并恢复多行草稿。
+#[test]
+fn composer_up_down_moves_within_multiline_draft_and_history() {
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().expect("握手应当成功");
+    harness.app.set_viewport(Rect::new(0, 0, 80, 30));
+    let width = harness.app.composer_text_rect().width;
+    assert!(width > 10, "测试需要足够宽的输入框：{width}");
+
+    harness
+        .app
+        .state
+        .composer
+        .history_record("历史第一行\n历史第二行");
+    harness.app.state.composer.insert("草稿第一行\n草稿第二行");
+    assert_eq!(harness.app.state.composer.cursor_position(width), (1, 10));
+
+    // 多行草稿逐行上：框内移动不改写文本，也不进入历史浏览态。
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.state.composer.text(), "草稿第一行\n草稿第二行");
+    assert_eq!(harness.app.state.composer.cursor_position(width), (0, 10));
+    assert!(!harness.app.state.composer.is_browsing_history());
+
+    // 触顶再上：切到最新一条多行历史，光标落在历史末尾。
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.state.composer.text(), "历史第一行\n历史第二行");
+    assert!(harness.app.state.composer.is_browsing_history());
+    assert_eq!(harness.app.state.composer.cursor_position(width), (1, 10));
+
+    // 历史内部移动：上到首行、下回末行，都不切换条目。
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.state.composer.text(), "历史第一行\n历史第二行");
+    assert!(harness.app.state.composer.is_browsing_history());
+    assert_eq!(harness.app.state.composer.cursor_position(width), (0, 10));
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.state.composer.text(), "历史第一行\n历史第二行");
+    assert!(harness.app.state.composer.is_browsing_history());
+    assert_eq!(harness.app.state.composer.cursor_position(width), (1, 10));
+
+    // 触底再下：恢复多行草稿并退出浏览态。
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.state.composer.text(), "草稿第一行\n草稿第二行");
+    assert!(!harness.app.state.composer.is_browsing_history());
+    assert_eq!(harness.app.state.composer.cursor_position(width), (1, 10));
+}
+
 /// 斜杠命令不进历史，且命令菜单打开时上下键仍优先服务菜单。
 #[test]
 fn command_menu_keeps_arrow_keys_and_commands_are_not_recorded() {
@@ -3452,6 +3498,33 @@ fn retry_exhausted_failure_resets_the_status_line_and_offers_retry() {
         .filter(|record| matches!(record, Record::User(user) if user.text == "问一句"))
         .count();
     assert_eq!(user_messages, 1, "重试不该再推一条用户消息");
+}
+
+#[test]
+fn settings_wheel_steps_through_open_search_options_without_dismissing_them() {
+    use omnicrawl_tui::ui::settings::{HitAction, SettingsState, SettingsValues, WebSearchRow};
+
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().expect("握手应当成功");
+    let values = SettingsValues::new(128_000, 80, vec![]).with_web_search(WebSearchRow {
+        engine: "tavily".to_string(),
+        ..WebSearchRow::default()
+    });
+    let mut settings = SettingsState::new(values);
+    let row = settings.rows().iter().position(|key| *key == "web_search").unwrap();
+    settings.click(HitAction::Row(row));
+    settings.handle_key(KeyCode::Enter);
+    let initial = settings.dropdown().unwrap().selected;
+    settings.record_hit(Rect::new(25, 4, 30, 1), HitAction::Option(initial));
+    harness.app.settings = Some(settings);
+    for (kind, expected) in [
+        (MouseEventKind::ScrollDown, initial + 1),
+        (MouseEventKind::ScrollUp, initial),
+    ] {
+        harness.app.handle_event(mouse(kind, 30, 4));
+        let settings = harness.app.settings.as_ref().unwrap();
+        assert_eq!(settings.dropdown().unwrap().selected, expected);
+    }
 }
 
 /// 设置面板打开时粘贴要落进当前字段的输入态，且不落到主输入框。

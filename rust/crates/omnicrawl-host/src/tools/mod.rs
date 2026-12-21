@@ -60,6 +60,7 @@ pub mod web_search;
 pub mod web_transport;
 pub mod windows;
 pub mod worklog;
+pub(crate) mod worklog_vector;
 pub mod write;
 
 pub use advisor::AdvisorOptions;
@@ -80,9 +81,12 @@ pub use monitor::MonitorManager;
 pub use paths::WorkspacePaths;
 pub use registry::{RegistryOptions, ToolRegistry, IMPLEMENTED_TOOLS};
 pub use suggestion::{
-    insert_suggestions, keyword_client, keyword_client_from_config, split_suggestion,
-    suggest_options_from_config, suggestion_lines, KeywordChannel, KeywordClient, SkillSource,
-    SuggestKeywords, SuggestOptions, SKILL_SUGGESTION_PREFIX,
+    build_skill_suggestion_prompt, insert_suggestions, keyword_client, keyword_client_from_config,
+    parse_skill_names_reply, read_skill_md_excerpt, skill_prompt_entry, split_suggestion,
+    suggest_options_from_config, suggestion_lines, truncate_skill_md_chars, KeywordChannel,
+    KeywordClient, SkillPromptEntry, SkillSource, SuggestKeywords, SuggestOptions,
+    SuggestionDecisionChannel, SuggestionRuntimeContext, SKILL_MD_MAX_CHARS,
+    SKILL_SUGGESTION_PREFIX,
 };
 pub use timing::{
     call_timeout_seconds, deadline_after_seconds, explicit_timeout_seconds, is_shell_tool,

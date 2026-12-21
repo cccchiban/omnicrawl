@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, Event, KeyEvent, KeyEventKind,
+    EnableFocusChange, EnableMouseCapture, Event, KeyEvent, KeyEventKind, MouseEventKind,
 };
 use crossterm::{execute, SynchronizedUpdate};
 use crossterm::terminal::{
@@ -438,6 +438,14 @@ fn handle_event(app: &mut App, tracker: &mut paste::PasteTracker, first: Event) 
                     // 其余抬起/重复键仍丢弃：它们既不参与粘贴判定，也不该被当成输入重放。
                     app.handle_event(Event::Key(key));
                 }
+            }
+            Event::Mouse(mouse)
+                if app.settings.is_some()
+                    && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
+            {
+                // 先绘制这一格，再读下一格，避免一批滚轮事件只显示最后一项。
+                app.handle_event(Event::Mouse(mouse));
+                break;
             }
             other => app.handle_event(other),
         }

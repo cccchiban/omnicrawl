@@ -208,7 +208,11 @@ impl SettingsState {
     ) -> String {
         if index == form.focused() {
             if let Some(composer) = form.input() {
-                return composer.line_with_caret(FORM_INPUT_WIDTH);
+                let line = composer.line_with_caret(FORM_INPUT_WIDTH);
+                if matches!(spec.kind, FieldKind::Secret) {
+                    return line.chars().map(|ch| if ch == '▌' { ch } else { '•' }).collect();
+                }
+                return line;
             }
         }
         let raw = form.value(index).map(|value| value.text()).unwrap_or("");
