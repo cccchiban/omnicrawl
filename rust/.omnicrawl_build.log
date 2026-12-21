@@ -1,8 +1,5 @@
 [host] 内置 ripgrep v14.1.1 校验通过：D:\PythonProject\omnicrawl仓库\rust\assets\rg
 [host] cargo build --release -p omnicrawl-entry -p omnicrawl-cli -p omnicrawl-tui -p omnicrawl-api -p omnicrawl-decision -p omnicrawl-fetch -p omnicrawl-trigger -p omnicrawl-mcp -p omnicrawl-brush -p omnicrawl-tray -p omnicrawl-dream
-    Blocking waiting for file lock on build directory
-   Compiling windows-sys v0.52.0
-   Compiling omnicrawl-config v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-config)
 warning: unreachable pattern
    --> crates\omnicrawl-tts\src\deepseek.rs:271:27
     |
@@ -20,70 +17,13 @@ warning: unreachable pattern
     |         --------------- matches all the relevant values       ^^^^^^^^^^^^^^^ no value can reach this
 
 warning: `omnicrawl-tts` (lib) generated 2 warnings
-   Compiling omnicrawl-session v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-session)
-   Compiling fd-lock v4.0.4
-   Compiling reedline v0.47.0
-   Compiling omnicrawl-controllers v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-controllers)
-   Compiling omnicrawl-workspace v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-workspace)
-   Compiling brush-interactive v0.4.0
-   Compiling omnicrawl-connectors v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-connectors)
-   Compiling omnicrawl-tray v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tray)
-   Compiling brush-shell v0.4.0
-warning: field `queued` is never read
-   --> crates\omnicrawl-connectors\src\qqbot\bot\task.rs:101:9
-    |
- 91 | pub(super) struct ActiveTask {
-    |                   ---------- field in this struct
-...
-101 |     pub queued: u64,
-    |         ^^^^^^
-    |
-    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-
-   Compiling omnicrawl-mcp v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-mcp)
-   Compiling omnicrawl-commands v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-commands)
-   Compiling omnicrawl-compaction v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-compaction)
-   Compiling omnicrawl-cli v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-cli)
-   Compiling omnicrawl-entry v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-entry)
-   Compiling omnicrawl-host v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-host)
-warning: method `history_released` is never used
-   --> crates\omnicrawl-cli\src\compaction.rs:117:12
-    |
- 44 | impl KernelSession {
-    | ------------------ method in this implementation
-...
-117 |     pub fn history_released(&self) -> bool {
-    |            ^^^^^^^^^^^^^^^^
-    |
-    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-
 warning: unnecessary `unsafe` block
-  --> crates\omnicrawl-host\src\sandbox\windows\acl.rs:88:12
+  --> crates\omnicrawl-host\src\sandbox\windows\acl.rs:93:12
    |
-88 |         if unsafe { equal_sid_in_ace(ace_sid, sid) } {
+93 |         if unsafe { equal_sid_in_ace(ace_sid, sid) } {
    |            ^^^^^^ unnecessary `unsafe` block
    |
    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
-
-warning: value assigned to `gate_page` is never read
-   --> crates\omnicrawl-host\src\tools\fetcher.rs:338:25
-    |
-338 |     let mut gate_page = false;
-    |                         ^^^^^ this value is reassigned later and never used
-...
-456 |                 gate_page = false;
-    |                 ----------------- `gate_page` is overwritten here before the previous value is read
-    |
-    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
-
-warning: value assigned to `gate_page` is never read
-   --> crates\omnicrawl-host\src\tools\fetcher.rs:456:17
-    |
-456 |                 gate_page = false;
-    |                 ^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
-...
-521 |         gate_page = super::fetch_engines::js_gate(&html_text);
-    |         ----------------------------------------------------- `gate_page` is overwritten here before the previous value is read
 
 warning: field `sandbox` is never read
   --> crates\omnicrawl-host\src\sandbox\proxy.rs:62:5
@@ -97,39 +37,52 @@ warning: field `sandbox` is never read
    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
 
 warning: method `session_id` is never used
-   --> crates\omnicrawl-host\src\turn.rs:608:8
+   --> crates\omnicrawl-host\src\turn.rs:682:8
     |
-188 | impl TurnRunner {
+242 | impl TurnRunner {
     | --------------- method in this implementation
 ...
-608 |     fn session_id(&self) -> Option<String> {
+682 |     fn session_id(&self) -> Option<String> {
     |        ^^^^^^^^^^
 
-   Compiling omnicrawl-fetch v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-fetch)
-   Compiling omnicrawl-decision v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-decision)
-   Compiling omnicrawl-onejev v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-onejev)
-warning: `omnicrawl-connectors` (lib) generated 1 warning
-   Compiling omnicrawl-api v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-api)
-   Compiling omnicrawl-tui v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tui)
-warning: unused import: `CARET_BLINK_INTERVAL`
-  --> crates\omnicrawl-tui\src\ui\composer.rs:28:43
-   |
-28 | use crate::state::{AppState, ComposerRow, CARET_BLINK_INTERVAL, COMPOSER_MAX_LINES};
-   |                                           ^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
-
-warning: method `execute_run` is never used
-   --> crates\omnicrawl-api\src\service\runs.rs:414:23
+warning: `omnicrawl-host` (lib) generated 3 warnings
+warning: field `queued` is never read
+   --> crates\omnicrawl-connectors\src\qqbot\bot\task.rs:101:9
     |
-  5 | impl AgentService {
+ 91 | pub(super) struct ActiveTask {
+    |                   ---------- field in this struct
+...
+101 |     pub queued: u64,
+    |         ^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `omnicrawl-connectors` (lib) generated 1 warning
+warning: method `execute_run` is never used
+   --> crates\omnicrawl-api\src\service\runs.rs:475:23
+    |
+ 14 | impl AgentService {
     | ----------------- method in this implementation
 ...
-414 |         pub(super) fn execute_run(self: Arc<Self>, run_id: &str, message: &str) {
+475 |         pub(super) fn execute_run(self: Arc<Self>, run_id: &str, message: &str) {
     |                       ^^^^^^^^^^^
     |
     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
 
+warning: `omnicrawl-api` (lib) generated 1 warning
+   Compiling omnicrawl-tui v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tui)
+warning: method `history_released` is never used
+   --> crates\omnicrawl-cli\src\compaction.rs:117:12
+    |
+ 44 | impl KernelSession {
+    | ------------------ method in this implementation
+...
+117 |     pub fn history_released(&self) -> bool {
+    |            ^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `omnicrawl-cli` (lib) generated 1 warning
 warning: method `index` is never used
    --> crates\omnicrawl-tui\src\ui\settings\state\decision_page.rs:192:19
     |
@@ -141,13 +94,6 @@ warning: method `index` is never used
     |
     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
 
-   Compiling omnicrawl-dream v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-dream)
-   Compiling omnicrawl-trigger v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-trigger)
-warning: `omnicrawl-cli` (lib) generated 1 warning
-   Compiling omnicrawl-brush v0.6.0 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-brush)
-warning: `omnicrawl-tui` (lib) generated 2 warnings (run `cargo fix --lib -p omnicrawl-tui` to apply 1 suggestion)
-warning: `omnicrawl-api` (lib) generated 1 warning
-warning: `omnicrawl-host` (lib) generated 5 warnings
-    Finished `release` profile [optimized] target(s) in 6m 09s
-[host] 载荷就绪：D:\PythonProject\omnicrawl仓库\dist\host\win32-x64\payload（122.1 MB，omnicrawl 0.6.0）
-BUILD_EXIT=0
+warning: `omnicrawl-tui` (lib) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 1m 53s
+[host] 载荷就绪：D:\PythonProject\omnicrawl仓库\dist\host\win32-x64\payload（128.5 MB，omnicrawl 0.6.1）
