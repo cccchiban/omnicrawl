@@ -125,12 +125,13 @@ worktree 产物摘要与收集失败、丢弃保护与三类文案、失败描�
 `arguments` 非字符串时不带协议原文、函数名为空不写字段、以及落盘前剔除协议原文的边界），
 以及技能命令 9 例（`tests/skill_command_parity.rs`：无管理器/非命令原样放行、命中加载并带出任务
 （多空白分隔）、命中无任务给默认提示、未命中带可用列表、空技能名与前导空白不算命令），
-以及只读命令策略 111 例（`tests/read_only_commands_parity.rs`：可执行名归一化（引号/路径/扩展名）、
-命令链分段（`&&`/`||`/`;`/换行、引号内的 `>`、转义的 `>`、重定向与空片段拒绝）、
+以及只读命令策略 125 例（`tests/read_only_commands_parity.rs`：可执行名归一化（引号/路径/扩展名）、
+命令链分段（`&&`/`||`/`;`/换行、引号内的 `>`、转义的 `>`、写文件/读文件重定向与空片段拒绝、
+`>/dev/null`・`2>/dev/null`・`2>&1`・`>$null` 丢弃型重定向放行并剔除）、
 curl 的远端写入与本地落盘判定、浏览器 CLI 的子命令与 `--out`/`--file` 判定、
-逐 token 段判定（posix 与非 posix 两种引号语义、git 变更子命令、`sed -i`、`find -delete/-exec`、
+逐 token 段判定（posix 与非 posix 两种引号语义、`cd`/`Set-Location` 在只读白名单、git 变更子命令、`sed -i`、`find -delete/-exec`、
 PowerShell Web 请求的 `-OutFile`/`-Method`）、
-以及策略入口 23 例（`monitor` 动作白名单与 shell 回落、不支持的工具名、命令缺失/超长/命令替换/
+以及策略入口 27 例（`monitor` 动作白名单与 shell 回落、不支持的工具名、命令缺失/超长/命令替换/
 PowerShell 脚本块/重定向、`diagnostic_command` 的形状与只读复核），
 以及 worktree git 判定 24 例（`tests/worktree_git_parity.rs`：分支名片段的字符折叠与截断、
 主树脏时的门禁文案（8 行预览与 `; ...` 收尾）、变更统计（目录不存在即无变更、

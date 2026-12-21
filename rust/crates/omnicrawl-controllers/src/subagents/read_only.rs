@@ -7,10 +7,11 @@
 /// 受只读策略保护的命令工具名。
 pub const READ_ONLY_COMMAND_TOOL_NAMES: [&str; 3] = ["bash", "powershell", "monitor"];
 
-pub const BASH_COMMANDS: [&str; 30] = [
+pub const BASH_COMMANDS: [&str; 31] = [
     "agent-browser-cli",
     "basename",
     "cat",
+    "cd",
     "curl",
     "date",
     "dirname",
@@ -40,8 +41,9 @@ pub const BASH_COMMANDS: [&str; 30] = [
     "whoami",
 ];
 
-pub const POWERSHELL_COMMANDS: [&str; 24] = [
+pub const POWERSHELL_COMMANDS: [&str; 26] = [
     "agent-browser-cli",
+    "cd",
     "curl",
     "curl.exe",
     "format-list",
@@ -62,6 +64,7 @@ pub const POWERSHELL_COMMANDS: [&str; 24] = [
     "rg",
     "select-object",
     "select-string",
+    "set-location",
     "sort-object",
     "test-path",
     "where.exe",
@@ -142,7 +145,11 @@ pub fn normalized_executable(token: &str) -> String {
     lowered
 }
 
-/// 把简单命令链拆成片段；任何重定向、空片段、未闭合引号都直接拒绝。
+/// 把简单命令链拆成片段；写文件/读文件的重定向、空片段、未闭合引号直接拒绝。
+///
+/// 唯一的例外是**只丢弃输出**的重定向：`>/dev/null`、`2>/dev/null`、`2>&1`（bash）
+/// 与 `>$null`（PowerShell）。它们不触碰工作区文件，因此放行，并从段文本里剔除，
+/// 后续的逐 token 白名单判定只看真正的命令。
 pub fn split_shell_segments(command: &str) -> Result<Vec<String>, String> {
     let chars: Vec<char> = command.chars().collect();
     let mut segments: Vec<String> = Vec::new();
@@ -178,8 +185,33 @@ pub fn split_shell_segments(command: &str) -> Result<Vec<String>, String> {
             index += 1;
             continue;
         }
-        if ch == '>' || ch == '<' {
+        if ch == '<' {
             return Err("不允许输入或输出重定向。".to_string());
+        }
+        if ch == '>' {
+            let Some(next) = null_redirect_end(&chars, index) else {
+                return Err("不允许输入或输出重定向。".to_string());
+            };
+            // 紧贴在 `>` 前的数字是 fd 前缀（`2>` 的 `2`），属于重定向本身，从段里剥掉；
+            // 只有它自己就是一个完整 token（在段首或空白之后）时才算，`echo a2>` 的 `a2`
+            // 是参数，保持原样。
+            let tail_digits = current
+                .iter()
+                .rev()
+                .take_while(|digit| digit.is_ascii_digit())
+                .count();
+            let bare_fd = tail_digits > 0
+                && (tail_digits == current.len()
+                    || current[current.len() - tail_digits - 1].is_whitespace());
+            if bare_fd {
+                current.truncate(current.len() - tail_digits);
+            }
+            // 重定向夹在两个 token 中间时补一个空格，保住 token 边界。
+            if !current.is_empty() && !current.last().is_some_and(|last| last.is_whitespace()) {
+                current.push(' ');
+            }
+            index = next;
+            continue;
         }
         if matches!(ch, ';' | '\n' | '|' | '&') {
             let segment = collect_segment(&current);
@@ -210,6 +242,48 @@ pub fn split_shell_segments(command: &str) -> Result<Vec<String>, String> {
 
 fn collect_segment(chars: &[char]) -> String {
     chars.iter().collect::<String>().trim().to_string()
+}
+
+/// 从 `index` 处的 `>` 开始解析「只丢弃输出」的重定向，返回其后的字符下标。
+///
+/// 允许的形式：`>/dev/null`、`>>/dev/null`、`> /dev/null`（bash）、`>$null` / `> $null`
+/// （PowerShell），以及把输出并到已打开描述符的 `>&1` / `>&2`。目标后面必须
+/// 是空白、命令分隔符或结尾；目标不匹配（如 `> out.txt`）或 `<>` 之类一律返回 `None`。
+fn null_redirect_end(chars: &[char], index: usize) -> Option<usize> {
+    let operator_end = index + 1;
+    let append = chars.get(operator_end) == Some(&'>');
+    let mut cursor = if append {
+        operator_end + 1
+    } else {
+        operator_end
+    };
+    while chars.get(cursor).is_some_and(|ch| ch.is_whitespace()) {
+        cursor += 1;
+    }
+    let target = if starts_with_chars(chars, cursor, "/dev/null") {
+        "/dev/null".chars().count()
+    } else if starts_with_chars(chars, cursor, "$null") {
+        "$null".chars().count()
+    } else if !append
+        && (starts_with_chars(chars, cursor, "&1") || starts_with_chars(chars, cursor, "&2"))
+    {
+        2
+    } else {
+        return None;
+    };
+    let end = cursor + target;
+    match chars.get(end) {
+        None => Some(end),
+        Some(next) if next.is_whitespace() || matches!(next, ';' | '|' | '&') => Some(end),
+        Some(_) => None,
+    }
+}
+
+fn starts_with_chars(chars: &[char], at: usize, needle: &str) -> bool {
+    needle
+        .chars()
+        .enumerate()
+        .all(|(offset, expected)| chars.get(at + offset) == Some(&expected))
 }
 
 /// curl 参数里的写入判定；返回空串表示看着只读。

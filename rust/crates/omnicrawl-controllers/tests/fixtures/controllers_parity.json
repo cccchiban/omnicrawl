@@ -25826,6 +25826,52 @@
           "grep x"
         ],
         "error": ""
+      },
+      {
+        "command": "ls -a 2>/dev/null",
+        "segments": [
+          "ls -a"
+        ],
+        "error": ""
+      },
+      {
+        "command": "ls 2>/dev/null && echo ok",
+        "segments": [
+          "ls",
+          "echo ok"
+        ],
+        "error": ""
+      },
+      {
+        "command": "echo x >/dev/null 2>&1",
+        "segments": [
+          "echo x"
+        ],
+        "error": ""
+      },
+      {
+        "command": "git status 2> /dev/null",
+        "segments": [
+          "git status"
+        ],
+        "error": ""
+      },
+      {
+        "command": "ls 2>$null",
+        "segments": [
+          "ls"
+        ],
+        "error": ""
+      },
+      {
+        "command": "echo hi >/dev/nullfoo",
+        "segments": [],
+        "error": "不允许输入或输出重定向。"
+      },
+      {
+        "command": "git status 2>/dev/null > out.txt",
+        "segments": [],
+        "error": "不允许输入或输出重定向。"
       }
     ],
     "curl": [
@@ -26232,6 +26278,24 @@
         "segment": "''",
         "shell": "bash",
         "reason": "命令  不在只读允许列表中。"
+      },
+      {
+        "label": "bash cd 允许",
+        "segment": "cd rust/crates",
+        "shell": "bash",
+        "reason": ""
+      },
+      {
+        "label": "powershell cd 允许",
+        "segment": "cd rust",
+        "shell": "powershell",
+        "reason": ""
+      },
+      {
+        "label": "powershell set-location 允许",
+        "segment": "Set-Location rust",
+        "shell": "powershell",
+        "reason": ""
       }
     ],
     "entry": [
@@ -26425,6 +26489,38 @@
           "diagnostic_command": "rm x"
         },
         "reason": "diagnostic_command 不符合只读策略：命令 rm 不在只读允许列表中。"
+      },
+      {
+        "label": "bash 丢弃重定向",
+        "tool_name": "bash",
+        "arguments": {
+          "command": "git status 2>/dev/null"
+        },
+        "reason": ""
+      },
+      {
+        "label": "bash cd 后接只读命令",
+        "tool_name": "bash",
+        "arguments": {
+          "command": "cd rust/crates && git status --short"
+        },
+        "reason": ""
+      },
+      {
+        "label": "bash 丢弃重定向后写文件仍拒绝",
+        "tool_name": "bash",
+        "arguments": {
+          "command": "git status 2>/dev/null > out.txt"
+        },
+        "reason": "不允许输入或输出重定向。"
+      },
+      {
+        "label": "bash 命令替换仍拒绝",
+        "tool_name": "bash",
+        "arguments": {
+          "command": "cd \"$(git rev-parse --show-toplevel)\" && git status"
+        },
+        "reason": "不允许命令替换或反引号执行。"
       }
     ]
   },
