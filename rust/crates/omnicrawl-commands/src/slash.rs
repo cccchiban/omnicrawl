@@ -263,6 +263,9 @@ mod tests {
             .command
             .command_type
             .immediate());
+        let exit = registry().parse("/exit").expect("exit 是 quit 的别名");
+        assert_eq!(exit.command.name, "quit");
+        assert!(exit.command.command_type.immediate());
         assert!(!registry()
             .parse("/workspace")
             .expect("workspace 可解析")
@@ -842,6 +845,8 @@ mod tests {
 
         let local_quit = registry().dispatch("/quit", &agent, Channel::Tui, None);
         assert!(local_quit.exit_requested);
+        let local_exit = registry().dispatch("/exit", &agent, Channel::Tui, None);
+        assert!(local_exit.exit_requested);
 
         let remote_settings = registry().dispatch("/settings", &agent, Channel::Telegram, None);
         assert!(remote_settings

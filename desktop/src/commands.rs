@@ -293,8 +293,8 @@ pub fn parse(input: &str) -> Action {
         "/workspace" => Action::Workspace(rest.to_string()),
         "/clear" => Action::Clear,
         "/help" => Action::Help,
-        // 与 TUI 注册表一致：/quit 同时认斜杠别名与整词别名。
-        "/quit" | "/退出" | "/结束" | "/再见" | "退出" | "结束" | "再见" => Action::Quit,
+        // 与 TUI 注册表一致：/quit（及其 /exit 别名）同时认斜杠别名与整词别名。
+        "/quit" | "/exit" | "/退出" | "/结束" | "/再见" | "退出" | "结束" | "再见" => Action::Quit,
         // `/sandbox` 在 TUI 是「查状态」：桌面端直接跳到沙盒那一栏，那里既能看也能改。
         "/sandbox" => Action::OpenSettings(crate::views::SettingsTab::Config("sandbox")),
         "/review" => Action::Review(rest.to_string()),
@@ -449,7 +449,7 @@ mod tests {
         assert!(matches!(parse("/archives"), Action::Archives));
         assert!(matches!(parse("/thinking_collapsed off"), Action::CollapseThinking(Some(false))));
         assert!(matches!(parse("/speaking-style"), Action::SpeakingStyle(None)));
-        for alias in ["/退出", "/结束", "/再见", "退出", "结束", "再见"] {
+        for alias in ["/exit", "/退出", "/结束", "/再见", "退出", "结束", "再见"] {
             assert!(matches!(parse(alias), Action::Quit), "别名应退出：{alias}");
         }
     }

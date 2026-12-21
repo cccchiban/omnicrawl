@@ -271,7 +271,7 @@ pub fn build_registry() -> Result<CommandRegistry, CommandParseError> {
 
     registry.register(
         Command::new("quit", handle_quit_command)
-            .aliases(["退出", "结束", "再见"])
+            .aliases(["exit", "退出", "结束", "再见"])
             .description("退出当前 TUI，不关闭宿主窗口。")
             .usage("/quit")
             .command_type(CommandType::Ui),
