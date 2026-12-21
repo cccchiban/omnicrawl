@@ -58,15 +58,19 @@ impl Sample {
         {
             return None;
         }
-        let fingerprint = meter
-            .visible_tokens
-            .or_else(|| {
-                meter
-                    .unsplit_tokens
-                    .filter(|_| text_only && reply.reasoning.is_empty())
-            })
-            .filter(|&n| n > 0 && reply.tool_calls.is_empty())
-            .and_then(|n| fingerprint(&reply.content, n));
+        let text = observed_text(reply);
+        // 用量与文本同口径：返回了思考文本就用含推理的总量；思考被隐藏（只报用量不出文本）
+        // 时退回可见输出数；没有推理拆分时，只有确认纯正文口径且没观察到推理才用未拆分总数。
+        let usage = if reply.reasoning.is_empty() {
+            meter
+                .visible_tokens
+                .or_else(|| meter.unsplit_tokens.filter(|_| text_only))
+        } else {
+            meter.total_tokens
+        };
+        let fingerprint = usage
+            .filter(|&n| n > 0)
+            .and_then(|n| fingerprint(&text, n, reply_task(reply, &text)));
         Some(Self {
             model: meter.model.clone(),
             fingerprint,
@@ -74,7 +78,54 @@ impl Sample {
     }
 }
 
-fn fingerprint(text: &str, usage: u64) -> Option<(String, Ratios)> {
+/// 一次回复里模型经 API 返回的全部可计量文本：正文、思考、每个工具调用的名称与参数 JSON。
+///
+/// 指纹的分母必须与用量分子覆盖同一批 token：工具调用与思考同样是模型吐出的输出，
+/// 一起计量后工具型、思考型回复也能参与检测，不必等到一条纯文本长回复。
+fn observed_text(reply: &ModelReply) -> String {
+    let mut text = String::new();
+    for part in [reply.content.as_str(), reply.reasoning.as_str()] {
+        if part.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(part);
+    }
+    for call in &reply.tool_calls {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&call.name);
+        if let Ok(arguments) = serde_json::to_string(&call.arguments) {
+            text.push(' ');
+            text.push_str(&arguments);
+        }
+    }
+    text
+}
+
+/// 回复的任务类型（分组维度）：工具调用、JSON 文档与普通文本分开计票。
+fn reply_task(reply: &ModelReply, text: &str) -> &'static str {
+    if !reply.tool_calls.is_empty() {
+        "tool"
+    } else if is_json_document(&reply.content) {
+        "json"
+    } else if text.contains("```") {
+        "code"
+    } else {
+        "text"
+    }
+}
+
+fn is_json_document(text: &str) -> bool {
+    let trimmed = text.trim();
+    (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+}
+
+fn fingerprint(text: &str, usage: u64, task: &str) -> Option<(String, Ratios)> {
     if !(64..=262144).contains(&text.len()) {
         return None;
     }
@@ -96,7 +147,6 @@ fn fingerprint(text: &str, usage: u64) -> Option<(String, Ratios)> {
     } else {
         "other"
     };
-    let task = if text.contains("```") { "code" } else { "text" };
     let size = if counts[0] < 512 { "short" } else { "long" };
     Some((
         format!("{language}-{task}-{size}"),
@@ -485,12 +535,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_or_truncated_reply_cannot_supply_text_fingerprint() {
+    fn truncated_reply_cannot_supply_fingerprint_but_tool_call_can() {
         let mut reply = omnicrawl_protocol::aggregate_stream_events([ModelStreamEvent::TextDelta(
             omnicrawl_protocol::TextDelta::new("word ".repeat(120)),
         )]);
         let meter = omnicrawl_llm::ResponseMeter {
             visible_tokens: Some(120),
+            total_tokens: Some(120),
             completed: true,
             ..Default::default()
         };
@@ -504,9 +555,92 @@ mod tests {
                 "read",
                 Map::new(),
             ));
-        assert!(Sample::from_wire(&reply, &meter, false)
+        let sample = Sample::from_wire(&reply, &meter, false).unwrap();
+        let (key, _) = sample.fingerprint.expect("工具调用回复也该参与指纹检测");
+        assert!(key.contains("-tool-"), "{key}");
+    }
+
+    #[test]
+    fn reasoning_and_tool_arguments_count_together_with_total_usage() {
+        let arguments = json!({"command": "echo hello world && git status --short"});
+        let reply = omnicrawl_protocol::aggregate_stream_events([
+            ModelStreamEvent::TextDelta(omnicrawl_protocol::TextDelta::new("ok")),
+            ModelStreamEvent::ReasoningDelta(omnicrawl_protocol::ReasoningDelta::new(
+                "think ".repeat(100),
+            )),
+            ModelStreamEvent::ToolCallCompleted(omnicrawl_protocol::ToolCallCompleted::new(
+                "id-1",
+                "bash",
+                arguments.as_object().unwrap().clone(),
+            )),
+        ]);
+        let text = observed_text(&reply);
+        assert!(text.contains("think think"), "思考文本应进入计量文本");
+        assert!(
+            text.contains("bash {"),
+            "工具名与参数 JSON 应进入计量文本：{text}"
+        );
+        assert!(text.contains("echo hello world"), "工具命令应进入计量文本");
+        let counts = o200k_base_singleton().encode_ordinary(&text).len();
+        assert!(counts >= 64);
+        let meter = omnicrawl_llm::ResponseMeter {
+            visible_tokens: Some(100),
+            total_tokens: Some(400),
+            completed: true,
+            ..Default::default()
+        };
+        let (key, ratios) = Sample::from_wire(&reply, &meter, false)
             .unwrap()
             .fingerprint
-            .is_none());
+            .unwrap();
+        assert!(key.contains("-tool-"), "{key}");
+        assert!(
+            (ratios[0] - 400.0 / counts as f64).abs() < 1e-9,
+            "有思考文本时用含推理总量"
+        );
+    }
+
+    #[test]
+    fn hidden_reasoning_falls_back_to_visible_usage() {
+        // 用量报告了推理数但回复没有思考文本（隐藏推理）：只能用可见输出数，不能把总量算进去。
+        let reply = omnicrawl_protocol::aggregate_stream_events([ModelStreamEvent::TextDelta(
+            omnicrawl_protocol::TextDelta::new("word ".repeat(120)),
+        )]);
+        let counts = o200k_base_singleton()
+            .encode_ordinary(&observed_text(&reply))
+            .len();
+        let meter = omnicrawl_llm::ResponseMeter {
+            visible_tokens: Some(100),
+            total_tokens: Some(400),
+            completed: true,
+            ..Default::default()
+        };
+        let (_, ratios) = Sample::from_wire(&reply, &meter, false)
+            .unwrap()
+            .fingerprint
+            .unwrap();
+        assert!((ratios[0] - 100.0 / counts as f64).abs() < 1e-9);
+    }
+
+    #[test]
+    fn json_document_gets_its_own_task_group() {
+        let items: Vec<Value> = (0..40)
+            .map(|i| json!({"id": i, "name": format!("item-{i}"), "ok": true}))
+            .collect();
+        let content = json!({"items": items}).to_string();
+        let reply = omnicrawl_protocol::aggregate_stream_events([ModelStreamEvent::TextDelta(
+            omnicrawl_protocol::TextDelta::new(content),
+        )]);
+        let meter = omnicrawl_llm::ResponseMeter {
+            visible_tokens: Some(300),
+            total_tokens: Some(300),
+            completed: true,
+            ..Default::default()
+        };
+        let (key, _) = Sample::from_wire(&reply, &meter, false)
+            .unwrap()
+            .fingerprint
+            .expect("JSON 文档应参与指纹检测");
+        assert!(key.contains("-json-"), "{key}");
     }
 }
