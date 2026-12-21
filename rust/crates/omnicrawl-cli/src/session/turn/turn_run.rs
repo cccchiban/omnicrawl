@@ -295,6 +295,7 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
     }
     let mut tools = RemoteTools {
         read_only: false,
+        subagent: false,
         conn: Rc::clone(conn),
         turn_id: turn_id.clone(),
         workspace_root: None,

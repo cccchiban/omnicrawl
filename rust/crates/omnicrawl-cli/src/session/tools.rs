@@ -15,6 +15,10 @@ use omnicrawl_controllers::tool_args::is_kernel_subagent_tool;
 /// 工具端口：整批交给宿主执行，按调用顺序取回观察。
 pub(super) struct RemoteTools {
     pub(super) read_only: bool,
+    /// 是否是子代理自己的工具端口：子代理与主代理共用一条连接，但它的工具卡只进
+    /// 子代理窗口（`subagent.tool.*`），不能以 `tool.started` / `tool.finished` 的名义
+    /// 发到主会话去。
+    pub(super) subagent: bool,
     pub(super) conn: Rc<RefCell<Conn>>,
     pub(super) turn_id: String,
     /// 隔离根：子任务把工具批次指到 worktree 里执行；主回合与共享子任务为 `None`。
@@ -549,6 +553,8 @@ impl RemoteTools {
     ///
     /// 宿主只从 `tool.started` / `tool.finished` 收口工具卡：内核自己办掉的调用若只返回
     /// 观察，卡片会一直停在「调用中」，直到回合结束被强制标成「未收到结果」。
+    /// 子代理端口（`subagent`）不发这两条事件：宿主会把它当成主会话的工具卡画出来，
+    /// 子代理的调用另走 `subagent.tool.started` / `subagent.tool.completed`。
     fn local_observation(&self, call: &ToolCall, ok: bool, output: &str) -> AgentLoopObservation {
         let result = ToolResult {
             ok,
@@ -557,15 +563,17 @@ impl RemoteTools {
             error_code: None,
             retryable: false,
         };
-        let mut connection = self.conn.borrow_mut();
-        connection.notify(HostEvent::ToolStarted(ToolStartedPayload {
-            step: 1,
-            call: call.clone(),
-        }));
-        connection.notify(HostEvent::ToolFinished(ToolEventPayload {
-            call: call.clone(),
-            result: result.clone(),
-        }));
+        if !self.subagent {
+            let mut connection = self.conn.borrow_mut();
+            connection.notify(HostEvent::ToolStarted(ToolStartedPayload {
+                step: 1,
+                call: call.clone(),
+            }));
+            connection.notify(HostEvent::ToolFinished(ToolEventPayload {
+                call: call.clone(),
+                result: result.clone(),
+            }));
+        }
         AgentLoopObservation {
             tool_call: call.clone(),
             result,

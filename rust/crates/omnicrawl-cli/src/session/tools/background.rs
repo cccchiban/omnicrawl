@@ -184,6 +184,7 @@ impl ToolBatchHost for BackgroundTools {
         let observations = {
             let mut tools = RemoteTools {
                 read_only: self.read_only,
+                subagent: true,
                 conn: Rc::clone(&self.conn),
                 turn_id: self.turn_id.clone(),
                 workspace_root: self.workspace_root.clone(),

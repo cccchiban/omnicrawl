@@ -595,6 +595,30 @@ fn read_only_shell_filters_mutations_before_dispatch() {
     assert_eq!(results[1]["params"]["payload"]["ok"], false);
     assert!(results[1]["params"]["payload"]["output"].as_str().unwrap().contains("Git 子命令"));
     assert_eq!(results[2]["params"]["payload"]["ok"], true);
+    // 只读拦截是内核就地拒绝的（local_tool）：宿主不能再收到这条 bash 的
+    // `tool.started` / `tool.finished`，否则子代理的失败调用会在主会话里挂成工具卡。
+    // 主会话唯一该有的卡片是主代理自己的 `subagent_run`。
+    let main_session_tools = |method: &str| -> Vec<String> {
+        host.notifications(method, None)
+            .into_iter()
+            .filter_map(|frame| {
+                frame
+                    .pointer("/params/call/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    };
+    assert_eq!(
+        main_session_tools("tool.started"),
+        vec!["subagent_run".to_string()],
+        "子代理的调用不该以主会话工具卡出现"
+    );
+    assert_eq!(
+        main_session_tools("tool.finished"),
+        vec!["subagent_run".to_string()],
+        "子代理的工具结果不该以主会话工具卡出现"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
