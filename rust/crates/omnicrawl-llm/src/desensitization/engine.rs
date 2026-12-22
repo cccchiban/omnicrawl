@@ -11,14 +11,19 @@
 //! 屏蔽计划缓存（Python `plan_cache.py`）已接线：`mask_text` 先按缓存计划重放，未命中时
 //! 用记录器收集各阶段区间、跑完再把计划写回缓存。计划不含原文，只记区间 + 稳定序号。
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::placeholder::{
+    is_whole_placeholder_trimmed, label_for_category, label_for_gitleaks_rule, label_for_key,
+    LABEL_ENTROPY,
+};
 use super::plan_cache::{stage_counter_field, MaskPlanBuilder, MaskPlanCache, PlanSpan};
 use super::rules::{scan_pattern_rules, shannon_entropy_bits, PatternRule};
-use super::{match_placeholder, DesensitizationStats, PlaceholderCycle, PLACEHOLDER_MARKER};
+use super::{DesensitizationStats, PlaceholderCycle, PLACEHOLDER_MARKER};
 
 // ── 键名规则（与 omnicrawl/mcp/security.py::_SENSITIVE_FIELD_NAMES 同步） ───
 
@@ -135,24 +140,31 @@ impl SensitiveMatcher {
 
     /// 判断键名是否命中敏感规则（豁免优先于命中）。
     pub fn is_sensitive(&self, key: &str) -> bool {
+        self.sensitive_label(key).is_some()
+    }
+
+    /// 命中时返回类型标签（键名只归一化一次，避免「先判命中、再算类型」重复归一）。
+    pub fn sensitive_label(&self, key: &str) -> Option<String> {
         let normalized = normalize_key(key);
         if normalized.is_empty() {
-            return false;
+            return None;
         }
         let parts: Vec<&str> = normalized.split('_').collect();
         if self.exempt.contains(&normalized)
             || parts.iter().any(|part| matches_word(part, &self.exempt))
         {
-            return false;
+            return None;
         }
-        if self.sensitive.contains(&normalized)
+        let matched = self.sensitive.contains(&normalized)
             || parts.iter().any(|part| matches_word(part, &self.sensitive))
-        {
-            return true;
+            || CN_SENSITIVE_WORDS
+                .iter()
+                .any(|word| normalized.contains(word));
+        if matched {
+            Some(label_for_key(&normalized))
+        } else {
+            None
         }
-        CN_SENSITIVE_WORDS
-            .iter()
-            .any(|word| normalized.contains(word))
     }
 }
 
@@ -165,12 +177,43 @@ pub fn should_skip_value(value: &str) -> bool {
     if trimmed.trim_matches('*').is_empty() {
         return true;
     }
-    is_whole_placeholder(trimmed)
+    is_whole_placeholder_trimmed(trimmed)
 }
 
-fn is_whole_placeholder(text: &str) -> bool {
-    let characters: Vec<char> = text.chars().collect();
-    match_placeholder(&characters, 0).is_some_and(|(end, _)| end == characters.len())
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    let mut index = 0;
+    while index + needle.len() <= haystack.len() {
+        if haystack[index].to_ascii_lowercase() == first
+            && haystack[index..index + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// 熵扫描剥离括号/空白后，占位符可能只剩 `TYPE_token` 本体：同样要豁免。
+fn looks_like_placeholder_body(token: &str) -> bool {
+    let Some(split) = token.rfind('_') else {
+        return false;
+    };
+    let kind = &token[..split];
+    let body = &token[split + 1..];
+    super::placeholder::is_valid_type_label(kind) && super::placeholder::decode_token(body).is_some()
+}
+
+fn contains_placeholder_marker(token: &str) -> bool {
+    contains_ignore_ascii_case(token, PLACEHOLDER_MARKER) || looks_like_placeholder_body(token)
 }
 
 // ── 熵兜底（形态白名单 + 字符类混合 + 香农熵） ─────────────────────────────
@@ -191,9 +234,8 @@ pub fn is_word_shaped_letters(token: &str) -> bool {
         .iter()
         .filter(|segment| {
             segment
-                .to_lowercase()
                 .chars()
-                .any(|character| "aeiou".contains(character))
+                .any(|character| matches!(character.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u'))
         })
         .count();
     with_vowel * 2 >= segments.len()
@@ -213,13 +255,11 @@ fn split_word_boundaries(token: &str) -> Vec<String> {
         }
         let previous = index.checked_sub(1).and_then(|i| characters.get(i));
         let next = characters.get(index + 1);
-        let after_next = characters.get(index + 2);
         let lower_to_upper = previous.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
             && character.is_ascii_uppercase();
         let acronym_boundary = previous.is_some_and(|c| c.is_ascii_uppercase())
             && character.is_ascii_uppercase()
             && next.is_some_and(|c| c.is_ascii_lowercase());
-        let _ = after_next;
         if (lower_to_upper || acronym_boundary) && !current.is_empty() {
             segments.push(std::mem::take(&mut current));
         }
@@ -235,9 +275,8 @@ fn split_word_boundaries(token: &str) -> Vec<String> {
 pub fn is_entropy_exempt(token: &str) -> bool {
     let stripped = token.trim_start_matches(['$', '@', '#', '_']);
     let token = if stripped.is_empty() { token } else { stripped };
-    if token
-        .to_lowercase()
-        .contains(&PLACEHOLDER_MARKER.to_lowercase())
+    if contains_placeholder_marker(token)
+        || super::placeholder::find_next_placeholder(token, 0).is_some()
     {
         return true;
     }
@@ -287,18 +326,30 @@ pub fn is_entropy_candidate(
     pure_letters: bool,
     pure_digits: bool,
 ) -> bool {
-    if token.chars().count() < min_length {
+    let mut length = 0usize;
+    let mut has_lower = false;
+    let mut has_upper = false;
+    let mut has_digit = false;
+    let mut has_symbol = false;
+    let mut all_alpha = true;
+    let mut all_digit = true;
+    for character in token.chars() {
+        length += 1;
+        has_lower |= character.is_ascii_lowercase();
+        has_upper |= character.is_ascii_uppercase();
+        has_digit |= character.is_ascii_digit();
+        has_symbol |= !character.is_alphanumeric();
+        all_alpha &= character.is_ascii_alphabetic();
+        all_digit &= character.is_ascii_digit();
+    }
+    if length < min_length {
         return false;
     }
-    if pure_digits && is_pure_digits(token) {
+    if pure_digits && length > 0 && all_digit {
         return true;
     }
-    if pure_letters && is_pure_letters(token) {
-        if is_hex(token)
-            || token
-                .to_lowercase()
-                .contains(&PLACEHOLDER_MARKER.to_lowercase())
-        {
+    if pure_letters && length > 0 && all_alpha {
+        if is_hex(token) || contains_placeholder_marker(token) {
             return false;
         }
         return !is_word_shaped_letters(token);
@@ -306,10 +357,6 @@ pub fn is_entropy_candidate(
     if is_entropy_exempt(token) {
         return false;
     }
-    let has_lower = token.chars().any(|c| c.is_ascii_lowercase());
-    let has_upper = token.chars().any(|c| c.is_ascii_uppercase());
-    let has_digit = token.chars().any(|c| c.is_ascii_digit());
-    let has_symbol = token.chars().any(|c| !c.is_alphanumeric());
     if !has_lower && !has_upper {
         return false;
     }
@@ -437,32 +484,34 @@ pub struct MaskContext<'a> {
 
 impl MaskContext<'_> {
     /// 值 → 占位符；被跳过（空串 / 已脱敏 / 占位符样式）时返回 `None`。
-    pub fn placeholder_for(&mut self, value: &str) -> Option<String> {
+    ///
+    /// `kind` 是类型标签（`EMAIL` / `PASSWORD` / ...）；同值始终沿用首次登记的类型。
+    pub fn placeholder_for(&mut self, value: &str, kind: &str) -> Option<String> {
         if should_skip_value(value) {
             self.stats.skipped_values += 1;
             return None;
         }
-        let (seq, created) = self.cycle.seq_for_value(value);
+        let (seq, created, label) = self.cycle.seq_for_value_typed(value, kind);
         if created {
             self.stats.values_masked += 1;
         }
-        Some(super::format_placeholder(seq))
+        Some(super::format_placeholder(&label, seq))
     }
 
     /// 登记值并返回占位符与序号（被跳过的值返回 `(None, None)`）。
-    pub fn placeholder_and_seq(&mut self, value: &str) -> (Option<String>, Option<u64>) {
+    pub fn placeholder_and_seq(&mut self, value: &str, kind: &str) -> (Option<String>, Option<u64>) {
         if should_skip_value(value) {
             self.stats.skipped_values += 1;
             return (None, None);
         }
-        let (seq, created) = self.cycle.seq_for_value(value);
+        let (seq, created, label) = self.cycle.seq_for_value_typed(value, kind);
         if created {
             self.stats.values_masked += 1;
         }
         if let Some(builder) = self.plan_builder.as_mut() {
             builder.note_registration();
         }
-        (Some(super::format_placeholder(seq)), Some(seq))
+        (Some(super::format_placeholder(&label, seq)), Some(seq))
     }
 
     /// 把 `text[start..end]` 替换为占位符，并记录该区间（启用计划缓存时）。
@@ -475,10 +524,11 @@ impl MaskContext<'_> {
         start: usize,
         end: usize,
         value: Option<&str>,
+        kind: &str,
     ) -> Option<String> {
         let sliced = &text[start..end];
         let target = value.unwrap_or(sliced);
-        let (placeholder, seq) = self.placeholder_and_seq(target);
+        let (placeholder, seq) = self.placeholder_and_seq(target, kind);
         let placeholder = placeholder?;
         if let Some(builder) = self.plan_builder.as_mut() {
             if let Some(seq) = seq {
@@ -539,22 +589,17 @@ impl MaskContext<'_> {
     /// 原文（可还原）。序号与计划不一致时按未命中收场，让调用方走完整屏蔽。
     pub fn replay_plan(&mut self, text: &str) -> Option<String> {
         let cache = self.plan_cache.clone()?;
-        let plan = cache.get(text)?;
+        let plan = cache.get_shared(text)?;
         let mut result = text.to_string();
         for (stage_index, stage) in plan.stages.iter().enumerate() {
             // 阶段内按起点降序应用：区间替换会改变长度，靠后区间的坐标只在它右侧文本未被动过时成立。
             // 规则层 / 熵兜底层逆序应用替换、记录顺序也是降序；结构层正序记录，
-            // 靠这里排序纠正。不看记录顺序，是因为各阶段的记录方向并不一致。
+            // 靠这里排序纠正。占位符按降序登记以保持与完整屏蔽一致的序号分配顺序，
+            // 替换文本则一次性线性拼装（避免逐区间 replace_range 的反复搬移）。
             let mut ordered: Vec<&PlanSpan> = stage.iter().collect();
             ordered.sort_by(|left, right| right.start.cmp(&left.start));
+            let mut replacements: Vec<(usize, usize, String)> = Vec::with_capacity(ordered.len());
             for span in ordered {
-                // 区间必须先与当前文本对齐再切片；不对齐就按未命中收场。
-                //
-                // 为什么不只是「防御式编程」：计划与当前文本一旦错位，下标就会落在错误位置。
-                // Python 侧下标是码点，偏了只会取到错值、再由下面的序号比对判为失效；
-                // Rust 侧下标是字节，偏了会落在多字节字符中间 —— `panic = "abort"` 下直接
-                // 干掉整个内核进程。真实现场：一段带中文地名的文本第二次屏蔽时命中计划，
-                // 内核静默退出。
                 if span.start > span.end
                     || span.end > result.len()
                     || !result.is_char_boundary(span.start)
@@ -564,10 +609,17 @@ impl MaskContext<'_> {
                     cache.note_invalid();
                     return None;
                 }
-                let value = result[span.start..span.end].to_string();
+                let kind = self
+                    .cycle
+                    .kind_for_seq(span.seq)
+                    .unwrap_or_else(|| LABEL_ENTROPY.to_string());
+                let expected = super::format_placeholder(&kind, span.seq);
                 let before = self.stats.values_masked;
-                let placeholder = self.placeholder_for(&value);
-                if placeholder.as_deref() != Some(super::format_placeholder(span.seq).as_str()) {
+                let placeholder = {
+                    let value = &result[span.start..span.end];
+                    self.placeholder_for(value, &kind)
+                };
+                if placeholder.as_deref() != Some(expected.as_str()) {
                     cache.note_invalid();
                     return None;
                 }
@@ -577,8 +629,21 @@ impl MaskContext<'_> {
                         note_stage_counter(self.stats, field);
                     }
                 }
-                result.replace_range(span.start..span.end, &placeholder);
+                replacements.push((span.start, span.end, placeholder));
             }
+            let mut next = String::with_capacity(result.len());
+            let mut cursor = 0;
+            for (start, end, placeholder) in replacements.iter().rev() {
+                if *start < cursor {
+                    cache.note_invalid();
+                    return None;
+                }
+                next.push_str(&result[cursor..*start]);
+                next.push_str(placeholder);
+                cursor = *end;
+            }
+            next.push_str(&result[cursor..]);
+            result = next;
         }
         Some(result)
     }
@@ -607,51 +672,127 @@ fn note_stage_counter(stats: &mut DesensitizationStats, field: &str) {
 
 /// 递归处理 dict / list：敏感键（或其子树）下的字符串叶子替换为占位符。
 pub fn mask_structured_value(value: &Value, ctx: &mut MaskContext<'_>) -> Value {
+    mask_structured_value_opt(value, ctx).unwrap_or_else(|| value.clone())
+}
+
+/// 结构化屏蔽的惰性版本：整棵子树没有任何变化时返回 `None`（不复制未变数据）。
+fn mask_structured_value_opt(value: &Value, ctx: &mut MaskContext<'_>) -> Option<Value> {
     match value {
         Value::Object(entries) => {
-            let mut result = serde_json::Map::new();
-            for (key, item) in entries {
-                let masked = if ctx.matcher.is_sensitive(key) {
-                    mask_sensitive_subtree(item, ctx)
-                } else {
-                    mask_structured_value(item, ctx)
-                };
-                result.insert(key.clone(), masked);
-            }
-            Value::Object(result)
+            mask_structured_object_opt(entries, ctx).map(Value::Object)
         }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| mask_structured_value(item, ctx))
-                .collect(),
-        ),
-        Value::String(text) => Value::String(mask_text(text, ctx)),
-        other => other.clone(),
+        Value::Array(items) => {
+            let mut changed = false;
+            let mut masked_items = Vec::with_capacity(items.len());
+            for item in items {
+                let masked = mask_structured_value_opt(item, ctx);
+                changed |= masked.is_some();
+                masked_items.push((item, masked));
+            }
+            if !changed {
+                return None;
+            }
+            Some(Value::Array(
+                masked_items
+                    .into_iter()
+                    .map(|(original, masked)| masked.unwrap_or_else(|| original.clone()))
+                    .collect(),
+            ))
+        }
+        Value::String(text) => {
+            let masked = mask_text_opt(text, ctx);
+            if masked.as_ref() == text {
+                None
+            } else {
+                Some(Value::String(masked.into_owned()))
+            }
+        }
+        _ => None,
     }
 }
 
-/// 敏感键之下的子树：所有字符串叶子都视为值并脱敏。
-fn mask_sensitive_subtree(value: &Value, ctx: &mut MaskContext<'_>) -> Value {
+/// 工具参数对象直接走这条路径：命中敏感键时按其类型标签替换，未变化返回 `None`。
+pub(crate) fn mask_structured_map(
+    entries: &serde_json::Map<String, Value>,
+    ctx: &mut MaskContext<'_>,
+) -> Option<serde_json::Map<String, Value>> {
+    mask_structured_object_opt(entries, ctx)
+}
+
+fn mask_structured_object_opt(
+    entries: &serde_json::Map<String, Value>,
+    ctx: &mut MaskContext<'_>,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut changed = false;
+    let mut entries_view: Vec<(&String, &Value, Option<Value>)> = Vec::with_capacity(entries.len());
+    for (key, item) in entries {
+        let masked = match ctx.matcher.sensitive_label(key) {
+            Some(kind) => mask_sensitive_subtree_opt(item, ctx, &kind),
+            None => mask_structured_value_opt(item, ctx),
+        };
+        changed |= masked.is_some();
+        entries_view.push((key, item, masked));
+    }
+    if !changed {
+        return None;
+    }
+    let mut result = serde_json::Map::with_capacity(entries.len());
+    for (key, original, masked) in entries_view {
+        result.insert(
+            key.clone(),
+            masked.unwrap_or_else(|| original.clone()),
+        );
+    }
+    Some(result)
+}
+
+/// 敏感键之下的子树：所有字符串叶子都视为值并脱敏（沿用键的类型标签）；未变化返回 `None`。
+fn mask_sensitive_subtree_opt(
+    value: &Value,
+    ctx: &mut MaskContext<'_>,
+    kind: &str,
+) -> Option<Value> {
     match value {
-        Value::String(text) => match ctx.placeholder_for(text) {
-            Some(placeholder) => Value::String(placeholder),
-            None => Value::String(text.clone()),
-        },
+        Value::String(text) => ctx
+            .placeholder_for(text, kind)
+            .map(Value::String),
         Value::Object(entries) => {
-            let mut result = serde_json::Map::new();
+            let mut changed = false;
+            let mut entries_view: Vec<(&String, &Value, Option<Value>)> =
+                Vec::with_capacity(entries.len());
             for (key, item) in entries {
-                result.insert(key.clone(), mask_sensitive_subtree(item, ctx));
+                let masked = mask_sensitive_subtree_opt(item, ctx, kind);
+                changed |= masked.is_some();
+                entries_view.push((key, item, masked));
             }
-            Value::Object(result)
+            if !changed {
+                return None;
+            }
+            let mut result = serde_json::Map::with_capacity(entries.len());
+            for (key, original, masked) in entries_view {
+                result.insert(key.clone(), masked.unwrap_or_else(|| original.clone()));
+            }
+            Some(Value::Object(result))
         }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| mask_sensitive_subtree(item, ctx))
-                .collect(),
-        ),
-        other => other.clone(),
+        Value::Array(items) => {
+            let mut changed = false;
+            let mut masked_items = Vec::with_capacity(items.len());
+            for item in items {
+                let masked = mask_sensitive_subtree_opt(item, ctx, kind);
+                changed |= masked.is_some();
+                masked_items.push((item, masked));
+            }
+            if !changed {
+                return None;
+            }
+            Some(Value::Array(
+                masked_items
+                    .into_iter()
+                    .map(|(original, masked)| masked.unwrap_or_else(|| original.clone()))
+                    .collect(),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -660,39 +801,65 @@ fn mask_sensitive_subtree(value: &Value, ctx: &mut MaskContext<'_>) -> Value {
 /// 启用计划缓存时先按缓存计划重放；未命中则用带记录器的副本跑完各层，再把本次计划写回缓存。
 /// 阶段划分与 Python 侧一致（三步结构层各占一个无名阶段，规则层与熵兜底各带标签），
 /// 阶段内的坐标同源，逐一重放即可复现原结果。
+///
+/// 各阶段只在真正发生替换时产出新串（`Option<String>`），未命中的阶段零拷贝透传，
+/// 最后统一组装一次——避免逐层克隆整段消息。
 pub fn mask_text(text: &str, ctx: &mut MaskContext<'_>) -> String {
+    mask_text_opt(text, ctx).into_owned()
+}
+
+/// 同 [`mask_text`]，但全程没有发生任何替换时借用原文（零拷贝透传）。
+pub(crate) fn mask_text_opt<'a>(text: &'a str, ctx: &mut MaskContext<'_>) -> Cow<'a, str> {
     if text.is_empty() {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     if let Some(replayed) = ctx.replay_plan(text) {
-        return replayed;
+        return Cow::Owned(replayed);
     }
     let mut local = ctx.recording_copy();
     local.begin_stage("");
-    let mut masked = substitute_assignments(text, &mut local, AssignmentKind::Env);
+    let mut owned = substitute_assignments(text, &mut local, AssignmentKind::Env);
     local.begin_stage("");
-    masked = substitute_assignments(&masked, &mut local, AssignmentKind::KeyValue);
+    if let Some(next) = substitute_assignments(owned.as_deref().unwrap_or(text), &mut local, AssignmentKind::KeyValue) {
+        owned = Some(next);
+    }
     local.begin_stage("");
-    masked = substitute_json_pairs(&masked, &mut local);
-    if !local.pattern_rules.is_empty() {
-        masked = mask_pattern_text(&masked, &mut local);
+    if let Some(next) = substitute_json_pairs(owned.as_deref().unwrap_or(text), &mut local) {
+        owned = Some(next);
+    }
+    if !local.pattern_rules.is_empty() || !local.gitleaks_rules.is_empty() {
+        if let Some(next) = mask_pattern_text(owned.as_deref().unwrap_or(text), &mut local) {
+            owned = Some(next);
+        }
     }
     if local.entropy_enabled {
-        masked = mask_entropy_text(&masked, &mut local);
+        if let Some(next) = mask_entropy_text(owned.as_deref().unwrap_or(text), &mut local) {
+            owned = Some(next);
+        }
     }
     local.store_plan(text);
-    masked
+    match owned {
+        Some(result) => Cow::Owned(result),
+        None => Cow::Borrowed(text),
+    }
 }
 
 /// 值类型规则层：命中区间替换为占位符（重叠区间由先命中的规则占位）。
 ///
 /// 值类型规则（手写匹配器）排在 gitleaks 规则之前：与 Python 的 `build_enabled_rules` 顺序一致，
 /// gitleaks 命中只在不与前者重叠时才登记。
-fn mask_pattern_text(text: &str, ctx: &mut MaskContext<'_>) -> String {
+fn mask_pattern_text(text: &str, ctx: &mut MaskContext<'_>) -> Option<String> {
     let pattern_hits = scan_pattern_rules(text, ctx.pattern_rules);
-    let mut hits: Vec<(usize, usize, String)> = pattern_hits
+    let mut hits: Vec<(usize, usize, String, String)> = pattern_hits
         .iter()
-        .map(|hit| (hit.start, hit.end, hit.value.clone()))
+        .map(|hit| {
+            (
+                hit.start,
+                hit.end,
+                hit.value.clone(),
+                label_for_category(hit.category).to_string(),
+            )
+        })
         .collect();
     if !ctx.gitleaks_rules.is_empty() {
         let mut accepted: Vec<(usize, usize)> = pattern_hits
@@ -703,31 +870,49 @@ fn mask_pattern_text(text: &str, ctx: &mut MaskContext<'_>) -> String {
         hits.extend(
             super::gitleaks::scan_gitleaks_rules(text, ctx.gitleaks_rules, &mut accepted)
                 .into_iter()
-                .map(|hit| (hit.start, hit.end, hit.value)),
+                .map(|hit| {
+                    let kind = label_for_gitleaks_rule(&hit.rule_id);
+                    (hit.start, hit.end, hit.value, kind)
+                }),
         );
-        hits.sort_by_key(|(start, _, _)| *start);
+        hits.sort_by_key(|(start, _, _, _)| *start);
     }
     if hits.is_empty() {
-        return text.to_string();
+        return None;
     }
     ctx.begin_stage("rules");
-    let mut result = text.to_string();
-    for (start, end, value) in hits.iter().rev() {
+    // 与旧实现一致：逆序登记占位符（序号分配顺序不变），再正序一次性拼装结果。
+    let mut replacements: Vec<(usize, usize, String)> = Vec::with_capacity(hits.len());
+    for (start, end, value, kind) in hits.iter().rev() {
         let before = ctx.stats.values_masked;
-        let placeholder = match ctx.placeholder_at(text, *start, *end, Some(value)) {
+        let placeholder = match ctx.placeholder_at(text, *start, *end, Some(value), kind) {
             Some(placeholder) => placeholder,
             None => continue,
         };
         if ctx.stats.values_masked > before {
             ctx.stats.rules_masked += 1;
         }
-        result.replace_range(*start..*end, &placeholder);
+        replacements.push((*start, *end, placeholder));
     }
-    result
+    if replacements.is_empty() {
+        return None;
+    }
+    let mut result = String::with_capacity(text.len() + replacements.len() * 20);
+    let mut cursor = 0;
+    for (start, end, placeholder) in replacements.iter().rev() {
+        if *start < cursor {
+            continue;
+        }
+        result.push_str(&text[cursor..*start]);
+        result.push_str(placeholder);
+        cursor = *end;
+    }
+    result.push_str(&text[cursor..]);
+    Some(result)
 }
 
 /// 对结构层未覆盖的剩余文本做熵兜底；已生成的占位符不参与候选。
-fn mask_entropy_text(text: &str, ctx: &mut MaskContext<'_>) -> String {
+fn mask_entropy_text(text: &str, ctx: &mut MaskContext<'_>) -> Option<String> {
     let spans = find_entropy_spans(
         text,
         ctx.entropy_min_length,
@@ -736,22 +921,36 @@ fn mask_entropy_text(text: &str, ctx: &mut MaskContext<'_>) -> String {
         ctx.entropy_pure_digits,
     );
     if spans.is_empty() {
-        return text.to_string();
+        return None;
     }
     ctx.begin_stage("entropy");
-    let mut result = text.to_string();
+    let mut replacements: Vec<(usize, usize, String)> = Vec::with_capacity(spans.len());
     for (start, end) in spans.iter().rev() {
         let before = ctx.stats.values_masked;
-        let placeholder = match ctx.placeholder_at(text, *start, *end, None) {
+        let placeholder = match ctx.placeholder_at(text, *start, *end, None, LABEL_ENTROPY) {
             Some(placeholder) => placeholder,
             None => continue,
         };
         if ctx.stats.values_masked > before {
             ctx.stats.entropy_masked += 1;
         }
-        result.replace_range(*start..*end, &placeholder);
+        replacements.push((*start, *end, placeholder));
     }
-    result
+    if replacements.is_empty() {
+        return None;
+    }
+    let mut result = String::with_capacity(text.len() + replacements.len() * 20);
+    let mut cursor = 0;
+    for (start, end, placeholder) in replacements.iter().rev() {
+        if *start < cursor {
+            continue;
+        }
+        result.push_str(&text[cursor..*start]);
+        result.push_str(placeholder);
+        cursor = *end;
+    }
+    result.push_str(&text[cursor..]);
+    Some(result)
 }
 
 // ── 结构层：行首赋值与 JSON 串 ────────────────────────────────────────────
@@ -763,106 +962,126 @@ enum AssignmentKind {
 }
 
 /// 行首赋值替换：`.env` / shell（`KEY=VALUE`）与 `key: value` 两种形态共用一套处理。
-fn substitute_assignments(text: &str, ctx: &mut MaskContext<'_>, kind: AssignmentKind) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut cursor = 0;
-    let mut line_start = 0;
-    loop {
-        if let Some((match_start, match_end, key, raw_value)) =
-            assignment_at(text, line_start, kind)
-        {
-            result.push_str(&text[cursor..match_start]);
-            let replaced = replace_assignment(text, match_start, match_end, &key, &raw_value, ctx);
-            result.push_str(&replaced);
-            cursor = match_end;
-            line_start = match_end;
+///
+/// 全程按字节切片扫描（不再逐行构建 `Vec<char>` 与偏移表），只有确实发生替换时才
+/// 惰性创建输出串。
+fn substitute_assignments(
+    text: &str,
+    ctx: &mut MaskContext<'_>,
+    kind: AssignmentKind,
+) -> Option<String> {
+    let mut output: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut line_start = 0usize;
+    while line_start < text.len() {
+        if let Some(found) = assignment_at(text, line_start, kind) {
+            if let Some(replacement) = replace_assignment(text, &found, ctx) {
+                let out = output.get_or_insert_with(|| String::with_capacity(text.len()));
+                out.push_str(&text[cursor..found.match_start]);
+                out.push_str(&replacement);
+                cursor = found.match_end;
+            }
+            line_start = found.match_end;
             continue;
         }
         match text[line_start..].find('\n') {
-            Some(offset) => line_start += offset + 1,
+            Some(offset) => {
+                line_start += offset + 1;
+                if line_start >= text.len() {
+                    break;
+                }
+            }
             None => break,
         }
-        if line_start >= text.len() {
-            break;
-        }
     }
-    result.push_str(&text[cursor..]);
-    result
+    let mut out = output?;
+    out.push_str(&text[cursor..]);
+    Some(out)
 }
 
-/// 在 `line_start` 起尝试匹配一条赋值；返回 `(整体区间, 键名, 右侧原文)`。
-fn assignment_at(
-    text: &str,
-    line_start: usize,
-    kind: AssignmentKind,
-) -> Option<(usize, usize, String, String)> {
+struct AssignmentMatch<'a> {
+    match_start: usize,
+    match_end: usize,
+    key: &'a str,
+    raw_value: &'a str,
+}
+
+/// 在 `line_start` 起尝试匹配一条赋值；返回整体区间、键名与右侧原文的借用切片。
+fn assignment_at(text: &str, line_start: usize, kind: AssignmentKind) -> Option<AssignmentMatch<'_>> {
     if line_start >= text.len() {
         return None;
     }
-    let characters: Vec<char> = text[line_start..].chars().collect();
-    let mut index = skip_while(&characters, 0, |character| character.is_whitespace());
-    if kind == AssignmentKind::Env && starts_with(&characters, index, "export") {
-        let after = skip_while(&characters, index + 6, |character| {
-            character.is_whitespace()
-        });
+    let rest = &text[line_start..];
+    let mut index = skip_ws_str(rest, 0);
+    if kind == AssignmentKind::Env && rest[index..].starts_with("export") {
+        let after = skip_ws_str(rest, index + 6);
         if after > index + 6 {
             index = after;
         }
     }
-    let key_end = key_end(&characters, index, kind)?;
-    let key: String = characters[index..key_end].iter().collect();
-    let equals = skip_while(&characters, key_end, |character| character.is_whitespace());
+    let key_end = key_end_str(rest, index, kind)?;
+    let key = &rest[index..key_end];
+    let equals = skip_ws_str(rest, key_end);
     let separator = match kind {
-        AssignmentKind::Env => characters.get(equals) == Some(&'='),
-        AssignmentKind::KeyValue => characters.get(equals) == Some(&':'),
+        AssignmentKind::Env => rest.as_bytes().get(equals) == Some(&b'='),
+        AssignmentKind::KeyValue => rest.as_bytes().get(equals) == Some(&b':'),
     };
     if !separator {
         return None;
     }
     let mut value_start = equals + 1;
     if kind == AssignmentKind::Env {
-        value_start = skip_while(&characters, value_start, |character| {
-            character.is_whitespace()
-        });
+        value_start = skip_ws_str(rest, value_start);
     } else {
-        let after = skip_while(&characters, value_start, |character| {
-            character.is_whitespace()
-        });
+        let after = skip_ws_str(rest, value_start);
         if after == value_start {
             return None;
         }
         value_start = after;
     }
-    if characters
-        .get(value_start)
-        .is_none_or(|character| character.is_whitespace())
-    {
-        return None;
+    match rest[value_start..].chars().next() {
+        Some(character) if !character.is_whitespace() => {}
+        _ => return None,
     }
-    let mut value_end = value_start;
-    while characters
-        .get(value_end)
-        .is_some_and(|character| *character != '\n')
-    {
-        value_end += 1;
+    let value_end = rest[value_start..]
+        .find('\n')
+        .map(|offset| value_start + offset)
+        .unwrap_or(rest.len());
+    let raw_value = &rest[value_start..value_end];
+    Some(AssignmentMatch {
+        match_start: line_start,
+        match_end: line_start + value_end,
+        key,
+        raw_value,
+    })
+}
+
+fn skip_ws_str(text: &str, from: usize) -> usize {
+    let mut cursor = from;
+    while cursor < text.len() {
+        let Some(character) = text[cursor..].chars().next() else {
+            break;
+        };
+        if !character.is_whitespace() {
+            break;
+        }
+        cursor += character.len_utf8();
     }
-    let raw_value: String = characters[value_start..value_end].iter().collect();
-    let base = line_start;
-    let offsets = char_offsets_of(&characters);
-    Some((base + offsets[0], base + offsets[value_end], key, raw_value))
+    cursor
 }
 
 /// 键名：`[A-Za-z_][A-Za-z0-9_]{0,63}`（KV 形态额外允许 `.` 与 `-`）。
-fn key_end(characters: &[char], start: usize, kind: AssignmentKind) -> Option<usize> {
-    let first = characters.get(start)?;
-    if !(first.is_ascii_alphabetic() || *first == '_') {
+fn key_end_str(text: &str, start: usize, kind: AssignmentKind) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let first = *bytes.get(start)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;
     }
     let mut end = start + 1;
-    while let Some(character) = characters.get(end) {
-        let allowed = character.is_ascii_alphanumeric()
-            || *character == '_'
-            || (kind == AssignmentKind::KeyValue && matches!(character, '.' | '-'));
+    while let Some(&byte) = bytes.get(end) {
+        let allowed = byte.is_ascii_alphanumeric()
+            || byte == b'_'
+            || (kind == AssignmentKind::KeyValue && matches!(byte, b'.' | b'-'));
         if !allowed {
             break;
         }
@@ -873,34 +1092,27 @@ fn key_end(characters: &[char], start: usize, kind: AssignmentKind) -> Option<us
 
 fn replace_assignment(
     text: &str,
-    match_start: usize,
-    match_end: usize,
-    key: &str,
-    raw_value: &str,
+    found: &AssignmentMatch<'_>,
     ctx: &mut MaskContext<'_>,
-) -> String {
-    if !ctx.matcher.is_sensitive(key) {
-        return text[match_start..match_end].to_string();
-    }
-    let Some((body_start, body_end)) = assignment_value_body(raw_value) else {
-        return text[match_start..match_end].to_string();
-    };
-    let value_offset = match_start + (text[match_start..match_end].len() - raw_value.len());
+) -> Option<String> {
+    let kind = ctx.matcher.sensitive_label(found.key)?;
+    let (body_start, body_end) = assignment_value_body(found.raw_value)?;
+    let value_offset = found.match_end - found.raw_value.len();
     // 区间按阶段输入文本（`text`）记录；被跳过的值由 `placeholder_at` 返回 `None`。
-    let placeholder = match ctx.placeholder_at(
+    let placeholder = ctx.placeholder_at(
         text,
         value_offset + body_start,
         value_offset + body_end,
         None,
-    ) {
-        Some(placeholder) => placeholder,
-        None => return text[match_start..match_end].to_string(),
-    };
-    let mut replaced = String::new();
-    replaced.push_str(&text[match_start..value_offset + body_start]);
+        &kind,
+    )?;
+    let mut replaced = String::with_capacity(
+        found.match_end - found.match_start - (body_end - body_start) + placeholder.len(),
+    );
+    replaced.push_str(&text[found.match_start..value_offset + body_start]);
     replaced.push_str(&placeholder);
-    replaced.push_str(&text[value_offset + body_end..match_end]);
-    replaced
+    replaced.push_str(&text[value_offset + body_end..found.match_end]);
+    Some(replaced)
 }
 
 /// 定位赋值右侧的值本体区间（相对 `raw_value`）；形态不明确时返回 `None`。
@@ -939,156 +1151,119 @@ fn inline_comment_start(text: &str) -> usize {
 }
 
 /// JSON 字符串值对：`"key": "value"`（转义感知，键与值各自解转义后再判定）。
-fn substitute_json_pairs(text: &str, ctx: &mut MaskContext<'_>) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut cursor = 0;
-    let mut index = 0;
-    while index < text.len() {
-        if !text.is_char_boundary(index) {
+fn substitute_json_pairs(text: &str, ctx: &mut MaskContext<'_>) -> Option<String> {
+    let mut output: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut index = 0usize;
+    let bytes = text.as_bytes();
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
             index += 1;
             continue;
         }
-        let Some(pair) = json_pair_at(text, index) else {
+        let Some((raw_key, raw_value, value_start, value_end, match_end)) =
+            json_pair_at(text, index)
+        else {
             index += 1;
             continue;
         };
-        let (key, raw_value, value_start, value_end, match_end) = pair;
-        result.push_str(&text[cursor..value_start]);
-        if !ctx.matcher.is_sensitive(&unescape_json_string(&key)) {
-            result.push_str(&text[value_start..value_end]);
-        } else {
-            let value = unescape_json_string(&raw_value);
-            match ctx.placeholder_at(text, value_start, value_end, Some(&value)) {
-                Some(placeholder) => result.push_str(&placeholder),
-                None => result.push_str(&text[value_start..value_end]),
+        if let Some(kind) = ctx
+            .matcher
+            .sensitive_label(&unescape_json_string(raw_key))
+        {
+            let value = unescape_json_string(raw_value);
+            if let Some(placeholder) =
+                ctx.placeholder_at(text, value_start, value_end, Some(&value), &kind)
+            {
+                let out = output.get_or_insert_with(|| String::with_capacity(text.len()));
+                out.push_str(&text[cursor..value_start]);
+                out.push_str(&placeholder);
+                cursor = value_end;
             }
         }
-        cursor = value_end;
         index = match_end;
     }
-    result.push_str(&text[cursor..]);
-    result
+    let mut out = output?;
+    out.push_str(&text[cursor..]);
+    Some(out)
 }
 
-/// 在 `index` 起匹配 `"key"\s*:\s*"value"`，返回各片段。
-fn json_pair_at(text: &str, index: usize) -> Option<(String, String, usize, usize, usize)> {
-    if !text[index..].starts_with('"') {
+/// 在 `index` 起匹配 `"key"\s*:\s*"value"`，返回各片段（全部借用原文）。
+fn json_pair_at(text: &str, index: usize) -> Option<(&str, &str, usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(index) != Some(&b'"') {
         return None;
     }
-    let (key, after_key) = json_string_body(text, index + 1, 1, 80)?;
-    let characters: Vec<char> = text[after_key..].chars().collect();
-    let offsets = char_offsets_of(&characters);
-    let mut cursor = skip_while(&characters, 0, |character| character.is_whitespace());
-    if characters.get(cursor) != Some(&':') {
+    let (raw_key, after_key) = json_string_body(text, index + 1, 1, 80)?;
+    let colon = skip_ws_str(text, after_key);
+    if bytes.get(colon) != Some(&b':') {
         return None;
     }
-    cursor = skip_while(&characters, cursor + 1, |character| {
-        character.is_whitespace()
-    });
-    if characters.get(cursor) != Some(&'"') {
+    let value_quote = skip_ws_str(text, colon + 1);
+    if bytes.get(value_quote) != Some(&b'"') {
         return None;
     }
-    let value_start = after_key + offsets[cursor + 1];
+    let value_start = value_quote + 1;
     let (raw_value, after_value) = json_string_body(text, value_start, 0, usize::MAX)?;
     let value_end = after_value - 1;
-    Some((key, raw_value, value_start, value_end, after_value))
+    Some((raw_key, raw_value, value_start, value_end, after_value))
 }
 
 /// 读取一个 JSON 串的正文（起始位置在开引号之后），返回 `(正文, 闭引号之后的位置)`。
+///
+/// 直接按字节推进；转义对按 1 个 atom 计，与旧实现口径一致。
 fn json_string_body(
     text: &str,
     start: usize,
     min_atoms: usize,
     max_atoms: usize,
-) -> Option<(String, usize)> {
-    let mut atoms = 0;
-    let mut body_end = start;
-    let mut escaped = false;
-    let characters: Vec<char> = text[start..].chars().collect();
-    let offsets = char_offsets_of(&characters);
-    let mut index = 0;
-    while let Some(character) = characters.get(index) {
-        if escaped {
-            escaped = false;
-            body_end = start + offsets[index + 1];
-            index += 1;
-            continue;
-        }
-        if *character == '\\' {
-            escaped = true;
+) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let mut atoms = 0usize;
+    let mut index = start;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
             atoms += 1;
             if atoms > max_atoms {
                 return None;
             }
             index += 1;
+            if index >= bytes.len() {
+                return None;
+            }
+            let escaped = text[index..].chars().next()?;
+            index += escaped.len_utf8();
             continue;
         }
-        if *character == '"' {
+        if byte == b'"' {
             if atoms < min_atoms {
                 return None;
             }
-            return Some((
-                text[start..body_end].to_string(),
-                start + offsets[index + 1],
-            ));
+            return Some((&text[start..index], index + 1));
         }
         atoms += 1;
         if atoms > max_atoms {
             return None;
         }
-        body_end = start + offsets[index + 1];
-        index += 1;
+        let character = text[index..].chars().next()?;
+        index += character.len_utf8();
     }
     None
 }
 
-/// JSON 串正文解转义；解析失败时原样返回。
-fn unescape_json_string(raw: &str) -> String {
+/// JSON 串正文解转义；解析失败时原样返回（无转义时零拷贝借用）。
+fn unescape_json_string(raw: &str) -> Cow<'_, str> {
     if !raw.contains('\\') {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
     match serde_json::from_str::<Value>(&format!("\"{raw}\"")) {
-        Ok(Value::String(value)) => value,
-        _ => raw.to_string(),
+        Ok(Value::String(value)) => Cow::Owned(value),
+        _ => Cow::Borrowed(raw),
     }
 }
 
 // ── 形态判定（Python 侧各条正则的等价实现） ────────────────────────────────
-
-fn char_offsets_of(characters: &[char]) -> Vec<usize> {
-    let mut offsets = Vec::with_capacity(characters.len() + 1);
-    let mut offset = 0;
-    for character in characters {
-        offsets.push(offset);
-        offset += character.len_utf8();
-    }
-    offsets.push(offset);
-    offsets
-}
-
-fn skip_while(characters: &[char], from: usize, accepts: fn(char) -> bool) -> usize {
-    let mut index = from;
-    while characters.get(index).is_some_and(|value| accepts(*value)) {
-        index += 1;
-    }
-    index
-}
-
-fn starts_with(characters: &[char], index: usize, expected: &str) -> bool {
-    for (cursor, character) in (index..).zip(expected.chars()) {
-        if characters.get(cursor) != Some(&character) {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_pure_letters(token: &str) -> bool {
-    !token.is_empty()
-        && token
-            .chars()
-            .all(|character| character.is_ascii_alphabetic())
-}
 
 fn is_pure_digits(token: &str) -> bool {
     !token.is_empty() && token.chars().all(|character| character.is_ascii_digit())

@@ -1,7 +1,7 @@
 //! 流式响应还原：占位符感知的尾部挂起缓冲与结构化还原。
 //!
 //! 语义基准是 Python `omnicrawl/llm/desensitization/stream.py`。文本分片可能把占位符
-//! 切在中间（`…｛Desensitized:red_tiny_male_ca` + `t｝…`）；朴素替换会漏还原或误还原。这里只挂起
+//! 切在中间（例如 `…{{EMAIL_r3tvb2` + `ce}}…`）；朴素替换会漏还原或误还原。这里只挂起
 //! 「可能是占位符前缀 / 未闭合占位符」的尾串（长度有界），其余照常输出；完整占位符
 //! 出现即还原。工具调用参数增量走同一套尾部挂起缓冲（跨分片的占位符同样要还原），
 //! 参数已解析成结构值之后做递归还原（键与结构件不动）。
@@ -13,11 +13,8 @@
 use omnicrawl_protocol::ProviderWarning;
 use serde_json::Value;
 
-use super::{
-    char_offsets, find_placeholders, has_open_brace, match_placeholder, matches_marker,
-    normalize_ascii_width, skip_whitespace, DesensitizationError, DesensitizationStats,
-    PlaceholderCycle, FULLWIDTH_OPEN_BRACE, PLACEHOLDER_MARKER,
-};
+use super::placeholder::{find_next_placeholder, partial_prefix_start};
+use super::{find_placeholders, has_open_brace, DesensitizationError, DesensitizationStats, PlaceholderCycle};
 
 /// Provider 以「正常结束」形态表达输出被截断的 finish_reason 值。
 ///
@@ -31,7 +28,6 @@ pub const TRUNCATED_FINISH_REASONS: [&str; 5] = [
     "failed",
 ];
 
-const MARKER_WORD: &str = "desensitized";
 const TEXT_CHANNEL: &str = "text";
 const REASONING_CHANNEL: &str = "reasoning";
 const ARGS_CHANNEL_PREFIX: &str = "args:";
@@ -171,15 +167,25 @@ impl<'a> StreamRestorer<'a> {
         }
         let mut emitted = String::new();
         let mut rest = buffer;
-        while let Some((start, end, seq)) = find_first_placeholder(rest) {
+        let mut offset = 0usize;
+        while let Some((start, end, seq)) = find_next_placeholder(rest, offset) {
             emitted.push_str(&self.emit_literal(&rest[..start])?);
             emitted.push_str(&self.resolve(seq, &rest[start..end])?);
             rest = &rest[end..];
+            offset = 0;
         }
-        if let Some(index) = partial_start_index(rest) {
-            if !flush && rest[index..].chars().count() <= MAX_HOLD_CHARS {
+        if let Some(index) = partial_prefix_start(rest) {
+            if !flush {
+                if rest[index..].chars().count() <= MAX_HOLD_CHARS {
+                    emitted.push_str(&self.emit_literal(&rest[..index])?);
+                    return Ok((emitted, rest[index..].to_string()));
+                }
+            } else {
+                // 流结束时仍只是「半截前缀」（例如 `｛Dese`）：原样补发，不计畸形也不告警，
+                // 与旧行为一致（它从未成形为疑似占位符前缀）。
                 emitted.push_str(&self.emit_literal(&rest[..index])?);
-                return Ok((emitted, rest[index..].to_string()));
+                emitted.push_str(&rest[index..]);
+                return Ok((emitted, String::new()));
             }
         }
         emitted.push_str(&self.emit_literal(rest)?);
@@ -217,7 +223,7 @@ impl<'a> StreamRestorer<'a> {
         if !has_open_brace(text) {
             return Ok(text.to_string());
         }
-        let count = count_placeholder_prefixes(text);
+        let count = super::placeholder::count_placeholder_prefixes(text);
         if count > 0 {
             self.stats.restore_malformed += count as u64;
             if !self.warned_malformed {
@@ -346,90 +352,4 @@ impl<'a> StreamRestorer<'a> {
 
 fn args_channel(call_id: &str) -> String {
     format!("{ARGS_CHANNEL_PREFIX}{call_id}")
-}
-
-/// 第一个占位符的 `(起始字节, 结束字节, 序号)`；解析语义与还原集合扫描共用父模块的实现。
-fn find_first_placeholder(text: &str) -> Option<(usize, usize, u64)> {
-    let characters: Vec<char> = text.chars().collect();
-    let offsets = char_offsets(&characters);
-    let mut index = 0;
-    while index < characters.len() {
-        if let Some((end, seq)) = match_placeholder(&characters, index) {
-            return Some((offsets[index], offsets[end], seq));
-        }
-        index += 1;
-    }
-    None
-}
-
-/// 最后一个「可能成为占位符前缀」的开花括号位置；其后文本需继续挂起。
-fn partial_start_index(buffer: &str) -> Option<usize> {
-    let index = buffer
-        .char_indices()
-        .rev()
-        .find(|(_, character)| *character == '{' || *character == FULLWIDTH_OPEN_BRACE)
-        .map(|(offset, _)| offset)?;
-    is_partial_prefix(&buffer[index..]).then_some(index)
-}
-
-/// 判断尾串是否可能是完整占位符的前缀（等待后续分片补全）。
-fn is_partial_prefix(tail: &str) -> bool {
-    let characters: Vec<char> = tail.chars().collect();
-    let mut index = skip_whitespace(&characters, 1);
-    let word: Vec<char> = MARKER_WORD.chars().collect();
-    let mut matched = 0;
-    while matched < word.len()
-        && index < characters.len()
-        && lower_equals(characters[index], word[matched])
-    {
-        index += 1;
-        matched += 1;
-    }
-    if matched < word.len() {
-        // 单词未匹配完：只有「已到串尾」才可能续接，否则永久无效。
-        return index >= characters.len();
-    }
-    index = skip_whitespace(&characters, index);
-    if index >= characters.len() {
-        return true;
-    }
-    if normalize_ascii_width(characters[index]) != ':' {
-        return false;
-    }
-    index = skip_whitespace(&characters, index + 1);
-    while characters.get(index).is_some_and(|character| {
-        let normalized = normalize_ascii_width(*character);
-        normalized.is_ascii_alphanumeric() || normalized == '_'
-    }) {
-        index += 1;
-    }
-    index = skip_whitespace(&characters, index);
-    index >= characters.len()
-}
-
-/// 疑似占位符前缀的出现次数（`[｛{]\s*desensitized`，最左优先、互不重叠）。
-fn count_placeholder_prefixes(text: &str) -> usize {
-    let characters: Vec<char> = text.chars().collect();
-    let mut count = 0;
-    let mut index = 0;
-    while index < characters.len() {
-        if matches!(characters[index], '{' | FULLWIDTH_OPEN_BRACE) {
-            let start = skip_whitespace(&characters, index + 1);
-            if matches_marker(&characters, start) {
-                count += 1;
-                index = start + PLACEHOLDER_MARKER.len();
-                continue;
-            }
-        }
-        index += 1;
-    }
-    count
-}
-
-/// 单字符小写比较：Python 的 `str.lower()` 可能展开成多个字符，那种情况不算相等。
-///
-/// 比较前先做全半角归一化：模型把 `Desensitized` 打成全角时，半截前缀也要能挂起。
-fn lower_equals(character: char, expected: char) -> bool {
-    let mut lowered = normalize_ascii_width(character).to_lowercase();
-    matches!(lowered.next(), Some(value) if value == expected && lowered.next().is_none())
 }

@@ -1,8 +1,8 @@
-//! `[tools] subagent` 这个旧键的回归测试。
+//! 旧 `[tools]` 键的内核兼容回归测试。
 //!
-//! `05c86fcf` 把 `subagent` 拆成 5 个独立工具时没留别名，老配置里那一行会让整段
-//! `[tools]` 读不出来：桌面端工具页只剩「没有读到 [tools] 配置」，宿主退回全默认表。
-//! 这里钉住三件事：旧键读得出来、旧键的布尔值摊到 5 个现行键上、写回时旧键被换成现行键。
+//! `05c86fcf` 曾把 `subagent` 拆成 5 个独立工具，本次又合并回单个 `subagent`：
+//! 拆分时期留在配置里的 `subagent_*` 键与更早的 `memory_*` 键仍要能读出来并并回
+//! 现行工具开关；已下架/移除的 `list`/`find`/`grep`/`read` 读取时静默忽略，新写入拒绝。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use omnicrawl_config::core::runtime as R;
 use omnicrawl_config::features::tools;
 
-const SUBAGENT_TOOLS: [&str; 5] = [
+const LEGACY_SPLIT_SUBAGENT_TOOLS: [&str; 6] = [
     "subagent_run",
+    "subagent_wait",
     "subagent_list",
     "subagent_cancel",
     "subagent_apply_worktree",
@@ -37,69 +38,62 @@ fn seed(root: &Path, text: &str) -> (R::ConfigEnvironment, PathBuf) {
     )
 }
 
-fn switches_with(switches: &BTreeMap<String, bool>, names: &[&str]) -> bool {
-    names.iter().all(|name| switches.get(*name).copied() == Some(true))
-}
-
 #[test]
-fn legacy_subagent_key_enables_every_split_tool() {
+fn legacy_split_subagent_keys_all_map_to_single_tool() {
     let root = temp_root("on");
-    let (env, _) = seed(
-        &root,
-        "[tools]\nsubagent = true\npowershell = true\nwindows_control = true\n",
-    );
-    // 旧键读不出来时这里会直接 Err —— 那正是桌面端「没有读到 [tools] 配置」的成因。
+    let mut text = String::from("[tools]\n");
+    for name in LEGACY_SPLIT_SUBAGENT_TOOLS {
+        text.push_str(&format!("{name} = false\n"));
+    }
+    text.push_str("powershell = true\nwindows_control = true\n");
+    let (env, _) = seed(&root, &text);
     let switches = tools::load_tool_switches(&env, None).expect("旧键不该让整段失败");
-    assert_eq!(
-        switches.len(),
-        tools::TOOL_SWITCH_KEYS.len(),
-        "整段读到的是全量开关表"
-    );
-    assert!(
-        switches_with(&switches, &SUBAGENT_TOOLS),
-        "subagent = true 应摊到 5 个现行键上"
-    );
-    // 同段其它键照旧生效：这才是「整段读出来」的意义。
+    assert_eq!(switches.len(), tools::TOOL_SWITCH_KEYS.len(), "整段读到的是全量开关表");
+    assert_eq!(switches.get("subagent"), Some(&false), "拆分时期的旧键应并回 subagent");
     assert_eq!(switches.get("powershell"), Some(&true));
     assert_eq!(switches.get("windows_control"), Some(&true));
+    let disabled = tools::load_disabled_tools(&env, None).expect("禁用表");
+    assert!(disabled.iter().any(|item| item == "subagent"));
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn legacy_subagent_key_false_disables_every_split_tool() {
+fn current_subagent_key_still_toggles_the_merged_tool() {
     let root = temp_root("off");
     let (env, _) = seed(&root, "[tools]\nsubagent = false\n");
-    let switches = tools::load_tool_switches(&env, None).expect("旧键不该让整段失败");
-    for name in SUBAGENT_TOOLS {
-        assert_eq!(switches.get(name), Some(&false), "{name} 应被旧键关掉");
-    }
+    let switches = tools::load_tool_switches(&env, None).expect("当前键");
+    assert_eq!(switches.get("subagent"), Some(&false));
     assert_eq!(switches.get("powershell"), Some(&false), "默认值仍是关");
-    let disabled = tools::load_disabled_tools(&env, None).expect("禁用表");
-    for name in SUBAGENT_TOOLS {
-        assert!(disabled.iter().any(|item| item == name), "{name} 应在禁用表里");
-    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn saving_legacy_key_rewrites_it_as_current_keys() {
+fn saving_legacy_split_key_rewrites_as_single_subagent_key() {
     let root = temp_root("save");
-    let (env, path) = seed(&root, "[tools]\nsubagent = true\npowershell = true\n");
-    tools::save_tool_switch(&env, "subagent", false, None).expect("写回旧键");
+    let (env, path) = seed(&root, "[tools]\nsubagent_run = true\npowershell = true\n");
+    tools::save_tool_switch(&env, "subagent_run", false, None).expect("写回旧键");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(
-        !text.contains("subagent = "),
+        !text.contains("subagent_run = "),
         "旧键应被删掉，不留一行读不懂的键：\n{text}"
     );
-    for name in SUBAGENT_TOOLS {
-        assert!(text.contains(&format!("{name} = false")), "{name} 应写进文件：\n{text}");
-    }
+    assert!(text.contains("subagent = false"), "应写进现行键：\n{text}");
     assert!(text.contains("powershell = true"), "同段其它键要留着：\n{text}");
-    // 写盘后回读一份：旧键没了，5 个现行键都是关的。
     let switches = tools::load_tool_switches(&env, None).expect("写回后仍能读");
-    for name in SUBAGENT_TOOLS {
-        assert_eq!(switches.get(name), Some(&false), "{name} 写回后应为关");
-    }
+    assert_eq!(switches.get("subagent"), Some(&false));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn legacy_memory_keys_map_to_single_memory_tool() {
+    let root = temp_root("memory");
+    let (env, path) = seed(&root, "[tools]\nproject_memory_search = false\nuser_memory_write = true\n");
+    let switches = tools::load_tool_switches(&env, None).expect("旧记忆键");
+    assert_eq!(switches.get("memory"), Some(&true), "后写的旧键值为准");
+    tools::save_tool_switch(&env, "memory_read", false, None).expect("写回旧记忆键");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(!text.contains("memory_search"), "{text}");
+    assert!(text.contains("memory = false"), "{text}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -126,13 +120,13 @@ fn removed_core_tools_are_dropped_on_load_but_rejected_for_new_writes() {
     );
     let switches = tools::load_tool_switches(&env, None).expect("旧配置仍能加载");
     assert_eq!(switches.len(), tools::TOOL_SWITCH_KEYS.len());
-    for name in ["list", "find", "grep"] {
+    for name in ["list", "find", "grep", "read"] {
         assert!(!switches.contains_key(name), "{name} 不应出现在开关表里");
         assert!(
             tools::validate_tool_switch_name(name).is_err(),
             "{name} 不应被新写入校验接受"
         );
     }
-    assert_eq!(switches.get("read"), Some(&false), "其余工具照常生效");
+    assert_eq!(switches.get("bash"), Some(&true), "其余工具照常生效");
     let _ = std::fs::remove_dir_all(&root);
 }

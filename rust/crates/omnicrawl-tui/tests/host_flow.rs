@@ -248,6 +248,7 @@ impl Harness {
 ",
         )
         .expect("写测试文件");
+        std::fs::write(workspace.join("a.png"), b"\x89PNG\r\n\x1a\n0000").expect("写测试图片");
         let mut options = options(approval);
         options.tool_timeout_seconds = tool_timeout_seconds;
         options.system_prompt = system_prompt;
@@ -469,7 +470,7 @@ fn subagent_turn_batches_stay_out_of_the_main_conversation() {
     harness.app.handshake().expect("握手应当成功");
     harness.send(&tool_batch(
         21,
-        "{\"turn_id\":\"task-000000000001\",\"step\":1,\"calls\":[{\"name\":\"read\",\"arguments\":{\"path\":\"a.py\"},\"id\":\"c1\",\"function_name\":\"read\"}]}",
+        "{\"turn_id\":\"task-000000000001\",\"step\":1,\"calls\":[{\"name\":\"read_image\",\"arguments\":{\"path\":\"a.png\",\"prompt\":\"描述图片\"},\"id\":\"c1\",\"function_name\":\"read_image\"}]}",
     ));
 
     let response = harness.expect_response(21);
@@ -495,7 +496,7 @@ fn manual_mode_runs_file_and_search_tools_without_approval() {
     harness.app.handshake().expect("握手应当成功");
     harness.send(&tool_batch(
         12,
-        "{\"turn_id\":\"t1\",\"step\":1,\"calls\":[{\"name\":\"read\",\"arguments\":{\"path\":\"a.py\"},\"id\":\"c1\",\"function_name\":\"read\"}]}",
+        "{\"turn_id\":\"t1\",\"step\":1,\"calls\":[{\"name\":\"read_image\",\"arguments\":{\"path\":\"a.png\",\"prompt\":\"描述图片\"},\"id\":\"c1\",\"function_name\":\"read_image\"}]}",
     ));
 
     let response = harness.expect_response(12);
@@ -505,7 +506,7 @@ fn manual_mode_runs_file_and_search_tools_without_approval() {
         observations[0]["result"]["output"]
             .as_str()
             .unwrap_or_default()
-            .starts_with("1: 文件内容"),
+            .contains("\"media_type\":\"image/png\""),
         "{observations}"
     );
     assert!(
@@ -670,7 +671,7 @@ fn auto_mode_skips_approval_and_free_text_question_uses_composer() {
     harness.app.handshake().expect("握手应当成功");
     harness.send(&tool_batch(
         4,
-        "{\"turn_id\":\"t1\",\"step\":1,\"calls\":[{\"name\":\"read\",\"arguments\":{\"path\":\"a.py\"},\"id\":\"c1\",\"function_name\":\"read\"}]}",
+        "{\"turn_id\":\"t1\",\"step\":1,\"calls\":[{\"name\":\"read_image\",\"arguments\":{\"path\":\"a.png\",\"prompt\":\"描述图片\"},\"id\":\"c1\",\"function_name\":\"read_image\"}]}",
     ));
 
     // auto 模式不弹审批，直接执行并把真实内容回给内核。
@@ -681,7 +682,7 @@ fn auto_mode_skips_approval_and_free_text_question_uses_composer() {
         observations[0]["result"]["output"]
             .as_str()
             .unwrap_or_default()
-            .starts_with("1: 文件内容"),
+            .contains("\"media_type\":\"image/png\""),
         "{observations}"
     );
 
@@ -2726,14 +2727,9 @@ fn memory_tools_presence_tracks_the_configured_switch() {
         .map(|(name, _)| name)
         .collect();
 
-    // 四个工具与 `omnicrawl-host` 的 `MEMORY_RUNNERS` 同源；这里写字面量，
+    // 合并后的单个 `memory` 工具与 `omnicrawl-host` 的 `MEMORY_RUNNERS` 同源；这里写字面量，
     // 工具集变动时这条断言会先响，提醒同步检查缺省开关。
-    for tool in [
-        "memory_search",
-        "memory_read",
-        "memory_expand_related",
-        "memory_write",
-    ] {
+    for tool in ["memory"] {
         assert_eq!(
             names.iter().any(|name| name == tool),
             expected,
@@ -3525,6 +3521,55 @@ fn settings_wheel_steps_through_open_search_options_without_dismissing_them() {
         let settings = harness.app.settings.as_ref().unwrap();
         assert_eq!(settings.dropdown().unwrap().selected, expected);
     }
+}
+
+/// 一个滚轮刻度被终端拆成多个事件时，只移动紧邻的一项；反向立即生效，窗口过后继续逐项移动。
+#[test]
+fn settings_wheel_burst_moves_exactly_one_option_at_a_time() {
+    use omnicrawl_tui::ui::settings::{HitAction, SettingsState, SettingsValues, WebSearchRow};
+
+    let mut harness = Harness::start(HANDSHAKE, ApprovalMode::Manual);
+    harness.app.handshake().expect("握手应当成功");
+    let values = SettingsValues::new(128_000, 80, vec![]).with_web_search(WebSearchRow {
+        engine: "tavily".to_string(),
+        ..WebSearchRow::default()
+    });
+    let mut settings = SettingsState::new(values);
+    let row = settings.rows().iter().position(|key| *key == "web_search").unwrap();
+    settings.click(HitAction::Row(row));
+    settings.handle_key(KeyCode::Enter);
+    let initial = settings.dropdown().unwrap().selected;
+    let options = settings.dropdown_options().len();
+    assert!(options > 1, "候选至少要有两项，才能看出有没有跳跃");
+    settings.record_hit(Rect::new(25, 4, 30, 1), HitAction::Option(initial));
+    harness.app.settings = Some(settings);
+
+    // 同一个刻度连发多次：只选中相邻的一项。
+    for _ in 0..5 {
+        harness.app.handle_event(mouse(MouseEventKind::ScrollDown, 30, 4));
+    }
+    assert_eq!(
+        harness.app.settings.as_ref().unwrap().dropdown().unwrap().selected,
+        (initial + 1) % options,
+        "同方向的滚轮连发只能移动一项"
+    );
+
+    // 反向滚立即生效（不受合并窗口限制）。
+    harness.app.handle_event(mouse(MouseEventKind::ScrollUp, 30, 4));
+    assert_eq!(
+        harness.app.settings.as_ref().unwrap().dropdown().unwrap().selected,
+        initial,
+        "反向滚轮应当立刻回到上一项"
+    );
+
+    // 合并窗口过后的下一格继续逐项移动。
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    harness.app.handle_event(mouse(MouseEventKind::ScrollDown, 30, 4));
+    assert_eq!(
+        harness.app.settings.as_ref().unwrap().dropdown().unwrap().selected,
+        (initial + 1) % options,
+        "下一格滚轮继续选中下一项"
+    );
 }
 
 /// 设置面板打开时粘贴要落进当前字段的输入态，且不落到主输入框。

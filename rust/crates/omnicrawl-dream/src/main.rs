@@ -56,7 +56,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         }
         STATUS_COMMAND => {
             println!("{}", omnicrawl_dream::describe_targets(&environment, &workspace));
-            println!("{}", omnicrawl_dream::describe_worklog(&environment));
+            println!("{}", omnicrawl_dream::describe_worklog(&environment, &workspace));
             println!(
                 "工作台：{}",
                 if omnicrawl_workspace::workspace_running(&environment) {

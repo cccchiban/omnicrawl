@@ -412,8 +412,9 @@
         "expected": "monitor start npm test"
       },
       {
-        "name": "subagent_run",
+        "name": "subagent",
         "arguments": {
+          "action": "run",
           "tasks": [
             {
               "subagent_type": "explore",
@@ -422,26 +423,28 @@
           ]
         },
         "result": "",
-        "expected": "subagent_run · explore · 看代码"
+        "expected": "subagent run · explore · 看代码"
       },
       {
-        "name": "memory_search",
+        "name": "memory",
         "arguments": {
+          "action": "search",
           "query": "会话"
         },
         "result": "",
-        "expected": "memory_search 会话"
+        "expected": "memory search 会话"
       },
       {
-        "name": "memory_read",
+        "name": "memory",
         "arguments": {
+          "action": "read",
           "memory_ids": [
             "a",
             "b"
           ]
         },
         "result": "",
-        "expected": "memory_read 2 条记忆"
+        "expected": "memory read 2 条记忆"
       },
       {
         "name": "worklog",
@@ -576,8 +579,9 @@
         "expected": ""
       },
       {
-        "name": "subagent_run",
+        "name": "subagent",
         "arguments": {
+          "action": "run",
           "tasks": [
             {
               "subagent_type": "explore",
@@ -589,16 +593,18 @@
         "expected": ""
       },
       {
-        "name": "memory_search",
+        "name": "memory",
         "arguments": {
+          "action": "search",
           "query": "会话"
         },
         "result": "",
         "expected": ""
       },
       {
-        "name": "memory_read",
+        "name": "memory",
         "arguments": {
+          "action": "read",
           "memory_ids": [
             "a",
             "b"

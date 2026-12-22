@@ -8,7 +8,6 @@ tools:
   - windows_input
   - windows_batch
   - read_image
-  - read
 model: inherit
 permissionMode: standard
 background: false

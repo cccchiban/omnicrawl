@@ -172,11 +172,9 @@ struct MockDriver {
     turns: Mutex<Vec<String>>,
     script: Mutex<Value>,
     cancelled: AtomicBool,
-    /// 当前模式与「被激活过几次」，用来验证 QQBot 的默认开启行为。
+    /// 当前模式与「被激活过几次」，用来验证连接器不会再默认激活任何模式。
     mode: Mutex<String>,
     activations: Mutex<Vec<String>>,
-    /// 连接器注入的提示词追加段（预设提示词）。
-    prompt_append: Mutex<String>,
     /// 让 `handle_command` 按命令表判定：未登记的命令回 `None`。
     strict: AtomicBool,
 }
@@ -192,13 +190,6 @@ impl MockDriver {
 
     fn activations(&self) -> Vec<String> {
         self.activations.lock().expect("激活记录锁中毒").clone()
-    }
-
-    fn prompt_append(&self) -> String {
-        self.prompt_append
-            .lock()
-            .expect("追加段锁中毒")
-            .clone()
     }
 
     fn set_mode(&self, mode: &str) {
@@ -270,12 +261,9 @@ impl AgentDriver for MockDriver {
         Ok(previous)
     }
 
-    fn set_system_prompt_append(&self, append: &str) -> Result<(), String> {
-        *self.prompt_append.lock().expect("追加段锁中毒") = append.trim().to_string();
-        Ok(())
-    }
-
     fn run_turn(&self, text: &str, events: &mut dyn FnMut(TurnEvent)) -> Result<String, TurnError> {
+        // 与真实驱动一致：每个新回合开始时清掉上一回合留下的取消标志。
+        self.cancelled.store(false, Ordering::SeqCst);
         self.turns
             .lock()
             .expect("回合锁中毒")
@@ -283,6 +271,9 @@ impl AgentDriver for MockDriver {
         let script = self.script.lock().expect("脚本锁中毒").clone();
         if let Some(steps) = script.get("events").and_then(Value::as_array) {
             for step in steps {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    return Err(TurnError::Cancelled);
+                }
                 match step["kind"].as_str().unwrap_or("") {
                     "delta" => {
                         events(TurnEvent::Delta(
@@ -331,6 +322,9 @@ impl AgentDriver for MockDriver {
                             step["tool"].as_str().unwrap_or("bash"),
                             &json!({"command": "rm -rf build"}),
                         );
+                        if self.cancelled.load(Ordering::SeqCst) {
+                            return Err(TurnError::Cancelled);
+                        }
                         events(TurnEvent::Delta(format!("确认结果：{approved}")));
                     }
                     "ask" => {
@@ -341,16 +335,34 @@ impl AgentDriver for MockDriver {
                             .clone()
                             .expect("应已注册提问桥");
                         let answer = handler.ask(&step["request"].clone());
+                        if self.cancelled.load(Ordering::SeqCst) {
+                            return Err(TurnError::Cancelled);
+                        }
                         events(TurnEvent::Delta(format!(
                             "回答：{}",
                             answer.unwrap_or_default()
                         )));
                     }
                     "hold" => {
-                        // 人为拖住这一轮，让后续消息有机会在「忙碌」窗口里进来。
-                        std::thread::sleep(std::time::Duration::from_millis(
+                        // 人为拖住这一轮，让后续消息有机会在「忙碌」窗口里进来；
+                        // 期间轮询取消标志，模拟 TUI 按 ESC 立刻打断当前生成。
+                        let total = std::time::Duration::from_millis(
                             step["ms"].as_u64().unwrap_or(0),
-                        ));
+                        );
+                        let deadline = std::time::Instant::now() + total;
+                        while std::time::Instant::now() < deadline {
+                            if self.cancelled.load(Ordering::SeqCst) {
+                                // 模拟真实驱动取消后还要等待底层 settle 的窗口，
+                                // 让期间新到的消息有机会覆盖抢占槽。
+                                let settle = step["cancel_settle_ms"].as_u64().unwrap_or(0);
+                                if settle > 0 {
+                                    std::thread::sleep(std::time::Duration::from_millis(settle));
+                                }
+                                return Err(TurnError::Cancelled);
+                            }
+                            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+                            std::thread::sleep(remain.min(std::time::Duration::from_millis(10)));
+                        }
                     }
                     "todos" => {
                         events(TurnEvent::TodoUpdate {
@@ -360,6 +372,9 @@ impl AgentDriver for MockDriver {
                     other => panic!("未知脚本步骤：{other}"),
                 }
             }
+        }
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(TurnError::Cancelled);
         }
         Ok(script
             .get("reply")
@@ -522,8 +537,8 @@ fn text_before_and_after_a_tool_are_separate_messages() {
 
     let contents = port.contents();
     assert!(
-        contents.iter().any(|text| text.contains("◇ 先看目录。")),
-        "{contents:?}"
+        contents.iter().any(|text| text == "先看目录。"),
+        "工具前的正文段应原样（无 ◇ 前缀）下发：{contents:?}"
     );
     assert!(
         !contents.iter().any(|text| text.contains("● list")),
@@ -692,15 +707,23 @@ fn commands_go_through_the_host_channel_name() {
     );
     assert!(contents
         .iter()
-        .any(|text| text.contains("已开启思考内容显示")));
-    assert!(bot.show_thinking());
+        .any(|text| text.contains("不发送思考或工具调用过程")),
+        "QQ 渠道不应再开启思考内容显示：{contents:?}");
+    assert!(
+        driver.activations().is_empty(),
+        "/thinking 不应触发模式切换"
+    );
 }
 
 #[test]
-fn reasoning_is_hidden_until_thinking_is_enabled() {
+fn reasoning_is_never_sent_even_after_the_thinking_command() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
     let bot = bot_with(driver.clone(), port.clone());
+    bot.handle_event(
+        omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
+        &c2c("F6A8", "/thinking on", "m-0"),
+    );
     driver.set_script(json!({
         "events": [{"kind": "reasoning", "text": "内部推理不应出现"}],
         "reply": "回答。",
@@ -713,46 +736,41 @@ fn reasoning_is_hidden_until_thinking_is_enabled() {
     wait_for(5.0, || {
         port.contents().iter().any(|text| text.contains("回答。"))
     });
+    let contents = port.contents();
     assert!(
-        !port
-            .contents()
+        !contents
             .iter()
-            .any(|text| text.contains("内部推理不应出现")),
-        "{:?}",
-        port.contents()
+            .any(|text| text.contains("内部推理不应出现") || text.contains("🧠")),
+        "思考内容是幕后信息，任何情况下都不下发：{contents:?}"
     );
 }
 
 #[test]
-fn reasoning_is_plain_text_not_a_card_payload() {
+fn todos_and_subagent_progress_are_not_sent() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
     let bot = bot_with(driver.clone(), port.clone());
-    bot.handle_event(
-        omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
-        &c2c("F6A8", "/thinking on", "m-0"),
-    );
     driver.set_script(json!({
-        "events": [{"kind": "reasoning", "text": "先看目录再决定。"}],
-        "reply": "结论。",
+        "events": [
+            {"kind": "todos", "todos": [
+                {"id": "a", "step": "第一步", "completed": true},
+                {"id": "b", "step": "第二步", "completed": false},
+            ]},
+            {"kind": "delta", "text": "结论正文。"},
+        ],
+        "reply": "结论正文。",
     }));
     bot.handle_event(
         omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
         &c2c("F6A8", "问题", "m-1"),
     );
+    wait_for(5.0, || driver.turns().len() == 1);
     wait_for(5.0, || {
-        port.contents().iter().any(|text| text.contains("结论。"))
+        port.contents().iter().any(|text| text.contains("结论正文。"))
     });
-
+    wait_for(5.0, || !bot.is_busy());
     let contents = port.contents();
-    let reasoning = contents
-        .iter()
-        .find(|text| text.contains("🧠 思考"))
-        .expect("应有一条思考消息");
-    assert!(reasoning.contains("先看目录再决定。"), "{reasoning}");
-    // 不能把飞书的卡片 JSON 当正文发出去。
-    assert!(!reasoning.contains("collapsible_panel"), "{reasoning}");
-    assert!(!reasoning.contains("\"tag\""), "{reasoning}");
+    assert_eq!(contents, vec!["结论正文。".to_string()], "{contents:?}");
 }
 
 #[test]
@@ -838,16 +856,14 @@ fn attachments_are_downloaded_and_saved_into_agent_tmp() {
     );
     let contents = port.contents();
     assert!(
-        contents.iter().any(|text| text.contains("已收到 1 个附件")),
-        "{contents:?}"
+        !contents.iter().any(|text| text.contains("已收到 1 个附件")),
+        "附件回执应已移除：{contents:?}"
     );
-    assert!(
-        contents.iter().any(|text| text.contains("images/photo")),
-        "应按扩展名落到 images 子目录：{contents:?}"
-    );
-    // 落盘内容也真的被交给 Agent 了。
+    assert_eq!(contents, vec!["收到图片。".to_string()], "{contents:?}");
+    // 落盘路径仍交给 Agent，但只作为内部任务文本，不发到 QQ。
     let turns = driver.turns();
-    assert!(turns[0].contains("已收到附件"), "{turns:?}");
+    assert!(turns[0].contains("images/photo"), "{turns:?}");
+    assert!(turns[0].contains("附件已保存"), "{turns:?}");
 }
 
 #[test]
@@ -896,10 +912,14 @@ fn intermediate_process_stops_after_four_c2c_replies_and_keeps_the_last_slot() {
     assert_eq!(
         intermediate
             .iter()
-            .filter(|text| text.starts_with("◇"))
+            .filter(|text| text.starts_with("第 ") && text.ends_with("段。"))
             .count(),
         4,
         "没有回执后正文段可以占满 4 条中间额度：{contents:?}"
+    );
+    assert!(
+        !contents.iter().any(|text| text.contains("执行计划")),
+        "执行计划属于幕后工具信息，不应下发：{contents:?}"
     );
     assert!(
         !intermediate
@@ -1298,32 +1318,27 @@ fn block_syntax_gets_its_own_line_after_the_prefix() {
             _ => None,
         })
         .expect("正文段应按 Markdown 下发");
-    assert!(
-        markdown.starts_with("◇\n# 结论"),
-        "标题不能被 `◇ ` 前缀吃掉：{markdown:?}"
+    assert_eq!(
+        markdown, "# 结论",
+        "正文段原样下发，不再加 ◇ 前缀：{markdown:?}"
     );
 }
 
 
 #[test]
-fn default_speaking_style_is_enabled_once_at_startup() {
+fn ready_does_not_inject_prompts_or_activate_a_default_mode() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
     let bot = bot_with(driver.clone(), port);
-    bot.enable_default_speaking_style();
-    assert_eq!(driver.activations(), vec!["speaking-style".to_string()]);
-    assert_eq!(driver.active_mode(), "speaking-style");
-}
-
-#[test]
-fn an_explicit_mode_is_not_overridden_by_the_default() {
-    let driver = Arc::new(MockDriver::default());
-    let port = Arc::new(MockPort::default());
-    driver.set_mode("plan");
-    let bot = bot_with(driver.clone(), port);
-    bot.enable_default_speaking_style();
-    assert!(driver.activations().is_empty(), "已有模式时不应再激活");
-    assert_eq!(driver.active_mode(), "plan");
+    bot.handle_ready(&json!({
+        "session_id": "s-1",
+        "user": {"id": "BOT-ID", "username": "小囫囵"},
+    }));
+    assert!(
+        driver.activations().is_empty(),
+        "QQ 连接器不应再默认开启 speaking-style 或注入任何模式"
+    );
+    assert_eq!(driver.active_mode(), "");
 }
 
 #[test]
@@ -1409,13 +1424,16 @@ fn the_final_answer_quotes_the_message_while_progress_does_not() {
 }
 
 #[test]
-fn a_second_message_is_queued_instead_of_rejected() {
+fn a_new_message_interrupts_the_running_turn_and_runs_immediately() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
     let bot = bot_with(driver.clone(), port.clone());
-    // 第一轮先拖住，让第二条消息在「忙碌」窗口里进来。
+    // 第一轮拖住：模拟模型正在生成；收到第二条消息时应像 TUI 按 ESC 一样立刻打断。
     driver.set_script(json!({
-        "events": [{"kind": "hold", "ms": 250}],
+        "events": [
+            {"kind": "delta", "text": "第一条说到一半。"},
+            {"kind": "hold", "ms": 5000},
+        ],
         "reply": "第一条做完了。",
     }));
     bot.handle_event(
@@ -1423,44 +1441,62 @@ fn a_second_message_is_queued_instead_of_rejected() {
         &c2c("F6A8", "第一条", "m-1"),
     );
     wait_for(5.0, || driver.turns().len() == 1);
-    // 此时第一轮还在跑：这条应当入队，而不是被一句「请等待」顶回去。
+    driver.set_script(json!({"reply": "第二条立刻处理。"}));
+    let started = Instant::now();
     bot.handle_event(
         omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
         &c2c("F6A8", "第二条", "m-2"),
     );
-    let queued = port.contents();
-    assert!(
-        queued.iter().any(|text| text.contains("已加入队列")),
-        "忙碌时应当回一条排队回执：{queued:?}"
-    );
-    assert!(
-        !queued
-            .iter()
-            .any(|text| text.contains("当前已有任务正在执行")),
-        "不应再拒绝：{queued:?}"
-    );
-
-    // 第一轮结束后自动接着跑第二条，用户不必重发。
-    driver.set_script(json!({"reply": "第二条也做完了。"}));
-    wait_for(5.0, || driver.turns().len() == 2);
-    wait_for(5.0, || {
+    wait_for(2.0, || driver.turns().len() == 2);
+    wait_for(2.0, || {
         port.contents()
             .iter()
-            .any(|text| text.contains("第二条也做完了"))
+            .any(|text| text.contains("第二条立刻处理"))
     });
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "新消息应立刻接替，不必等旧回合跑完：{:?}",
+        started.elapsed()
+    );
+
     let turns = driver.turns();
-    assert_eq!(turns.len(), 2, "两条都应跑过：{turns:?}");
     assert!(turns[0].contains("第一条"), "{turns:?}");
     assert!(turns[1].contains("第二条"), "{turns:?}");
+    let contents = port.contents();
+    assert!(
+        contents.iter().any(|text| text.contains("第一条说到一半。")),
+        "旧回合已说出口的正文像 ESC 一样保留：{contents:?}"
+    );
+    assert!(
+        !contents.iter().any(|text| text.contains("第一条做完了")),
+        "被中断的旧回合不应再完成并回复：{contents:?}"
+    );
+    assert!(
+        !contents.iter().any(|text| text.contains("已加入队列")
+            || text.contains("任务已取消")
+            || text.contains("已请求取消")),
+        "抢占应静默，不发排队/取消回执：{contents:?}"
+    );
+    let calls = port.calls();
+    let second_reply = calls
+        .iter()
+        .find(|(_t, message, msg_id, _s)| {
+            msg_id == "m-2"
+                && matches!(message, Msg::Text { content, .. } if content.contains("第二条立刻处理"))
+        })
+        .expect("第二条应有自己的最终回答");
+    assert_eq!(second_reply.0, Target::User("F6A8".to_string()));
 }
 
 #[test]
-fn three_queued_messages_run_in_arrival_order() {
+fn a_burst_of_messages_keeps_only_the_latest_one() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
     let bot = bot_with(driver.clone(), port.clone());
+    // 第一轮被抢占后还要 200ms 才真正收尾：其间第二、第三条接连到达，
+    // 抢占槽只保留最新的第三条，第二条不应补跑。
     driver.set_script(json!({
-        "events": [{"kind": "hold", "ms": 200}],
+        "events": [{"kind": "hold", "ms": 5000, "cancel_settle_ms": 200}],
         "reply": "第一条完成。",
     }));
     bot.handle_event(
@@ -1468,177 +1504,156 @@ fn three_queued_messages_run_in_arrival_order() {
         &c2c("F6A8", "第一条", "m-1"),
     );
     wait_for(5.0, || driver.turns().len() == 1);
-    // 第一轮还在跑：后面两条都进队，且排位递增。
+    driver.set_script(json!({"reply": "第二条完成。"}));
     bot.handle_event(
         omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
         &c2c("F6A8", "第二条", "m-2"),
     );
+    std::thread::sleep(Duration::from_millis(30));
+    driver.set_script(json!({"reply": "第三条完成。"}));
     bot.handle_event(
         omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
         &c2c("F6A8", "第三条", "m-3"),
     );
-    let receipts: Vec<String> = port
-        .contents()
-        .into_iter()
-        .filter(|text| text.contains("已加入队列"))
-        .collect();
-    assert_eq!(receipts.len(), 2, "两条都该收到排队回执：{receipts:?}");
-    assert!(receipts[0].contains("前面还有 1 条"), "{receipts:?}");
-    assert!(receipts[1].contains("前面还有 2 条"), "{receipts:?}");
+    wait_for(2.0, || driver.turns().len() == 2);
+    wait_for(2.0, || {
+        port.contents()
+            .iter()
+            .any(|text| text.contains("第三条完成"))
+    });
+    std::thread::sleep(Duration::from_millis(80));
 
-    driver.set_script(json!({"reply": "后续完成。"}));
-    wait_for(10.0, || driver.turns().len() == 3);
     let turns = driver.turns();
-    assert_eq!(turns.len(), 3, "三条都要跑到：{turns:?}");
-    // 先进先出：顺序不能乱。
+    assert_eq!(turns.len(), 2, "只保留最新一条，中间那条不补跑：{turns:?}");
     assert!(turns[0].contains("第一条"), "{turns:?}");
-    assert!(turns[1].contains("第二条"), "{turns:?}");
-    assert!(turns[2].contains("第三条"), "{turns:?}");
+    assert!(turns[1].contains("第三条"), "{turns:?}");
+    let contents = port.contents();
+    assert!(
+        !contents.iter().any(|text| text.contains("第二条完成")
+            || text.contains("第一条完成")
+            || text.contains("已加入队列")
+            || text.contains("任务已取消")),
+        "被覆盖的中间消息不应有回执或最终回答：{contents:?}"
+    );
 }
 
 #[test]
-fn a_queued_task_still_answers_its_own_sender() {
+fn another_member_can_interrupt_a_group_task() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
-    let bot = bot_with(driver.clone(), port.clone());
+    let bot = group_bot_with(driver.clone(), port.clone());
+    bot.handle_ready(&json!({
+        "session_id": "s-1",
+        "user": {"id": "BOT-ID", "username": "小囫囵"},
+    }));
     driver.set_script(json!({
-        "events": [{"kind": "hold", "ms": 250}],
+        "events": [{"kind": "hold", "ms": 5000}],
         "reply": "甲的事办完了。",
     }));
-    // 同一会话里连续两条提问：第二条排队，答复必须分别回到各自的入站消息上。
-    bot.handle_event(
-        omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
-        &c2c("F6A8", "甲的问题", "m-1"),
-    );
+    let first = json!({
+        "id": "m-1",
+        "content": "@小囫囵 甲的问题",
+        "group_openid": "A1B2",
+        "author": {"member_openid": "M-9", "username": "小明"},
+    });
+    bot.handle_event(omnicrawl_connectors::qqbot::EVENT_GROUP_MESSAGE, &first);
     wait_for(5.0, || driver.turns().len() == 1);
-    bot.handle_event(
-        omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
-        &c2c("F6A8", "乙的问题", "m-2"),
-    );
     driver.set_script(json!({"reply": "乙的事也办完了。"}));
-    wait_for(5.0, || driver.turns().len() == 2);
-    wait_for(5.0, || {
+    let second = json!({
+        "id": "m-2",
+        "content": "@小囫囵 乙的问题",
+        "group_openid": "A1B2",
+        "author": {"member_openid": "M-7", "username": "小红"},
+    });
+    bot.handle_event(omnicrawl_connectors::qqbot::EVENT_GROUP_MESSAGE, &second);
+    wait_for(2.0, || driver.turns().len() == 2);
+    wait_for(2.0, || {
         port.contents()
             .iter()
             .any(|text| text.contains("乙的事也办完了"))
     });
 
-    // 每一条下发都必须回给它自己触发的那条入站消息（msg_id 各不相同）。
+    let turns = driver.turns();
+    assert!(turns[0].contains("甲的问题"), "{turns:?}");
+    assert!(turns[1].contains("乙的问题"), "{turns:?}");
     let calls = port.calls();
-    let answered_by = |needle: &str| -> Vec<String> {
-        calls
-            .iter()
-            .filter(|(_t, message, _m, _s)| match message {
-                Msg::Text { content, .. } => content.contains(needle),
-                Msg::Media { name, .. } => name.contains(needle),
-            })
-            .map(|(_t, _m, msg_id, _s)| msg_id.clone())
-            .collect()
-    };
     assert!(
-        answered_by("甲的事办完了").iter().all(|id| id == "m-1"),
-        "甲的答复只能回 m-1：{:?}",
-        answered_by("甲的事办完了")
+        calls.iter().all(|(_t, _m, msg_id, _s)| msg_id == "m-2"),
+        "只有最新提问者的回答会被发出：{calls:?}"
     );
-    assert!(
-        answered_by("乙的事办完了").iter().all(|id| id == "m-2"),
-        "乙的答复只能回 m-2：{:?}",
-        answered_by("乙的事办完了")
-    );
+    assert_eq!(calls[0].0, Target::Group("A1B2".to_string()));
 }
 
 #[test]
-fn a_queued_task_quotes_the_asker_so_replies_do_not_mix() {
+fn explicit_cancel_still_reports_the_cancellation() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
     let bot = bot_with(driver.clone(), port.clone());
     driver.set_script(json!({
-        "events": [{"kind": "hold", "ms": 250}],
-        "reply": "先处理第一条。",
-    }));
-    // 第一条带引用即时执行；第二条不带引用、排队进来。
-    bot.handle_event(
-        omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
-        &quoting("F6A8", "第一条", "m-1"),
-    );
-    wait_for(5.0, || driver.turns().len() == 1);
-    bot.handle_event(
-        omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
-        &c2c("F6A8", "第二条", "m-2"),
-    );
-    driver.set_script(json!({"reply": "再处理第二条。"}));
-    wait_for(5.0, || driver.turns().len() == 2);
-    wait_for(5.0, || {
-        port.contents()
-            .iter()
-            .any(|text| text.contains("再处理第二条"))
-    });
-
-    // 带引用的入站才有 msg_idx：这里第二条没有，于是它不该凭空带上引用；
-    // 关键是**每条下发都只回它自己的消息**，且引用来路正确。
-    let calls = port.calls();
-    let second = calls
-        .iter()
-        .filter(|(_t, message, msg_id, _s)| {
-            msg_id == "m-2"
-                && matches!(message, Msg::Text { content, .. } if content.contains("第二条"))
-        })
-        .count();
-    assert!(second >= 1, "第二条应当有自己的答复：{:?}", port.contents());
-}
-
-#[test]
-fn a_queued_task_with_a_reference_quotes_every_message_it_sends() {
-    let driver = Arc::new(MockDriver::default());
-    let port = Arc::new(MockPort::default());
-    let bot = bot_with(driver.clone(), port.clone());
-    driver.set_script(json!({
-        "events": [{"kind": "hold", "ms": 250}],
-        "reply": "先处理第一条。",
+        "events": [{"kind": "hold", "ms": 5000}],
+        "reply": "第一条做完了。",
     }));
     bot.handle_event(
         omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
         &c2c("F6A8", "第一条", "m-1"),
     );
     wait_for(5.0, || driver.turns().len() == 1);
-    // 第二条是带引用的提问，且会排队：它的过程消息与最终回答都要挂上引用。
     bot.handle_event(
         omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
-        &quoting("F6A8", "第二条", "m-2"),
+        &c2c("F6A8", "/cancel", "m-2"),
     );
-    driver.set_script(json!({
-        "events": [{"kind": "delta", "text": "先看目录。"}],
-        "reply": "再处理第二条。",
-    }));
-    wait_for(5.0, || driver.turns().len() == 2);
-    wait_for(5.0, || {
+    wait_for(2.0, || {
         port.contents()
             .iter()
-            .any(|text| text.contains("再处理第二条"))
+            .any(|text| text.contains("已请求取消当前任务"))
     });
-
-    let calls = port.calls();
-    let references = port.references();
-    assert_eq!(calls.len(), references.len(), "每次下发都该有一条引用记录");
-    // 凡是回 m-2 的**任务内**下发（排队回执 + 过程段 + 最终回答）都必须带同一个引用。
-    // 附件回执在起任务之前就发了、那时还谈不上排队，因此允许为空。
+    wait_for(2.0, || {
+        port.contents()
+            .iter()
+            .any(|text| text.contains("任务已取消"))
+    });
     let contents = port.contents();
-    let mut quoted = 0;
-    for (index, (_target, _message, msg_id, _seq)) in calls.iter().enumerate() {
-        if msg_id != "m-2" {
-            continue;
-        }
-        let content = &contents[index];
-        if content.contains("个附件") {
-            continue;
-        }
-        assert_eq!(
-            references[index], "REFIDX_self==",
-            "排队任务的每条下发都该引用提问者那条消息：{references:?} / {contents:?}"
-        );
-        quoted += 1;
-    }
-    assert!(quoted >= 2, "排队回执与最终回答都该回 m-2：{quoted}");
+    assert!(
+        !contents.iter().any(|text| text.contains("第一条做完了")),
+        "取消后旧任务不应再回复：{contents:?}"
+    );
+    assert_eq!(driver.turns().len(), 1);
+}
+
+#[test]
+fn interrupting_a_pending_confirmation_does_not_send_timeout_warning() {
+    let driver = Arc::new(MockDriver::default());
+    let port = Arc::new(MockPort::default());
+    let bot = bot_with(driver.clone(), port.clone());
+    driver.set_script(json!({
+        "events": [{"kind": "confirm", "tool": "bash"}],
+        "reply": "第一条做完了。",
+    }));
+    bot.handle_event(
+        omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
+        &c2c("F6A8", "第一条", "m-1"),
+    );
+    wait_for(5.0, || driver.turns().len() == 1);
+    // 等任务线程挂起在确认等待上，再用新消息抢占。
+    std::thread::sleep(Duration::from_millis(60));
+    driver.set_script(json!({"reply": "第二条立刻处理。"}));
+    bot.handle_event(
+        omnicrawl_connectors::qqbot::EVENT_C2C_MESSAGE,
+        &c2c("F6A8", "第二条", "m-2"),
+    );
+    wait_for(2.0, || driver.turns().len() == 2);
+    wait_for(2.0, || {
+        port.contents()
+            .iter()
+            .any(|text| text.contains("第二条立刻处理"))
+    });
+    let contents = port.contents();
+    assert!(
+        !contents.iter().any(|text| text.contains("确认超时")
+            || text.contains("任务已取消")
+            || text.contains("第一条做完了")),
+        "抢占后不应补发超时/取消提示：{contents:?}"
+    );
 }
 
 #[test]
@@ -1678,11 +1693,12 @@ fn a_quoted_image_is_saved_and_described_to_the_agent() {
     );
     let contents = port.contents();
     assert!(
-        contents
+        !contents
             .iter()
             .any(|text| text.contains("引用消息里的 1 个附件")),
-        "{contents:?}"
+        "引用附件回执应已移除：{contents:?}"
     );
+    assert_eq!(contents, vec!["看清了。".to_string()], "{contents:?}");
     let turns = driver.turns();
     assert!(turns[0].contains("用户引用的消息"), "{turns:?}");
     assert!(turns[0].contains("这是我新买的酒"), "{turns:?}");
@@ -1766,60 +1782,11 @@ fn a_group_task_names_the_group_and_the_mentions() {
     assert!(turns[0].contains("来自 QQ 群 A1B2 的 小明（M-9）"), "{turns:?}");
     assert!(turns[0].contains("同时 @ 了：奶酪"), "{turns:?}");
     assert!(turns[0].contains("帮 @奶酪 看看这个目录"), "{turns:?}");
-}
-
-#[test]
-fn ready_injects_the_persona_with_the_bot_nickname() {
-    let driver = Arc::new(MockDriver::default());
-    let port = Arc::new(MockPort::default());
-    let bot = bot_with(driver.clone(), port.clone());
-    bot.handle_ready(&json!({
-        "session_id": "s-1",
-        "user": {"id": "BOT-ID", "username": "小囫囵"},
-    }));
-    assert_eq!(
-        driver.prompt_append(),
-        "你是 小囫囵，一个在 QQ 上的 OmniCrawl 机器人。\n\n".to_string()
-            + omnicrawl_connectors::qqbot::MEDIA_HINT
-            + "\n\n"
-            + omnicrawl_connectors::qqbot::EVENT_CONSTRAINT
+    assert!(
+        turns[0].contains("qqbot_history/group_messages.md"),
+        "群聊任务应提供记录文件路径供模型参考：{turns:?}"
     );
-}
-
-#[test]
-fn the_configured_persona_wins_over_the_default_line() {
-    let driver = Arc::new(MockDriver::default());
-    let port = Arc::new(MockPort::default());
-    let section = json!({
-        "app_id": "102012345",
-        "app_secret": "secret",
-        "allowed_user_ids": ["F6A8"],
-        // 昵称与 persona 不同：验证自定义文案不被昵称覆盖。
-        "persona": "你是塔斯汀家的机器人，只在群里回答。",
-    });
-    let config = load_qqbot_config(Some(&section)).expect("配置可解析");
-    let api = Arc::new(QqApi::new(
-        &config.app_id,
-        &config.app_secret,
-        config.base_url(),
-        Arc::new(omnicrawl_connectors::http::UreqTransport::new()),
-    ));
-    let bot = QqBot::new(&config, api, driver.clone())
-        .expect("构造 Bot")
-        .with_port(port);
-    let bot = Arc::new(bot);
-    bot.bind_handlers();
-    bot.handle_ready(&json!({
-        "session_id": "s-1",
-        "user": {"id": "BOT-ID", "username": "小囫囵"},
-    }));
-    assert_eq!(
-        driver.prompt_append(),
-        "你是塔斯汀家的机器人，只在群里回答。\n\n".to_string()
-            + omnicrawl_connectors::qqbot::MEDIA_HINT
-            + "\n\n"
-            + omnicrawl_connectors::qqbot::EVENT_CONSTRAINT
-    );
+    assert!(turns[0].contains("[群 A1B2]"), "{turns:?}");
 }
 
 #[test]
@@ -1846,7 +1813,7 @@ fn messages_that_only_mention_other_members_are_ignored() {
 }
 
 #[test]
-fn a_bare_mention_brings_the_recent_group_messages() {
+fn a_bare_mention_points_to_the_single_markdown_record_file() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
     let bot = group_bot_with(driver.clone(), port.clone());
@@ -1855,7 +1822,7 @@ fn a_bare_mention_brings_the_recent_group_messages() {
         "user": {"id": "BOT-ID", "username": "小囫囵"},
     }));
     driver.set_script(json!({"reply": "知道了。"}));
-    // 两条没 @ 机器人的群消息：它们是「纯 @ 时带上的前十条」的来源。
+    // 两条没 @ 机器人的群文字消息：静默保存进单个 md 文件，不直接拼进任务文本。
     for (index, text) in ["今天发版吗", "我看下日志"].iter().enumerate() {
         let inbound = json!({
             "id": format!("m-h{index}"),
@@ -1865,7 +1832,13 @@ fn a_bare_mention_brings_the_recent_group_messages() {
         });
         bot.handle_event(omnicrawl_connectors::qqbot::EVENT_GROUP_MESSAGE, &inbound);
     }
-    // 纯 @（没有正文）：只靠历史也要有上下文。
+    assert!(port.calls().is_empty(), "群文字消息应静默保存，不回复用户");
+    let record = bot.history().read_all();
+    assert!(record.contains("今天发版吗"), "{record}");
+    assert!(record.contains("我看下日志"), "{record}");
+    assert!(!record.contains("http"), "记录里不应出现任何链接：{record}");
+
+    // 纯 @（没有正文）：有了文字记录就提供文件路径供模型参考。
     let bare = json!({
         "id": "m-bare",
         "content": "@小囫囵",
@@ -1876,13 +1849,19 @@ fn a_bare_mention_brings_the_recent_group_messages() {
     wait_for(5.0, || driver.turns().len() == 1);
 
     let turns = driver.turns();
-    assert!(turns[0].contains("今天发版吗"), "{turns:?}");
-    assert!(turns[0].contains("我看下日志"), "{turns:?}");
-    assert!(turns[0].contains("这个群最近的消息"), "{turns:?}");
+    assert!(
+        turns[0].contains("qqbot_history/group_messages.md"),
+        "任务文本应给出记录文件路径：{turns:?}"
+    );
+    assert!(turns[0].contains("[群 A1B2]"), "{turns:?}");
+    assert!(
+        !turns[0].contains("今天发版吗") && !turns[0].contains("我看下日志"),
+        "群消息内容只保存在 md 文件里，不再直接注入任务文本：{turns:?}"
+    );
 }
 
 #[test]
-fn another_group_does_not_leak_into_the_context() {
+fn one_single_file_holds_all_groups_without_inlining_them() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
     let bot = group_bot_with(driver.clone(), port.clone());
@@ -1898,8 +1877,6 @@ fn another_group_does_not_leak_into_the_context() {
         "author": {"member_openid": "M-9", "username": "小明"},
     });
     bot.handle_event(omnicrawl_connectors::qqbot::EVENT_GROUP_MESSAGE, &other);
-    // 换个群 openid：记录必须隔离。先给本群一条自己的消息，
-    // 纯 @ 才有可用的上下文（没有历史的纯 @ 会被忽略，见 `has_group_context`）。
     let own = json!({
         "id": "m-m0",
         "content": "本群的内容",
@@ -1916,25 +1893,48 @@ fn another_group_does_not_leak_into_the_context() {
     bot.handle_event(omnicrawl_connectors::qqbot::EVENT_GROUP_MESSAGE, &mine);
     wait_for(5.0, || driver.turns().len() == 1);
     let turns = driver.turns();
-    assert!(!turns[0].contains("另一个群的秘密内容"), "{turns:?}");
+    assert!(
+        !turns[0].contains("另一个群的秘密内容"),
+        "任务文本只给文件路径，不内联其他群内容：{turns:?}"
+    );
+    assert!(turns[0].contains("只看本群 [群 C3D4] 的行"), "{turns:?}");
+    let record = bot.history().read_all();
+    assert!(record.contains("[群 A1B2] 小明（M-9）：另一个群的秘密内容"), "{record}");
+    assert!(record.contains("[群 C3D4] 小明（M-9）：本群的内容"), "{record}");
+    let files: Vec<_> = std::fs::read_dir(
+        bot.history().path().parent().expect("记录目录"),
+    )
+    .expect("读取记录目录")
+    .collect();
+    assert_eq!(files.len(), 1, "所有群共用一个 md 文件：{files:?}");
 }
 
 #[test]
-fn group_history_records_images_as_markers_only() {
+fn group_text_messages_are_saved_silently_and_media_is_ignored() {
     let driver = Arc::new(MockDriver::default());
     let port = Arc::new(MockPort::default());
     let bot = group_bot_with(driver.clone(), port.clone());
-    let inbound = json!({
+    let text = json!({
+        "id": "m-txt",
+        "content": "只存文字这一条",
+        "group_openid": "A1B2",
+        "author": {"member_openid": "M-9", "username": "小明"},
+    });
+    bot.handle_event(omnicrawl_connectors::qqbot::EVENT_GROUP_MESSAGE, &text);
+    let image = json!({
         "id": "m-img",
         "content": "",
         "group_openid": "A1B2",
         "author": {"member_openid": "M-9", "username": "小明"},
         "attachments": [{"url": "https://example.invalid/a.png", "filename": "a.png"}],
     });
-    bot.handle_event(omnicrawl_connectors::qqbot::EVENT_GROUP_MESSAGE, &inbound);
-    let records = bot.history().recent("A1B2", 10, omnicrawl_connectors::qqbot::files::unix_seconds());
-    assert_eq!(records.len(), 1);
-    assert!(records[0].media.contains(&omnicrawl_connectors::qqbot::MediaNote::Image));
-    // 展示行里只有标记，不能出现地址。
-    assert!(!records[0].line().contains("http"));
+    bot.handle_event(omnicrawl_connectors::qqbot::EVENT_GROUP_MESSAGE, &image);
+    let record = bot.history().read_all();
+    let lines: Vec<&str> = record.lines().filter(|line| line.starts_with("- ")).collect();
+    assert_eq!(lines.len(), 1, "{record}");
+    assert!(lines[0].contains("只存文字这一条"), "{record}");
+    assert!(!record.contains("[图片]"), "{record}");
+    assert!(!record.contains("http"), "{record}");
+    assert!(port.calls().is_empty(), "记录过程必须静默：{:?}", port.calls());
+    assert!(driver.turns().is_empty(), "未 @ 的群消息不应触发回合");
 }

@@ -210,7 +210,6 @@ impl Conn {
         let runtime = Rc::new(KernelModelRuntime {
             key: key.clone(),
             runtime: build()?,
-            health: RefCell::new(model_health::Detector::load(key)),
         });
         self.runtime_cache = Some(Rc::clone(&runtime));
         Ok(runtime)
@@ -443,17 +442,11 @@ pub(crate) struct ProtocolSink {
     pub(crate) conn: Rc<RefCell<Conn>>,
     pub(crate) usage: Rc<RefCell<TurnUsage>>,
     pub(in crate::session) request_usage: omnicrawl_protocol::TokenUsage,
-    pub(in crate::session) sample: Option<model_health::Sample>,
-    pub(in crate::session) text_only_usage: bool,
 }
 
 impl TurnSink for ProtocolSink {
     fn request_stream_usage(&self) -> bool {
         true
-    }
-
-    fn on_wire_reply(&mut self, reply: &ModelReply, meta: &omnicrawl_llm::ResponseMeter) {
-        self.sample = model_health::Sample::from_wire(reply, meta, self.text_only_usage);
     }
 
     fn on_event(&mut self, event: ModelStreamEvent) -> SinkFlow {

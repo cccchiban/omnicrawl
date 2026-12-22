@@ -364,8 +364,9 @@
       "expected_spans": []
     },
     {
-      "tool": "memory_write",
+      "tool": "memory",
       "arguments": {
+        "action": "write",
         "key": "k"
       },
       "result_text": "已记住",
@@ -772,6 +773,18 @@
           "批次 1：3 行新输出"
         ]
       ]
+    },
+    {
+      "tool": "memory",
+      "arguments": {
+        "action": "read",
+        "memory_ids": [
+          "a"
+        ]
+      },
+      "result_text": "完整记忆正文",
+      "expected_plain": "",
+      "expected_spans": []
     }
   ],
   "plain_titles": [

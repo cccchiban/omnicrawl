@@ -18,5 +18,7 @@ path = "src/main.rs"
 [dependencies]
 omnicrawl-config = { path = "../omnicrawl-config" }
 omnicrawl-connectors = { path = "../omnicrawl-connectors" }
+# 入口判定「常驻后台是否在跑」：托盘运行期间连接器由它托管，工作台不再重复拉起。
+omnicrawl-tray = { path = "../omnicrawl-tray" }
 omnicrawl-workspace = { path = "../omnicrawl-workspace" }
 serde_json = { workspace = true }

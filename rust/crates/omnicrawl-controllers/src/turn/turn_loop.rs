@@ -181,10 +181,11 @@ pub struct StreamPorts<'a> {
 pub type ReplyPort<'a> =
     &'a mut dyn FnMut(&mut Vec<Value>, &mut TurnReport<'a>) -> Result<AgentModelReply, LoopError>;
 
-/// 宿主的工具批次端口：整批调用 + 起始步号（1 基），报告句柄用于外发工具生命周期。
+/// 宿主的工具批次端口：整批调用 + 起始步号（1 基）+ 循环当前的完整上下文，报告句柄用于外发工具生命周期。
 pub type BatchPort<'a> = &'a mut dyn FnMut(
     &[ToolCall],
     usize,
+    &mut Vec<Value>,
     &mut TurnReport<'a>,
 ) -> Result<Vec<AgentLoopObservation>, LoopError>;
 
@@ -477,6 +478,7 @@ impl ToolBatchHost for BatchWiring<'_> {
         &mut self,
         calls: &[ToolCall],
         first_step: usize,
+        messages: &mut Vec<Value>,
     ) -> Result<Vec<AgentLoopObservation>, LoopError> {
         let Self {
             report,
@@ -484,7 +486,7 @@ impl ToolBatchHost for BatchWiring<'_> {
         } = self;
         let mut report = report.borrow_mut();
         report.mark_tool_execution();
-        execute_tool_batch(calls, first_step, &mut report)
+        execute_tool_batch(calls, first_step, messages, &mut report)
     }
 }
 

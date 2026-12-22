@@ -32,12 +32,39 @@ pub(crate) fn dumps(value: &Value) -> String {
     out
 }
 
+/// 直接序列化一个 JSON 对象（等价于 `dumps(&Value::Object(map.clone()))`，但不克隆整棵树）。
+pub(crate) fn dumps_object(entries: &serde_json::Map<String, Value>) -> String {
+    let mut out = String::with_capacity(64 + entries.len() * 16);
+    write_object(&mut out, entries);
+    out
+}
+
+fn write_object(out: &mut String, entries: &serde_json::Map<String, Value>) {
+    out.push('{');
+    for (index, (key, item)) in entries.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        write_string(out, key);
+        out.push_str(": ");
+        write_value(out, item);
+    }
+    out.push('}');
+}
+
+fn write_string(out: &mut String, text: &str) {
+    match serde_json::to_string(text) {
+        Ok(quoted) => out.push_str(&quoted),
+        Err(_) => out.push_str("\"\""),
+    }
+}
+
 fn write_value(out: &mut String, value: &Value) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
         Value::Number(number) => out.push_str(&number.to_string()),
-        Value::String(text) => out.push_str(&Value::String(text.clone()).to_string()),
+        Value::String(text) => write_string(out, text),
         Value::Array(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
@@ -48,17 +75,6 @@ fn write_value(out: &mut String, value: &Value) {
             }
             out.push(']');
         }
-        Value::Object(entries) => {
-            out.push('{');
-            for (index, (key, item)) in entries.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                write_value(out, &Value::String(key.clone()));
-                out.push_str(": ");
-                write_value(out, item);
-            }
-            out.push('}');
-        }
+        Value::Object(entries) => write_object(out, entries),
     }
 }

@@ -291,15 +291,10 @@ fn real_kernel_executes_an_approved_tool_call() {
         return;
     };
     let workspace = workspace_dir("tools");
-    std::fs::write(
-        workspace.join("a.txt"),
-        "工具读到的内容
-",
-    )
-    .expect("写测试文件");
+    std::fs::write(workspace.join("a.png"), b"\x89PNG\r\n\x1a\n0000").expect("写测试图片");
     let server = StubServer::spawn(vec![
-        tool_call_stream("read", "{\"path\":\"a.txt\"}"),
-        after_tool_stream("已读到文件"),
+        tool_call_stream("read_image", "{\"path\":\"a.png\",\"prompt\":\"描述图片\"}"),
+        after_tool_stream("已读到图片"),
     ]);
     std::env::set_var("OMNICRAWL_TUI_E2E_TOOLS_KEY", "test-key");
 
@@ -323,13 +318,13 @@ fn real_kernel_executes_an_approved_tool_call() {
     let mut app = App::new(options, kernel, &workspace).expect("工具表应当构建成功");
     app.handshake().expect("握手应当成功");
 
-    app.state.composer.insert("读一下 a.txt");
+    app.state.composer.insert("读一下 a.png");
     app.handle_event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
     )));
 
-    // read 在 manual 模式下无需审批：直接等模型收尾。
+    // read_image 在 manual 模式下无需审批（只有 shell 命令要确认）：直接等模型收尾。
     let deadline = Instant::now() + WAIT;
     let mut answered = false;
     while Instant::now() < deadline {
@@ -343,7 +338,7 @@ fn real_kernel_executes_an_approved_tool_call() {
             .state
             .records
             .iter()
-            .any(|record| matches!(record, Record::Assistant(text) if text.contains("已读到文件")))
+            .any(|record| matches!(record, Record::Assistant(text) if text.contains("已读到图片")))
         {
             answered = true;
             break;
@@ -357,9 +352,9 @@ fn real_kernel_executes_an_approved_tool_call() {
     assert!(answered, "模型收尾回复没有进界面：{:?}", app.state.records);
     assert!(
         app.state.records.iter().any(
-            |record| matches!(record, Record::Tool(card) if card.name == "read" && card.status == ToolStatus::Ok)
+            |record| matches!(record, Record::Tool(card) if card.name == "read_image" && card.status == ToolStatus::Ok)
         ),
-        "应当留下成功的 read 工具卡：{:?}",
+        "应当留下成功的 read_image 工具卡：{:?}",
         app.state.records
     );
 
@@ -372,8 +367,8 @@ fn real_kernel_executes_an_approved_tool_call() {
     );
     let second = bodies[1].to_string();
     assert!(
-        second.contains("工具读到的内容"),
-        "工具结果没有进第二轮请求：{second}"
+        second.contains("media_type"),
+        "read_image 的工具结果没有进第二轮请求：{second}"
     );
     let declared = bodies[0]["tools"]
         .as_array()
@@ -390,7 +385,7 @@ fn real_kernel_executes_an_approved_tool_call() {
         })
         .unwrap_or_default();
     // 只断言确实存在的内置工具；`powershell` 是 monitor 的 shell 取值，不是独立工具。
-    for expected in ["read", "write_file", "Edit_file", "bash"] {
+    for expected in ["read_image", "write_file", "Edit_file", "bash"] {
         assert!(
             names.contains(&expected.to_string()),
             "缺少声明 {expected}：{names:?}"

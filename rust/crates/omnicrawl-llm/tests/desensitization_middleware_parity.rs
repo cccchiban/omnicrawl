@@ -8,12 +8,46 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use omnicrawl_llm::desensitization::{
-    assigned_but_unresolved, build_enabled_rules, iter_message_texts, mask_message,
-    DesensitizationStats, MaskContext, OneShotMasker, OneshotOptions, PatternRule,
-    SensitiveMatcher, SequenceRegistry,
+    assigned_but_unresolved, build_enabled_rules, find_placeholders, iter_message_texts,
+    mask_message, words, DesensitizationStats, MaskContext, OneShotMasker, OneshotOptions,
+    PatternRule, SensitiveMatcher, SequenceRegistry,
 };
 use omnicrawl_protocol::ConversationMessage;
 use serde_json::{json, Value};
+
+/// 新占位符 `{{TYPE_token}}` 归一回 fixture 里的旧单词组形式，便于继续与 Python 夹具逐字比对。
+fn legacy_normalize(text: &str) -> String {
+    let found = find_placeholders(text);
+    if found.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, seq) in found {
+        out.push_str(&text[cursor..start]);
+        out.push('\u{ff5b}');
+        out.push_str("Desensitized:");
+        out.push_str(&words::encode(seq));
+        out.push('\u{ff5d}');
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn legacy_normalize_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(legacy_normalize(text)),
+        Value::Array(items) => Value::Array(items.iter().map(legacy_normalize_value).collect()),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(key, item)| (key.clone(), legacy_normalize_value(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
 
 const FIXTURE: &str = include_str!("fixtures/desensitization_middleware_parity.json");
 
@@ -79,7 +113,7 @@ fn message_masking_matches_python() {
             serde_json::from_value(case["message"].clone()).expect("消息反序列化");
         let masked = mask_message(&message, &mut ctx);
         assert_eq!(
-            json!(serde_json::to_value(&masked).expect("序列化")),
+            legacy_normalize_value(&json!(serde_json::to_value(&masked).expect("序列化"))),
             case["masked"],
             "屏蔽结果（{}）",
             case["note"].as_str().unwrap_or("")
@@ -124,7 +158,7 @@ fn unreadable_placeholder_scan_matches_python() {
     };
     let masked = mask_message(&secret_message, &mut ctx);
     assert_eq!(
-        json!(serde_json::to_value(&masked).expect("序列化")),
+        legacy_normalize_value(&json!(serde_json::to_value(&masked).expect("序列化"))),
         leak["secret_masked"],
         "登记用的屏蔽结果"
     );
@@ -155,7 +189,11 @@ fn oneshot_matches_python() {
             let text = step["text"].as_str().expect("text");
             if step.get("masked").is_some() {
                 let masked = masker.mask(text);
-                assert_eq!(json!(masked), step["masked"], "屏蔽结果（{text:?}）");
+                assert_eq!(
+                    json!(legacy_normalize(&masked)),
+                    step["masked"],
+                    "屏蔽结果（{text:?}）"
+                );
                 match masker.restore(&masked) {
                     Ok(restored) => {
                         assert_eq!(json!(restored), step["restored"], "还原结果（{text:?}）")

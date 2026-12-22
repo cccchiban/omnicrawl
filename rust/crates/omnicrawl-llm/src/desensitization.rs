@@ -1,4 +1,5 @@
-//! 消息脱敏（可逆占位符 `｛Desensitized:n｝`）：本文件是模块根，放子系统错误面与序号注册表。
+//! 消息脱敏（可逆占位符 `{{TYPE_token}}`，如 `{{EMAIL_r3tvb2ce}}`）：本文件是模块根，
+//! 放子系统错误面与序号注册表。
 //!
 //! 语义基准是 Python `omnicrawl/llm/desensitization/`。原文只进内存注册表：
 //! 不落盘、不进日志、不进会话事件；可观测信息只到「计数 / 规则 ID / 序号」粒度。
@@ -26,6 +27,7 @@ pub mod live;
 pub mod middleware;
 pub mod oneshot;
 pub mod plan_cache;
+pub mod placeholder;
 pub mod rules;
 pub mod stream;
 pub mod words;
@@ -41,8 +43,8 @@ pub use gitleaks::{
 };
 pub use live::{DesensitizationOptions, DesensitizationRuntime};
 pub use middleware::{
-    assigned_but_unresolved, collect_request_texts, iter_message_texts, map_event, mask_message,
-    mask_messages,
+    assigned_but_unresolved, collect_request_placeholder_numbers, collect_request_texts,
+    iter_message_texts, map_event, mask_message, mask_messages,
 };
 pub use oneshot::{OneShotMasker, OneshotOptions};
 pub use plan_cache::{
@@ -55,9 +57,11 @@ pub use rules::{
 };
 pub use stream::{StreamRestorer, TRUNCATED_FINISH_REASONS};
 
-pub const PLACEHOLDER_MARKER: &str = "Desensitized";
-pub const FULLWIDTH_OPEN_BRACE: char = '\u{ff5b}';
-pub const FULLWIDTH_CLOSE_BRACE: char = '\u{ff5d}';
+pub use placeholder::{
+    find_placeholders, format_placeholder, has_open_brace, has_placeholder_prefix,
+    label_for_category, label_for_gitleaks_rule, label_for_key, FULLWIDTH_CLOSE_BRACE,
+    FULLWIDTH_OPEN_BRACE, PLACEHOLDER_MARKER,
+};
 
 /// 脱敏层中止请求（fail-closed / 严格还原）；不向模型发送原文。
 ///
@@ -99,68 +103,6 @@ pub fn next_sequence_number() -> u64 {
     SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// 生成端唯一规范：全角花括号、序号编码为单词组标签。
-///
-/// 形如 `｛Desensitized:red_tiny_male_cat｝`。用单词组而非纯数字，是因为纯数字信息量太低，
-/// 模型搬运时偶发记错一位就会让还原查不到序号、占位符落进代码与脚本里变成语法错误；
-/// 单词组各段语义独立，复述时不易串形。序号仍由注册表分配，标签只是它的双射编码。
-pub fn format_placeholder(seq: u64) -> String {
-    format!(
-        "{FULLWIDTH_OPEN_BRACE}{PLACEHOLDER_MARKER}:{}{FULLWIDTH_CLOSE_BRACE}",
-        words::encode(seq)
-    )
-}
-
-/// 解析占位符，返回 `(起始字节, 结束字节, 序号)`。
-///
-/// 生成端用全角，还原端兼容半角、冒号变体（`:` 与 `：`）、大小写与序号两侧空白。
-///
-/// 占位符必以花括号开头，因此先做一次廉价预判：不含任何花括号的文本（绝大多数）
-/// 直接返回，不再为它分配字符表与偏移表。
-pub fn find_placeholders(text: &str) -> Vec<(usize, usize, u64)> {
-    if !has_open_brace(text) {
-        return Vec::new();
-    }
-    let characters: Vec<char> = text.chars().collect();
-    let offsets = char_offsets(&characters);
-    let mut found = Vec::new();
-    let mut index = 0;
-    while index < characters.len() {
-        if let Some((end_index, seq)) = match_placeholder(&characters, index) {
-            found.push((offsets[index], offsets[end_index], seq));
-            index = end_index;
-            continue;
-        }
-        index += 1;
-    }
-    found
-}
-
-/// 文本里是否出现开括号（半角或全角）——占位符存在的必要条件。
-pub fn has_open_brace(text: &str) -> bool {
-    text.contains(['{', FULLWIDTH_OPEN_BRACE])
-}
-
-/// 疑似占位符前缀（用于识别「半截 / 畸形」文本：保留原文并告警）。
-pub fn has_placeholder_prefix(text: &str) -> bool {
-    if !has_open_brace(text) {
-        return false;
-    }
-    let characters: Vec<char> = text.chars().collect();
-    let mut index = 0;
-    while index < characters.len() {
-        if matches!(characters[index], '{' | FULLWIDTH_OPEN_BRACE) {
-            let mut cursor = skip_whitespace(&characters, index + 1);
-            cursor = skip_whitespace(&characters, cursor);
-            if matches_marker(&characters, cursor) {
-                return true;
-            }
-        }
-        index += 1;
-    }
-    false
-}
-
 /// 值 → 进程级指纹（HMAC-SHA256）：仅用于同值判定，不落原文、不可反推。
 pub fn sequence_fingerprint(value: &str) -> String {
     hmac_sha256_hex(salt(), value.as_bytes())
@@ -191,9 +133,16 @@ pub struct StableSequenceIndex {
     sequence_source: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
+#[derive(Clone)]
+struct SequenceAssignment {
+    seq: u64,
+    kind: String,
+}
+
 struct StableIndexState {
-    entries: HashMap<String, u64>,
+    entries: HashMap<String, SequenceAssignment>,
     assigned: HashSet<u64>,
+    kind_by_seq: HashMap<u64, String>,
 }
 
 impl StableSequenceIndex {
@@ -209,25 +158,52 @@ impl StableSequenceIndex {
             state: Mutex::new(StableIndexState {
                 entries: HashMap::new(),
                 assigned: HashSet::new(),
+                kind_by_seq: HashMap::new(),
             }),
             sequence_source: Box::new(sequence_source),
         }
     }
 
-    /// 取值对应序号，返回 `(序号, 是否复用)`；新值分配时跳过 `reserved`。
+    /// 取值对应序号（类型回落 `SECRET`），返回 `(序号, 是否复用)`。
     pub fn sequence_for(&self, value: &str, reserved: &HashSet<u64>) -> (u64, bool) {
+        let (seq, reused, _) = self.sequence_for_kind(value, "SECRET", reserved);
+        (seq, reused)
+    }
+
+    /// 取值对应序号与类型标签，返回 `(序号, 是否复用, 生效类型标签)`；新值分配时跳过 `reserved`。
+    ///
+    /// 同值始终复用首次登记的类型标签，保证跨请求占位符逐字一致（前缀缓存保护）。
+    pub fn sequence_for_kind(
+        &self,
+        value: &str,
+        kind: &str,
+        reserved: &HashSet<u64>,
+    ) -> (u64, bool, String) {
         let fingerprint = sequence_fingerprint(value);
         let mut state = lock(&self.state);
         if let Some(existing) = state.entries.get(&fingerprint) {
-            return (*existing, true);
+            return (existing.seq, true, existing.kind.clone());
         }
         let mut seq = (self.sequence_source)();
         while reserved.contains(&seq) {
             seq = (self.sequence_source)();
         }
-        state.entries.insert(fingerprint, seq);
+        let label = placeholder::sanitize_type_label(kind);
+        state.entries.insert(
+            fingerprint,
+            SequenceAssignment {
+                seq,
+                kind: label.clone(),
+            },
+        );
         state.assigned.insert(seq);
-        (seq, false)
+        state.kind_by_seq.insert(seq, label.clone());
+        (seq, false, label)
+    }
+
+    /// 序号首次分配时的类型标签（用于按序号重建占位符 / 校验缓存计划）。
+    pub fn kind_for_seq(&self, seq: u64) -> Option<String> {
+        lock(&self.state).kind_by_seq.get(&seq).cloned()
     }
 
     /// 序号是否由本进程分配过（识别「本层分配过、但映射已丢失」的占位符）。
@@ -242,7 +218,11 @@ impl StableSequenceIndex {
 
     /// 「值指纹 → 序号」快照（审计 / 测试用；键是指纹，不含原文）。
     pub fn snapshot(&self) -> HashMap<String, u64> {
-        lock(&self.state).entries.clone()
+        lock(&self.state)
+            .entries
+            .iter()
+            .map(|(fingerprint, entry)| (fingerprint.clone(), entry.seq))
+            .collect()
     }
 }
 
@@ -261,6 +241,8 @@ pub struct SessionSequenceCache {
     session_id: String,
     /// 序号 → 原文，按登记顺序追加（对应 Python dict 的插入序）。
     pub entries: Vec<(u64, String)>,
+    /// 序号 → entries 下标：把逐条还原的查找从线性扫描降到 O(1)（公开字段被直接改写时惰性重建）。
+    index: HashMap<u64, usize>,
 }
 
 impl SessionSequenceCache {
@@ -268,6 +250,7 @@ impl SessionSequenceCache {
         Self {
             session_id: session_id.into(),
             entries: Vec::new(),
+            index: HashMap::new(),
         }
     }
 
@@ -278,6 +261,7 @@ impl SessionSequenceCache {
         }
         if session_id != self.session_id {
             self.entries.clear();
+            self.index.clear();
             self.session_id = session_id.to_string();
         }
     }
@@ -285,20 +269,38 @@ impl SessionSequenceCache {
     /// 会话结束：丢弃全部原文，不落盘、不恢复。
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.index.clear();
     }
 
     fn register(&mut self, seq: u64, value: &str) {
-        match self
-            .entries
-            .iter_mut()
-            .find(|(existing, _)| *existing == seq)
-        {
-            Some(entry) => entry.1 = value.to_string(),
-            None => self.entries.push((seq, value.to_string())),
+        if let Some(&position) = self.index.get(&seq) {
+            if let Some(entry) = self.entries.get_mut(position) {
+                if entry.0 == seq {
+                    entry.1.clear();
+                    entry.1.push_str(value);
+                    return;
+                }
+            }
         }
+        // 兼容外部直接改写 entries：先做一次线性定位并顺手补索引。
+        if let Some(position) = self.entries.iter().position(|(existing, _)| *existing == seq) {
+            self.entries[position].1.clear();
+            self.entries[position].1.push_str(value);
+            self.index.insert(seq, position);
+            return;
+        }
+        self.index.insert(seq, self.entries.len());
+        self.entries.push((seq, value.to_string()));
     }
 
     fn lookup(&self, seq: u64) -> Option<String> {
+        if let Some(&position) = self.index.get(&seq) {
+            if let Some((existing, value)) = self.entries.get(position) {
+                if *existing == seq {
+                    return Some(value.clone());
+                }
+            }
+        }
         self.entries
             .iter()
             .find(|(existing, _)| *existing == seq)
@@ -376,20 +378,43 @@ impl PlaceholderCycle {
         }
     }
 
-    /// 取值对应序号；同值复用同一序号，新值分配并跳过预留序号。
+    /// 取值对应序号（缺省类型标签 `SECRET`）；同值复用同一序号，新值分配并跳过预留序号。
     ///
     /// 第二个返回值是「本周期首次登记」的审计口径；跨周期复用由 `stable_reuses` 单独计数。
     pub fn seq_for_value(&mut self, value: &str) -> (u64, bool) {
-        if let Some(existing) = self.value_index.get(value) {
-            return (*existing, false);
+        let (seq, first, _) = self.seq_for_value_typed(value, "SECRET");
+        (seq, first)
+    }
+
+    /// 取值对应序号与类型标签；同值复用首次登记的类型，返回 `(序号, 本周期首次登记, 类型标签)`。
+    pub fn seq_for_value_typed(&mut self, value: &str, kind: &str) -> (u64, bool, String) {
+        if let Some(&existing) = self.value_index.get(value) {
+            let label = lock(&self.stable_index)
+                .kind_for_seq(existing)
+                .unwrap_or_else(|| placeholder::sanitize_type_label(kind));
+            return (existing, false, label);
         }
-        let (seq, reused) = lock(&self.stable_index).sequence_for(value, &self.reserved);
+        let (seq, reused, label) =
+            lock(&self.stable_index).sequence_for_kind(value, kind, &self.reserved);
         if reused {
             self.stable_reuses += 1;
         }
         self.value_index.insert(value.to_string(), seq);
         lock(&self.store).register(seq, value);
-        (seq, true)
+        (seq, true, label)
+    }
+
+    /// 按序号重建规范占位符（类型取首次登记时的标签）。
+    pub fn placeholder_for_seq(&self, seq: u64) -> String {
+        let kind = lock(&self.stable_index)
+            .kind_for_seq(seq)
+            .unwrap_or_else(|| placeholder::LABEL_ENTROPY.to_string());
+        placeholder::format_placeholder(&kind, seq)
+    }
+
+    /// 序号首次登记时的类型标签。
+    pub fn kind_for_seq(&self, seq: u64) -> Option<String> {
+        lock(&self.stable_index).kind_for_seq(seq)
     }
 
     /// 按序号取原文；未注册返回 `None`（调用方保留占位符 + 告警）。
@@ -546,6 +571,15 @@ impl SequenceRegistry {
             }
         }
     }
+
+    /// 读取最近完成屏蔽的请求副本（供运行时按周期还原）。
+    pub fn masked_request(&self, cycle_id: &str) -> Option<String> {
+        let _guard = lock(&self.lock);
+        self.last_cycle
+            .as_ref()
+            .filter(|last| last.cycle_id == cycle_id)
+            .and_then(|last| last.masked_request.clone())
+    }
 }
 
 impl Default for SequenceRegistry {
@@ -575,7 +609,7 @@ fn salt() -> &'static [u8; 32] {
     })
 }
 
-fn char_offsets(characters: &[char]) -> Vec<usize> {
+pub(crate) fn char_offsets(characters: &[char]) -> Vec<usize> {
     let mut offsets = Vec::with_capacity(characters.len() + 1);
     let mut offset = 0;
     for character in characters {
@@ -584,112 +618,6 @@ fn char_offsets(characters: &[char]) -> Vec<usize> {
     }
     offsets.push(offset);
     offsets
-}
-
-fn skip_whitespace(characters: &[char], index: usize) -> usize {
-    let mut cursor = index;
-    while characters
-        .get(cursor)
-        .is_some_and(|character| character.is_whitespace())
-    {
-        cursor += 1;
-    }
-    cursor
-}
-
-fn matches_marker(characters: &[char], index: usize) -> bool {
-    let marker: String = characters
-        .iter()
-        .skip(index)
-        .take(PLACEHOLDER_MARKER.len())
-        .collect();
-    eq_ignore_ascii_case_width(&marker, PLACEHOLDER_MARKER)
-}
-
-/// 大小写不敏感 + 全半角归一化的 ASCII 比较。
-///
-/// 模型偶发把 `Desensitized` 里的字母打成全角（`Ｄｅｓｅｎｓｉｔｉｚｅｄ`）或混用大小写，
-/// 两者都仍应还原成原文，而不是当成畸形占位符留在回复里。
-fn eq_ignore_ascii_case_width(text: &str, expected: &str) -> bool {
-    let mut actual = text.chars().map(normalize_ascii_width);
-    let mut wanted = expected.chars();
-    loop {
-        match (actual.next(), wanted.next()) {
-            (None, None) => return true,
-            (Some(left), Some(right)) => {
-                if !left.eq_ignore_ascii_case(&right) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-}
-
-/// 全角 ASCII 变体归一化为对应的半角字符；其余字符原样返回。
-///
-/// 覆盖 `U+FF01..=U+FF5E`（全角标点与字母数字）与 `U+3000`（全角空格）。
-fn normalize_ascii_width(character: char) -> char {
-    match character {
-        '\u{3000}' => ' ',
-        '\u{ff01}'..='\u{ff5e}' => char::from_u32(character as u32 - 0xfee0).unwrap_or(character),
-        other => other,
-    }
-}
-
-fn match_placeholder(characters: &[char], index: usize) -> Option<(usize, u64)> {
-    if !is_open_brace(characters.get(index)) {
-        return None;
-    }
-    let mut cursor = skip_whitespace(characters, index + 1);
-    if !matches_marker(characters, cursor) {
-        return None;
-    }
-    cursor = skip_whitespace(characters, cursor + PLACEHOLDER_MARKER.len());
-    match characters
-        .get(cursor)
-        .map(|value| normalize_ascii_width(*value))
-    {
-        Some(':') => cursor += 1,
-        _ => return None,
-    }
-    cursor = skip_whitespace(characters, cursor);
-    // 序号区：新形式是单词组标签（`red_tiny_male_cat`），旧形式是纯数字。
-    // 两种都要认——历史消息、旧会话与旧测试夹具里仍有纯数字占位符，不认就永远还原不回来。
-    let label_start = cursor;
-    while characters.get(cursor).is_some_and(|character| {
-        let normalized = normalize_ascii_width(*character);
-        normalized.is_ascii_alphanumeric() || normalized == '_'
-    }) {
-        cursor += 1;
-    }
-    if cursor == label_start {
-        return None;
-    }
-    let label: String = characters[label_start..cursor]
-        .iter()
-        .map(|character| normalize_ascii_width(*character))
-        .collect();
-    let seq = if label.bytes().all(|byte| byte.is_ascii_digit()) {
-        label.parse::<u64>().ok()?
-    } else {
-        words::decode(&label)?
-    };
-    cursor = skip_whitespace(characters, cursor);
-    if !is_close_brace(characters.get(cursor)) {
-        return None;
-    }
-    Some((cursor + 1, seq))
-}
-
-/// 开括号（半角或全角）。
-fn is_open_brace(character: Option<&char>) -> bool {
-    matches!(character, Some(value) if *value == '{' || *value == FULLWIDTH_OPEN_BRACE)
-}
-
-/// 闭括号（半角或全角）。
-fn is_close_brace(character: Option<&char>) -> bool {
-    matches!(character, Some(value) if *value == '}' || *value == FULLWIDTH_CLOSE_BRACE)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -725,7 +653,7 @@ fn fill_random(buffer: &mut [u8]) {
     buffer.copy_from_slice(&digest[..buffer.len()]);
 }
 
-/// HMAC-SHA256（十六进制）：按标准构造，不引入额外依赖。
+/// HMAC-SHA256（十六进制）：按标准构造，不引入额外依赖；消息直接流式送入，不二次拷贝。
 fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     const BLOCK: usize = 64;
     let mut normalized = [0u8; BLOCK];
@@ -735,15 +663,18 @@ fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     } else {
         normalized[..key.len()].copy_from_slice(key);
     }
-
-    let mut inner = Vec::with_capacity(BLOCK + message.len());
-    let mut outer = Vec::with_capacity(BLOCK + 32);
-    for byte in normalized {
-        inner.push(byte ^ 0x36);
-        outer.push(byte ^ 0x5c);
+    let mut inner_key = [0u8; BLOCK];
+    let mut outer_key = [0u8; BLOCK];
+    for index in 0..BLOCK {
+        inner_key[index] = normalized[index] ^ 0x36;
+        outer_key[index] = normalized[index] ^ 0x5c;
     }
-    inner.extend_from_slice(message);
-    let inner_digest = Sha256::digest(&inner);
-    outer.extend_from_slice(&inner_digest);
-    format!("{:x}", Sha256::digest(&outer))
+    let mut inner = Sha256::new();
+    inner.update(inner_key);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_key);
+    outer.update(inner_digest);
+    format!("{:x}", outer.finalize())
 }

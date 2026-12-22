@@ -332,7 +332,7 @@ fn run_case(case: &Value) -> Observed {
     };
 
     let mut execute_tool_batch =
-        |calls: &[ToolCall], first_step: usize, report: &mut TurnReport<'_>| {
+        |calls: &[ToolCall], first_step: usize, _messages: &mut Vec<Value>, report: &mut TurnReport<'_>| {
             let script = script_of(&batches, batch_index);
             batch_index += 1;
             record.batch_calls = Some(json!(calls.iter().map(call_value).collect::<Vec<_>>()));
@@ -631,7 +631,7 @@ fn retry_status_defaults_to_status() {
         })
     };
     let mut execute_tool_batch =
-        |_calls: &[ToolCall], _first_step: usize, _report: &mut TurnReport<'_>| Ok(Vec::new());
+        |_calls: &[ToolCall], _first_step: usize, _messages: &mut Vec<Value>, _report: &mut TurnReport<'_>| Ok(Vec::new());
     let ports = StreamPorts {
         request_reply: &mut request_reply,
         execute_tool_batch: &mut execute_tool_batch,
@@ -679,7 +679,7 @@ fn host_event_face_emits_protocol_notifications() {
         })
     };
     let mut execute_tool_batch =
-        |_calls: &[ToolCall], _first_step: usize, _report: &mut TurnReport<'_>| Ok(Vec::new());
+        |_calls: &[ToolCall], _first_step: usize, _messages: &mut Vec<Value>, _report: &mut TurnReport<'_>| Ok(Vec::new());
     let ports = StreamPorts {
         request_reply: &mut request_reply,
         execute_tool_batch: &mut execute_tool_batch,

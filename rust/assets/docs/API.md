@@ -86,7 +86,7 @@ Authorization: Bearer <token>
 | GET | `/api/v1/monitors/{monitor_id}` | 查询一个后台任务状态 |
 | GET | `/api/v1/monitors/{monitor_id}/events` | 后台任务日志 SSE；支持 `cursor`、`Last-Event-ID`、`follow` 和 `max_events` |
 | GET | `/api/v1/subagents` | 列出当前 Agent 当前会话可见的后台 SubAgent 任务 |
-| GET | `/api/v1/subagents/overview` | 任务 + 论坛 Thread 的完整投影（与 `subagent_list` 同形状） |
+| GET | `/api/v1/subagents/overview` | 任务 + 论坛 Thread 的完整投影（与 `subagent(action="list")` 同形状） |
 | GET | `/api/v1/subagents/events` | 当前会话的后台任务与审批 SSE；支持 `Last-Event-ID`、`follow` |
 | GET | `/api/v1/subagents/confirmations` | 列出当前会话等待远程决定的跨父 Run 后台审批 |
 | POST | `/api/v1/subagents/confirmations/{confirmation_id}` | 提交 `{ "approved": true }` 决议 |

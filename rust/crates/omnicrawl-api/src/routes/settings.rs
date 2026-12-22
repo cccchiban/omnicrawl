@@ -1304,14 +1304,8 @@ fn validate_tool_name(name: &str) -> Result<String, ApiError> {
     omnicrawl_config::features::tools::validate_tool_switch_name(name).map_err(invalid_setting)
 }
 
-/// 记忆工具组：`features.memory` 是一个整组开关，切换时五个工具同步开关。
-const MEMORY_TOOL_NAMES: [&str; 5] = [
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
-    "memory_delete",
-];
+/// 记忆工具：`features.memory` 是一个整组开关，切换时同步开关合并后的 `memory` 工具。
+const MEMORY_TOOL_NAMES: [&str; 1] = ["memory"];
 
 // ---------- /settings/entities ----------
 //

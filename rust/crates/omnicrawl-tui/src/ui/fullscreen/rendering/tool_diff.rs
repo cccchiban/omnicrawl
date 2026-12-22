@@ -28,20 +28,13 @@ pub const ASK_USER_TOOL_NAME: &str = "ask_user";
 pub const FILE_CHANGE_TOOLS: &[&str] = &["write_file", "Edit_file"];
 /// 豁免“原始输出 + 五行折叠”规则的工具：保留文件变更预览（diff/rewrite 摘要）。
 pub const FULL_BODY_TOOLS: &[&str] = FILE_CHANGE_TOOLS;
-/// 记忆类工具（作用域由 `scope` 参数决定）。
-pub const MEMORY_TOOLS: &[&str] = &[
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
-];
-/// 正文对用户没有展示价值、完全隐藏的工具（只保留标题行）。
+/// 记忆工具（作用域与动作由 `scope` / `action` 参数决定）。
+pub const MEMORY_TOOLS: &[&str] = &["memory"];
+/// 正文对用户没有展示价值、完全隐藏的工具（只保留标题行）；
+/// `read` 操作名保留用于隐藏 MCP 命名空间下的读取类工具（`.read`）的正文。
 pub const HIDDEN_BODY_TOOLS: &[&str] = &[
     "read",
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
+    "memory",
     "worklog",
 ];
 pub const MAX_DIFF_BODY_LINES: usize = 80;
@@ -58,14 +51,6 @@ pub const COLOR_HUNK: &str = ACCENT_BLUE;
 fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("静态正则"))
 }
-
-/// SubAgent 家族里除 `subagent_run` 外的工具：标题只显示定位键。
-const SUBAGENT_AUX_TOOLS: [&str; 4] = [
-    "subagent_list",
-    "subagent_cancel",
-    "subagent_apply_worktree",
-    "subagent_discard_worktree",
-];
 
 /// 压缩工具标题中的路径或搜索目标，避免长参数撑破终端。
 fn compact_title_value(value: &str, max_chars: usize) -> String {
@@ -180,48 +165,61 @@ pub fn tool_title_context(tool_name: &str, arguments: &Value, _result_text: &str
         }
         return context;
     }
-    if operation == "subagent_run" {
-        // 一批可以带多个任务：标题显示条数，单个任务才展开角色与目标。
-        let tasks: Vec<&Value> = arguments
-            .get("tasks")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().collect())
-            .unwrap_or_default();
-        if tasks.len() > 1 {
-            return format!("{} 个任务", tasks.len());
-        }
-        let mut context = String::new();
-        if let Some(task) = tasks.first().copied() {
-            let agent_type = arg_text(task, "subagent_type").trim().to_string();
-            if !agent_type.is_empty() {
-                context.push_str(&agent_type);
+    if operation == "subagent" {
+        let action = arg_text(arguments, "action").trim().to_string();
+        if action == "run" || (action.is_empty() && arguments.get("tasks").is_some()) {
+            // 一批可以带多个任务：标题显示条数，单个任务才展开角色与目标。
+            let tasks: Vec<&Value> = arguments
+                .get("tasks")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().collect())
+                .unwrap_or_default();
+            if tasks.len() > 1 {
+                return format!("{} 个任务", tasks.len());
             }
-            let description = arg_text(task, "description").trim().to_string();
-            if !description.is_empty() {
-                if !context.is_empty() {
-                    context.push_str("  ");
+            let mut context = String::new();
+            if let Some(task) = tasks.first().copied() {
+                let agent_type = arg_text(task, "subagent_type").trim().to_string();
+                if !agent_type.is_empty() {
+                    context.push_str(&agent_type);
                 }
-                context.push_str(&compact_title_value(&description, 48));
+                let description = arg_text(task, "description").trim().to_string();
+                if !description.is_empty() {
+                    if !context.is_empty() {
+                        context.push_str("  ");
+                    }
+                    context.push_str(&compact_title_value(&description, 48));
+                }
             }
+            return if context.is_empty() {
+                "任务".to_string()
+            } else {
+                context
+            };
         }
-        return if context.is_empty() {
-            "任务".to_string()
-        } else {
-            context
-        };
-    }
-    if SUBAGENT_AUX_TOOLS.contains(&operation) {
         let target = arg_text(arguments, "task_id");
         let target = if target.trim().is_empty() {
-            arg_text(arguments, "branch")
+            let batch = arg_text(arguments, "batch_id");
+            if batch.trim().is_empty() {
+                arg_text(arguments, "branch")
+            } else {
+                batch
+            }
         } else {
             target
         };
         let target = target.trim().to_string();
-        return if target.is_empty() {
+        let mut parts: Vec<String> = Vec::new();
+        if !action.is_empty() {
+            parts.push(action);
+        }
+        if !target.is_empty() {
+            parts.push(compact_title_value(&target, 48));
+        }
+        return if parts.is_empty() {
             "任务".to_string()
         } else {
-            compact_title_value(&target, 48)
+            parts.join(" ")
         };
     }
     if operation == "windows_screenshot" {
@@ -233,13 +231,23 @@ pub fn tool_title_context(tool_name: &str, arguments: &Value, _result_text: &str
         };
     }
     if MEMORY_TOOLS.contains(&operation) {
+        let action = arg_text(arguments, "action").trim().to_ascii_lowercase();
         let query = arg_text(arguments, "query").trim().to_string();
-        if !query.is_empty() {
-            return compact_title_value(&query, 48);
+        let detail = if !query.is_empty() {
+            compact_title_value(&query, 48)
+        } else if let Some(ids) = arguments.get("memory_ids").and_then(Value::as_array) {
+            format!("{} 条记忆", ids.len())
+        } else {
+            String::new()
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if !action.is_empty() {
+            parts.push(action);
         }
-        if let Some(ids) = arguments.get("memory_ids").and_then(Value::as_array) {
-            return format!("{} 条记忆", ids.len());
+        if !detail.is_empty() {
+            parts.push(detail);
         }
+        return parts.join(" ");
     }
     if operation == "worklog" {
         let action = arg_text(arguments, "action").trim().to_ascii_lowercase();
@@ -978,15 +986,15 @@ mod tests {
         assert_eq!(tool_title_context("monitor", &json!({}), ""), "任务");
         assert_eq!(
             tool_title_context(
-                "subagent_run",
-                &json!({"tasks": [{"subagent_type": "explore", "description": "调查并行执行"}]}),
+                "subagent",
+                &json!({"action": "run", "tasks": [{"subagent_type": "explore", "description": "调查并行执行"}]}),
                 ""
             ),
             "explore  调查并行执行"
         );
         assert_eq!(
             tool_title_context(
-                "subagent_run",
+                "subagent",
                 &json!({"tasks": [
                     {"subagent_type": "explore", "description": "调查并行执行"},
                     {"subagent_type": "plan", "description": "拆解改动"},
@@ -996,30 +1004,35 @@ mod tests {
             "2 个任务"
         );
         assert_eq!(
-            tool_title_context("subagent_list", &json!({}), ""),
-            "任务"
+            tool_title_context("subagent", &json!({"action": "list"}), ""),
+            "list"
+        );
+        assert_eq!(tool_title_context("subagent", &json!({}), ""), "任务");
+        assert_eq!(
+            tool_title_context("subagent", &json!({"action": "cancel", "task_id": "t1"}), ""),
+            "cancel t1"
         );
         assert_eq!(
-            tool_title_context("subagent_cancel", &json!({"task_id": "t1"}), ""),
-            "t1"
-        );
-        assert_eq!(
-            tool_title_context("subagent_discard_worktree", &json!({"branch": "sw-b"}), ""),
-            "sw-b"
+            tool_title_context(
+                "subagent",
+                &json!({"action": "discard_worktree", "branch": "sw-b"}),
+                ""
+            ),
+            "discard_worktree sw-b"
         );
         assert_eq!(
             tool_title_context("windows_screenshot", &json!({}), ""),
             "截图"
         );
         assert_eq!(
-            tool_title_context("memory_search", &json!({"query": "偏好"}), ""),
-            "偏好"
+            tool_title_context("memory", &json!({"action": "search", "query": "偏好"}), ""),
+            "search 偏好"
         );
         assert_eq!(
-            tool_title_context("memory_read", &json!({"memory_ids": ["a", "b"]}), ""),
-            "2 条记忆"
+            tool_title_context("memory", &json!({"action": "read", "memory_ids": ["a", "b"]}), ""),
+            "read 2 条记忆"
         );
-        assert_eq!(tool_title_context("read", &json!({"path": "x"}), ""), "");
+        assert_eq!(tool_title_context("memory", &json!({}), ""), "");
     }
 
     #[test]
@@ -1188,7 +1201,7 @@ mod tests {
         assert!(tool_disclosure_body("read", &json!({}), "内容")
             .plain()
             .is_empty());
-        assert!(tool_disclosure_body("memory_write", &json!({}), "内容")
+        assert!(tool_disclosure_body("memory", &json!({"action": "write"}), "内容")
             .plain()
             .is_empty());
         assert!(
@@ -1268,7 +1281,8 @@ mod tests {
         );
         // 记忆/工作日志正文完全不展示：不留在 ToolCard 里。
         assert_eq!(stored_result_text("worklog", "很长的一篇笔记"), "");
-        assert_eq!(stored_result_text("memory_read", "很长的一条记忆"), "");
+        assert_eq!(stored_result_text("memory", "很长的一条记忆"), "");
+        assert_eq!(stored_result_text("memory_read", "很长的一条记忆"), "很长的一条记忆");
         // 普通工具仍需完整正文。
         assert_eq!(stored_result_text("bash", "第一行
 第二行"), "第一行

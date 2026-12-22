@@ -4,8 +4,9 @@
 //! `omnicrawl/workspace/monitor.py`（后台命令监控）、`omnicrawl/worklog/__init__.py`
 //! （工作日志读写与索引）、`omnicrawl/agent/toolkit/memory_tools.py`（记忆工具）、
 //! `omnicrawl/agent/toolkit/image_tools.py`（本机图片读取）、`omnicrawl/net/`（搜索与抓取）与
-//! `omnicrawl/agent/controllers/tools/implementations.py`（工具包装）。已搬入 `read` /
-//! `read_image` / `write_file` / `Edit_file` / `bash` / `powershell` / `worklog` 等执行体。
+//! `omnicrawl/agent/controllers/tools/implementations.py`（工具包装）。已搬入 `read_image` /
+//! `write_file` / `Edit_file` / `bash` / `powershell` / `worklog` 等执行体（原 `read` 执行体已移除，
+//! 文件读取由 `bash` / `powershell` 承担）。
 //! 工具表、参数归一化、Schema 校验与压缩复用内核已搬好的 `omnicrawl-controllers`。
 
 pub mod advisor;
@@ -45,7 +46,6 @@ pub mod image_gen;
 pub mod memory;
 pub mod monitor;
 pub mod paths;
-pub mod read;
 pub mod read_image;
 pub mod referrer;
 pub mod registry;
@@ -82,11 +82,9 @@ pub use paths::WorkspacePaths;
 pub use registry::{RegistryOptions, ToolRegistry, IMPLEMENTED_TOOLS};
 pub use suggestion::{
     build_skill_suggestion_prompt, insert_suggestions, keyword_client, keyword_client_from_config,
-    parse_skill_names_reply, read_skill_md_excerpt, skill_prompt_entry, split_suggestion,
-    suggest_options_from_config, suggestion_lines, truncate_skill_md_chars, KeywordChannel,
-    KeywordClient, SkillPromptEntry, SkillSource, SuggestKeywords, SuggestOptions,
-    SuggestionDecisionChannel, SuggestionRuntimeContext, SKILL_MD_MAX_CHARS,
-    SKILL_SUGGESTION_PREFIX,
+    parse_skill_names_reply, skill_prompt_entry, split_suggestion, suggest_options_from_config,
+    suggestion_lines, KeywordChannel, KeywordClient, SkillPromptEntry, SkillSource, SuggestKeywords,
+    SuggestOptions, SuggestionDecisionChannel, SuggestionRuntimeContext, SKILL_SUGGESTION_PREFIX,
 };
 pub use timing::{
     call_timeout_seconds, deadline_after_seconds, explicit_timeout_seconds, is_shell_tool,

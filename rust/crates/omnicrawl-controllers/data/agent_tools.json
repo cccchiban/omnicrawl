@@ -3,15 +3,6 @@
   "groups": {
     "core": [
       {
-        "name": "read",
-        "description": "是什么：读取本机文本文件或内置文档（工作区相对路径或本机绝对路径），并支持按行、函数或片段定位。怎么做：需要查看内容、实现或上下文时使用；只想按名称定位时不用；function_name 与 text 不可同时传。怎样做：普通读取返回‘行号: 内容’及 End of file 或 Showing lines X-Y of Z footer；函数/片段定位返回定位标题和带行号内容，超限追加续读提示；超长行标记截断，失败返回文本错误。建议：先读小范围，按普通读取的 footer 用 start_line 续读；用 function_name/text 缩小上下文，降低无关输出。",
-        "argument_schema": "{\"path\":\"main.py\",\"start_line\":1,\"max_lines\":200,\"function_name\":\"Class.method\",\"text\":\"目标片段\",\"context_lines\":20}",
-        "requires_confirmation": true,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": null
-      },
-      {
         "name": "read_image",
         "description": "是什么：读取本机 PNG、JPEG、WebP 或 GIF 图片，并将 prompt 与图片一起交给视觉模型分析。怎么做：需要分析图片内容时使用；只需文件名或图片 URL 时不用；path 可使用工作区相对路径或本机绝对路径，不支持 URL；prompt 必须明确说明需要识别的内容；detail 可按模型能力选择。怎样做：成功返回 JSON：path、media_type、bytes、detail、vision_attachment；同时附加图片；失败返回文本错误。建议：超大文件可能造成明显内存占用和模型请求延迟。",
         "argument_schema": "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"minLength\": 1}, \"prompt\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"需要视觉模型重点识别的内容。\"}, \"detail\": {\"type\": \"string\", \"enum\": [\"auto\", \"low\", \"high\"]}}, \"required\": [\"path\", \"prompt\"], \"additionalProperties\": false}",
@@ -194,6 +185,15 @@
         "model_output_is_bounded": true,
         "run_in_subprocess": true,
         "runner": "computer_use"
+      },
+      {
+        "name": "session_context",
+        "description": "是什么：查看并实时清理当前运行会话的上下文，给模型主动减负，减少对系统被动上下文压缩的依赖。怎么做：action=view 查看当前模型可见的会话消息（带 0 基索引、角色、Token 估算、可编辑标记与摘要预览）；action=usage 查看实时上下文占比、分段占用与压缩触发阈值；action=edit 按消息索引区间移除旧消息（operation=remove）或用一段简短总结替换区间（operation=replace，需 content，可选 role、reason）。怎样做：成功返回 JSON；edit 立即改写后续模型请求的上下文并写入会话转录，重开/恢复后仍生效；选择碰到工具调用时会自动扩展到整组（assistant tool_calls 与全部 tool 结果），当前正在执行的工具批次消息不可编辑（看 editable_end）。建议：当你发现走了错误路径、反复探索、长时间等待，或旧工具输出、已放弃的尝试明显冗余且后续不再需要时，主动清理；保留仍要引用的证据、文件路径、当前进度与未完成事项。",
+        "argument_schema": "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"view\",\"usage\",\"edit\"],\"description\":\"view 查看会话消息；usage 查看实时上下文占比；edit 清理或替换历史区间。\"},\"start\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"起始消息索引（0 基，含）；view 缺省 0，edit 必填。\"},\"end\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"结束消息索引（0 基，不含）；view 缺省 start+50，edit 必填。\"},\"preview_chars\":{\"type\":\"integer\",\"minimum\":40,\"maximum\":2000,\"description\":\"view 每条消息预览的字符上限，默认 200。\"},\"operation\":{\"type\":\"string\",\"enum\":[\"remove\",\"replace\"],\"description\":\"edit 的操作：remove 移除区间，replace 用一段总结替换区间。\"},\"content\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8000,\"description\":\"replace 的替换文本（可独立理解的简短总结）。\"},\"role\":{\"type\":\"string\",\"enum\":[\"assistant\",\"user\"],\"description\":\"replace 替换消息的角色，默认 assistant。\"},\"reason\":{\"type\":\"string\",\"maxLength\":240,\"description\":\"edit 的可选清理原因，写入会话事件。\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+        "requires_confirmation": false,
+        "model_output_is_bounded": true,
+        "run_in_subprocess": true,
+        "runner": "session_context"
       }
     ],
     "windows": [
@@ -254,45 +254,9 @@
     ],
     "memory": [
       {
-        "name": "memory_search",
-        "description": "是什么：搜索长期记忆摘要。怎么做：需要恢复项目背景、会话进度或用户偏好时使用；只需完整正文时不用，先搜索再按 id 读取；scope 取 project/session/user：project=当前项目的技术事实（绑定工作区）；session=当前会话的目标、约束、决策、状态与后续事项（禁止跨会话读取）；user=跨项目跨会话的稳定习惯、偏好与明确纠错。缺省 project。怎样做：成功返回 JSON 数组，每项含 id、summary、storage_directory、related_directories、timestamp；空结果为 []，失败返回文本错误。建议：query 写具体主题；用 scope 与 candidate_directories 缩小范围，命中后再 memory_read，减少上下文。",
-        "argument_schema": "{\"query\":\"要检索的主题\",\"scope\":\"project\",\"candidate_directories\":[\"project-context/general\"],\"max_results\":5}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": null
-      },
-      {
-        "name": "memory_read",
-        "description": "是什么：按记忆 ID 读取完整正文并加深实际读取项。怎么做：已通过 memory_search 命中且需要细节时使用；只有模糊主题时不用；memory_ids 必须来自同一 scope。scope 取 project/session/user：project=当前项目的技术事实（绑定工作区）；session=当前会话的目标、约束、决策、状态与后续事项（禁止跨会话读取）；user=跨项目跨会话的稳定习惯、偏好与明确纠错。缺省 project。怎样做：成功返回 JSON 数组，每项含 id、timestamp、related_directories、content；缺失 ID 不出现在数组中，失败返回文本错误。建议：只读取与当前决策相关的 ID，避免一次加载过多正文；读取后再决定是否 expand_related。",
-        "argument_schema": "{\"memory_ids\":[\"20260603-164500\"],\"scope\":\"project\"}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": null
-      },
-      {
-        "name": "memory_expand_related",
-        "description": "是什么：沿关联目录扩展记忆的候选摘要。怎么做：初次搜索未覆盖相关背景、且已有 memory_ids 时使用；没有已知 ID 或需要全文时不用。scope 取 project/session/user：project=当前项目的技术事实（绑定工作区）；session=当前会话的目标、约束、决策、状态与后续事项（禁止跨会话读取）；user=跨项目跨会话的稳定习惯、偏好与明确纠错。缺省 project。怎样做：成功返回 JSON 数组，每项含 id、summary、storage_directory、related_directories、timestamp；按 max_depth/max_results 限制，失败返回文本错误。建议：默认一层、少量结果即可；先 expand_related 找候选，再按需 memory_read，扩展过深会增加噪声。",
-        "argument_schema": "{\"memory_ids\":[\"20260603-164500\"],\"scope\":\"project\",\"max_depth\":1,\"max_results\":5}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": null
-      },
-      {
-        "name": "memory_write",
-        "description": "是什么：写入或合并长期记忆。怎么做：只有信息已确认且具有长期复用价值时使用；临时进度、完整对话、凭据不用写。scope 取 project/session/user：project=当前项目的技术事实（绑定工作区）；session=当前会话的目标、约束、决策、状态与后续事项（禁止跨会话读取）；user=跨项目跨会话的稳定习惯、偏好与明确纠错。缺省 project。怎样做：成功返回 JSON 数组，每项含 id、timestamp、related_directories、content；memories 为空或字段类型错误时返回文本错误。建议：content 短小、准确、可独立理解，补充 related_directories；批量写入前去重，避免污染后续检索。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"scope\": {\"type\": \"string\", \"enum\": [\"project\", \"session\", \"user\"], \"description\": \"记忆作用域：project=当前项目；session=当前会话；user=跨会话偏好。缺省 project。\"}, \"memories\": {\"type\": \"array\", \"minItems\": 1, \"description\": \"待写入或合并的记忆对象列表。\", \"items\": {\"type\": \"object\", \"properties\": {\"content\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"简洁、可独立理解且已经确认的记忆正文。\"}, \"related_directories\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"与该记忆相关的分类目录，可省略或传空数组。\"}, \"storage_directory\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"可选存储分类目录；省略时由后端自动分类。\"}, \"source_event\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"可选来源标识，例如本轮对话或上下文压缩。\"}}, \"required\": [\"content\"], \"additionalProperties\": false}}}, \"required\": [\"memories\"], \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": null
-      },
-      {
-        "name": "memory_delete",
-        "description": "是什么：按 id 删除长期记忆（删文件并摘除索引条目），删除后 memory_search 与 memory_read 都不再返回它。怎么做：记忆已被证伪、写错或与后来确认的事实冲突时使用；只想更正某条事实优先在 memory_write 里用 supersedes 让新记忆取代旧的，能保留「旧结论已被推翻」的痕迹。怎样做：scope 同 memory_write（缺省 project），只删除该作用域内的记忆；memory_ids 为非空字符串列表；成功返回 JSON：scope、requested_count、deleted（实际删掉的 id 列表）、deleted_count，已不存在的 id 静默跳过，失败返回文本错误。建议：删除不可撤销，删前先 memory_read 确认 id 对应的正文，避免误删仍在用的记忆。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"scope\": {\"type\": \"string\", \"enum\": [\"project\", \"session\", \"user\"], \"description\": \"记忆作用域：project=当前项目；session=当前会话；user=跨会话偏好。缺省 project。\"}, \"memory_ids\": {\"type\": \"array\", \"minItems\": 1, \"items\": {\"type\": \"string\", \"minLength\": 1}, \"description\": \"要删除的记忆 id 列表，取自 memory_search 的结果。\"}}, \"required\": [\"memory_ids\"], \"additionalProperties\": false}",
+        "name": "memory",
+        "description": "是什么：长期记忆的统一入口，按 action 选择 search（搜索摘要）、read（按 id 读正文）、expand_related（沿关联目录扩展候选）、write（写入或合并）、delete（按 id 删除）。怎么做：需要恢复项目背景、会话进度或用户偏好时用 search；已通过 search 命中且需要细节时用 read；初次搜索未覆盖相关背景、且已有 id 时用 expand_related；只有信息已确认且具有长期复用价值时才 write；记忆已被证伪、写错或与后来确认的事实冲突时才 delete。怎样做：scope 取 project/session/user：project=当前项目的技术事实（绑定工作区）；session=当前会话的目标、约束、决策、状态与后续事项（禁止跨会话读取）；user=跨项目跨会话的稳定习惯、偏好与明确纠错；缺省 project。search 需要 query，可配 candidate_directories 与 max_results；read/expand_related/delete 需要 memory_ids，且必须来自同一 scope；expand_related 可配 max_depth 与 max_results；write 需要 memories 数组（每项含 content，可带 related_directories、storage_directory、source_event、supersedes）。search/read/expand_related/write 成功返回 JSON 数组，每项含 id、timestamp、related_directories、content（search 与 expand_related 仅含摘要 id、summary、storage_directory、related_directories、timestamp）；delete 成功返回 JSON：scope、requested_count、deleted、deleted_count，已不存在的 id 静默跳过；失败返回文本错误。建议：query 写具体主题并缩小范围，先 search 再按 id read，避免一次加载过多正文；write 让 content 短小准确、写前去重，更正旧事实优先用 supersedes 保留被推翻的痕迹；delete 不可撤销，删前先 read 确认 id 对应的正文。",
+        "argument_schema": "{\"type\": \"object\",\"properties\": {\"action\": {\"type\": \"string\",\"enum\": [\"search\",\"read\",\"expand_related\",\"write\",\"delete\"],\"description\": \"要执行的记忆操作：search、read、expand_related、write、delete。\"},\"scope\": {\"type\": \"string\",\"enum\": [\"project\",\"session\",\"user\"],\"description\": \"记忆作用域：project=当前项目；session=当前会话；user=跨会话偏好。缺省 project。\"},\"query\": {\"type\": \"string\",\"minLength\": 1,\"description\": \"搜索关键词（search 必填）。\"},\"reason\": {\"type\": \"string\",\"description\": \"可选：调用原因，便于审计与解释检索意图。\"},\"candidate_directories\": {\"type\": \"array\",\"items\": {\"type\": \"string\"},\"description\": \"限定搜索的分类目录（search 可选）。\"},\"max_results\": {\"type\": \"integer\",\"minimum\": 1,\"maximum\": 20,\"description\": \"最多返回条数（search 与 expand_related 可选，默认 5）。\"},\"memory_ids\": {\"type\": \"array\",\"minItems\": 1,\"items\": {\"type\": \"string\",\"minLength\": 1},\"description\": \"记忆 id 列表（read、expand_related、delete 必填），取自 memory(search) 的结果。\"},\"max_depth\": {\"type\": \"integer\",\"minimum\": 1,\"maximum\": 3,\"description\": \"关联展开深度（expand_related 可选，默认 1）。\"},\"memories\": {\"type\": \"array\",\"minItems\": 1,\"description\": \"待写入或合并的记忆对象列表（write 必填）。\",\"items\": {\"type\": \"object\",\"properties\": {\"content\": {\"type\": \"string\",\"minLength\": 1,\"description\": \"简洁、可独立理解且已经确认的记忆正文。\"},\"related_directories\": {\"type\": \"array\",\"items\": {\"type\": \"string\"},\"description\": \"与该记忆相关的分类目录，可省略或传空数组。\"},\"storage_directory\": {\"type\": \"string\",\"minLength\": 1,\"description\": \"可选存储分类目录；省略时由后端自动分类。\"},\"source_event\": {\"type\": \"string\",\"minLength\": 1,\"description\": \"可选来源标识，例如本轮对话或上下文压缩。\"},\"supersedes\": {\"type\": \"array\",\"items\": {\"type\": \"string\",\"minLength\": 1},\"description\": \"可选：被这条新记忆取代的旧记忆 id 列表。\"}},\"required\": [\"content\"],\"additionalProperties\": false}}},\"required\": [\"action\"],\"additionalProperties\": false}",
         "requires_confirmation": false,
         "model_output_is_bounded": false,
         "run_in_subprocess": true,
@@ -301,64 +265,19 @@
     ],
     "subagent": [
       {
-        "name": "subagent_run",
-        "description": "是什么：把一个或多个任务交给受限角色的子代理，前台等待或后台运行。怎么做：需要独立探索、规划、实现或验证时使用；多个互不依赖的任务一次派发，各跑各的子回合。怎样做：tasks 数组每项一个任务，最多 8 项，一次调用同批执行；background=false 默认等全部落定返回各任务结果，true 立即返回 batch_id/task_ids，主代理可继续工作，通过 subagent_list 查询结果；后台受 allow_background 控制。建议：prompt 写完整任务；写入型任务优先隔离，无 Git 时使用本地副本，审查后用 subagent_apply_worktree 回写；background=true 后用 subagent_wait 等待结果，普通任务建议等待 5 分钟，编译类任务建议等待 10 分钟。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"tasks\": {\"type\": \"array\", \"minItems\": 1, \"maxItems\": 8, \"items\": {\"type\": \"object\", \"properties\": {\"description\": {\"type\": \"string\", \"minLength\": 1}, \"prompt\": {\"type\": \"string\", \"minLength\": 1}, \"subagent_type\": {\"type\": \"string\", \"enum\": [\"__subagent_types__\"]}, \"context\": {\"type\": \"string\", \"enum\": [\"fresh\", \"fork\"]}, \"thread_id\": {\"type\": \"string\", \"pattern\": \"^thread-[0-9]+$\"}}, \"required\": [\"description\", \"prompt\", \"subagent_type\"], \"additionalProperties\": false}, \"description\": \"要派发的任务；每项各自成子回合，共用同一个批次号。\"}, \"background\": {\"type\": \"boolean\", \"description\": \"false 等待全部落定；true 后台运行并立即返回任务编号，默认 false。\"}}, \"required\": [\"tasks\"], \"additionalProperties\": false}",
+        "name": "subagent",
+        "description": "是什么：子代理的统一入口，按 action 选择 run（派发任务，前台等待或后台运行）、wait（等待后台批次或任务落定）、list（列出当前会话任务、通知与残留隔离目录）、cancel（取消正在运行的任务）、apply_worktree（审查后把隔离改动写回主工作区）、discard_worktree（丢弃子代理的隔离工作树及改动）。怎么做：需要独立探索、规划、实现或验证时用 run，多个互不依赖的任务一次派发，各跑各的子回合；后台派发后还要接着处理结果时用 wait；查看任务与结果、确认待审查的隔离改动时用 list；任务失控、发现方向错误或不再需要结果时用 cancel；任务完成且审查通过后用 apply_worktree；审查后决定不采纳改动或需要清理残留工作树时用 discard_worktree。怎样做：run 的 tasks 数组每项一个任务，最多 8 项，一次调用同批执行；background=false 默认等全部落定返回各任务结果，true 立即返回 batch_id/task_ids，后台受 allow_background 控制；wait 的 batch_id 或 task_id 至少给一个，timeout_seconds 默认 300、范围 1-1800，返回与 list 同形状，超时多一个 timed_out=true 标记；list 无参数返回全部保留期内任务，task_id 查询详情，batch_id 筛选批次，通知读取后清空，worktrees 同时包含 Git 工作树与本地副本；cancel 的 task_id 与 batch_id 至少给一个，两个都给按交集过滤；apply_worktree/discard_worktree 的 task_id 或 branch 至少给一个：apply 要求 Git 主树干净，无 Git 的本地副本用 task_id 定位并逐文件核对基线，冲突则拒绝，strategy 默认 checkout、merge 仅支持 Git，cleanup=true 回写后清理；discard 遇未提交文件或未应用提交默认拒绝，force=true 强制丢弃，remove_branch 默认 true 会删除本地分支。失败含 error.code/message；删除或丢弃不可撤销。建议：prompt 写完整任务；写入型任务优先隔离，无 Git 时使用本地副本，审查后用 apply_worktree 回写；background=true 后用 wait 等待结果，普通任务建议等待 5 分钟（timeout_seconds=300，默认值），编译类任务建议等待 10 分钟（timeout_seconds=600）；先做手头其他事，再 wait，超时后看返回里已完成的任务，别空转重试；先 list 查看结果与隔离路径，再决定应用或丢弃。",
+        "argument_schema": "{\"type\": \"object\", \"properties\": {\"action\": {\"type\": \"string\", \"enum\": [\"run\", \"wait\", \"list\", \"cancel\", \"apply_worktree\", \"discard_worktree\"], \"description\": \"要执行的子代理操作：run=派发任务；wait=等待后台批次或任务落定；list=列出当前会话任务、通知与隔离目录；cancel=取消正在运行的任务；apply_worktree=把隔离改动写回主工作区；discard_worktree=丢弃隔离工作树及其改动。\"}, \"tasks\": {\"type\": \"array\", \"minItems\": 1, \"maxItems\": 8, \"items\": {\"type\": \"object\", \"properties\": {\"description\": {\"type\": \"string\", \"minLength\": 1}, \"prompt\": {\"type\": \"string\", \"minLength\": 1}, \"subagent_type\": {\"type\": \"string\", \"enum\": [\"__subagent_types__\"]}, \"context\": {\"type\": \"string\", \"enum\": [\"fresh\", \"fork\"]}, \"thread_id\": {\"type\": \"string\", \"pattern\": \"^thread-[0-9]+$\"}}, \"required\": [\"description\", \"prompt\", \"subagent_type\"], \"additionalProperties\": false}, \"description\": \"要派发的任务；每项各自成子回合，共用同一个批次号。\"}, \"background\": {\"type\": \"boolean\", \"description\": \"run 专用：false 等待全部落定；true 后台运行并立即返回任务编号，默认 false。\"}, \"batch_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"批次编号，取自 run 的返回；wait/list/cancel 可选。\"}, \"task_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"任务编号，取自 run 或 list 的返回。\"}, \"timeout_seconds\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 1800, \"description\": \"wait 专用：等待秒数，默认 300。\"}, \"branch\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 200, \"description\": \"隔离工作树的分支名（apply_worktree/discard_worktree 用，与 task_id 至少给一个）。\"}, \"strategy\": {\"type\": \"string\", \"enum\": [\"checkout\", \"merge\"], \"description\": \"apply_worktree 专用：checkout=直接检出文件（默认）；merge=产生合并提交。\"}, \"cleanup\": {\"type\": \"boolean\", \"description\": \"apply_worktree 专用：应用成功后清理工作树与分支，默认 false。\"}, \"force\": {\"type\": \"boolean\", \"description\": \"discard_worktree 专用：强制丢弃，跳过未处理变更检查。\"}, \"remove_branch\": {\"type\": \"boolean\", \"description\": \"discard_worktree 专用：同时删除本地分支，默认 true。\"}}, \"required\": [\"action\"], \"additionalProperties\": false}",
         "requires_confirmation": false,
         "model_output_is_bounded": false,
         "run_in_subprocess": true,
-        "runner": "subagent_run"
-      },
-      {
-        "name": "subagent_wait",
-        "description": "是什么：等待后台子代理批次或任务落定，再返回任务快照与论坛欠账。怎么做：后台派发后还要接着处理结果时用；前台已等待返回的调用不需要它。怎样做：batch_id 或 task_id 至少给一个；timeout_seconds 默认 300，范围 1-1800；返回与 subagent_list 同形状，超时会多一个 timed_out=true 标记。建议：普通任务建议等待 5 分钟（timeout_seconds=300，默认值），编译类任务建议等待 10 分钟（timeout_seconds=600）；先做手头其他事，再 wait；超时后看返回里已完成的任务，别空转重试。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"batch_id\": {\"type\": \"string\", \"minLength\": 1}, \"task_id\": {\"type\": \"string\", \"minLength\": 1}, \"timeout_seconds\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 1800}}, \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "subagent_wait"
-      },
-      {
-        "name": "subagent_list",
-        "description": "是什么：列出当前会话所有子代理任务、通知与残留隔离目录，包含前台、后台及已完成、失败、取消的任务。怎么做：查看任务与结果，确认待审查的隔离改动。怎样做：无参数返回全部保留期内任务；task_id 查询详情，batch_id 筛选批次；通知读取后清空。建议：已结束任务也可查询，worktrees 同时包含 Git 工作树与本地副本。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"task_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"只返回该任务的详情。\"}, \"batch_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"只返回该批次的任务。\"}}, \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "subagent_list"
-      },
-      {
-        "name": "subagent_cancel",
-        "description": "是什么：取消正在运行的子代理任务。怎么做：任务失控、发现方向错误或不再需要结果时使用；任务已结束则无需调用。怎样做：task_id 与 batch_id 至少给一个，两个都给按交集过滤；返回取消结果，失败含 error.code/message。建议：取消后用 subagent_list 确认状态。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"task_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"任务编号，取自 subagent_run 或 subagent_list 的返回。\"}, \"batch_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"批次编号，取自 subagent_run 的返回。\"}}, \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "subagent_cancel"
-      },
-      {
-        "name": "subagent_apply_worktree",
-        "description": "是什么：审查后把子代理隔离改动写回主工作区。怎么做：任务完成且审查通过后使用。怎样做：task_id 或 branch 至少一个；Git 主树必须干净；无 Git 的本地副本用 task_id 定位并逐文件核对基线，冲突则拒绝；strategy 默认 checkout，merge 仅支持 Git；cleanup=true 回写后清理。建议：先用 subagent_list 查看结果与隔离路径。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"task_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"任务编号，取自 subagent_run 或 subagent_list 的返回。\"}, \"branch\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 200, \"description\": \"隔离工作树的分支名。\"}, \"strategy\": {\"type\": \"string\", \"enum\": [\"checkout\", \"merge\"], \"description\": \"checkout=直接检出文件（默认）；merge=产生合并提交。\"}, \"cleanup\": {\"type\": \"boolean\", \"description\": \"应用成功后清理工作树与分支，默认 false。\"}}, \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "subagent_apply_worktree"
-      },
-      {
-        "name": "subagent_discard_worktree",
-        "description": "是什么：丢弃子代理的隔离工作树及其改动。怎么做：审查后决定不采纳改动、或需要清理残留工作树时使用；要保留改动用 subagent_apply_worktree。怎样做：task_id 或 branch 至少给一个；有未提交文件或未应用提交时默认拒绝，force=true 强制丢弃；remove_branch 默认 true，会删除本地分支。建议：丢弃不可撤销，先 subagent_list 确认目标。",
-        "argument_schema": "{\"type\": \"object\", \"properties\": {\"task_id\": {\"type\": \"string\", \"minLength\": 1, \"description\": \"任务编号，取自 subagent_run 或 subagent_list 的返回。\"}, \"branch\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 200, \"description\": \"隔离工作树的分支名。\"}, \"force\": {\"type\": \"boolean\", \"description\": \"强制丢弃，跳过未处理变更检查。\"}, \"remove_branch\": {\"type\": \"boolean\", \"description\": \"同时删除本地分支，默认 true。\"}}, \"additionalProperties\": false}",
-        "requires_confirmation": false,
-        "model_output_is_bounded": false,
-        "run_in_subprocess": true,
-        "runner": "subagent_discard_worktree"
+        "runner": "subagent"
       }
     ],
     "forum": [
       {
         "name": "forum",
-        "description": "是什么：子代理协作论坛，把一个问题拆成可追踪的 Issue 并挂在 Thread 上。怎么做：需要开协作帖、指派、审单、退回、关单或回读时用；只是查看进度用 subagent_list 的 threads。怎样做：action 取 open_thread|dispatch|finding|review|reject|close|close_thread|assign|read。open_thread 给 title；dispatch 给 thread_id、assignee（task- 开头）、reason、issue_ids（这些单会一并指派，必须属于该 Thread）；shared 工作区必须带 baseline（{head, dirty}，内核在缺省时自动记录），worktree 可空；finding 给 thread_id、title、body、evidence（对象，含 code_location 或 command）；review 给 issue_id、verdict（pass|reject）、checked（逐条对应 Issue 要求）、evidence（字符串数组），只能审 fixed_pending_review，reject 会退回 fixing；reject 给 issue_id 与 resolution（不修/无法复现的依据，直接关单）；close 给 issue_id 与 resolution（关单依据）；close_thread 给 thread_id 与 status（resolved|abandoned）；assign 给 issue_id 与 assignee，可把 fixing 的单改派；read 给 thread_id 或 issue_id（二选一，可选 limit 1-100）读取完整正文与帖子。只有主代理能开 Thread、发 review、reject、指派、关单与结束 Thread；执行方只能请求关闭或提 wontfix。建议：先 subagent_list 看未关 Issue，再决定复用空闲子代理还是新开一个；closed 前必须有一条 verdict=pass 且 checked 覆盖全部要求的 review。",
+        "description": "是什么：子代理协作论坛，把一个问题拆成可追踪的 Issue 并挂在 Thread 上。怎么做：需要开协作帖、指派、审单、退回、关单或回读时用；只是查看进度用 subagent(action=\"list\") 返回的 threads。怎样做：action 取 open_thread|dispatch|finding|review|reject|close|close_thread|assign|read。open_thread 给 title；dispatch 给 thread_id、assignee（task- 开头）、reason、issue_ids（这些单会一并指派，必须属于该 Thread）；shared 工作区必须带 baseline（{head, dirty}，内核在缺省时自动记录），worktree 可空；finding 给 thread_id、title、body、evidence（对象，含 code_location 或 command）；review 给 issue_id、verdict（pass|reject）、checked（逐条对应 Issue 要求）、evidence（字符串数组），只能审 fixed_pending_review，reject 会退回 fixing；reject 给 issue_id 与 resolution（不修/无法复现的依据，直接关单）；close 给 issue_id 与 resolution（关单依据）；close_thread 给 thread_id 与 status（resolved|abandoned）；assign 给 issue_id 与 assignee，可把 fixing 的单改派；read 给 thread_id 或 issue_id（二选一，可选 limit 1-100）读取完整正文与帖子。只有主代理能开 Thread、发 review、reject、指派、关单与结束 Thread；执行方只能请求关闭或提 wontfix。建议：先 subagent(action=\"list\") 看未关 Issue，再决定复用空闲子代理还是新开一个；closed 前必须有一条 verdict=pass 且 checked 覆盖全部要求的 review。",
         "argument_schema": "{\"type\": \"object\", \"properties\": {\"action\": {\"type\": \"string\", \"enum\": [\"open_thread\", \"dispatch\", \"finding\", \"review\", \"reject\", \"close\", \"close_thread\", \"assign\", \"read\"]}, \"thread_id\": {\"type\": \"string\", \"minLength\": 1}, \"title\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 80}, \"body\": {\"type\": \"string\", \"minLength\": 1}, \"severity\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 3}, \"evidence\": {}, \"assignee\": {\"type\": \"string\", \"minLength\": 1}, \"reason\": {\"type\": \"string\", \"minLength\": 1}, \"issue_ids\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"minLength\": 1}}, \"issue_id\": {\"type\": \"string\", \"minLength\": 1}, \"verdict\": {\"type\": \"string\", \"enum\": [\"pass\", \"reject\"]}, \"checked\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"minLength\": 1}}, \"resolution\": {\"type\": \"string\", \"minLength\": 1}, \"status\": {\"type\": \"string\", \"enum\": [\"resolved\", \"abandoned\"]}, \"limit\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100}, \"baseline\": {\"type\": \"object\", \"properties\": {\"head\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 128}, \"dirty\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"head\"], \"additionalProperties\": false}}, \"required\": [\"action\"], \"additionalProperties\": false}",
         "requires_confirmation": false,
         "model_output_is_bounded": false,

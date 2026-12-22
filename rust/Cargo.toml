@@ -71,6 +71,8 @@ unicode-width = "0.2"
 # 搜索工具：与随包 Go 扩展（native/ocsearch）同一套语义——ripgrep 用的正则引擎，
 # 以及 ripgrep 的遍历与 .gitignore/.ignore 剪枝（ocsearch 注释里就对齐 ignore crate）。
 regex = "1"
+# 脱敏 gitleaks 关键词预过滤：一次多模式扫描替代「每条规则各自全文 contains」。
+aho-corasick = "1"
 ignore = "0.4"
 # 网页正文提取：HTML5 容错解析（html5ever 系），比正则去标签更能应对真实站点的畸形标签。
 scraper = "0.20"

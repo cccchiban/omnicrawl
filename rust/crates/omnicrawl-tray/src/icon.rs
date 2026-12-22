@@ -4,12 +4,17 @@
 //! 把 `assets/omnicrawl.ico` 内嵌进二进制（而不是放在载荷目录旁边——`build-host.mjs`
 //! 只复制可执行文件），运行时按 `SM_CXSMICON` 挑出最贴近任务栏实际尺寸的那一帧。
 //!
+//! 这份 ICO 与桌面端托盘图标是同一份像素（`desktop/assets/omnicrawl.ico`，由
+//! `desktop/src/tray/icon.rs` 绘制）：桌面端运行时任务栏显示桌面端自绘的图标，桌面端退出后
+//! 后台托盘接手同一枚图标，用户看到的是同一个 logo 无缝留守。改图标时先更新桌面端那份，
+//! 再运行 `assets/make_tray_icon.py` 同步到这里。
+//!
 //! 拿不到可用帧或建图标失败时回落到系统图标：托盘没有终端可回显，装饰性的失败不该
 //! 让后台起不来。
 
 use crate::ffi;
 
-/// 图标字节：9 帧、32 位 DIB、带 alpha（见 `assets/make_tray_icon.py`）。
+/// 图标字节：9 帧、32 位 DIB、带 alpha（与桌面端 `desktop/assets/omnicrawl.ico` 逐字节一致）。
 const ICO: &[u8] = include_bytes!("../assets/omnicrawl.ico");
 
 /// `ICONDIR` 的头部长度，之后每帧一条 16 字节的目录项。
@@ -147,12 +152,19 @@ fn version(frame: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
-    /// 自带 ICO 的目录：形状与顺序是生成脚本的产物，这里钉住它，改动脚本后能立刻发现。
+    /// 自带 ICO 的目录：与桌面端 `desktop/assets/omnicrawl.ico` 逐字节一致（9 档尺寸）。
     #[test]
     fn the_bundled_icon_lists_every_dpi_size() {
         let count = u16::from_le_bytes([ICO[4], ICO[5]]);
-        assert_eq!(count as usize, 7, "帧数变了，检查 make_tray_icon.py 的 SIZES");
+        assert_eq!(count as usize, 9, "帧数变了，检查桌面端 --icon-ico 的尺寸表");
         assert_eq!(&ICO[..4], &[0, 0, 1, 0], "应当是以图标开头的合法 ICO");
+    }
+
+    #[test]
+    fn the_bundled_icon_matches_the_desktop_tray_icon() {
+        // 桌面端与后台托盘共用同一个 logo：桌面端资源更新后这里必须同步。
+        let desktop = include_bytes!("../../../../desktop/assets/omnicrawl.ico");
+        assert_eq!(ICO, desktop, "托盘图标应与桌面端 desktop/assets/omnicrawl.ico 一致");
     }
 
     #[test]
@@ -179,15 +191,20 @@ mod tests {
 
     #[test]
     fn a_size_beyond_the_largest_frame_takes_the_largest() {
-        // 200% 缩放下 SM_CXSMICON 可能超过 64：这时只能取最大的那一帧。
-        let target = frame(96).expect("总要有一帧");
-        assert_eq!(target.length, frame_with_side(64).length);
+        // 极大缩放下 SM_CXSMICON 超过最大帧（256）时只能取最大的那一帧。
+        let target = frame(512).expect("总要有一帧");
+        assert_eq!(target.length, frame_with_side(256).length);
     }
 
     fn frame_with_side(side: u16) -> Frame {
         let mut offset = HEADER;
         for _ in 0..u16::from_le_bytes([ICO[4], ICO[5]]) {
-            if ICO[offset] as u16 == side {
+            // 目录里的宽高是字节：0 表示 256。
+            let entry_side = match ICO[offset] {
+                0 => 256u16,
+                value => value as u16,
+            };
+            if entry_side == side {
                 let length =
                     u32::from_le_bytes(ICO[offset + 8..offset + 12].try_into().unwrap()) as usize;
                 let start =

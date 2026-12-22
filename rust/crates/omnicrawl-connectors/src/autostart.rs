@@ -30,7 +30,6 @@
 //! - **自定义平台**：宿主给出的非 Telegram / 非飞书平台没有已知的凭证来源，按「已配置」处理。
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -51,211 +50,10 @@ use crate::mqtt::config::{check_config as check_mqtt_config, load_mqtt_config};
 use crate::qqbot::config::load_qqbot_config;
 use crate::telegram::config::load_telegram_config;
 
-/// 默认自动启动；设置为 0/false/no/off 可在需要单独运行连接器或排障时关闭。
-pub const AUTO_START_ENV: &str = "OMNICRAWL_AUTO_START_CONNECTORS";
-/// 关闭自动启动的取值（大小写不敏感，去首尾空白）。
-pub const DISABLED_VALUES: [&str; 5] = ["0", "false", "no", "off", "disabled"];
-/// 显式开启自动启动的取值。
-pub const ENABLED_VALUES: [&str; 5] = ["1", "true", "yes", "on", "enabled"];
-/// 子进程已被要求自行退出时，等待其监督线程收尾的上限（秒）。
-pub const WATCHER_JOIN_TIMEOUT_SECONDS: f64 = 5.0;
-/// 连接器子进程运行日志目录名（用户配置目录下，跨工作区共享）。
-pub const CONNECTOR_LOG_DIRNAME: &str = "logs";
-/// Telegram 平台的显示名（与 Python 一致，同时是单例锁与日志文件名的一部分）。
-pub const TELEGRAM_PLATFORM: &str = "Telegram";
-/// 飞书平台的显示名。
-pub const FEISHU_PLATFORM: &str = "飞书";
-/// QQ 机器人平台的显示名。
-pub const QQ_PLATFORM: &str = "QQ";
-/// MQTT 自动化回路的显示名（不是聊天平台：遥测进、动作出）。
-pub const MQTT_PLATFORM: &str = "MQTT";
-/// 缺省子命令：`<当前可执行文件> connector telegram|feishu`。
-pub const CONNECTOR_SUBCOMMAND: &str = "connector";
-/// 监督线程观察子进程退出的轮询间隔（秒）。
-pub const WATCH_POLL_SECONDS: f64 = 0.05;
+mod process;
 
-/// 一个可由子进程启动的消息平台连接器。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectorSpec {
-    pub name: String,
-    pub program: PathBuf,
-    pub args: Vec<String>,
-}
+pub use process::*;
 
-impl ConnectorSpec {
-    pub fn new(name: impl Into<String>, program: impl Into<PathBuf>, args: Vec<String>) -> Self {
-        Self {
-            name: name.into(),
-            program: program.into(),
-            args,
-        }
-    }
-
-    /// 完整命令行（程序名 + 参数），供诊断与对照数据集使用。
-    pub fn command_line(&self) -> Vec<String> {
-        let mut parts = vec![self.program.to_string_lossy().to_string()];
-        parts.extend(self.args.iter().cloned());
-        parts
-    }
-}
-
-/// 缺省的四个平台：Telegram、飞书、QQ 与 MQTT，都走「当前可执行文件 + `connector <平台>`」。
-///
-/// MQTT 是唯一非聊天平台：它的「已配置」判定看 `[mqtt]` 是否自洽（broker、主题、动作表、规则），
-/// 而不是看有没有平台凭据。
-pub fn default_connector_specs(program: impl Into<PathBuf>) -> Vec<ConnectorSpec> {
-    let program = program.into();
-    vec![
-        ConnectorSpec::new(
-            TELEGRAM_PLATFORM,
-            program.clone(),
-            vec![CONNECTOR_SUBCOMMAND.to_string(), "telegram".to_string()],
-        ),
-        ConnectorSpec::new(
-            FEISHU_PLATFORM,
-            program.clone(),
-            vec![CONNECTOR_SUBCOMMAND.to_string(), "feishu".to_string()],
-        ),
-        ConnectorSpec::new(
-            QQ_PLATFORM,
-            program.clone(),
-            vec![CONNECTOR_SUBCOMMAND.to_string(), "qqbot".to_string()],
-        ),
-        ConnectorSpec::new(
-            MQTT_PLATFORM,
-            program,
-            vec![CONNECTOR_SUBCOMMAND.to_string(), "mqtt".to_string()],
-        ),
-    ]
-}
-
-/// 子进程输出目标（对映 Python 的 `DEVNULL` / 追加文件 / `subprocess.STDOUT`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OutputTarget {
-    /// 丢弃（`DEVNULL`）。
-    Null,
-    /// 追加到日志文件（`open(path, "ab")`）。
-    Append(PathBuf),
-    /// 并入子进程的 stdout（`subprocess.STDOUT`）。
-    MergeIntoStdout,
-}
-
-/// 一次子进程启动请求：把 Python 传给 `Popen` 的实参摊平成可对照的数据。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpawnRequest {
-    pub program: PathBuf,
-    pub args: Vec<String>,
-    pub cwd: PathBuf,
-    pub env: Vec<(String, String)>,
-    pub stdin_null: bool,
-    pub stdout: OutputTarget,
-    pub stderr: OutputTarget,
-    /// Windows 的 `CREATE_NEW_PROCESS_GROUP`；Unix 用独立进程组（`start_new_session`）。
-    pub new_process_group: bool,
-    /// 日志文件路径（`capture_logs` 时有值），便于诊断与对照。
-    pub log_path: Option<PathBuf>,
-}
-
-impl SpawnRequest {
-    pub fn command_line(&self) -> Vec<String> {
-        let mut parts = vec![self.program.to_string_lossy().to_string()];
-        parts.extend(self.args.iter().cloned());
-        parts
-    }
-
-    pub fn env_value(&self, name: &str) -> Option<&str> {
-        self.env
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
-    }
-}
-
-/// 子进程启动器：真实实现走 `std::process`，测试替身记录请求而不真的起进程。
-pub trait ProcessSpawner: Send + Sync {
-    fn spawn(&self, request: &SpawnRequest) -> std::io::Result<Box<dyn ManagedProcess>>;
-}
-
-/// 真实的子进程启动器。
-pub struct StdProcessSpawner;
-
-impl ProcessSpawner for StdProcessSpawner {
-    fn spawn(&self, request: &SpawnRequest) -> std::io::Result<Box<dyn ManagedProcess>> {
-        let mut command = Command::new(&request.program);
-        command
-            .args(&request.args)
-            .current_dir(&request.cwd)
-            // Python 传的是完整环境副本，因此这里清空再灌入请求里的那份。
-            .env_clear()
-            .envs(request.env.iter().cloned());
-        command.stdin(if request.stdin_null {
-            Stdio::null()
-        } else {
-            Stdio::inherit()
-        });
-        let (stdout, stderr) = stdio_pair(&request.stdout, &request.stderr)?;
-        command.stdout(stdout);
-        command.stderr(stderr);
-        if request.new_process_group {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-
-                // Windows 没有 Unix 的 session / process group 语义；Job Object 负责递归回收，
-                // CREATE_NEW_PROCESS_GROUP 作为兼容性兜底。
-                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-                command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-
-                // 让 Unix 的 killpg 只作用于当前连接器及其后代，不误伤宿主。
-                command.process_group(0);
-            }
-        }
-        let child = command.spawn()?;
-        Ok(Box::new(child) as Box<dyn ManagedProcess>)
-    }
-}
-
-/// 打开（必要时创建）追加写的日志文件。
-fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-}
-
-/// 把一对输出目标摊成 `Stdio`。
-///
-/// `MergeIntoStdout` 对映 Python 的 `subprocess.STDOUT`：并入**子进程自己的 stdout**，因此
-/// stderr 复用 stdout 已经打开的那个日志文件（复制一个句柄），而不是继承父进程的 stderr。
-fn stdio_pair(stdout: &OutputTarget, stderr: &OutputTarget) -> std::io::Result<(Stdio, Stdio)> {
-    let (out, out_file) = match stdout {
-        OutputTarget::Null => (Stdio::null(), None),
-        OutputTarget::Append(path) => {
-            let file = open_append(path)?;
-            (Stdio::from(file.try_clone()?), Some(file))
-        }
-        OutputTarget::MergeIntoStdout => (Stdio::inherit(), None),
-    };
-    let err = match stderr {
-        OutputTarget::Null => Stdio::null(),
-        OutputTarget::Append(path) => Stdio::from(open_append(path)?),
-        OutputTarget::MergeIntoStdout => match out_file {
-            Some(file) => Stdio::from(file),
-            None => match stdout {
-                OutputTarget::Null => Stdio::null(),
-                _ => Stdio::inherit(),
-            },
-        },
-    };
-    Ok((out, err))
-}
 
 /// 监督器构造参数（Python 侧的关键字参数面 + 宿主注入点）。
 pub struct ConnectorManagerOptions {
@@ -319,6 +117,27 @@ impl ConnectorManagerOptions {
     }
 }
 
+/// 一轮巡检（[`ConnectorProcessManager::reconcile`]）的结果。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// 本轮新拉起（或退出后重新拉起）的平台。
+    pub started: Vec<String>,
+    /// 单例锁被其它宿主占用、本轮静默跳过的平台。
+    pub skipped: Vec<String>,
+    /// 启动异常的平台与诊断文案。
+    pub failed: Vec<(String, String)>,
+}
+
+/// 单个平台一次启动尝试的结果。
+enum StartOutcome {
+    /// 已拉起并登记到监督器。
+    Started,
+    /// 单例锁被其它实例占用，本次未拉起。
+    Skipped,
+    /// 监督器已进入关闭流程，本次未拉起。
+    Closed,
+}
+
 /// 管理宿主自动拉起的连接器子进程。
 ///
 /// 该类不负责连接器内部的网络通信，也不创建连接器 Agent。配置探测和子进程启动失败均降级为
@@ -357,6 +176,15 @@ struct ManagerState {
 struct ManagerHandle {
     state: Arc<Mutex<ManagerState>>,
     diagnostics: Arc<Mutex<Vec<String>>>,
+}
+
+/// 监督记录里的子进程是否仍在运行。
+fn entry_is_running(shared: &Arc<EntryShared>) -> bool {
+    let mut process = shared
+        .process
+        .lock()
+        .unwrap_or_else(|item| item.into_inner());
+    matches!(process.state(), ProcessState::Running)
 }
 
 /// 释放连接器持有的平台单例锁；未持有时是空操作。
@@ -439,6 +267,16 @@ impl ConnectorProcessManager {
             .collect()
     }
 
+    /// 当前仍由本监督器持有、进程还活着的平台名称。
+    pub fn live_connectors(&self) -> Vec<String> {
+        self.lock_state()
+            .processes
+            .iter()
+            .filter(|entry| entry_is_running(&entry.shared))
+            .map(|entry| entry.shared.name.clone())
+            .collect()
+    }
+
     /// 子进程 stdout/stderr 是否重定向到用户日志目录的开关。
     pub fn capture_logs(&self) -> bool {
         self.options.capture_logs
@@ -450,6 +288,16 @@ impl ConnectorProcessManager {
             .lock()
             .unwrap_or_else(|item| item.into_inner())
             .clone()
+    }
+
+    /// 取走并清空已收集的诊断文案（后台巡检按轮消费，避免长期运行无限堆积）。
+    pub fn take_diagnostics(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .diagnostics
+                .lock()
+                .unwrap_or_else(|item| item.into_inner()),
+        )
     }
 
     /// 探测配置并启动已配置的平台，返回成功启动的平台名称。
@@ -468,7 +316,7 @@ impl ConnectorProcessManager {
             if !configured {
                 continue;
             }
-            if let Err(error) = self.start_one(&spec) {
+            if let Err(error) = self.start_one(&spec, true) {
                 self.record(format!(
                     "{} 连接器自动启动异常，TUI 将继续运行：{}",
                     spec.name,
@@ -477,6 +325,82 @@ impl ConnectorProcessManager {
             }
         }
         self.started_connectors()
+    }
+
+    /// 一轮巡检：清理已退出的连接器记录，并为每个已配置但当前没有活实例的平台补起连接器。
+    ///
+    /// 与 [`start`](Self::start) 的差别：
+    ///
+    /// - 可重复调用：仍活着的平台不会重复拉起；
+    /// - 单例锁被其它宿主占用时视为「已有实例」，静默跳过（记入
+    ///   [`ReconcileReport::skipped`]），不写诊断——对方退出后的下一轮巡检会自动接管；
+    /// - 已退出的子进程会先回收记录（连同监督线程与单例锁），因此崩溃后也能重新拉起。
+    pub fn reconcile(&self) -> ReconcileReport {
+        let mut report = ReconcileReport::default();
+        if self.lock_state().closed {
+            return report;
+        }
+        self.prune_exited();
+        for (spec, configured) in self.configured_connectors() {
+            if !configured {
+                continue;
+            }
+            let live = self
+                .lock_state()
+                .processes
+                .iter()
+                .any(|entry| entry.shared.name == spec.name);
+            if live {
+                continue;
+            }
+            match self.start_one(&spec, false) {
+                Ok(StartOutcome::Started) => report.started.push(spec.name.clone()),
+                Ok(StartOutcome::Skipped) => report.skipped.push(spec.name.clone()),
+                Ok(StartOutcome::Closed) => {}
+                Err(error) => {
+                    let message = format!(
+                        "{} 连接器自动启动异常，TUI 将继续运行：{}",
+                        spec.name,
+                        safe_error_text(&error)
+                    );
+                    self.record(message.clone());
+                    report.failed.push((spec.name.clone(), message));
+                }
+            }
+        }
+        report
+    }
+
+    /// 移除已退出的连接器记录，并等它们的监督线程收尾（释放单例锁、关闭 Job 句柄）。
+    fn prune_exited(&self) {
+        let mut watchers: Vec<(String, JoinHandle<()>)> = Vec::new();
+        {
+            let mut state = self.lock_state();
+            let processes = std::mem::take(&mut state.processes);
+            let mut keep = Vec::with_capacity(processes.len());
+            for entry in processes {
+                let Entry { shared, watcher } = entry;
+                if entry_is_running(&shared) {
+                    keep.push(Entry { shared, watcher });
+                    continue;
+                }
+                match watcher {
+                    Some(watcher) => watchers.push((shared.name.clone(), watcher)),
+                    None => {
+                        // 正常不会走到这里（关闭流程会先取走 watcher）；保险起见直接放锁。
+                        release_instance_lock(&shared);
+                    }
+                }
+            }
+            state.processes = keep;
+        }
+        for (name, watcher) in watchers {
+            if watcher.join().is_err() {
+                self.record(format!(
+                    "{name} 连接器监督线程未在 {WATCHER_JOIN_TIMEOUT_SECONDS:.1} 秒内退出。"
+                ));
+            }
+        }
     }
 
     /// 终止全部连接器进程及其子进程，并等待监督线程退出。
@@ -539,32 +463,40 @@ impl ConnectorProcessManager {
     /// 启动前先获取该平台的跨进程单例锁：若另一个宿主已经在运行并持有该平台（例如并存的
     /// 另一个 TUI），直接跳过，避免同一平台出现多个长连接子进程。取到的锁不会在这里释放，
     /// 而是随连接器子进程一起交出去，由监督记录持有到子进程退出。
-    fn start_one(&self, spec: &ConnectorSpec) -> Result<(), String> {
+    fn start_one(&self, spec: &ConnectorSpec, announce_busy: bool) -> Result<StartOutcome, String> {
         if self.lock_state().closed {
             // 监督器已进入关闭流程，不启动新进程。
-            return Ok(());
+            return Ok(StartOutcome::Closed);
         }
 
         // 单例锁失败（已有实例或获取超时）按「该平台已在运行」处理，跳过本次启动；这是
-        // 多进程并存时的预期行为，不作为异常上报。
+        // 多进程并存时的预期行为，不作为异常上报。后台巡检（announce_busy = false）时
+        // 不写诊断，避免外部宿主仍在运行时每轮刷同一条提示。
         let mut instance_lock = ConnectorInstanceLock::at(&spec.name, self.lock_path(&spec.name));
         if !instance_lock.try_acquire() {
-            self.record(format!(
-                "连接器 {} 已有实例在运行，跳过本次自动启动。",
-                spec.name
-            ));
-            return Ok(());
+            if announce_busy {
+                self.record(format!(
+                    "连接器 {} 已有实例在运行，跳过本次自动启动。",
+                    spec.name
+                ));
+            }
+            return Ok(StartOutcome::Skipped);
         }
 
         // 锁要覆盖连接器整个运行期：交给 EntryShared 持有，等子进程退出或被回收时再释放。
-        self.spawn_and_register(spec, instance_lock)
+        if self.spawn_and_register(spec, instance_lock)? {
+            Ok(StartOutcome::Started)
+        } else {
+            Ok(StartOutcome::Closed)
+        }
     }
 
+    /// 启动子进程并登记；返回 `false` 表示启动期间监督器已关闭、进程已被当场回收。
     fn spawn_and_register(
         &self,
         spec: &ConnectorSpec,
         instance_lock: ConnectorInstanceLock,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut log_path: Option<PathBuf> = None;
         let mut stdout = OutputTarget::Null;
         let mut stderr = OutputTarget::Null;
@@ -630,7 +562,7 @@ impl ConnectorProcessManager {
             terminate_process_tree(&mut **guard, job_handle, true);
             // 进程已回收，平台单例必须一并放掉，否则会成为粘滞锁挡住下次启动。
             release_instance_lock(&shared);
-            return Ok(());
+            return Ok(false);
         }
 
         let handle = ManagerHandle {
@@ -650,7 +582,7 @@ impl ConnectorProcessManager {
                     shared,
                     watcher: Some(watcher),
                 });
-                Ok(())
+                Ok(true)
             }
             Err(error) => {
                 drop(state);

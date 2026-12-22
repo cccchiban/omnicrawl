@@ -186,10 +186,12 @@ omnicrawl-host connector mqtt     # 或 omnicrawl connector mqtt
 默认白名单（只读 + 记忆 + 联网检索）：
 
 ```
-read, read_image,
-memory_search, memory_read, memory_expand_related, memory_write,
+read_image, memory,
 worklog.search, worklog.read, web_search, fetcher
 ```
+
+`read` 工具已移除（读文件改由 `bash`/`powershell` 承担），无人值守默认白名单**不会**自动放开 shell；
+确需读取工作区文件时请在 `[mqtt] tools` 显式加入 `bash` 或 `powershell`。
 
 **没有** shell、文件写入、桌面控制、子代理与配置改写：这些在无人值守下没有安全的失败模式。
 `worklog.search` 与 `worklog.read` 只提供工作日志搜索和读取。显式配置 `worklog` 会同时开放写入和删除。

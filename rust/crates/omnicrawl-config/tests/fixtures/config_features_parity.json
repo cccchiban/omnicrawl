@@ -216,7 +216,7 @@
   "tools_validate": [
     {
       "name": "list",
-      "error": "tools 配置不支持工具：list。可用：read, read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit。"
+      "error": "tools 配置不支持工具：list。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。"
     },
     {
       "name": " powershell ",
@@ -224,35 +224,58 @@
     },
     {
       "name": "memory_search",
-      "expected": "memory_search"
+      "expected": "memory"
     },
     {
       "name": "project_memory_search",
-      "expected": "memory_search"
+      "expected": "memory"
     },
     {
       "name": "user_memory_write",
-      "expected": "memory_write"
+      "expected": "memory"
     },
     {
       "name": "session_memory_expand_related",
-      "expected": "memory_expand_related"
+      "expected": "memory"
     },
     {
       "name": "bogus",
-      "error": "tools 配置不支持工具：bogus。可用：read, read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit。"
+      "error": "tools 配置不支持工具：bogus。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。"
     },
     {
       "name": "project_bogus",
-      "error": "tools 配置不支持工具：project_bogus。可用：read, read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit。"
+      "error": "tools 配置不支持工具：project_bogus。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。"
     },
     {
       "name": "",
-      "error": "tools 配置不支持工具：。可用：read, read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit。"
+      "error": "tools 配置不支持工具：。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。"
+    },
+    {
+      "name": "subagent",
+      "expected": "subagent"
+    },
+    {
+      "name": "subagent_run",
+      "error": "tools 配置不支持工具：subagent_run。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。"
+    },
+    {
+      "name": "subagent_apply_worktree",
+      "error": "tools 配置不支持工具：subagent_apply_worktree。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。"
+    },
+    {
+      "name": "memory_delete",
+      "expected": "memory"
+    },
+    {
+      "name": "read",
+      "error": "tools 配置不支持工具：read。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。"
+    },
+    {
+      "name": "forum",
+      "expected": "forum"
     }
   ],
   "tools_keys": [
-    "read",
     "read_image",
     "web_search",
     "fetcher",
@@ -269,22 +292,13 @@
     "windows_input",
     "windows_clipboard",
     "windows_screenshot",
-    "subagent_run",
-    "subagent_list",
-    "subagent_cancel",
-    "subagent_apply_worktree",
-    "subagent_discard_worktree",
+    "subagent",
     "forum",
     "update_todos",
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
-    "memory_delete",
+    "memory",
     "config_edit"
   ],
   "tools_defaults": {
-    "read": true,
     "read_image": true,
     "web_search": true,
     "fetcher": true,
@@ -301,24 +315,15 @@
     "windows_input": true,
     "windows_clipboard": true,
     "windows_screenshot": true,
-    "subagent_run": true,
-    "subagent_list": true,
-    "subagent_cancel": true,
-    "subagent_apply_worktree": true,
-    "subagent_discard_worktree": true,
+    "subagent": true,
     "forum": true,
     "update_todos": true,
-    "memory_search": true,
-    "memory_read": true,
-    "memory_expand_related": true,
-    "memory_write": true,
-    "memory_delete": true,
+    "memory": true,
     "config_edit": true
   },
   "tools_load": [
     {
       "switches": {
-        "read": true,
         "read_image": true,
         "web_search": true,
         "fetcher": true,
@@ -335,18 +340,10 @@
         "windows_input": true,
         "windows_clipboard": true,
         "windows_screenshot": true,
-        "subagent_run": true,
-        "subagent_list": true,
-        "subagent_cancel": true,
-        "subagent_apply_worktree": true,
-        "subagent_discard_worktree": true,
+        "subagent": true,
         "forum": true,
         "update_todos": true,
-        "memory_search": true,
-        "memory_read": true,
-        "memory_expand_related": true,
-        "memory_write": true,
-        "memory_delete": true,
+        "memory": true,
         "config_edit": true
       },
       "disabled": [
@@ -357,7 +354,6 @@
     },
     {
       "switches": {
-        "read": true,
         "read_image": true,
         "web_search": true,
         "fetcher": true,
@@ -374,18 +370,10 @@
         "windows_input": true,
         "windows_clipboard": true,
         "windows_screenshot": true,
-        "subagent_run": true,
-        "subagent_list": true,
-        "subagent_cancel": true,
-        "subagent_apply_worktree": true,
-        "subagent_discard_worktree": true,
+        "subagent": true,
         "forum": true,
         "update_todos": true,
-        "memory_search": true,
-        "memory_read": true,
-        "memory_expand_related": true,
-        "memory_write": true,
-        "memory_delete": true,
+        "memory": true,
         "config_edit": true
       },
       "disabled": [
@@ -402,7 +390,6 @@
     },
     {
       "switches": {
-        "read": true,
         "read_image": true,
         "web_search": true,
         "fetcher": true,
@@ -419,23 +406,14 @@
         "windows_input": true,
         "windows_clipboard": true,
         "windows_screenshot": true,
-        "subagent_run": true,
-        "subagent_list": true,
-        "subagent_cancel": true,
-        "subagent_apply_worktree": true,
-        "subagent_discard_worktree": true,
+        "subagent": true,
         "forum": true,
         "update_todos": true,
-        "memory_search": false,
-        "memory_read": true,
-        "memory_expand_related": true,
-        "memory_write": false,
-        "memory_delete": true,
+        "memory": false,
         "config_edit": true
       },
       "disabled": [
-        "memory_search",
-        "memory_write",
+        "memory",
         "powershell"
       ],
       "name": "旧记忆开关名",
@@ -456,7 +434,7 @@
       }
     },
     {
-      "error": "tools 配置不支持工具：bogus。可用：read, read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit。",
+      "error": "tools 配置不支持工具：bogus。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。",
       "name": "非法工具名",
       "config": {
         "tools": {
@@ -470,6 +448,146 @@
       "config": {
         "tools": []
       }
+    },
+    {
+      "name": "旧 subagent 拆分键",
+      "config": {
+        "tools": {
+          "subagent_run": false,
+          "subagent_apply_worktree": false
+        }
+      },
+      "switches": {
+        "read_image": true,
+        "web_search": true,
+        "fetcher": true,
+        "image_gen": true,
+        "tts_synthesize": true,
+        "Edit_file": true,
+        "write_file": true,
+        "bash": true,
+        "powershell": false,
+        "monitor": true,
+        "recall_session_evidence": true,
+        "windows_window": true,
+        "windows_control": true,
+        "windows_input": true,
+        "windows_clipboard": true,
+        "windows_screenshot": true,
+        "subagent": false,
+        "forum": true,
+        "update_todos": true,
+        "memory": true,
+        "config_edit": true
+      },
+      "disabled": [
+        "powershell",
+        "subagent"
+      ]
+    },
+    {
+      "name": "旧 read 开关不再注册",
+      "config": {
+        "tools": {
+          "read": false
+        }
+      },
+      "switches": {
+        "read_image": true,
+        "web_search": true,
+        "fetcher": true,
+        "image_gen": true,
+        "tts_synthesize": true,
+        "Edit_file": true,
+        "write_file": true,
+        "bash": true,
+        "powershell": false,
+        "monitor": true,
+        "recall_session_evidence": true,
+        "windows_window": true,
+        "windows_control": true,
+        "windows_input": true,
+        "windows_clipboard": true,
+        "windows_screenshot": true,
+        "subagent": true,
+        "forum": true,
+        "update_todos": true,
+        "memory": true,
+        "config_edit": true
+      },
+      "disabled": [
+        "powershell"
+      ]
+    },
+    {
+      "name": "当前 subagent 开关",
+      "config": {
+        "tools": {
+          "subagent": false
+        }
+      },
+      "switches": {
+        "read_image": true,
+        "web_search": true,
+        "fetcher": true,
+        "image_gen": true,
+        "tts_synthesize": true,
+        "Edit_file": true,
+        "write_file": true,
+        "bash": true,
+        "powershell": false,
+        "monitor": true,
+        "recall_session_evidence": true,
+        "windows_window": true,
+        "windows_control": true,
+        "windows_input": true,
+        "windows_clipboard": true,
+        "windows_screenshot": true,
+        "subagent": false,
+        "forum": true,
+        "update_todos": true,
+        "memory": true,
+        "config_edit": true
+      },
+      "disabled": [
+        "powershell",
+        "subagent"
+      ]
+    },
+    {
+      "name": "当前 memory 开关",
+      "config": {
+        "tools": {
+          "memory": false
+        }
+      },
+      "switches": {
+        "read_image": true,
+        "web_search": true,
+        "fetcher": true,
+        "image_gen": true,
+        "tts_synthesize": true,
+        "Edit_file": true,
+        "write_file": true,
+        "bash": true,
+        "powershell": false,
+        "monitor": true,
+        "recall_session_evidence": true,
+        "windows_window": true,
+        "windows_control": true,
+        "windows_input": true,
+        "windows_clipboard": true,
+        "windows_screenshot": true,
+        "subagent": true,
+        "forum": true,
+        "update_todos": true,
+        "memory": false,
+        "config_edit": true
+      },
+      "disabled": [
+        "memory",
+        "powershell"
+      ]
     }
   ],
   "tools_save": [
@@ -481,7 +599,7 @@
       }
     },
     {
-      "text": "[tools]\npowershell = true\nmemory_read = false\n",
+      "text": "[tools]\npowershell = true\nmemory = false\n",
       "name": "批量开关",
       "switches": {
         "powershell": true,
@@ -489,14 +607,14 @@
       }
     },
     {
-      "text": "[tools]\nmemory_search = false\n",
+      "text": "[tools]\nmemory = false\n",
       "name": "旧名归一化",
       "switches": {
         "project_memory_search": false
       }
     },
     {
-      "error": "tools 配置不支持工具：bogus。可用：read, read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit。",
+      "error": "tools 配置不支持工具：bogus。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。",
       "text_after": "[tools]\nlist = true\n",
       "name": "非法名不写盘",
       "switches": {
@@ -509,8 +627,31 @@
       "switches": {
         "list": false
       },
-      "error": "tools 配置不支持工具：list。可用：read, read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent_run, subagent_list, subagent_cancel, subagent_apply_worktree, subagent_discard_worktree, forum, update_todos, memory_search, memory_read, memory_expand_related, memory_write, memory_delete, config_edit。",
+      "error": "tools 配置不支持工具：list。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。",
       "text_after": "[tools]\nlist = true\n"
+    },
+    {
+      "name": "旧 subagent 拆分键写回",
+      "switches": {
+        "subagent_run": false
+      },
+      "text": "[tools]\nsubagent = false\n"
+    },
+    {
+      "name": "拒绝写入已移除 read",
+      "switches": {
+        "read": false
+      },
+      "error": "tools 配置不支持工具：read。可用：read_image, web_search, fetcher, image_gen, tts_synthesize, Edit_file, write_file, bash, powershell, monitor, recall_session_evidence, windows_window, windows_control, windows_input, windows_clipboard, windows_screenshot, subagent, forum, update_todos, memory, config_edit。",
+      "text_after": "[tools]\nlist = true\n"
+    },
+    {
+      "name": "清理旧记忆与旧拆分键",
+      "switches": {
+        "subagent_apply_worktree": false,
+        "project_memory_search": true
+      },
+      "text": "[tools]\nsubagent = false\nmemory = true\n"
     }
   ],
   "context_compaction": [

@@ -639,7 +639,7 @@ user_memory_search/read/expand_related/write
 | 项 | 取值 |
 |---|---|
 | 会话根 | `~/.OmniCrawl/dream_sessions`（独立，不写用户会话，`/sessions` 里翻不到） |
-| 工具白名单 | `memory_search` / `memory_read` / `memory_expand_related` / `memory_write` / `memory_delete` / `update_todos` |
+| 工具白名单 | `memory`（`action` 覆盖 search / read / expand_related / write / delete）/ `update_todos` |
 | 审批 | 固定自动审查；等人工确认上限压到 5 秒，等不到即拒绝；托管提问不启用 |
 | 步数上限 | 24 |
 | 单次清单条数 | 80（超出的留给下一次，本轮明确跳过） |

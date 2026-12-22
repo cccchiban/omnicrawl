@@ -35,14 +35,11 @@ pub const SESSION_MODE_PER_TRIGGER: &str = "per_trigger";
 pub const SESSION_MODE_KEYED: &str = "keyed";
 pub const SESSION_MODES: [&str; 2] = [SESSION_MODE_PER_TRIGGER, SESSION_MODE_KEYED];
 
-/// 无人值守默认只开放工作日志搜索和读取，整项 worklog 会授权全部动作。
-pub const DEFAULT_TRIGGER_TOOLS: [&str; 10] = [
-    "read",
+/// 无人值守默认只开放工作日志搜索和读取，整项 worklog 会授权全部动作；
+/// 原 `read` 已移除，默认白名单不放开 shell（需要读取文件时由配置显式加入 `bash` 或 `powershell`）。
+pub const DEFAULT_TRIGGER_TOOLS: [&str; 6] = [
     "read_image",
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
+    "memory",
     "worklog.search",
     "worklog.read",
     "web_search",

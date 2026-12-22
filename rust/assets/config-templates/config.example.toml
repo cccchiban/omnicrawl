@@ -321,6 +321,7 @@ enabled = false
 
 # 后台活跃（Rust 侧新增，Python 无对映；开关在设置面板「后台活跃」页）。
 # resident：常驻后台。开启后关闭终端工作台，托盘进程仍在后台运行，任务栏留一个图标，
+#           已配置的 Telegram / 飞书 / QQ 等连接器也会随后台一起拉起并保持运行；
 #           右键菜单里的「退出 OmniCrawl」才结束它。
 # autostart：开机自启动。登录时静默拉起同一个托盘进程（用户级 Run 项，不需要管理员权限），
 #            没有窗口、不弹终端。两项都默认关闭。
@@ -407,8 +408,8 @@ allow_cross_provider = false
 failure_fallback = "deterministic"
 
 # AI 消息可逆脱敏（opt-in，默认关闭）：把发往模型的消息副本中命中的敏感值
-# 替换为 ｛Desensitized:<标签>｝ 占位符（标签是形如 red_tiny_male_cat 的单词组），
-# 模型返回后按标签还原；原文不出本机。
+# 替换为 {{TYPE_token}} 占位符（例如 {{EMAIL_r3tvb2ce}}、{{PASSWORD_k7q2m4xa}}；
+# TYPE 为敏感类型标签，token 为随机感小写字母数字段），模型返回后按占位符还原；原文不出本机。
 # 仅作用于 AI 消息（含工具调用消息），不改动请求参数；设计文档见
 # omnicrawl://docs/agent_gateway_desensitization_design.md。
 # 说明：熵检测兜底（entropy_*）为 P2 增强，键位已保留。
@@ -516,8 +517,8 @@ default_workspace = ""
 # 无人值守工具白名单（白名单语义：表外的工具既不声明给模型，宿主也不执行）。
 # 要放开 bash / write_file，前提是调用来源可信——报文、日志与网页内容会进模型上下文。
 # worklog.search 和 worklog.read 只授权搜索和读取。整项 worklog 还允许写入和删除。
-tools = ["read", "read_image", "memory_search", "memory_read",
-         "memory_expand_related", "memory_write", "worklog.search", "worklog.read", "web_search", "fetcher"]
+# 记忆工具已合并为单个 memory（按 action 分发）；read 工具已移除，需要读文件请显式加 bash/powershell。
+tools = ["read_image", "memory", "worklog.search", "worklog.read", "web_search", "fetcher"]
 # 追加到固定无人值守约束之后的部署专属提示（例如「回复用中文，不超过 300 字」）。
 system_prompt_append = ""
 # 触发记录在服务进程内的保留小时数（1–8760）；会话转录另行保留在会话目录里。
@@ -541,7 +542,7 @@ enabled = true
 enabled = false
 
 # 启用后，每次提问会向建议模型发送提问、操作系统、架构、工作目录、时区和可用 Skill 清单。
-# 每项包含名称、介绍和 SKILL.md 原文，每份文件最多发送前 1000 个 Unicode 字符。
+# 每项仅包含元数据 YAML frontmatter 中的 name 与 description。
 # main 跟随主模型提取关键词并在本地检索。model 和 decision_model 分别使用普通渠道和决策渠道。
 # model_key 填对应渠道的键，跟随主模型时留空。
 [suggestion]
@@ -631,7 +632,7 @@ audit_log_enabled = true
 # 无人值守白名单：不在表里的工具既不声明给模型，宿主也不执行。
 # 默认只开放工作日志搜索和读取。
 # 追加 bash / write_file / worklog 前先想清楚报文来源是否可信。
-# tools = ["read", "memory_search", "memory_read",
+# tools = ["read_image", "memory",
 #          "worklog.search", "worklog.read", "web_search", "fetcher"]
 #
 # [[mqtt.actions]]

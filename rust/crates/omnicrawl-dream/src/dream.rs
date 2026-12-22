@@ -37,23 +37,17 @@ pub const DREAM_TIMEOUT_SECONDS: u64 = 900;
 
 /// 整理回合允许的工具（白名单，不是黑名单）。
 ///
-/// 只给记忆工具：整理要读写记忆、按需读正文。刻意不给 `bash`／`write_file`／联网——
-/// 后台无人看守的回合不该有改动工作区或出网的能力，而整理也真的用不到。
-pub const DREAM_TOOLS: [&str; 6] = [
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
-    "memory_delete",
-    "update_todos",
-];
+/// 只给合并后的 `memory` 工具：整理要读写记忆、按需读正文。刻意不给 `bash`／`powershell`／
+/// `write_file`／联网——后台无人看守的回合不该有改动工作区或出网的能力，而整理也真的用不到。
+pub const DREAM_TOOLS: [&str; 2] = ["memory", "update_todos"];
 
 /// 工作日志整理回合允许的工具（白名单，不是黑名单）。
 ///
-/// 比记忆那组多一个 `worklog` 与 `read`：整理要读笔记正文，正文往往引用工作区里的文件。
-/// 仍然没有 `bash`／`write_file`／`Edit_file`／联网——工作日志的增删改只能经 `worklog` 的 `action`，
-/// 因此这个回合改不到工作区，也改不到工作日志之外的任何文件。
-pub const WORKLOG_TOOLS: [&str; 3] = ["worklog", "read", "update_todos"];
+/// 比记忆那组多一个 `worklog`：整理要读笔记正文与增删改工作日志。
+/// 仍然没有 `bash`／`powershell`／`write_file`／`Edit_file`／联网——原 `read` 工具已移除，
+/// 为守住「这个回合改不到工作区」的边界也不放开 shell，因此这个回合读不到工作区里的文件，
+/// 只能读工作日志本身；工作日志的增删改只能经 `worklog` 的 `action`。
+pub const WORKLOG_TOOLS: [&str; 2] = ["worklog", "update_todos"];
 
 /// 一次整理的结局。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +117,7 @@ impl WorklogOutcome {
 
 /// 跑一次工作日志整理：有变更才动，跑完落水位。
 pub fn worklog_once(environment: &ConfigEnvironment, workspace: &Path) -> WorklogOutcome {
-    let Some(root) = crate::worklog_task::due_target(environment) else {
+    let Some(root) = crate::worklog_task::due_target(environment, workspace) else {
         return WorklogOutcome::NothingToDo;
     };
     let notes = omnicrawl_host::tools::worklog::WorklogBase::new(&root).list_notes();
@@ -370,8 +364,8 @@ mod tests {
                 "整理工具白名单不该含 {forbidden}"
             );
         }
-        assert!(DREAM_TOOLS.iter().any(|name| *name == "memory_write"));
-        assert!(DREAM_TOOLS.iter().any(|name| *name == "memory_delete"));
+        assert!(DREAM_TOOLS.iter().any(|name| *name == "memory"));
+        assert!(!DREAM_TOOLS.iter().any(|name| *name == "read"));
     }
 
     #[test]

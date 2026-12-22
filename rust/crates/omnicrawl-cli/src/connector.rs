@@ -177,6 +177,7 @@ impl ToolBatchHost for UnavailableTools {
         &mut self,
         calls: &[ToolCall],
         _first_step: usize,
+        _messages: &mut Vec<Value>,
     ) -> Result<Vec<AgentLoopObservation>, LoopError> {
         Ok(calls.iter().map(|call| self.run_tool(call)).collect())
     }
@@ -288,8 +289,6 @@ struct KernelDriver {
     cancel: Arc<AtomicBool>,
     /// 当前启用的主 Agent 模式标识与提示词（空串 = 未启用）。
     active_mode: Mutex<ActiveMode>,
-    /// 连接器注入的追加段（QQ 机器人的预设提示词等）：排在模式块之后。
-    prompt_append: Mutex<String>,
 }
 
 /// 一条生效中的模式提示词：追加到 system prompt 末尾。
@@ -328,7 +327,6 @@ impl KernelDriver {
             session_id: Mutex::new(new_session_id()),
             cancel: Arc::new(AtomicBool::new(false)),
             active_mode: Mutex::new(ActiveMode::default()),
-            prompt_append: Mutex::new(String::new()),
         }
     }
 
@@ -353,7 +351,7 @@ impl KernelDriver {
         Ok(())
     }
 
-    /// 当前 system prompt：基础文案 + 活动模式块 + 连接器追加段（与宿主侧同形）。
+    /// 当前 system prompt：基础文案 + 活动模式块（连接器不再追加提示词）。
     fn system_prompt(&self) -> String {
         let mut prompt = self.settings.system_prompt.clone();
         if let Ok(mode) = self.active_mode.lock() {
@@ -365,15 +363,7 @@ impl KernelDriver {
                 );
             }
         }
-        let append = self
-            .prompt_append
-            .lock()
-            .map(|text| text.trim().to_string())
-            .unwrap_or_default();
-        if append.is_empty() {
-            return prompt;
-        }
-        format!("{}\n\n{append}", prompt.trim_end())
+        prompt
     }
 }
 
@@ -501,15 +491,6 @@ impl AgentDriver for KernelDriver {
         let previous = std::mem::take(&mut guard.name);
         guard.prompt.clear();
         Ok(previous)
-    }
-
-    fn set_system_prompt_append(&self, append: &str) -> Result<(), String> {
-        let mut guard = self
-            .prompt_append
-            .lock()
-            .map_err(|_| "提示词追加段被占用。".to_string())?;
-        *guard = append.trim().to_string();
-        Ok(())
     }
 
     /// 内核自持的命令表：这条路径没有 `omnicrawl-commands` 注册表。
@@ -792,7 +773,7 @@ mod tests {
     fn tool_batch_reports_unavailable_instead_of_silently_dropping() {
         let mut tools = tools_with(Arc::new(SharedState::new()));
         let calls = vec![call("read_file", json!({"path": "a.txt"}))];
-        let observations = tools.execute_tool_batch(&calls, 1).expect("批次应可执行");
+        let observations = tools.execute_tool_batch(&calls, 1, &mut Vec::new()).expect("批次应可执行");
         assert_eq!(observations.len(), 1);
         assert_eq!(
             observations[0].result.error_code.as_deref(),
@@ -809,7 +790,7 @@ mod tests {
             TODO_TOOL_NAME,
             json!({"todos": [{"id": "a", "step": "写测试", "completed": false}]}),
         )];
-        let observations = tools.execute_tool_batch(&calls, 1).expect("批次应可执行");
+        let observations = tools.execute_tool_batch(&calls, 1, &mut Vec::new()).expect("批次应可执行");
         assert!(observations[0].result.ok);
         assert!(observations[0].result.output.contains("1 项待办"));
         let todos = shared.todos.lock().unwrap().clone().expect("待办应被记录");
@@ -832,6 +813,7 @@ mod tests {
             .execute_tool_batch(
                 &[call(ASK_USER_TOOL_NAME, json!({"question": "选哪个"}))],
                 1,
+                &mut Vec::new(),
             )
             .expect("批次应可执行");
         assert!(observations[0].result.ok);
@@ -842,7 +824,7 @@ mod tests {
     fn ask_user_without_bridge_reports_unavailable() {
         let mut tools = tools_with(Arc::new(SharedState::new()));
         let observations = tools
-            .execute_tool_batch(&[call(ASK_USER_TOOL_NAME, json!({"question": "在吗"}))], 1)
+            .execute_tool_batch(&[call(ASK_USER_TOOL_NAME, json!({"question": "在吗"}))], 1, &mut Vec::new())
             .expect("批次应可执行");
         assert!(!observations[0].result.ok);
         assert_eq!(
@@ -856,7 +838,7 @@ mod tests {
         let shared = Arc::new(SharedState::new());
         let mut tools = tools_with(Arc::clone(&shared));
         let observations = tools
-            .execute_tool_batch(&[call(PAUSE_WORK_TOOL_NAME, json!({}))], 1)
+            .execute_tool_batch(&[call(PAUSE_WORK_TOOL_NAME, json!({}))], 1, &mut Vec::new())
             .expect("批次应可执行");
         assert!(observations[0].result.ok);
         assert!(shared.paused.load(Ordering::SeqCst));

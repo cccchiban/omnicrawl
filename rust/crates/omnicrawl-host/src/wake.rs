@@ -67,7 +67,7 @@ pub fn prompt(payload: &Value) -> String {
         }
     }
     lines.push(
-        "请先调用 subagent_list（可带 batch_id）和 forum 的 read 动作核对任务与 Issue；\
+        "请先调用 subagent(action=\"list\")（可带 batch_id）和 forum 的 read 动作核对任务与 Issue；\
          需要审核、退回或继续派发时按论坛规则处理。"
             .to_string(),
     );
@@ -79,7 +79,7 @@ pub fn prompt(payload: &Value) -> String {
     );
     lines.push(
         "后台回合只做协调：不要直接改文件、跑命令、操作桌面，也不要应用或丢弃隔离 worktree；\
-         需要实际改动时用 subagent_run 派给子代理，应用结果留给用户确认后的前台回合。"
+         需要实际改动时用 subagent(action=\"run\") 派给子代理，应用结果留给用户确认后的前台回合。"
             .to_string(),
     );
     lines.join("\n")
@@ -100,18 +100,18 @@ pub fn notification_message(arguments: &Map<String, Value>) -> Option<String> {
 /// 后台回合允许调用的工具：协调面 + 推送，不允许直接改文件/跑命令/操作桌面。
 ///
 /// 这是硬闸，不依赖提示词自觉。真正的代码改动仍由子代理在隔离 worktree 里完成；
-/// `subagent_apply_worktree` 会把隔离改动写回主树，属于用户授权边界，必须留给
-/// 用户确认后的前台回合，不能在无人值守的后台回合里自动执行。
-pub fn background_tool_allowed(name: &str) -> bool {
+/// `subagent(action="apply_worktree")` 会把隔离改动写回主树，属于用户授权边界，必须留给
+/// 用户确认后的前台回合，不能在无人值守的后台回合里自动执行（`discard_worktree` 同理）。
+pub fn background_tool_allowed(name: &str, arguments: &Map<String, Value>) -> bool {
+    if name == "subagent" {
+        return arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| matches!(action, "run" | "list" | "wait" | "cancel"));
+    }
     matches!(
         name,
-        NOTIFY_USER_TOOL
-            | "forum"
-            | "subagent_run"
-            | "subagent_list"
-            | "subagent_wait"
-            | "subagent_cancel"
-            | "update_todos"
+        NOTIFY_USER_TOOL | "forum" | "update_todos"
     )
 }
 
@@ -162,16 +162,19 @@ mod tests {
 
     #[test]
     fn background_tools_stay_on_the_coordination_surface() {
-        for name in [
-            "forum",
-            "subagent_run",
-            "subagent_list",
-            "subagent_wait",
-            "subagent_cancel",
-            "notify_user",
-            "update_todos",
+        for (name, arguments) in [
+            ("forum", json!({"action": "list"})),
+            ("subagent", json!({"action": "run", "tasks": []})),
+            ("subagent", json!({"action": "list"})),
+            ("subagent", json!({"action": "wait", "batch_id": "b"})),
+            ("subagent", json!({"action": "cancel", "task_id": "t"})),
+            ("notify_user", json!({})),
+            ("update_todos", json!({})),
         ] {
-            assert!(background_tool_allowed(name), "{name}");
+            assert!(
+                background_tool_allowed(name, arguments.as_object().unwrap()),
+                "{name} {arguments}"
+            );
         }
         for name in [
             "bash",
@@ -180,11 +183,18 @@ mod tests {
             "Edit_file",
             "computer_use",
         ] {
-            assert!(!background_tool_allowed(name), "{name}");
+            assert!(!background_tool_allowed(name, &Map::new()), "{name}");
         }
-        // 应用隔离改动会直接写主树，必须等用户确认后的前台回合。
-        for name in ["subagent_apply_worktree", "subagent_discard_worktree"] {
-            assert!(!background_tool_allowed(name), "{name}");
+        // 应用或丢弃隔离改动都会动主树，必须等用户确认后的前台回合；缺 action 也不放行。
+        for arguments in [
+            json!({"action": "apply_worktree", "task_id": "t"}),
+            json!({"action": "discard_worktree", "task_id": "t"}),
+            json!({}),
+        ] {
+            assert!(
+                !background_tool_allowed("subagent", arguments.as_object().unwrap()),
+                "{arguments}"
+            );
         }
     }
 }

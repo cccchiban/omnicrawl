@@ -59,7 +59,6 @@ impl RateEstimator {
 
 #[derive(Debug, Clone, Default)]
 pub struct Telemetry {
-    pub model_health: u8,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,

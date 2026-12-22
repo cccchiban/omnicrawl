@@ -18,7 +18,9 @@ use crate::qqbot::files::{classify_file_name, relative_display_path, safe_name};
 use super::query::{quoted_attachments, quoted_context};
 
 impl<D: AgentDriver> QqBot<D> {
-    /// 下载 → 分类存放 → 通知用户 → 启动任务；各步失败都回传脱敏错误。
+    /// 下载 → 分类存放 → 静默启动任务；各步失败都回传脱敏错误。
+    ///
+    /// 成功时不向用户发送「已收到附件」回执，只把落盘路径写进任务文本交给 Agent。
     pub fn process_attachments(self: &Arc<Self>, inbound: Inbound, reply: Arc<ReplyHandle>) {
         let temp_root = self.driver.temp_root();
         let workspace_root = PathBuf::from(self.driver.status().workspace_root);
@@ -73,32 +75,16 @@ impl<D: AgentDriver> QqBot<D> {
             }
         }
 
-        let mut notices: Vec<String> = Vec::new();
-        if !saved.is_empty() {
-            notices.push(format!(
-                "✅ 已收到 {} 个附件：\n{}",
-                saved.len(),
-                saved.join("\n")
-            ));
-        }
-        if !quoted_files.is_empty() {
-            notices.push(format!(
-                "✅ 引用消息里的 {} 个附件：\n{}",
-                quoted_files.len(),
-                quoted_files.join("\n")
-            ));
-        }
-        if notices.is_empty() {
+        if saved.is_empty() && quoted_files.is_empty() {
             return;
         }
-        reply.send_notice(&notices.join("\n\n"));
         if self.is_stopped() {
             eprintln!("[qqbot] 服务已停止，跳过附件任务启动。");
             return;
         }
         let mut task_text = String::new();
         if !saved.is_empty() {
-            task_text.push_str(&format!("已收到附件：位于 {}", saved.join("、")));
+            task_text.push_str(&format!("附件已保存：位于 {}", saved.join("、")));
         }
         if let Some(quoted) = quoted_context(&inbound, &quoted_files) {
             if !task_text.is_empty() {

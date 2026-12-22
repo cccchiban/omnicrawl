@@ -51,10 +51,15 @@ pub trait ReplySource {
 /// 刻意不提供逐工具回调，防止 Host 在审批尚未完成时提前执行同批中的某个工具。
 pub trait ToolBatchHost {
     /// 一个批次的执行点：`calls` 是模型本次要求的全部调用，`first_step` 是起始步号。
+    ///
+    /// `messages` 是循环当前的完整上下文（已含本批 assistant 工具消息、尚未回填本批观察）。
+    /// 内核自持工具可以在这里读取实时会话，并按需就地清理更早的消息；观察仍由循环在返回后
+    /// 统一追加，因此本批调用及其结果始终成组保留。
     fn execute_tool_batch(
         &mut self,
         calls: &[ToolCall],
         first_step: usize,
+        messages: &mut Vec<Value>,
     ) -> Result<Vec<AgentLoopObservation>, LoopError>;
 
     /// 执行本批之前的上下文钩子：此刻**上一批**调用刚变成「老」的一批。
@@ -145,7 +150,8 @@ impl AgentLoopRunner {
             // 新一轮调用出现，上一批因此变「老」：给它一次按需淘汰的机会（默认空实现）。
             // 淘汰点紧跟新的 assistant 工具消息，因此只动上下文尾部，前缀逐字不变。
             tool_batch.before_tool_batch(messages)?;
-            let observations = tool_batch.execute_tool_batch(&reply.tool_calls, tool_calls + 1)?;
+            let observations =
+                tool_batch.execute_tool_batch(&reply.tool_calls, tool_calls + 1, messages)?;
             if observations.len() != reply.tool_calls.len() {
                 return Err(LoopError::ObservationMismatch(format!(
                     "工具批次观察数量与模型调用数量不一致：期望 {}，实际 {}。",

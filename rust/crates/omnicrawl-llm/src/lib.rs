@@ -16,8 +16,6 @@ mod openai_chat;
 mod registry;
 mod request;
 pub mod responses;
-mod response_meter;
-pub use response_meter::ResponseMeter;
 mod runtime;
 mod runtime_manager;
 mod sse;

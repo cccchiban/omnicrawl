@@ -51,15 +51,26 @@ use views::{SettingsTab, View};
 /// 任务页「独立窗口」的标题：看门狗要按它找窗口，两处必须同一个字符串。
 const TASKS_WINDOW_TITLE: &str = "OmniCrawl 任务";
 
+/// 桌面端自己充当后台常驻进程时的隐藏参数：单文件分发里没有旁边的 `omnicrawl-tray.exe`，
+/// 由桌面端把自己按这个参数再拉起来，复用 `omnicrawl_tray::run_tray` 那套后台逻辑。
+const TRAY_DAEMON_FLAG: &str = "--tray-daemon";
+
 /// 编译期由 `build.rs` 放进 `OUT_DIR` 的 `omnicrawl-brush` 执行体：
 /// 桌面版单文件分发时，沙盒内的 bash 在磁盘上找不到它时释放到本地缓存再用。
 const EMBEDDED_SANDBOX_BASH: &[u8] = include_bytes!(env!("OMNICRAWL_EMBEDDED_BRUSH"));
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--tray-daemon`：桌面端作为后台常驻进程运行（由主实例的 `ensure_running_with` 拉起）。
+    // 走与独立 `omnicrawl-tray` 完全相同的托盘/连接器/记忆整理逻辑，直到用户从托盘菜单退出。
+    if args.first().map(String::as_str) == Some(TRAY_DAEMON_FLAG) {
+        let environment = omnicrawl_config::core::runtime::ConfigEnvironment::from_process();
+        omnicrawl_tray::run_tray(&environment)?;
+        return Ok(());
+    }
     // 单文件分发没有与主程序同目录的 omnicrawl-brush.exe：先把内嵌副本登记给宿主，
     // `find_sandboxed_bash` 仍优先用磁盘上的（npm 包/构建产物），缺失时才释放内嵌副本。
     omnicrawl_host::tools::command::install_embedded_sandbox_bash(EMBEDDED_SANDBOX_BASH);
-    let args: Vec<String> = std::env::args().skip(1).collect();
     // 双击启动（只有界面开关、没有别的参数）走 GUI 通道：不弹控制台，stdout/stderr 落盘。
     // 其余都是命令行用法（自检 / 出图 / 版本），要接管父进程的控制台才看得见输出。
     let gui = args
@@ -383,8 +394,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 自启的实例用 `--minimized`：窗口建出来之后第一帧就藏进托盘。
     desktop.set_start_hidden(args.iter().any(|arg| arg == "--minimized"));
     // `--no-tray` 不挂托盘：关窗就是关窗，适合排查或脚本化场景。
-    if !args.iter().any(|arg| arg == "--no-tray") {
+    let no_tray = args.iter().any(|arg| arg == "--no-tray");
+    if !no_tray {
         tray::start();
+        // 桌面端启动时复用后台运行功能：已有后台托盘（例如终端工作台先开的）就直接复用，
+        // 否则把自己按 `--tray-daemon` 拉起来做后台（单文件分发没有 omnicrawl-tray.exe）。
+        // 桌面端与后台是两个进程：右键桌面端图标退出只结束桌面端，后台继续留守。
+        match std::env::current_exe() {
+            Ok(exe) => {
+                let outcome = omnicrawl_tray::ensure_running_with(
+                    &sandbox_environment,
+                    &exe,
+                    &[TRAY_DAEMON_FLAG],
+                    false,
+                );
+                crate::log::line(&format!("后台常驻：{}", outcome.message));
+            }
+            Err(error) => {
+                crate::log::line(&format!("后台常驻未启动：取不到当前程序路径（{error}）"));
+            }
+        }
     }
     // 设计尺寸 1280×860，但屏幕（尤其 125% 缩放的小屏）装不下就得缩：窗口比工作区
     // 还高时，底部那截（输入框、发送钮）会落到屏幕外，看着像「界面缺了一块」。

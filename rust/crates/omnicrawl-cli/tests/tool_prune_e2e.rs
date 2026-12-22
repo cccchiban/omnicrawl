@@ -608,16 +608,16 @@ fn empty_verdict_keeps_everything_and_writes_no_event() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 白名单：记忆 / 工作日志（合并后的 `worklog`）/ 编辑替换不进送审；
-/// `read` / shell（含 `git`）与普通工具一起送审。
+/// 白名单：记忆（合并后的 `memory`）/ 工作日志（合并后的 `worklog`）/ 编辑替换不进送审；
+/// `read_image` / shell（含 `git`）与普通工具一起送审（`read` 已移除，读文件由 shell 承担）。
 /// 回合收尾统一处理时，也只有进过送审的那几次会被移出上下文。
 #[test]
 fn excluded_tools_are_never_sent_for_review() {
     let server = StubServer::spawn(vec![
         tool_batch_stream(&[
-            ("call-r", "read", "{\"path\":\"a.txt\"}"),
+            ("call-r", "read_image", "{\"path\":\"a.txt\"}"),
             ("call-g", "bash", "{\"command\":\"rg -n x\"}"),
-            ("call-m", "memory_search", "{\"query\":\"偏好\"}"),
+            ("call-m", "memory", "{\"action\":\"search\",\"query\":\"偏好\"}"),
             (
                 "call-k",
                 "worklog",
@@ -656,7 +656,7 @@ fn excluded_tools_are_never_sent_for_review() {
                 "call-b1".to_string(),
                 "call-t".to_string()
             ],
-            "read / shell(含 git) 进送审，记忆 / worklog / 编辑替换不进：{params}"
+            "read_image / shell(含 git) 进送审，记忆 / worklog / 编辑替换不进：{params}"
         );
         assert_eq!(params["task"], "整理仓库", "送审要带用户本回合的请求");
         Some(vec![
@@ -697,7 +697,7 @@ fn excluded_tools_are_never_sent_for_review() {
 fn a_batch_of_only_excluded_tools_skips_the_review_entirely() {
     let server = StubServer::spawn(vec![
         tool_batch_stream(&[
-            ("call-m", "memory_search", "{\"query\":\"偏好\"}"),
+            ("call-m", "memory", "{\"action\":\"search\",\"query\":\"偏好\"}"),
             (
                 "call-k",
                 "worklog",

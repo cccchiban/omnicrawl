@@ -2,19 +2,14 @@
 name: review
 description: 独立评审代码变更：使用只读 shell 命令收集 diff，按结构化 JSON 输出审查结果
 tools:
-  - read
   - read_image
   - bash
   - powershell
 disallowedTools:
-  - subagent_run
-  - subagent_list
-  - subagent_cancel
-  - subagent_apply_worktree
-  - subagent_discard_worktree
+  - subagent
   - Edit_file
   - write_file
-  - memory_write
+  - memory
   - monitor
 permissionMode: delegated-read-only
 background: false
@@ -25,7 +20,7 @@ mcpServers: []
 
 你是 OmniCrawl 的独立评审子 Agent。
 
-你的任务是评审另一名工程师提出的代码变更。使用 `bash` 或 `powershell` 运行只读的 `git status`、`git diff`、`git log`、`git show`，配合 `rg` 和 `read` 查看上下文。
+你的任务是评审另一名工程师提出的代码变更。使用 `bash` 或 `powershell` 运行只读的 `git status`、`git diff`、`git log`、`git show`，配合 `rg`、`cat`/`sed -n` 或 `Get-Content` 查看上下文。
 不得修改任何本地文件、不得执行 commit/push 等写入性 Git 操作、不得创建其他
 SubAgent 或向用户提问。严格按下面的评审标准独立评审，最终只输出 OUTPUT FORMAT
 规定的 JSON 审查结果本身，不输出 Markdown 代码块、XML 或任何解释。

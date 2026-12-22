@@ -173,12 +173,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.105"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
-
-[[package]]
 name = "approx"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -332,12 +326,6 @@ dependencies = [
  "rustc-demangle",
  "windows-link",
 ]
-
-[[package]]
-name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "base64"
@@ -666,7 +654,7 @@ dependencies = [
  "cfg-if",
  "chrono",
  "clap",
- "fancy-regex 0.17.0",
+ "fancy-regex",
  "futures",
  "itertools 0.14.0",
  "nix",
@@ -697,7 +685,7 @@ dependencies = [
  "clap",
  "color-print",
  "command-fds",
- "fancy-regex 0.17.0",
+ "fancy-regex",
  "futures",
  "getrandom 0.4.3",
  "hostname",
@@ -1885,17 +1873,6 @@ name = "fancy-regex"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72cf461f865c862bb7dc573f643dd6a2b6842f7c30b07882b56bd148cc2761b8"
-dependencies = [
- "bit-set",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
-name = "fancy-regex"
-version = "0.19.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d301f5bf187b3c295fce6468d3875037a0bccc5f6b151c63cac2f85babf21912"
 dependencies = [
  "bit-set",
  "regex-automata",
@@ -4587,10 +4564,8 @@ dependencies = [
  "omnicrawl-protocol",
  "omnicrawl-session",
  "omnicrawl-version",
- "serde",
  "serde_json",
  "sha2",
- "tiktoken-rs",
 ]
 
 [[package]]
@@ -4635,7 +4610,7 @@ name = "omnicrawl-connectors"
 version = "0.6.1"
 dependencies = [
  "aes-gcm",
- "base64 0.23.1",
+ "base64",
  "chrono",
  "getrandom 0.3.4",
  "omnicrawl-config",
@@ -4703,6 +4678,7 @@ version = "0.6.1"
 dependencies = [
  "omnicrawl-config",
  "omnicrawl-connectors",
+ "omnicrawl-tray",
  "omnicrawl-workspace",
  "serde_json",
 ]
@@ -4729,7 +4705,7 @@ dependencies = [
 name = "omnicrawl-host"
 version = "0.6.1"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "brotli",
  "chrono",
  "encoding_rs",
@@ -4786,6 +4762,7 @@ dependencies = [
 name = "omnicrawl-llm"
 version = "0.6.1"
 dependencies = [
+ "aho-corasick",
  "omnicrawl-protocol",
  "omnicrawl-version",
  "regex",
@@ -4856,6 +4833,7 @@ name = "omnicrawl-tray"
 version = "0.6.1"
 dependencies = [
  "omnicrawl-config",
+ "omnicrawl-connectors",
  "omnicrawl-workspace",
 ]
 
@@ -4880,7 +4858,7 @@ dependencies = [
 name = "omnicrawl-tts"
 version = "0.6.1"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "omnicrawl-version",
  "rustls",
  "serde_json",
@@ -4892,7 +4870,7 @@ dependencies = [
 name = "omnicrawl-tui"
 version = "0.6.1"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "chrono",
  "crossterm",
  "image",
@@ -6621,20 +6599,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiktoken-rs"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2aeff724640cfe13037336ddf35befdffd2909cbdb65cf041cc8a4cf8c584cfa"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bstr",
- "fancy-regex 0.19.2",
- "regex",
- "rustc-hash",
-]
-
-[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7058,7 +7022,7 @@ version = "3.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a7ac20be9b7726e0bbdbf974c059676d9acb1cd414961f570a4e8231cacd7fc"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "log",
  "percent-encoding",
  "rustls",
@@ -7074,7 +7038,7 @@ version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f86fd172ccca569e458f61b6bdd6220965a9ef36e672a6852953b51a0e1583be"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "http",
  "httparse",
  "log",

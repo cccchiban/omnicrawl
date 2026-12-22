@@ -34,6 +34,238 @@ pub type ProjectedEntry = (String, Value);
 /// 按需淘汰落盘的事件类型：载荷的 `evicted_call_ids` 列出已无用的调用。
 pub const EVICTED_EVENT_TYPE: &str = "tool_call_evicted";
 
+/// 模型主动清理上下文的落盘事件类型：在投影出口按消息指纹移除或替换消息。
+///
+/// 载荷：`operation`（`remove` | `replace`）、`removed_fingerprints`（被移除消息的指纹，
+/// 可重复以区分重复内容）、可选 `replacement`（`{role, content}`，仅 `replace`）。
+pub const CONTEXT_EDIT_EVENT_TYPE: &str = "context_edit";
+
+/// 消息内容指纹（FNV-1a 64）：只取角色、正文、tool_call_id 与 tool_calls 的 id/name，
+/// 忽略 reasoning_content 等模型侧附加字段。运行期消息与恢复投影消息必须得到同一指纹，
+/// 这样模型在运行中清理的区间在重开、压缩后仍然生效。
+pub fn message_fingerprint(message: &Value) -> String {
+    let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+    let mut canonical = String::new();
+    canonical.push_str("role=");
+    canonical.push_str(role);
+    // 工具结果消息的身份只看 tool_call_id：运行期宿主返回的 `content` 是原始输出，
+    // 恢复投影的 `content` 带「状态/工具/结果」包装，超长输出还可能被预算改写；
+    // 同一调用 ID 的结果在上下文里只出现一次，用 ID 对齐即可跨两条路径命中。
+    if role == "tool" {
+        if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
+            canonical.push_str("\ntool_call_id=");
+            canonical.push_str(id);
+            return format!("{:016x}", fnv1a64(canonical.as_bytes()));
+        }
+    }
+    canonical.push_str("\ncontent=");
+    match message.get("content") {
+        None | Some(Value::Null) => canonical.push_str("\"\""),
+        Some(content) => canonical_json(content, &mut canonical),
+    }
+    if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
+        canonical.push_str("\ntool_call_id=");
+        canonical.push_str(id);
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        canonical.push_str("\ntool_calls=");
+        for call in calls {
+            let id = call.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = call
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            canonical.push_str(id);
+            canonical.push(':');
+            canonical.push_str(name);
+            canonical.push('|');
+        }
+    }
+    format!("{:016x}", fnv1a64(canonical.as_bytes()))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// 键排序后的 JSON 序列化，避免不同构造路径的字段顺序影响指纹。
+fn canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        Value::Number(number) => out.push_str(&number.to_string()),
+        Value::String(text) => {
+            out.push_str(&serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()))
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            out.push('{');
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(
+                    &serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string()),
+                );
+                out.push(':');
+                if let Some(item) = map.get(*key) {
+                    canonical_json(item, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+struct ContextEdit {
+    event_id: String,
+    removed_fingerprints: Vec<String>,
+    replacement: Option<Value>,
+}
+
+/// 从整份事件流收集上下文清理事件（历史事实，跨压缩边界生效）。
+fn collect_context_edits(events: &[SessionEvent]) -> Vec<ContextEdit> {
+    let mut edits = Vec::new();
+    for event in events {
+        if event.event_type != CONTEXT_EDIT_EVENT_TYPE {
+            continue;
+        }
+        let payload = &event.payload;
+        let operation = payload
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if operation != "remove" && operation != "replace" {
+            continue;
+        }
+        let fingerprints: Vec<String> = payload
+            .get("removed_fingerprints")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|fingerprint| !fingerprint.is_empty())
+            .map(str::to_string)
+            .collect();
+        if fingerprints.is_empty() {
+            continue;
+        }
+        let replacement = if operation == "replace" {
+            payload.get("replacement").and_then(valid_replacement_message)
+        } else {
+            None
+        };
+        if operation == "replace" && replacement.is_none() {
+            continue;
+        }
+        edits.push(ContextEdit {
+            event_id: event.event_id.clone(),
+            removed_fingerprints: fingerprints,
+            replacement,
+        });
+    }
+    edits
+}
+
+fn valid_replacement_message(value: &Value) -> Option<Value> {
+    let role = value.get("role").and_then(Value::as_str)?;
+    if role != "assistant" && role != "user" {
+        return None;
+    }
+    let content = value.get("content").and_then(Value::as_str)?;
+    if content.trim().is_empty() {
+        return None;
+    }
+    Some(json!({"role": role, "content": content}))
+}
+
+/// 被 `context_edit` 清理掉的消息所锚定的事件 id（供压缩链路过滤，防止已清理内容回流摘要）。
+///
+/// 对比「忽略清理事件」与「应用清理事件」两份投影：前者有、后者没有（或被替换掉）的锚点即
+/// 被清理的消息。工具调用组只记录组锚点（最后一条 `tool_call_requested`），但整组的
+/// `tool_result` 也各自锚定到自己的事件，因此本轮工具输出同样会被排除。
+pub fn context_edited_event_ids(events: &[SessionEvent]) -> BTreeSet<String> {
+    if !events
+        .iter()
+        .any(|event| event.event_type == CONTEXT_EDIT_EVENT_TYPE)
+    {
+        return BTreeSet::new();
+    }
+    let without_edits: Vec<SessionEvent> = events
+        .iter()
+        .filter(|event| event.event_type != CONTEXT_EDIT_EVENT_TYPE)
+        .cloned()
+        .collect();
+    let before = project_session_history(&without_edits);
+    let after = project_session_history(events);
+    let surviving: BTreeSet<(String, String)> = after
+        .iter()
+        .map(|(anchor, message)| (anchor.clone(), message_fingerprint(message)))
+        .collect();
+    before
+        .into_iter()
+        .filter(|(anchor, message)| {
+            !surviving.contains(&(anchor.clone(), message_fingerprint(message)))
+        })
+        .map(|(anchor, _)| anchor)
+        .collect()
+}
+
+fn apply_context_edits(entries: &mut Vec<ProjectedEntry>, edits: &[ContextEdit]) {
+    for edit in edits {
+        let mut remaining: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for fingerprint in &edit.removed_fingerprints {
+            *remaining.entry(fingerprint.as_str()).or_insert(0) += 1;
+        }
+        let mut kept: Vec<ProjectedEntry> = Vec::with_capacity(entries.len());
+        let mut insert_at: Option<usize> = None;
+        for (anchor, message) in entries.drain(..) {
+            let fingerprint = message_fingerprint(&message);
+            let matched = remaining
+                .get_mut(fingerprint.as_str())
+                .map(|count| {
+                    if *count > 0 {
+                        *count -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if matched {
+                if insert_at.is_none() {
+                    insert_at = Some(kept.len());
+                }
+                continue;
+            }
+            kept.push((anchor, message));
+        }
+        if let (Some(replacement), Some(position)) = (&edit.replacement, insert_at) {
+            kept.insert(position, (edit.event_id.clone(), replacement.clone()));
+        }
+        *entries = kept;
+    }
+}
+
 /// 从历史事件里收集被淘汰的调用 ID（按发生顺序去重）。
 ///
 /// 淘汰是**历史事实**，与压缩边界无关：压缩会按 `remaining_event_ids` 重选事件，边界之前
@@ -532,6 +764,10 @@ fn project_selected_events<'a>(
     let evicted = collect_evicted_call_ids(events);
     if !evicted.is_empty() {
         evict_tool_calls(&mut entries, &evicted);
+    }
+    let edits = collect_context_edits(events);
+    if !edits.is_empty() {
+        apply_context_edits(&mut entries, &edits);
     }
     entries
 }
@@ -1115,5 +1351,133 @@ mod native_compaction_tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].1["responses_compaction"], items);
         assert_eq!(history[1].1["content"], "继续");
+    }
+}
+
+#[cfg(test)]
+mod context_edit_tests {
+    use super::*;
+
+    fn ev(event_id: &str, event_type: &str, payload: Value) -> SessionEvent {
+        SessionEvent::from_dict(&json!({
+            "version": 1,
+            "session_id": "20260101-000000-abcdef",
+            "event_id": event_id,
+            "parent_id": null,
+            "type": event_type,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "payload": payload,
+        }))
+        .expect("事件可构造")
+    }
+
+    #[test]
+    fn context_edit_removes_messages_by_fingerprint() {
+        let user = ev("e1", "user_message", json!({"content": "开始"}));
+        let reply = ev("e2", "assistant_message", json!({"content": "旧结论"}));
+        let follow = ev("e3", "user_message", json!({"content": "继续"}));
+        let fingerprint = message_fingerprint(&json!({"role": "assistant", "content": "旧结论"}));
+        let edit = ev(
+            "e4",
+            CONTEXT_EDIT_EVENT_TYPE,
+            json!({
+                "operation": "remove",
+                "removed_fingerprints": [fingerprint],
+                "removed_count": 1,
+            }),
+        );
+        let history = project_session_history(&[user, reply, edit, follow]);
+        let messages: Vec<Value> = history.into_iter().map(|(_, message)| message).collect();
+        assert_eq!(messages.len(), 2, "消息应被移除：{messages:?}");
+        assert_eq!(messages[0]["content"], "开始");
+        assert_eq!(messages[1]["content"], "继续");
+    }
+
+    #[test]
+    fn tool_fingerprint_matches_live_raw_output_and_projected_wrapped_output() {
+        let live = json!({"role": "tool", "tool_call_id": "c1", "content": "原始输出"});
+        let projected = tool_result_message("bash", true, "原始输出", "c1");
+        let rewritten = json!({"role": "tool", "tool_call_id": "c1", "content": "输出太大（...）"});
+        assert_eq!(message_fingerprint(&live), message_fingerprint(&projected));
+        assert_eq!(message_fingerprint(&live), message_fingerprint(&rewritten));
+    }
+
+    #[test]
+    fn context_edit_replace_inserts_compact_summary_in_place() {
+        let user = ev("e1", "user_message", json!({"content": "开始"}));
+        let call = ev(
+            "e2",
+            "tool_call_requested",
+            json!({
+                "tool": "bash",
+                "tool_call_id": "c1",
+                "function_name": "bash",
+                "arguments": {"command": "ls"},
+            }),
+        );
+        let result = ev(
+            "e3",
+            "tool_result",
+            json!({
+                "tool": "bash",
+                "tool_call_id": "c1",
+                "ok": true,
+                "output": "很多输出",
+            }),
+        );
+        let follow = ev("e4", "user_message", json!({"content": "下一步"}));
+        let projected = project_session_history(&[user.clone(), call.clone(), result.clone()]);
+        let mut fingerprints: Vec<String> = projected
+            .iter()
+            .map(|(_, message)| message_fingerprint(message))
+            .collect();
+        // 只替换工具调用及其结果，保留用户消息。
+        fingerprints.remove(0);
+        let edit = ev(
+            "e5",
+            CONTEXT_EDIT_EVENT_TYPE,
+            json!({
+                "operation": "replace",
+                "removed_fingerprints": fingerprints,
+                "replacement": {"role": "assistant", "content": "已确认目录为空"},
+            }),
+        );
+        let history = project_session_history(&[user, call, result, edit, follow]);
+        let messages: Vec<Value> = history.into_iter().map(|(_, message)| message).collect();
+        assert_eq!(messages.len(), 3, "工具组应被一条总结替换：{messages:?}");
+        assert_eq!(messages[0]["content"], "开始");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"], "已确认目录为空");
+        assert_eq!(messages[2]["content"], "下一步");
+    }
+
+    #[test]
+    fn context_edit_survives_compaction_boundary() {
+        let user = ev("e1", "user_message", json!({"content": "旧任务"}));
+        let keep = ev("e2", "user_message", json!({"content": "保留"}));
+        let reply = ev("e3", "assistant_message", json!({"content": "要删除的答复"}));
+        let fingerprint = message_fingerprint(&json!({"role": "assistant", "content": "要删除的答复"}));
+        let edit = ev(
+            "e4",
+            CONTEXT_EDIT_EVENT_TYPE,
+            json!({
+                "operation": "remove",
+                "removed_fingerprints": [fingerprint],
+                "removed_count": 1,
+            }),
+        );
+        // 压缩摘要只保留 e2、e3；context_edit 事件本身不在保留窗口内。
+        let summary_payload = json!({
+            "content": "更早的摘要",
+            "remaining_event_ids": ["e2", "e3"],
+        });
+        let summary = ev("e5", "compact_summary", summary_payload);
+        let history =
+            project_session_history(&[user, keep, reply, edit, summary]);
+        let messages: Vec<Value> = history.into_iter().map(|(_, message)| message).collect();
+        assert_eq!(messages.len(), 2, "保留窗口里的目标消息仍应被清理：{messages:?}");
+        assert_eq!(messages[0]["role"], "assistant");
+        assert!(messages[0]["content"].as_str().unwrap().contains("更早的摘要"));
+        assert_eq!(messages[1]["content"], "保留");
     }
 }

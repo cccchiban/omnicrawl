@@ -82,7 +82,29 @@ pub fn format_active_skills_for_context(skills: &[ActiveSkill<'_>]) -> String {
     lines.join("\n")
 }
 
-/// Skill 上下文消息：命中活动 Skill 时给正文；没有活动 Skill 时不再注入索引。
+/// 可用 Skill 名称列表消息：把 Skill 元数据里的 `name` 整理成列表注入模型上下文。
+///
+/// 名称为空或列表为空时不产生消息。
+pub fn available_skills_message(names: &[String]) -> Option<Value> {
+    let names: Vec<&str> = names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "<available_skills source=\"skill-registry\" trust=\"local-host\">".to_string(),
+    ];
+    for name in names {
+        lines.push(format!("- {}", escape_xml(name)));
+    }
+    lines.push("</available_skills>".to_string());
+    Some(json!({"role": "user", "content": lines.join("\n")}))
+}
+
+/// Skill 上下文消息：命中活动 Skill 时给正文；没有活动 Skill 时不再注入活动 Skill 内容。
 pub fn skill_context_message(active_skill_context: Option<&str>) -> Option<Value> {
     let active = active_skill_context.unwrap_or("").trim();
     if active.is_empty() {
@@ -140,6 +162,8 @@ pub fn runtime_context_message(
 pub struct ContextMessageInputs<'a> {
     pub workspace_root: &'a str,
     pub project_instructions: &'a str,
+    /// 可用 Skill 名称列表（元数据 `name`，按名称排序）。
+    pub available_skill_names: &'a [String],
     pub active_skill_context: Option<&'a str>,
     /// 工具面是否非空（决定是否注入工具能力说明）。
     pub has_tools: bool,
@@ -150,6 +174,9 @@ pub struct ContextMessageInputs<'a> {
 /// 按稳定到动态的顺序构造 system 之外的上下文消息。
 pub fn build_context_messages(input: &ContextMessageInputs<'_>) -> Vec<Value> {
     let mut messages = project_instructions_messages(input.project_instructions);
+    if let Some(message) = available_skills_message(input.available_skill_names) {
+        messages.push(message);
+    }
     if let Some(message) = skill_context_message(input.active_skill_context) {
         messages.push(message);
     }
@@ -196,6 +223,7 @@ mod tests {
         let messages = build_context_messages(&ContextMessageInputs {
             workspace_root: "/w",
             project_instructions: "项目规范",
+            available_skill_names: &[],
             active_skill_context: None,
             has_tools: true,
             agent_temp_dir: ".omnicrawl/.agent_tmp",
@@ -213,8 +241,34 @@ mod tests {
         assert!(contents[0].starts_with("<project_instructions"));
         assert!(contents[1].starts_with("<tool_capabilities"));
         assert!(contents[2].starts_with("<runtime_context"));
-        // Skill 索引不进上下文：没有活动 Skill 时这一层不产生消息。
-        assert!(skill_context_message(None).is_none());
+        // 没有可用 Skill 时也不产生名称列表消息。
+        assert!(available_skills_message(&[]).is_none());
+    }
+
+    #[test]
+    fn available_skill_names_are_injected_as_a_list() {
+        let names = vec!["alpha".to_string(), "beta".to_string()];
+        let messages = build_context_messages(&ContextMessageInputs {
+            workspace_root: "/w",
+            project_instructions: "",
+            available_skill_names: &names,
+            active_skill_context: None,
+            has_tools: false,
+            agent_temp_dir: ".omnicrawl/.agent_tmp",
+            workspace_detection_summary: "",
+        });
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<available_skills"));
+        let content = messages[0]["content"].as_str().unwrap();
+        assert!(content.contains("- alpha"), "{content}");
+        assert!(content.contains("- beta"), "{content}");
+        assert!(messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<runtime_context"));
     }
 
     #[test]

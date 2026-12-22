@@ -4,6 +4,11 @@
 //! 托盘图标的回调消息。右键菜单里的「退出 OmniCrawl」结束本进程；双击图标把工作台拉起来
 //! （能拉起时开一个新终端窗口，打不开就不纠缠用户）。
 //!
+//! 桌面端运行时，它自己已经挂了托盘图标（同一枚像素，见 `icon.rs`），本进程只专心做连接器
+//! 托管与记忆整理等后台工作，把自己的图标收起来，任务栏不会出现两个一模一样的图标；
+//! 桌面端退出后（窗口消失）再把图标挂回去，看上去就是同一枚图标无缝留守。右键桌面端的
+//! 图标退出只会结束桌面端，本进程不受影响。
+//!
 //! 单实例由调用方（[`crate::ensure_running`]）与这里的 PID 记录共同保证：已有活着的托盘时
 //! 新进程直接返回，不会出现两个图标。
 
@@ -24,6 +29,9 @@ pub fn run_tray(environment: &ConfigEnvironment) -> Result<(), String> {
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
     use super::*;
     use crate::ffi;
     use crate::icon::TrayIcon;
@@ -43,6 +51,18 @@ mod imp {
     const TRAY_TIP: &str = "OmniCrawl 在后台运行（右键可退出）";
     const MENU_OPEN_TITLE: &str = "打开 OmniCrawl";
     const MENU_EXIT_TITLE: &str = "退出 OmniCrawl";
+    /// 桌面端主窗口的标题（`desktop/src/tray.rs` 的 `WINDOW_TITLE`）。
+    const DESKTOP_WINDOW_TITLE: &str = "OmniCrawl Desktop";
+    /// 桌面端托盘隐藏窗口的标题（`desktop/src/tray.rs` 里 `CreateWindowExW` 的窗口名）。
+    const DESKTOP_TRAY_WINDOW_TITLE: &str = "OmniCrawl Tray";
+    /// 检查桌面端托盘是否在运行的定时器。
+    const ICON_SYNC_TIMER_ID: usize = 1;
+    const ICON_SYNC_MILLIS: u32 = 200;
+
+    /// 托盘图标的数据（加/删通知区图标时都要用）；定时器回调里通过它收放图标。
+    static ICON_DATA: Mutex<Option<ffi::NotifyIconDataW>> = Mutex::new(None);
+    /// 通知区现在有没有挂着我们的图标。
+    static ICON_VISIBLE: AtomicBool = AtomicBool::new(false);
 
     /// 建窗口、挂图标、进消息循环；返回即表示用户已退出。
     pub(super) fn run(environment: &ConfigEnvironment) -> Result<(), String> {
@@ -55,6 +75,9 @@ mod imp {
         // 「用户已经离开」这个时刻。判定与执行都在 `omnicrawl-dream` 里。
         let dream_worker = crate::dream::start_dream_worker(environment);
         let dream_guard = DreamGuard { worker: dream_worker };
+        // 连接器托管：Telegram / 飞书 / QQ 等连接器随后台一起拉起，工作台关闭后继续留守，
+        // 托盘退出时由 guard 的 Drop 统一回收。
+        let connector_guard = crate::connectors::start_connector_worker(environment);
 
         let class = ffi::wide(WINDOW_CLASS);
         let instance = unsafe { ffi::GetModuleHandleW(std::ptr::null()) };
@@ -106,13 +129,31 @@ mod imp {
             ..ffi::NotifyIconDataW::default()
         };
         ffi::write_fixed(&mut data.szTip, TRAY_TIP);
-        if unsafe { ffi::Shell_NotifyIconW(ffi::NIM_ADD, &data) } == 0 {
+        if let Ok(mut slot) = ICON_DATA.lock() {
+            *slot = Some(data);
+        }
+        // 桌面端已经在跑（并且挂了自己的托盘图标）：先不挂我们的，200ms 后由定时器按桌面端
+        // 是否还在运行来收放；桌面端没跑就直接挂上，保持原来的行为。
+        let initial_visible = !desktop_tray_present();
+        if initial_visible && unsafe { ffi::Shell_NotifyIconW(ffi::NIM_ADD, &data) } == 0 {
+            if let Ok(mut slot) = ICON_DATA.lock() {
+                *slot = None;
+            }
             unsafe {
                 ffi::DestroyWindow(hwnd);
             }
             return Err("添加任务栏图标失败。".to_string());
         }
+        ICON_VISIBLE.store(initial_visible, Ordering::SeqCst);
         let icon_guard = IconGuard { hwnd, data };
+        unsafe {
+            ffi::SetTimer(
+                hwnd,
+                ICON_SYNC_TIMER_ID,
+                ICON_SYNC_MILLIS,
+                std::ptr::null(),
+            );
+        }
 
         let mut message = ffi::Msg {
             hwnd: 0,
@@ -135,7 +176,11 @@ mod imp {
                 ffi::DispatchMessageW(&message);
             }
         }
+        unsafe {
+            ffi::KillTimer(hwnd, ICON_SYNC_TIMER_ID);
+        }
         drop(icon_guard);
+        drop(connector_guard);
         drop(dream_guard);
         drop(guard);
         unsafe {
@@ -144,6 +189,54 @@ mod imp {
         // 图标句柄要等窗口销毁后再放：图标在窗口销毁前仍被 shell 引用。
         drop(icon);
         Ok(())
+    }
+
+    /// 桌面端是否正在运行且挂着自己的托盘图标。
+    ///
+    /// 两个窗口标题都匹配（隐藏窗口也算）且属于同一个进程才算数：桌面端以 `--no-tray`
+    /// 启动或只是任务页独立窗口时不算，此时后台图标照常显示。
+    fn desktop_tray_present() -> bool {
+        let main_title = ffi::wide(DESKTOP_WINDOW_TITLE);
+        let tray_title = ffi::wide(DESKTOP_TRAY_WINDOW_TITLE);
+        unsafe {
+            let main = ffi::FindWindowW(std::ptr::null(), main_title.as_ptr());
+            if main == 0 {
+                return false;
+            }
+            let tray = ffi::FindWindowW(std::ptr::null(), tray_title.as_ptr());
+            if tray == 0 {
+                return false;
+            }
+            let mut main_pid = 0u32;
+            let mut tray_pid = 0u32;
+            ffi::GetWindowThreadProcessId(main, &mut main_pid);
+            ffi::GetWindowThreadProcessId(tray, &mut tray_pid);
+            main_pid != 0 && main_pid == tray_pid
+        }
+    }
+
+    /// 按桌面端是否在运行，把后台自己的托盘图标收起来或挂回去。
+    fn sync_icon_visibility() {
+        let should_show = !desktop_tray_present();
+        if ICON_VISIBLE.load(Ordering::SeqCst) == should_show {
+            return;
+        }
+        let Ok(data_guard) = ICON_DATA.lock() else {
+            return;
+        };
+        let Some(data) = data_guard.as_ref() else {
+            return;
+        };
+        if should_show {
+            if unsafe { ffi::Shell_NotifyIconW(ffi::NIM_ADD, data) } != 0 {
+                ICON_VISIBLE.store(true, Ordering::SeqCst);
+            }
+        } else {
+            unsafe {
+                ffi::Shell_NotifyIconW(ffi::NIM_DELETE, data);
+            }
+            ICON_VISIBLE.store(false, Ordering::SeqCst);
+        }
     }
 
     /// 退出时清掉 PID 记录（异常路径也不留下指向死进程的记录）。
@@ -177,10 +270,15 @@ mod imp {
 
     impl Drop for IconGuard {
         fn drop(&mut self) {
-            let mut data = self.data;
-            data.hWnd = self.hwnd;
-            unsafe {
-                ffi::Shell_NotifyIconW(ffi::NIM_DELETE, &data);
+            if ICON_VISIBLE.swap(false, Ordering::SeqCst) {
+                let mut data = self.data;
+                data.hWnd = self.hwnd;
+                unsafe {
+                    ffi::Shell_NotifyIconW(ffi::NIM_DELETE, &data);
+                }
+            }
+            if let Ok(mut slot) = ICON_DATA.lock() {
+                *slot = None;
             }
         }
     }
@@ -215,6 +313,12 @@ mod imp {
                     }
                     _ => Ok(()),
                 };
+                0
+            }
+            // 定时检查桌面端托盘是否在运行：桌面端在就把自己的图标收起来，桌面端退出后
+            // 再挂回去（同一份像素，看起来是图标一直在任务栏）。
+            ffi::WM_TIMER if w_param == ICON_SYNC_TIMER_ID => {
+                sync_icon_visibility();
                 0
             }
             ffi::WM_CLOSE | ffi::WM_DESTROY => {

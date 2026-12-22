@@ -10,7 +10,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::api::{Target, FILE_TYPE_FILE, FILE_TYPE_IMAGE, FILE_TYPE_VIDEO, FILE_TYPE_VOICE};
+use super::api::{Target, FILE_TYPE_FILE, FILE_TYPE_IMAGE};
 use crate::feishu::files::file_marker_paths;
 
 /// 平台二进制直传上限：超过就走分片上传，不再是硬限制。
@@ -19,35 +19,28 @@ pub const MAX_MEDIA_BYTES: usize = 5 * 1024 * 1024;
 /// 平台分片上传的硬限制：所有类型都是 200MB，超过只能让用户自己想办法。
 pub const MAX_CHUNKED_BYTES: usize = 200 * 1024 * 1024;
 
-/// 富媒体种类：决定上传时的 `file_type`。
+/// 富媒体种类：回复仅允许图片与文件两类，决定上传时的 `file_type`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
     Image,
-    Video,
-    Voice,
     File,
 }
 
 impl MediaKind {
-    /// 平台 `file_type`：1 图片、2 视频、3 语音、4 文件。
+    /// 平台 `file_type`：1 图片、4 文件。
     pub fn file_type(self) -> i64 {
         match self {
             MediaKind::Image => FILE_TYPE_IMAGE,
-            MediaKind::Video => FILE_TYPE_VIDEO,
-            MediaKind::Voice => FILE_TYPE_VOICE,
             MediaKind::File => FILE_TYPE_FILE,
         }
     }
 
     /// 该类型的软限制（字节）：超过会被平台降级成「文件」形态发送。
     ///
-    /// 图片 20MB、视频 30MB、语音 20MB、其余文件 200MB。降级不是失败——文件照样收到，
-    /// 只是不再是「可直接点开的图片/视频」。
+    /// 图片 20MB、其余文件 200MB。降级不是失败——文件照样收到。
     pub fn soft_limit(self) -> usize {
         match self {
             MediaKind::Image => 20 * 1024 * 1024,
-            MediaKind::Video => 30 * 1024 * 1024,
-            MediaKind::Voice => 20 * 1024 * 1024,
             MediaKind::File => MAX_CHUNKED_BYTES,
         }
     }
@@ -60,8 +53,8 @@ pub fn supports(target: &Target) -> bool {
 
 /// 按扩展名判定富媒体种类。
 ///
-/// 图片只认 png/jpg、视频只认 mp4、语音认 silk/mp3/wav/flac/ogg（平台文档列出这五种），
-/// 其余按「文件」（`file_type=4`）上传——QQ 客户端仍可下载，只是不在聊天里内联播放。
+/// QQ 回复只允许文字、图片与文件：只有 png/jpg/jpeg 按图片（`file_type=1`）上传，
+/// 视频、语音及其他格式一律按「文件」（`file_type=4`）上传，不再发成视频/语音消息。
 pub fn kind_of_path(path: &str) -> MediaKind {
     let suffix = Path::new(path)
         .extension()
@@ -69,8 +62,6 @@ pub fn kind_of_path(path: &str) -> MediaKind {
         .unwrap_or_default();
     match suffix.as_str() {
         "png" | "jpg" | "jpeg" => MediaKind::Image,
-        "mp4" => MediaKind::Video,
-        "silk" | "mp3" | "wav" | "flac" | "ogg" => MediaKind::Voice,
         _ => MediaKind::File,
     }
 }
@@ -199,28 +190,28 @@ mod tests {
     fn kinds_map_to_platform_file_types() {
         assert_eq!(kind_of_path("a.PNG").file_type(), FILE_TYPE_IMAGE);
         assert_eq!(kind_of_path("a.jpg").file_type(), FILE_TYPE_IMAGE);
-        assert_eq!(kind_of_path("a.mp4").file_type(), FILE_TYPE_VIDEO);
-        assert_eq!(kind_of_path("a.silk").file_type(), FILE_TYPE_VOICE);
-        assert_eq!(kind_of_path("a.mp3").file_type(), FILE_TYPE_VOICE);
-        assert_eq!(kind_of_path("a.flac").file_type(), FILE_TYPE_VOICE);
-        assert_eq!(kind_of_path("a.ogg").file_type(), FILE_TYPE_VOICE);
+        assert_eq!(kind_of_path("a.mp4").file_type(), FILE_TYPE_FILE);
+        assert_eq!(kind_of_path("a.silk").file_type(), FILE_TYPE_FILE);
+        assert_eq!(kind_of_path("a.mp3").file_type(), FILE_TYPE_FILE);
+        assert_eq!(kind_of_path("a.flac").file_type(), FILE_TYPE_FILE);
+        assert_eq!(kind_of_path("a.ogg").file_type(), FILE_TYPE_FILE);
         assert_eq!(kind_of_path("a.pdf").file_type(), FILE_TYPE_FILE);
         assert_eq!(kind_of_path("noext").file_type(), FILE_TYPE_FILE);
     }
 
     #[test]
-    fn formats_the_platform_will_not_inline_go_out_as_files() {
-        // 平台只内联 png/jpg 与 mp4：gif/webp/mov 一律按文件发，否则会被 850019 拒。
+    fn only_images_are_sent_as_images() {
+        // 回复仅限文字、图片、文件：视频/语音/动图等一律按文件发送。
         assert_eq!(kind_of_path("a.gif"), MediaKind::File);
         assert_eq!(kind_of_path("a.webp"), MediaKind::File);
         assert_eq!(kind_of_path("a.mov"), MediaKind::File);
+        assert_eq!(kind_of_path("a.mp4"), MediaKind::File);
+        assert_eq!(kind_of_path("a.mp3"), MediaKind::File);
     }
 
     #[test]
     fn soft_limits_follow_the_platform_table() {
         assert_eq!(MediaKind::Image.soft_limit(), 20 * 1024 * 1024);
-        assert_eq!(MediaKind::Video.soft_limit(), 30 * 1024 * 1024);
-        assert_eq!(MediaKind::Voice.soft_limit(), 20 * 1024 * 1024);
         assert_eq!(MediaKind::File.soft_limit(), MAX_CHUNKED_BYTES);
         let small = MediaUpload {
             file_name: "a.png".to_string(),
@@ -230,8 +221,8 @@ mod tests {
         assert!(!small.exceeds_soft_limit());
         let big = MediaUpload {
             file_name: "a.mp4".to_string(),
-            kind: MediaKind::Video,
-            bytes: vec![0; MediaKind::Video.soft_limit() + 1],
+            kind: MediaKind::File,
+            bytes: vec![0; MediaKind::File.soft_limit() + 1],
         };
         assert!(big.exceeds_soft_limit());
     }
@@ -289,7 +280,7 @@ mod tests {
         let other = std::env::temp_dir().join("omnicrawl-qqbot-elsewhere");
         let upload = load(&file.to_string_lossy(), Some(&other)).expect("绝对路径照读");
         assert_eq!(upload.bytes, b"MP4");
-        assert_eq!(upload.kind, MediaKind::Video);
+        assert_eq!(upload.kind, MediaKind::File);
         fs::remove_dir_all(&dir).ok();
     }
 }

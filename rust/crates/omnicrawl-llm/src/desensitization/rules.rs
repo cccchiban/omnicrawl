@@ -71,6 +71,31 @@ pub const TRAILING_TRIM_CHARS: &str = " \t\r\n\u{3000}\"'`.,;:!?)]}>,、。；�
 ///
 /// 求和顺序按「字符首次出现」——与 Python `Counter` 的迭代序一致，浮点结果逐位可比。
 pub fn shannon_entropy_bits(text: &str) -> f64 {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let length = bytes.len();
+        if length <= 1 {
+            return 0.0;
+        }
+        // ASCII 快路径：定长计数表 + 首次出现顺序表，避免 HashMap / Vec<char> 分配，
+        // 求和顺序与慢路径一致（浮点结果逐位相同）。
+        let mut counts = [0usize; 128];
+        let mut order: Vec<u8> = Vec::with_capacity(24);
+        for &byte in bytes {
+            let slot = &mut counts[byte as usize];
+            if *slot == 0 {
+                order.push(byte);
+            }
+            *slot += 1;
+        }
+        return -order
+            .iter()
+            .map(|&byte| {
+                let probability = counts[byte as usize] as f64 / length as f64;
+                probability * probability.log2()
+            })
+            .sum::<f64>();
+    }
     let length = text.chars().count();
     if length <= 1 {
         return 0.0;
@@ -149,22 +174,32 @@ impl PatternRule {
     pub fn find(&self, text: &str) -> Vec<(usize, usize)> {
         let characters: Vec<char> = text.chars().collect();
         let offsets = char_offsets(&characters);
+        self.find_in_chars(text, &characters, &offsets)
+    }
+
+    /// 复用调用方预先算好的字符表与字节偏移表（整段文本只转换一次，供所有规则共享）。
+    fn find_in_chars(
+        &self,
+        text: &str,
+        characters: &[char],
+        offsets: &[usize],
+    ) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
-        for (start, end) in find_candidates(self.matcher, &characters) {
+        for (start, end) in find_candidates(self.matcher, characters) {
             if start >= end {
                 continue;
             }
-            let raw: String = characters[start..end].iter().collect();
+            let raw = &text[offsets[start]..offsets[end]];
             if let Some(min_entropy) = self.min_entropy {
-                if shannon_entropy_bits(&raw) < min_entropy {
+                if shannon_entropy_bits(raw) < min_entropy {
                     continue;
                 }
             }
-            if !self.accepts(&raw) {
+            if !self.accepts(raw) {
                 continue;
             }
             let end = if self.trim_trailing {
-                trim_span(&characters, start, end)
+                trim_span(characters, start, end)
             } else {
                 end
             };
@@ -181,8 +216,12 @@ impl PatternRule {
         if value.is_empty() {
             return false;
         }
-        let lowered = value.to_lowercase();
-        if !self.stopwords.is_empty() && self.stopwords.iter().any(|word| lowered.contains(word)) {
+        if !self.stopwords.is_empty()
+            && self
+                .stopwords
+                .iter()
+                .any(|word| contains_ascii_case_insensitive(value, word))
+        {
             return false;
         }
         if self.allowlist.iter().any(|predicate| predicate(value)) {
@@ -195,6 +234,21 @@ impl PatternRule {
         }
         true
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    haystack.windows(needle.len()).any(|window| {
+        window[0].to_ascii_lowercase() == first && window.eq_ignore_ascii_case(needle)
+    })
 }
 
 static BUILTIN_RULES: OnceLock<Vec<PatternRule>> = OnceLock::new();
@@ -358,7 +412,9 @@ pub fn scan_pattern_rules(text: &str, rules: &[PatternRule]) -> Vec<RuleMatch> {
     if text.is_empty() || rules.is_empty() {
         return Vec::new();
     }
-    let lowered = text.to_lowercase();
+    // 字符表 / 偏移表整段只转换一次，所有规则共享；关键字预过滤也不再复制整段小写串。
+    let characters: Vec<char> = text.chars().collect();
+    let offsets = char_offsets(&characters);
     let mut accepted: Vec<(usize, usize)> = Vec::new();
     let mut matches: Vec<RuleMatch> = Vec::new();
     for rule in rules {
@@ -366,11 +422,11 @@ pub fn scan_pattern_rules(text: &str, rules: &[PatternRule]) -> Vec<RuleMatch> {
             && !rule
                 .keywords
                 .iter()
-                .any(|keyword| lowered.contains(keyword))
+                .any(|keyword| contains_ascii_case_insensitive(text, keyword))
         {
             continue;
         }
-        for (start, end) in rule.find(text) {
+        for (start, end) in rule.find_in_chars(text, &characters, &offsets) {
             if overlaps(&accepted, start, end) {
                 continue;
             }

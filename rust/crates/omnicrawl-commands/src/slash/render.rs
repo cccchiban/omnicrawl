@@ -10,7 +10,6 @@ use super::*;
 /// 工具的人类可读名（对映 `_TOOL_HUMAN_DESCRIPTIONS`）。
 fn tool_human_description(tool_name: &str) -> Option<&'static str> {
     let description = match tool_name {
-        "read" => "读取文件内容",
         "read_image" => "读取图片",
         "Edit_file" => "替换文件中的文本",
         "write_file" => "写入文件",
@@ -22,16 +21,8 @@ fn tool_human_description(tool_name: &str) -> Option<&'static str> {
         "windows_input" => "模拟 Windows 鼠标或键盘输入",
         "windows_clipboard" => "操作 Windows 文本剪贴板",
         "windows_screenshot" => "截取 Windows 桌面画面",
-        "memory_search" => "搜索长期记忆",
-        "memory_read" => "读取记忆内容",
-        "memory_expand_related" => "展开相关记忆",
-        "memory_write" => "写入长期记忆",
-        "memory_delete" => "删除长期记忆",
-        "subagent_run" => "分发受限子任务",
-        "subagent_list" => "列出子代理任务",
-        "subagent_cancel" => "取消子代理任务",
-        "subagent_apply_worktree" => "应用子代理工作树改动",
-        "subagent_discard_worktree" => "丢弃子代理工作树",
+        "memory" => "管理长期记忆",
+        "subagent" => "分发与管理子代理任务",
         "advisor" => "咨询顾问模型获取第二意见",
         _ => return None,
     };
@@ -327,10 +318,20 @@ pub fn format_dangerous_tool_detail(tool_name: &str, arguments: &Map<String, Val
         return truncate_for_display(&detail, 240);
     }
 
-    if tool_name == "memory_write" || tool_name.ends_with("_memory_write") {
-        if let Some(Value::Array(memories)) = arguments.get("memories") {
-            if !memories.is_empty() {
-                return format!("写入 {} 条记忆", memories.len());
+    if tool_name == "memory" {
+        let action = string_field(arguments, "action");
+        if action == "write" {
+            if let Some(Value::Array(memories)) = arguments.get("memories") {
+                if !memories.is_empty() {
+                    return format!("写入 {} 条记忆", memories.len());
+                }
+            }
+        }
+        if action == "delete" {
+            if let Some(Value::Array(ids)) = arguments.get("memory_ids") {
+                if !ids.is_empty() {
+                    return format!("删除 {} 条记忆", ids.len());
+                }
             }
         }
         return String::new();

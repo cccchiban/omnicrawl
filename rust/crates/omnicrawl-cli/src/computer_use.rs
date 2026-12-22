@@ -28,15 +28,14 @@ use serde_json::{json, Map, Value};
 pub const COMPUTER_USE_TOOL_NAME: &str = "computer_use";
 /// 专职子代理的角色名（定义文件 `assets/templates/subagents/computer-use.md`）。
 pub const COMPUTER_USE_ROLE: &str = "computer-use";
-/// 子代理允许使用的工具：桌面四件套加看图与只读排错。
-const CHILD_TOOLS: [&str; 7] = [
+/// 子代理允许使用的工具：桌面五件套加看图。
+const CHILD_TOOLS: [&str; 6] = [
     "windows_window",
     "windows_screenshot",
     "windows_input",
     "windows_control",
     "windows_batch",
     "read_image",
-    "read",
 ];
 
 /// 桌面操作的全局互斥：进程内同时只允许一个 Computer Use 子回合。
@@ -639,7 +638,6 @@ mod tests {
             "windows_control",
             "windows_batch",
             "read_image",
-            "read",
         ] {
             assert!(
                 names.contains(&expected.to_string()),
@@ -662,7 +660,6 @@ mod tests {
     fn child_declarations_cover_the_whole_whitelist() {
         // 父表只给白名单里的非桌面项：这正是主代理真实的声明形状。
         let parent = vec![
-            json!({"type": "function", "function": {"name": "read"}}),
             json!({"type": "function", "function": {"name": "read_image"}}),
             // 父表里的其它工具不该混进子代理。
             json!({"type": "function", "function": {"name": "powershell"}}),
@@ -679,7 +676,6 @@ mod tests {
             "windows_control",
             "windows_batch",
             "read_image",
-            "read",
         ] {
             assert!(
                 names.contains(&expected),

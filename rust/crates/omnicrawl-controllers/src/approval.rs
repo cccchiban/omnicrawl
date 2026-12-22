@@ -289,7 +289,15 @@ pub fn classify_approval_category(
 pub fn is_write_file_tool_call(tool_name: &str, arguments: &Map<String, Value>) -> bool {
     let normalized = normalize_tool_name(tool_name);
     match normalized.as_str() {
-        "write_file" | "edit_file" | "memory_write" | "subagent_apply_worktree" => true,
+        "write_file" | "edit_file" => true,
+        "memory" => arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.eq_ignore_ascii_case("write")),
+        "subagent" => arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.eq_ignore_ascii_case("apply_worktree")),
         "config_edit" => arguments
             .get("action")
             .and_then(Value::as_str)

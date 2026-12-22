@@ -7,11 +7,10 @@
 //! （对映 `text-overflow: ellipsis`）。
 //!
 //! 不再轮播（留言页已移除）：模型与各开关改在欢迎 Logo 下方的会话徽标里显示。
-//! 常驻底栏只保留会话态数据，末尾跟一段版本号与模型检测状态
-//! （`… t/s ⁕ <工作区名> ⁕ v0.4.6 ● 正常`）；有新版本时版本号旁多一个淡黄色 ↑；
-//! 检测状态用有色圆点加中文（绿 正常 / 黄 偏移 / 红 降智）。窄终端放不下整行时
-//! 优先保留右侧的版本号与检测状态，左侧遥测与工作区按宽度截断。工作区名是可点的一段：
-//! 常色纯白，鼠标悬停变淡黄，点一下用系统文件管理器打开仓库根目录。
+//! 常驻底栏只保留会话态数据，末尾跟一段版本号（`… t/s ⁕ <工作区名> ⁕ v0.4.6`）；
+//! 有新版本时版本号旁多一个淡黄色 ↑。窄终端放不下整行时优先保留右侧的版本号，
+//! 左侧遥测与工作区按宽度截断。工作区名是可点的一段：常色纯白，鼠标悬停变淡黄，
+//! 点一下用系统文件管理器打开仓库根目录。
 //!
 //! [`AppState::hud_text`]: crate::state::AppState::hud_text
 
@@ -24,7 +23,7 @@ use ratatui::Frame;
 use super::{display_width, truncate_styled};
 use crate::state::AppState;
 use crate::ui::fullscreen::status::hud::{WORKSPACE_HOVER_COLOR, WORKSPACE_LINK_COLOR};
-use crate::ui::fullscreen::status::indicators::hud_status_text;
+use crate::ui::fullscreen::status::indicators::version_text;
 use crate::ui::fullscreen::terminal::theme;
 use crate::ui::fullscreen::text::StyledText;
 
@@ -66,7 +65,7 @@ fn context_line(state: &AppState, width: usize) -> Line<'static> {
 
 /// 把底栏文本放进给定宽度。
 ///
-/// 放得下就整行画；放不下时优先保留右侧的版本号（含升级箭头）与模型检测状态，
+/// 放得下就整行画；放不下时优先保留右侧的版本号（含升级箭头），
 /// 左侧遥测与工作区按剩余宽度截断并以 `…` 收尾；窄到连尾部都放不下时再从尾部
 /// 右侧截断（保留版本号开头）。
 fn fit_hud_line(state: &AppState, width: usize) -> Line<'static> {
@@ -74,11 +73,7 @@ fn fit_hud_line(state: &AppState, width: usize) -> Line<'static> {
         return line_of(&state.hud_text, width);
     }
     let budget = width - LEFT_PAD;
-    let tail = hud_status_text(
-        &state.version,
-        state.upgrade_available,
-        state.telemetry.model_health,
-    );
+    let tail = version_text(&state.version, state.upgrade_available);
     let tail_width = tail.display_width();
     let mut spans: Vec<Span<'static>> = vec![Span::raw(" ".repeat(LEFT_PAD))];
     if budget <= tail_width {
@@ -267,7 +262,6 @@ mod tests {
             tokens_per_second: 12.3,
             version: "v0.4.6".to_string(),
             upgrade_available: false,
-            model_health: 0,
         }
     }
 
@@ -383,7 +377,7 @@ mod tests {
         assert!(text.contains("t/s"), "{text}");
         assert!(text.contains("⁕ D:/work"), "{text}");
         assert!(!text.contains("工作区"), "工作区前缀已删：{text}");
-        assert!(text.contains("D:/work ⁕ v0.4.6 ● 正常"), "{text}");
+        assert!(text.contains("D:/work ⁕ v0.4.6"), "{text}");
         // 只查版本号前的箭头：遥测段的 `↑1.2K` 是上行 token 标记，同字形但无关。
         assert!(
             !text.contains("⁕ ↑v0.4.6"),
@@ -404,69 +398,11 @@ mod tests {
             ..HudSource::default()
         };
         let text = line_text(&line_of(&hud_line_text(&source), 120));
-        assert!(text.contains("D:/work ⁕ ↑v0.4.6 ● 正常"), "{text}");
+        assert!(text.contains("D:/work ⁕ ↑v0.4.6"), "{text}");
     }
 
     #[test]
-    fn hud_renders_three_model_health_states_from_telemetry() {
-        for (health, badge, token, resolved) in [
-            (0u8, "● 正常", theme::ACCENT_GREEN, Color::Green),
-            (1, "● 偏移", theme::ACCENT_AMBER, Color::Yellow),
-            (2, "● 降智", theme::ACCENT_RED, Color::Red),
-        ] {
-            let mut state = AppState::new(
-                "工作区".into(),
-                "m".into(),
-                crate::args::ApprovalMode::Manual,
-            );
-            state.telemetry.model_health = health;
-            state.refresh_hud();
-            let line = context_line(&state, 120);
-            let text = line_text(&line);
-            let expected = format!("{} {badge}", state.version);
-            assert!(text.ends_with(&expected), "检测状态 {health}：{text}");
-            let span = line
-                .spans
-                .iter()
-                .find(|span| span.content == badge)
-                .unwrap_or_else(|| panic!("缺少检测状态段 {badge}：{text}"));
-            assert_eq!(span.style.fg, theme::rich_style(token).fg);
-            assert_eq!(span.style.fg, Some(resolved));
-        }
-    }
-
-    #[test]
-    fn hud_keeps_upgrade_arrow_before_version_with_health_badge() {
-        let mut state = AppState::new(
-            "工作区".into(),
-            "m".into(),
-            crate::args::ApprovalMode::Manual,
-        );
-        state.telemetry.model_health = 2;
-        state.set_upgrade_available(true);
-        let line = context_line(&state, 120);
-        let text = line_text(&line);
-        let expected = format!("⁕ ↑{} ● 降智", state.version);
-        assert!(text.contains(&expected), "{text}");
-        let arrow = line
-            .spans
-            .iter()
-            .find(|span| span.content == "↑")
-            .expect("缺少升级箭头");
-        assert_eq!(
-            arrow.style.fg,
-            theme::rich_style(theme::ACCENT_PALE_AMBER).fg
-        );
-        let badge = line
-            .spans
-            .iter()
-            .find(|span| span.content == "● 降智")
-            .expect("缺少检测状态段");
-        assert_eq!(badge.style.fg, theme::rich_style(theme::ACCENT_RED).fg);
-    }
-
-    #[test]
-    fn narrow_hud_keeps_version_and_health_over_telemetry_and_workspace() {
+    fn narrow_hud_keeps_version_over_telemetry_and_workspace() {
         let mut state = AppState::new(
             "工作区".into(),
             "m".into(),
@@ -476,16 +412,15 @@ mod tests {
         state.telemetry.input_tokens = 1_200;
         state.telemetry.output_tokens = 300;
         state.telemetry.cached_input_tokens = 600;
-        state.telemetry.model_health = 1;
         state.set_upgrade_available(true);
         state.refresh_hud();
         let version = state.version.clone();
-        let tail = format!("↑{version} ● 偏移");
+        let tail = format!("↑{version}");
         let tail_width = display_width(&tail);
         let base = line_of(&state.hud_text, 200).width();
         assert!(base > tail_width + LEFT_PAD + 16, "{base} vs {tail_width}");
 
-        // 整行放不下但能容下尾部：左侧遥测/工作区截断为 …，版本号（含箭头）与检测状态完整保留。
+        // 整行放不下但能容下尾部：左侧遥测/工作区截断为 …，版本号（含箭头）完整保留。
         for width in [
             tail_width + LEFT_PAD + 2,
             tail_width + LEFT_PAD + 1 + 6,
@@ -498,7 +433,7 @@ mod tests {
             assert!(text.starts_with(' '), "宽度 {width} 缺少左内边距：{text:?}");
             assert!(
                 text.ends_with(&tail),
-                "宽度 {width} 应优先保留版本与检测状态：{text:?}"
+                "宽度 {width} 应优先保留版本号：{text:?}"
             );
             assert!(text.contains('…'), "宽度 {width} 左侧应截断：{text:?}");
             assert!(
@@ -513,15 +448,6 @@ mod tests {
             assert_eq!(
                 arrow.style.fg,
                 theme::rich_style(theme::ACCENT_PALE_AMBER).fg
-            );
-            let badge = line
-                .spans
-                .iter()
-                .find(|span| span.content == "● 偏移")
-                .unwrap_or_else(|| panic!("宽度 {width} 丢了检测状态：{text:?}"));
-            assert_eq!(
-                badge.style.fg,
-                theme::rich_style(theme::ACCENT_AMBER).fg
             );
         }
 
@@ -550,7 +476,11 @@ mod tests {
                 );
             }
             if width == LEFT_PAD + tail_width - 1 {
-                assert!(text.contains(&version), "宽度 {width} 至少保留版本号：{text:?}");
+                let prefix = format!("↑{}", &version[..version.len().saturating_sub(2)]);
+                assert!(
+                    text.contains(&prefix),
+                    "宽度 {width} 应尽量保留版本号：{text:?}"
+                );
                 assert!(text.ends_with('…'), "宽度 {width} 应以省略号收尾：{text:?}");
             }
         }

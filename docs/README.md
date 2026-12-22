@@ -2,7 +2,7 @@
 
 [项目总览](../README.md) · [终端使用](../rust/crates/omnicrawl-tui/README.md) · [桌面端](../desktop/README.md) · [API 接入](../rust/assets/docs/API.md)
 
-点击文档名可查看仓库中的源文件。22 篇专题中有 18 篇随程序内置，表中的 `omnicrawl://docs/` 地址可交给 `read` 工具读取。文件名区分大小写，完整清单见 [内置文档注册表](../rust/crates/omnicrawl-mcp/src/bundled.rs)。
+点击文档名可查看仓库中的源文件。22 篇专题中有 18 篇随程序内置，表中的 `omnicrawl://docs/` 地址可通过内置 omnicrawl MCP 的资源读取（独立 `read` 工具已移除，工作区文件读取改用 `bash` / `powershell`）。文件名区分大小写，完整清单见 [内置文档注册表](../rust/crates/omnicrawl-mcp/src/bundled.rs)。
 
 ## 项目与工程指南
 
@@ -68,7 +68,6 @@
 | [protocol-v1.md](../rust/docs/protocol-v1.md) | 宿主桥接协议 v1：传输、握手、帧、错误码与版本兼容 | 仅仓库文件 |
 | [python-free-build.md](../rust/docs/python-free-build.md) | 纯 Rust 构建环境、各平台前置项与交叉编译 | 仅仓库文件 |
 | [fetch-context-options.md](../rust/docs/fetch-context-options.md) | 抓取引擎与上下文档位的核实记录 | 仅仓库文件 |
-| [model-family-switch-detection.md](../rust/docs/model-family-switch-detection.md) | 闭源模型的多分词器统计指纹、对话内偏移提示与同家族降级检测 | 仅仓库文件 |
 
 ## Rust crate 与模块文档
 

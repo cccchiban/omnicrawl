@@ -41,16 +41,17 @@ impl GatedServer {
                         let guard = lock.lock().unwrap();
                         let (guard, _) = signal.wait_timeout_while(guard, WAIT, |open| !*open).unwrap();
                         assert!(*guard, "子代理闸门必须由测试释放");
-                        with_usage_snapshots(tool_call_stream("read", r#"{"path":"a.py"}"#), &[(50, 3, 10)])
+                        with_usage_snapshots(tool_call_stream("bash", r#"{"command":"cat a.py"}"#), &[(50, 3, 10)])
                     } else if child {
                         with_usage_snapshots(text_stream(CHILD_TEXT), &[(70, 5, 20)])
                     } else {
                         match parent_count.fetch_add(1, Ordering::SeqCst) {
-                            0 => tool_call_stream("subagent_run", &json!({
+                            0 => tool_call_stream("subagent", &json!({
+                                "action": "run",
                                 "background": background,
                                 "tasks": [{"description": "受控子任务", "prompt": "读 a.py", "subagent_type": "review"}],
                             }).to_string()),
-                            1 => tool_call_stream("read", "{\"path\":\"parent.txt\"}"),
+                            1 => tool_call_stream("bash", "{\"command\":\"cat parent.txt\"}"),
                             _ => with_usage_snapshots(text_stream(PARENT_TEXT), &[(900, 90, 90)]),
                         }
                     };
@@ -81,8 +82,8 @@ fn background_returns_before_child_completion_and_remains_queryable() {
     let (root, workspace, agents, config) = prepare_root("background", "[subagents]\nenabled = true\nallow_background = true\n");
     let mut host = Host::start(&workspace, &agents, &config);
     handshake(&mut host, &gated.server, json!([
-        {"type": "function", "function": {"name": "read"}},
-        {"type": "function", "function": {"name": "subagent_run"}},
+        {"type": "function", "function": {"name": "bash"}},
+        {"type": "function", "function": {"name": "subagent"}},
     ]), None);
     let finished = host.run_turn("启动后台任务后继续读文件");
     assert_eq!(finished[0]["params"]["final_text"], PARENT_TEXT);
@@ -119,8 +120,8 @@ fn foreground_waits_for_child_but_serves_task_queries() {
     let (root, workspace, agents, config) = prepare_root("foreground", "[subagents]\nenabled = true\n");
     let mut host = Host::start(&workspace, &agents, &config);
     handshake(&mut host, &gated.server, json!([
-        {"type": "function", "function": {"name": "read"}},
-        {"type": "function", "function": {"name": "subagent_run"}},
+        {"type": "function", "function": {"name": "bash"}},
+        {"type": "function", "function": {"name": "subagent"}},
     ]), None);
     let turn_id = host.next_id;
     host.next_id += 1;
@@ -151,20 +152,21 @@ fn foreground_waits_for_child_but_serves_task_queries() {
 #[test]
 fn missing_git_uses_local_isolation_and_keeps_the_original_workspace_untouched() {
     let server = StubServer::spawn(vec![
-        ok_stream(tool_call_stream("subagent_run", &json!({
+        ok_stream(tool_call_stream("subagent", &json!({
+            "action": "run",
             "tasks": [{"description": "无 Git 写入任务", "prompt": "在隔离目录中读文件", "subagent_type": "writer"}],
         }).to_string())),
-        ok_stream(tool_call_stream("read", "{\"path\":\"a.txt\"}")),
+        ok_stream(tool_call_stream("bash", "{\"command\":\"cat a.txt\"}")),
         ok_stream(text_stream(CHILD_TEXT)),
         ok_stream(text_stream(PARENT_TEXT)),
     ]);
     let (root, workspace, agents, config) = prepare_root("missing-git", "[subagents]\nenabled = true\nallow_worktree = true\nallow_standard_agent = true\n");
     std::fs::write(workspace.join("a.txt"), "original").unwrap();
-    std::fs::write(agents.join("writer.md"), "---\nname: writer\ndescription: 本地隔离写入\npermissionMode: standard\nisolation: worktree\ntools:\n  - read\n---\n实现指定任务。\n").unwrap();
+    std::fs::write(agents.join("writer.md"), "---\nname: writer\ndescription: 本地隔离写入\npermissionMode: standard\nisolation: worktree\ntools:\n  - bash\n---\n实现指定任务。\n").unwrap();
     let mut host = Host::start_with_path(&workspace, Some(""));
     handshake(&mut host, &server, json!([
-        {"type": "function", "function": {"name": "read"}},
-        {"type": "function", "function": {"name": "subagent_run"}},
+        {"type": "function", "function": {"name": "bash"}},
+        {"type": "function", "function": {"name": "subagent"}},
     ]), None);
     assert!(host.request("subagent.query", json!({"action": "list"}))["result"]["tasks"].as_array().unwrap().is_empty());
     let finished = host.run_turn("无 Git 项目执行隔离任务");

@@ -20,13 +20,7 @@ fn tool_description<'a>(
 #[test]
 fn background_wait_tools_recommend_normal_and_compile_wait_times() {
     let subagent_types = ["general-purpose".to_string()];
-    let available = [
-        "read",
-        "monitor",
-        "subagent_run",
-        "subagent_wait",
-        "subagent_list",
-    ];
+    let available = ["monitor", "subagent", "forum"];
     let tools = build_agent_tools(&ToolCatalogOptions {
         available: &available,
         subagent_types: &subagent_types,
@@ -34,10 +28,10 @@ fn background_wait_tools_recommend_normal_and_compile_wait_times() {
     })
     .expect("工具表应当构建成功");
 
-    let wait = tools
+    let subagent = tools
         .iter()
-        .find(|tool| tool.name == "subagent_wait")
-        .expect("缺少 subagent_wait");
+        .find(|tool| tool.name == "subagent")
+        .expect("缺少 subagent");
     for expected in [
         "普通任务建议等待 5 分钟",
         "编译类任务建议等待 10 分钟",
@@ -46,17 +40,18 @@ fn background_wait_tools_recommend_normal_and_compile_wait_times() {
         "timeout_seconds=600",
     ] {
         assert!(
-            wait.description.contains(expected),
-            "subagent_wait 描述缺少「{expected}」：{}",
-            wait.description
+            subagent.description.contains(expected),
+            "subagent 描述缺少「{expected}」：{}",
+            subagent.description
         );
     }
 
-    let schema: Value = serde_json::from_str(&wait.argument_schema).expect("subagent_wait schema");
+    let schema: Value = serde_json::from_str(&subagent.argument_schema).expect("subagent schema");
     assert_eq!(schema["properties"]["timeout_seconds"]["minimum"], 1);
     assert_eq!(schema["properties"]["timeout_seconds"]["maximum"], 1800);
+    assert_eq!(schema["properties"]["action"]["enum"][1], "wait");
 
-    for name in ["subagent_run", "monitor"] {
+    for name in ["subagent", "monitor"] {
         let description = tool_description(&tools, name);
         for expected in ["普通任务建议等待 5 分钟", "编译类任务建议等待 10 分钟"]
         {
@@ -70,7 +65,5 @@ fn background_wait_tools_recommend_normal_and_compile_wait_times() {
     let monitor = tool_description(&tools, "monitor");
     assert!(monitor.contains("wait_seconds=300"), "{monitor}");
     assert!(monitor.contains("wait_seconds=600"), "{monitor}");
-
-    let run = tool_description(&tools, "subagent_run");
-    assert!(run.contains("subagent_wait"), "{run}");
+    assert!(subagent.description.contains("wait"), "{}", subagent.description);
 }

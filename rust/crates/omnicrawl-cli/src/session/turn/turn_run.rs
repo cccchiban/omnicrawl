@@ -308,6 +308,7 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
         task_hint: model_text.clone(),
         previous_batch: Vec::new(),
         previous_batch_event_ids: Vec::new(),
+        context_prefix_len: context_messages.len(),
     };
     let build_cancel_check = || {
         let cancel_source = Rc::clone(conn);

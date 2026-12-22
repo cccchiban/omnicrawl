@@ -73,9 +73,6 @@ pub trait TurnSink {
         false
     }
 
-    /// 仅供本地计量，正文尚未进行脱敏还原，不得持久化。
-    fn on_wire_reply(&mut self, _reply: &ModelReply, _meta: &crate::ResponseMeter) {}
-
     /// 事件之外的取消检查：流静默时也要能停下（对应 Python 的 `cancel_check`）。
     fn cancelled(&self) -> bool {
         false
@@ -237,7 +234,6 @@ impl OpenAiChatRuntime {
         sink: &mut dyn TurnSink,
         events: &mut Vec<ModelStreamEvent>,
     ) -> Result<ModelReply, RuntimeError> {
-        let mut meter = crate::ResponseMeter::default();
         let mut stream = StreamReader::spawn(response.body);
         let mut buffers: BTreeMap<u64, ToolCallBuffer> = BTreeMap::new();
         let mut started: BTreeSet<u64> = BTreeSet::new();
@@ -266,7 +262,6 @@ impl OpenAiChatRuntime {
                 StreamOutcome::Step(SseStep::Terminated) => break,
                 StreamOutcome::Step(SseStep::Skip) => continue,
                 StreamOutcome::Step(SseStep::Payload(value)) => {
-                    meter.observe(&value);
                     let flow = handle_payload(
                         &value,
                         &mut buffers,
@@ -330,9 +325,7 @@ impl OpenAiChatRuntime {
         if emit(events, sink, event) == SinkFlow::Cancel {
             return Err(RuntimeError::cancelled());
         }
-        let reply = aggregate_stream_events_ref(events.iter());
-        sink.on_wire_reply(&reply, &meter);
-        Ok(reply)
+        Ok(aggregate_stream_events_ref(events.iter()))
     }
 }
 
@@ -423,7 +416,6 @@ impl AnthropicRuntime {
         sink: &mut dyn TurnSink,
         events: &mut Vec<ModelStreamEvent>,
     ) -> Result<ModelReply, RuntimeError> {
-        let mut meter = crate::ResponseMeter::default();
         let mut stream = StreamReader::spawn(response.body);
         let mut state = AnthropicStreamState::new();
 
@@ -451,7 +443,6 @@ impl AnthropicRuntime {
                 StreamOutcome::Step(SseStep::Terminated) => break,
                 StreamOutcome::Step(SseStep::Skip) => continue,
                 StreamOutcome::Step(SseStep::Payload(value)) => {
-                    meter.observe(&value);
                     let mut produced: Vec<ModelStreamEvent> = Vec::new();
                     state.handle_event(&value, &mut produced);
                     for event in produced {
@@ -470,9 +461,7 @@ impl AnthropicRuntime {
                 return Err(RuntimeError::cancelled());
             }
         }
-        let reply = aggregate_stream_events_ref(events.iter());
-        sink.on_wire_reply(&reply, &meter);
-        Ok(reply)
+        Ok(aggregate_stream_events_ref(events.iter()))
     }
 }
 
@@ -671,7 +660,6 @@ impl ResponsesRuntime {
         prompt_cache_warning: bool,
         tool_history_warning: bool,
     ) -> Result<ModelReply, RuntimeError> {
-        let mut meter = crate::ResponseMeter::default();
         let mut stream = StreamReader::spawn(response.body);
         let mut state = ResponsesStreamState::new();
         let mut events: Vec<ModelStreamEvent> = Vec::new();
@@ -701,7 +689,6 @@ impl ResponsesRuntime {
                 StreamOutcome::Step(SseStep::Terminated) => break,
                 StreamOutcome::Step(SseStep::Skip) => continue,
                 StreamOutcome::Step(SseStep::Payload(value)) => {
-                    meter.observe(&value);
                     let mut produced: Vec<ModelStreamEvent> = Vec::new();
                     state.handle_event(&value, &mut produced);
                     for event in produced {
@@ -741,9 +728,7 @@ impl ResponsesRuntime {
                 return Err(RuntimeError::cancelled());
             }
         }
-        let reply = aggregate_stream_events_ref(events.iter());
-        sink.on_wire_reply(&reply, &meter);
-        Ok(reply)
+        Ok(aggregate_stream_events_ref(events.iter()))
     }
 }
 
@@ -865,7 +850,6 @@ impl GeminiRuntime {
         sink: &mut dyn TurnSink,
         events: &mut Vec<ModelStreamEvent>,
     ) -> Result<ModelReply, RuntimeError> {
-        let mut meter = crate::ResponseMeter::default();
         let mut stream = StreamReader::spawn(response.body);
         let mut state = GeminiStreamState::new();
 
@@ -893,7 +877,6 @@ impl GeminiRuntime {
                 StreamOutcome::Step(SseStep::Terminated) => break,
                 StreamOutcome::Step(SseStep::Skip) => continue,
                 StreamOutcome::Step(SseStep::Payload(value)) => {
-                    meter.observe(&value);
                     let mut produced: Vec<ModelStreamEvent> = Vec::new();
                     state.handle_chunk(&value, &mut produced);
                     for event in produced {
@@ -912,9 +895,7 @@ impl GeminiRuntime {
                 return Err(RuntimeError::cancelled());
             }
         }
-        let reply = aggregate_stream_events_ref(events.iter());
-        sink.on_wire_reply(&reply, &meter);
-        Ok(reply)
+        Ok(aggregate_stream_events_ref(events.iter()))
     }
 }
 

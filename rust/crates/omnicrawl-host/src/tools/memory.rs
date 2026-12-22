@@ -1,4 +1,5 @@
-//! 记忆工具执行体：按 `scope` 解析三处记忆存储，再交给 `omnicrawl-session` 的存储层。
+//! 记忆工具执行体：统一的 `memory` 工具按 `action` 分发到五个动作，按 `scope` 解析三处记忆存储，
+//! 再交给 `omnicrawl-session` 的存储层。
 //!
 //! 语义基准是 `omnicrawl/agent/toolkit/memory_tools.py`（四个工具的参数与结果适配）与
 //! `omnicrawl/agent/controllers/tools/implementations.py` 的
@@ -192,6 +193,30 @@ fn record_value(record: &MemoryRecord) -> Value {
         "related_directories": record.related_directories,
         "content": record.content,
     })
+}
+
+/// 合并后的 `memory` 工具支持的 action。
+pub const MEMORY_ACTIONS: [&str; 5] = ["search", "read", "expand_related", "write", "delete"];
+
+/// `memory` 工具入口：按 `action` 分发到五个动作实现。
+pub fn memory_dispatch(options: &MemoryOptions, arguments: &Map<String, Value>) -> ToolOutcome {
+    let action = argument_text(arguments, "action");
+    match action.as_str() {
+        "search" => memory_search(options, arguments),
+        "read" => memory_read(options, arguments),
+        "expand_related" => memory_expand_related(options, arguments),
+        "write" => memory_write(options, arguments),
+        "delete" => memory_delete(options, arguments),
+        _ => Err(ToolError::new(format!(
+            "memory 需要 action：{}；收到：{}。",
+            MEMORY_ACTIONS.join("、"),
+            if action.is_empty() {
+                "（缺失）".to_string()
+            } else {
+                action
+            }
+        ))),
+    }
 }
 
 pub fn memory_search(options: &MemoryOptions, arguments: &Map<String, Value>) -> ToolOutcome {

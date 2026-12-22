@@ -31,11 +31,30 @@ fn source(shared: Arc<AtomicU64>) -> impl Fn() -> u64 + Send + Sync + 'static {
 #[test]
 fn placeholder_protocol_matches_python() {
     let fixture = fixture();
+    // 新协议：`{{TYPE_随机小写字母数字}}`，同一序号稳定、不同序号拿到不同随机段。
     let formatted: Vec<String> = [1_u64, 12, 999]
         .iter()
-        .map(|seq| format_placeholder(*seq))
+        .map(|seq| format_placeholder("SECRET", *seq))
         .collect();
-    assert_eq!(json!(formatted), fixture["formatted"], "规范占位符");
+    let parsed: Vec<u64> = formatted
+        .iter()
+        .map(|label| {
+            assert!(label.starts_with("{{SECRET_") && label.ends_with("}}"), "{label}");
+            let token = &label["{{SECRET_".len()..label.len() - 2];
+            assert!(
+                token.len() >= 8
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                "随机段只含小写字母与数字：{label}"
+            );
+            let found = find_placeholders(label);
+            assert_eq!(found.len(), 1, "新占位符应能解析：{label}");
+            found[0].2
+        })
+        .collect();
+    assert_eq!(parsed, vec![1, 12, 999], "解析序号与生成序号一致");
+    assert_ne!(formatted[0], formatted[1], "不同序号随机段不同");
 
     for case in fixture["placeholders"].as_array().expect("placeholders") {
         let text = case["text"].as_str().expect("text");
@@ -266,7 +285,7 @@ fn legacy_numeric_placeholders_still_parse() {
 /// 新形式与旧形式在同一段文本里共存时都能解析，且各自拿到正确序号。
 #[test]
 fn word_labels_and_legacy_numbers_coexist() {
-    let worded = format_placeholder(1);
+    let worded = format_placeholder("SECRET", 1);
     let text = format!("{worded} 与 \u{ff5b}Desensitized:7\u{ff5d}");
     let found = find_placeholders(&text);
     assert_eq!(found.len(), 2, "两种形式各解析一个");
@@ -283,20 +302,15 @@ fn end_to_end_mask_and_restore_both_formats() {
     let secret = "sk-live-8f3a2b1c";
     let (seq, _) = cycle.seq_for_value(secret);
 
-    let label = format_placeholder(seq);
+    let label = format_placeholder("SECRET", seq);
     assert!(
-        label.contains("Desensitized:"),
-        "占位符带固定标记：{label}"
+        label.starts_with("{{SECRET_") && label.ends_with("}}"),
+        "占位符为双花括号包裹的类型_随机段：{label}"
     );
-    // 生成端不应再产出纯数字形式
-    let inside = label
-        .trim_start_matches(['\u{ff5b}', '{'])
-        .trim_end_matches(['\u{ff5d}', '}'])
-        .trim_start_matches("Desensitized:")
-        .trim();
+    let inside = &label["{{SECRET_".len()..label.len() - 2];
     assert!(
-        !inside.bytes().all(|b| b.is_ascii_digit()),
-        "生成端已改为单词组，不再输出纯数字：{label}"
+        !inside.contains("Desensitized") && !inside.bytes().all(|b| b.is_ascii_digit()),
+        "生成端不再输出旧形式或纯数字：{label}"
     );
 
     let mut stats = DesensitizationStats::default();

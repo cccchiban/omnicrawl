@@ -14,7 +14,7 @@
 //! 条目数与字节预算双上限，只保存区间与序号，不保存文本。
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
@@ -159,7 +159,7 @@ pub struct PlanCacheStats {
 struct CacheState {
     /// 最近使用的排在末尾；淘汰从队首取（与 Python 的 `OrderedDict` 同口径）。
     order: Vec<[u8; 32]>,
-    entries: HashMap<[u8; 32], MaskPlan>,
+    entries: HashMap<[u8; 32], Arc<MaskPlan>>,
     size_bytes: usize,
     lookups: u64,
     hits: i64,
@@ -197,6 +197,11 @@ impl MaskPlanCache {
 
     /// 取计划；未命中返回 `None`（调用方走完整屏蔽）。
     pub fn get(&self, text: &str) -> Option<MaskPlan> {
+        self.get_shared(text).map(|plan| (*plan).clone())
+    }
+
+    /// 取共享计划（引擎重放只读不复制；省去每次命中克隆整套阶段/区间）。
+    pub fn get_shared(&self, text: &str) -> Option<Arc<MaskPlan>> {
         if !self.enabled() || text.is_empty() {
             return None;
         }
@@ -229,7 +234,7 @@ impl MaskPlanCache {
             state.order.retain(|item| item != &key);
         }
         state.order.push(key);
-        state.entries.insert(key, plan);
+        state.entries.insert(key, Arc::new(plan));
         state.size_bytes += cost;
         while !state.order.is_empty()
             && (state.size_bytes > self.max_bytes || state.entries.len() > self.max_entries)

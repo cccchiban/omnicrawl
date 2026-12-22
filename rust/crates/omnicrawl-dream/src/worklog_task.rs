@@ -9,7 +9,7 @@
 //! 边界：仍然没有 shell、没有写文件、没有联网——工作日志的增删改只能经 `worklog_*` 工具，
 //! 因此这个回合改不到工作区，也改不到工作日志之外的任何文件。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::Local;
 use omnicrawl_config::core::runtime::ConfigEnvironment;
@@ -20,9 +20,9 @@ use omnicrawl_config::core::runtime::ConfigEnvironment;
 /// 因此这里按「最近更新优先」截断，而不是按目录全量铺开。
 pub const WORKLOG_MAX_NOTES: usize = 120;
 
-/// 工作日志整理根：工作日志的默认根，不存在就不整理。
-pub fn worklog_root() -> Option<PathBuf> {
-    let root = omnicrawl_host::tools::worklog::default_root();
+/// 工作日志整理根：当前工作区的 `.omnicrawl/worklog`，不存在就不整理。
+pub fn worklog_root(workspace: &Path) -> Option<PathBuf> {
+    let root = omnicrawl_host::tools::worklog::default_root_for(workspace);
     root.is_dir().then_some(root)
 }
 
@@ -43,23 +43,23 @@ pub fn enabled(environment: &ConfigEnvironment) -> bool {
 }
 
 /// 现在是否该整理，以及要整理的根。
-pub fn due_target(environment: &ConfigEnvironment) -> Option<PathBuf> {
+pub fn due_target(environment: &ConfigEnvironment, workspace: &Path) -> Option<PathBuf> {
     if !enabled(environment) {
         return None;
     }
-    let root = worklog_root()?;
+    let root = worklog_root(workspace)?;
     let now = Local::now().fixed_offset();
     omnicrawl_session::worklog_dream::should_dream(&root, now).then_some(root)
 }
 
 /// 一行状态摘要（`omnicrawl-dream status` 用）。
-pub fn describe(environment: &ConfigEnvironment) -> String {
+pub fn describe(environment: &ConfigEnvironment, workspace: &Path) -> String {
     let switch = if enabled(environment) {
         "已开启"
     } else {
         "已关闭"
     };
-    match worklog_root() {
+    match worklog_root(workspace) {
         Some(root) => format!(
             "工作日志整理开关：{switch}\n工作日志（{}）：{}",
             root.display(),

@@ -36,7 +36,8 @@ const DREAM_ENV: &str = "OMNICRAWL_DREAM_BINARY";
 const CONNECTOR_COMMAND: &str = "connector";
 /// 托盘子命令：`omnicrawl-host tray <run|stop|status>`（由 `omnicrawl-tray` 承担）。
 ///
-/// 托盘本身就是常驻后台，因此它不经过工作台的启动准备，也不拉起连接器。
+/// 托盘本身就是常驻后台，因此它不经过工作台的启动准备；连接器由托盘进程自己拉起并托管，
+/// 工作台关闭后仍继续在后台运行。
 const TRAY_COMMAND: &str = "tray";
 const TRAY_ENV: &str = "OMNICRAWL_TRAY_BINARY";
 
@@ -126,6 +127,9 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
 /// 与 Python `entry.py` 的顺序一致：无交互终端直接报错退出（不静默回退），渠道未配置时按
 /// 「配置错误 1 / 凭据缺失 2」给退出码。连接器排在 TUI 之前拉起、退出后统一回收，避免
 /// 两台宿主同时持有同一平台的连接器。
+///
+/// 常驻后台（托盘）已经在跑时不再重复拉起连接器：托盘自己托管这些连接器，工作台退出后
+/// 它们继续在后台运行；平台单例锁也会挡住重复实例，这里提前跳过只是省掉无谓的告警。
 fn run_tui(args: &[OsString], workspace: &Path) -> Result<i32, String> {
     if !startup::interactive_terminal() {
         eprintln!(
@@ -146,18 +150,27 @@ fn run_tui(args: &[OsString], workspace: &Path) -> Result<i32, String> {
     }
 
     let kernel = resolve_target(KERNEL_ENV, "omnicrawl", Some(workspace))?;
-    let connectors = startup::start_connectors(&environment, workspace, &kernel);
-    for name in connectors.started_connectors() {
-        eprintln!("[connectors] {name} 连接器已启动。");
-    }
-    for line in connectors.diagnostics() {
-        eprintln!("[connectors] {line}");
+    let connectors = if omnicrawl_tray::is_running(&environment) {
+        eprintln!("[connectors] 常驻后台运行中，连接器由后台托管，本次工作台不再重复拉起。");
+        None
+    } else {
+        Some(startup::start_connectors(&environment, workspace, &kernel))
+    };
+    if let Some(connectors) = connectors.as_ref() {
+        for name in connectors.started_connectors() {
+            eprintln!("[connectors] {name} 连接器已启动。");
+        }
+        for line in connectors.diagnostics() {
+            eprintln!("[connectors] {line}");
+        }
     }
 
     let target = resolve_target(TUI_ENV, "omnicrawl-tui", None)?;
     let result = run_child(&target, args, workspace);
     // 连接器子进程先于工作台收尾：它们各自持有独立 Agent，退出慢的不能让主进程空等。
-    connectors.close();
+    if let Some(connectors) = connectors {
+        connectors.close();
+    }
     result
 }
 

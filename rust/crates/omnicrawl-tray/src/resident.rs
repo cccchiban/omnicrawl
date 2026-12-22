@@ -97,6 +97,22 @@ pub fn is_running(environment: &ConfigEnvironment) -> bool {
 
 /// 保证后台有一份托盘：已在跑就复用，否则拉起并（可选）等它就绪。
 pub fn ensure_running(environment: &ConfigEnvironment, wait: bool) -> EnsureOutcome {
+    let program = tray_program();
+    ensure_running_with(environment, &program, &["run"], wait)
+}
+
+/// 同 [`ensure_running`]，但显式指定托盘进程的程序与参数。
+///
+/// 桌面端是单文件分发（安装目录里没有旁边的 `omnicrawl-tray.exe`），拉起时把自己带着
+/// 后台守护参数再执行一遍即可：`ensure_running_with(env, &current_exe, &["--tray-daemon"], wait)`。
+/// 复用判定仍以 PID 记录为准，因此无论后台是独立托盘二进制还是桌面端拉起的守护进程，
+/// 第二份都会直接复用已有实例。
+pub fn ensure_running_with(
+    environment: &ConfigEnvironment,
+    program: &std::path::Path,
+    args: &[&str],
+    wait: bool,
+) -> EnsureOutcome {
     if !crate::tray_supported() {
         return EnsureOutcome {
             state: TrayState::Unsupported,
@@ -109,7 +125,7 @@ pub fn ensure_running(environment: &ConfigEnvironment, wait: bool) -> EnsureOutc
             message: format!("后台已在运行（pid {pid}），本实例直接复用。"),
         };
     }
-    match spawn_tray(environment) {
+    match spawn_tray(environment, program, args) {
         Ok(pid) => {
             if wait && !wait_ready(environment, pid) {
                 return EnsureOutcome {
@@ -182,11 +198,14 @@ fn kill_tree(pid: u32) {
 }
 
 /// 拉起托盘进程：脱离工作台创建，标准流全部丢弃（开机自启动时也才真正静默）。
-fn spawn_tray(environment: &ConfigEnvironment) -> Result<u32, String> {
-    let program = tray_program();
-    let mut command = Command::new(&program);
+fn spawn_tray(
+    environment: &ConfigEnvironment,
+    program: &std::path::Path,
+    args: &[&str],
+) -> Result<u32, String> {
+    let mut command = Command::new(program);
     command
-        .arg("run")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

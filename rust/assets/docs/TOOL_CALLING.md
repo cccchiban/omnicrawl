@@ -11,8 +11,8 @@ OmniCrawl 采用 Provider 原生支持的「顶层注册所有工具」方案：
 ## 调用流程
 
 ```text
-Provider -> 顶层 tools = [read, bash, worklog, ...]（全部可见工具，压缩声明）
-模型 -> 直接原生调用真实工具（例如 read / bash）
+Provider -> 顶层 tools = [read_image, bash, worklog, memory, subagent, ...]（全部可见工具，压缩声明）
+模型 -> 直接原生调用真实工具（例如 bash / memory / subagent）
 Host -> 读取 name / arguments / call_id -> 完整 Schema 校验 -> 审批 -> 执行
 Host -> role=tool 结果（tool_call_id 回填模型发起的 call_id）
 模型 -> 继续调用或输出最终答案
@@ -37,7 +37,7 @@ Host 分发前仍用工具目录的**完整 Schema** 二次校验。模型遵循
 
 ## 函数名规范（去哈希化）
 
-顶层 `tools` 注册的函数名与真实工具名一致（例如 `read` 就是 `read`），不再追加 SHA-1 哈希后缀。模型看到的名字短、可读、可直接回显。
+顶层 `tools` 注册的函数名与真实工具名一致（例如 `bash` 就是 `bash`），不再追加 SHA-1 哈希后缀。模型看到的名字短、可读、可直接回显。
 
 - 对符合函数名规范（字母/数字/下划线/连字符，长度 ≤64）的工具名直接使用原名。
 - 仅对含非法字符的工具名（如 MCP 的 `server.tool`）做归一化并追加短哈希兜底，保证网关侧合法且不与其他工具冲突。
@@ -80,6 +80,18 @@ Host 侧同时保留对旧式哈希函数名的宽容反查：模型若回显被
 `bash` 和 `powershell` 负责目录、文件名和内容检索及 Git 操作。优先用 `rg --files -g '*.rs'` 和 `rg -n worklog rust/crates`。Windows 安装包携带固定版本的 ripgrep，打包与验收步骤见 [内置 ripgrep](../rg/README.md)。
 
 `review` 模式只对五类审批对象送审：网络访问（shell 命令中的 `curl`、`wget`、`Invoke-WebRequest`、`git push/pull/clone/fetch` 等联网操作；`web_search` 与 `fetcher` 专用工具不在其中）、MCP 工具调用、写文件、删除文件、请求扩大权限；`git add`、`git commit`、`git status` 等本地操作与只读查询不再触发审查。人工确认模式逐条确认 shell 调用。只读子代理拒绝 Git 变更。
+
+## 读取工作区文件
+
+`read` 工具已移除，文件读取统一由 `bash` / `powershell` 承担：Bash 用 `cat`、`sed -n`、`rg` 等，PowerShell 用 `Get-Content`、`Select-String` 等。宿主对旧会话里回放的 `read` 调用会返回一次纠正提示，不再注册别名。
+
+## 记忆
+
+五个记忆工具已合并为单个 `memory`，按 `action` 分发：`search`（查摘要）、`read`（按 id 读全文）、`expand_related`（沿关联目录扩展）、`write`（写入或更正）、`delete`（删除）。`action` 必填，通用字段有 `scope`（`project` / `session` / `user`）、`query`、`candidate_directories`、`max_results`、`memory_ids`、`max_depth`、`memories` 等；跨动作字段由分发层按动作校验。`memory write` 在 `review` 模式下属于写文件类调用，`delete` 属于删除文件类，需要送审。
+
+## 子代理
+
+六个子代理工具已合并为单个 `subagent`，按 `action` 分发：`run`（派发一个或多个任务）、`wait`（等待任务或批次完成）、`list`（列任务/批次/工作树）、`cancel`（取消任务或批次）、`apply_worktree`（应用隔离子任务分支）、`discard_worktree`（丢弃隔离工作树）。`action` 必填；`run` 用 `tasks`（最多 8 项）、`background`；查询用 `task_id` / `batch_id`；`wait` 可带 `timeout_seconds`（默认 300，范围 1–1800）；工作树动作用 `branch`、`strategy`、`cleanup`、`force`、`remove_branch`。仅 `list` / `cancel` / `wait` 算只读动作，`apply_worktree` 在 `review` 模式下送审。拆分时期的 `subagent_*` 旧名不再注册，宿主会返回指向对应 `action` 的纠正提示。
 
 ## 工作日志
 

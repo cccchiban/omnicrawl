@@ -516,7 +516,7 @@ impl App {
     /// 与 `README.md` 都不动——「清除工作日志」是清内容，不是删目录。
     pub(super) fn clear_all_worklog_from_settings(&mut self) {
         let base = omnicrawl_host::tools::worklog::WorklogBase::new(
-            omnicrawl_host::tools::worklog::default_root(),
+            omnicrawl_host::tools::worklog::default_root_for(&self.workspace),
         );
         let message = match base.clear_notes() {
             Ok(removed) => format!("已清除所有工作日志笔记，共 {} 篇。", removed.len()),
@@ -532,7 +532,7 @@ impl App {
     ///
     /// 目录不存在就先建出来：用户点的就是「我要看看工作日志在哪」，给个空目录比报错有用。
     pub(super) fn open_worklog_folder_from_settings(&mut self) {
-        let root = omnicrawl_host::tools::worklog::default_root();
+        let root = omnicrawl_host::tools::worklog::default_root_for(&self.workspace);
         if !root.is_dir() {
             if let Err(error) = std::fs::create_dir_all(&root) {
                 let message = format!("创建工作日志文件夹失败：{error}");

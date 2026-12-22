@@ -45,6 +45,8 @@ pub(super) struct RemoteTools {
     /// 与 [`Self::previous_batch`] 同序的事件 ID（`tool_call_requested` / `tool_result`）：
     /// 逐批工具调用压缩按它精确覆盖上一批，不波及更早的批次。
     pub(super) previous_batch_event_ids: Vec<String>,
+    /// `messages` 开头由宿主注入的上下文消息条数（不进会话历史，也不可被上下文清理工具编辑）。
+    pub(super) context_prefix_len: usize,
 }
 
 impl ToolBatchHost for RemoteTools {
@@ -96,6 +98,7 @@ impl ToolBatchHost for RemoteTools {
         &mut self,
         calls: &[ToolCall],
         first_step: usize,
+        messages: &mut Vec<Value>,
     ) -> Result<Vec<AgentLoopObservation>, LoopError> {
         // 本轮 undo 账本：工作区是有 HEAD 的 Git 仓库时才记账（探测只做一次）。
         if let Some(undo) = &self.undo {
@@ -151,7 +154,7 @@ impl ToolBatchHost for RemoteTools {
         let mut remote_calls: Vec<ToolCall> = Vec::new();
         let mut remote_slots: Vec<usize> = Vec::new();
         for (index, call) in calls.iter().enumerate() {
-            if let Some(observation) = self.local_tool(call) {
+            if let Some(observation) = self.local_tool(call, messages) {
                 answers[index] = Some(observation);
                 continue;
             }
@@ -497,7 +500,11 @@ impl RemoteTools {
     }
 
     /// 内核侧工具：命中即本地作答；返回 None 表示交给宿主。
-    fn local_tool(&self, call: &ToolCall) -> Option<AgentLoopObservation> {
+    fn local_tool(
+        &mut self,
+        call: &ToolCall,
+        messages: &mut Vec<Value>,
+    ) -> Option<AgentLoopObservation> {
         use omnicrawl_controllers::subagents::read_only::{
             read_only_command_denial_reason, segment_denial_reason, READ_ONLY_COMMAND_TOOL_NAMES,
         };
@@ -529,6 +536,19 @@ impl RemoteTools {
         }
         if call.name == omnicrawl_controllers::subagents::verify::VERIFY_COMMAND_TOOL_NAME {
             let (ok, output) = run_verify_command(&self.conn, &call.arguments, self.workspace_root.as_deref());
+            return Some(self.local_observation(call, ok, &output));
+        }
+        if call.name == omnicrawl_controllers::tool_args::SESSION_CONTEXT_TOOL_NAME {
+            let (ok, output, edited) = super::context_tool::run_session_context(
+                &self.conn,
+                call,
+                messages,
+                self.context_prefix_len,
+                self.subagent,
+            );
+            if edited {
+                self.review_history = review::ReviewHistory::from_history(messages);
+            }
             return Some(self.local_observation(call, ok, &output));
         }
         if is_kernel_subagent_tool(&call.name) {

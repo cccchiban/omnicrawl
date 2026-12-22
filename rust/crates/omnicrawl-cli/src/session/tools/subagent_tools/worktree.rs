@@ -124,12 +124,12 @@ fn attach_worktree_note(mut result: Value, note: &str) -> Value {
     result
 }
 
-/// `subagent_apply_worktree` / `subagent_discard_worktree`：把隔离改动写回主工作区或丢弃。
+/// `subagent(action="apply_worktree")` / `subagent(action="discard_worktree")`：把隔离改动写回主工作区或丢弃。
 pub(crate) fn run_worktree_control(
-    tool_name: &str,
+    action: &str,
     arguments: &Map<String, Value>,
 ) -> (bool, String) {
-    let request = match worktree_control_request(tool_name, &Value::Object(arguments.clone())) {
+    let request = match worktree_control_request(action, &Value::Object(arguments.clone())) {
         Ok(request) => request,
         Err((code, message)) => {
             return (false, json_result_text(&top_level_error(&code, &message)))

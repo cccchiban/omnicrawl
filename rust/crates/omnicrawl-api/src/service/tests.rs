@@ -81,7 +81,7 @@ model = "test-model"
             .collect();
 
         assert!(!names.is_empty(), "连接器宿主必须有工具表");
-        for expected in ["read", "write_file", "Edit_file", "bash"] {
+        for expected in ["write_file", "Edit_file", "bash", "memory"] {
             assert!(
                 names.iter().any(|name| name == expected),
                 "连接器宿主缺少 {expected}：{names:?}"

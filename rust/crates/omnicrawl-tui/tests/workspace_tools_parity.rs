@@ -2,18 +2,15 @@
 //!
 //! 数据集是冻结的对照契约（期望值取自
 //! `omnicrawl/workspace/tools.py` 与 `omnicrawl/agent/toolkit/host_tools.py`）。
-//! 用例按生成顺序重放：read → write_file → edit_file，写/改类用例会改变文件状态，
-//! 顺序本身也是对照的一部分。
+//! 用例按生成顺序重放：write_file → edit_file，写/改类用例会改变文件状态，
+//! 顺序本身也是对照的一部分。（`read` 工具已移除，文件读取由 bash / powershell 接管。）
 
 use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
 use omnicrawl_controllers::tool_declarations::declaration;
-use omnicrawl_tui::tools::read::READ_MAX_LINE_LENGTH;
-use omnicrawl_tui::tools::{
-    edit, read, sample, write, RegistryOptions, ToolRegistry, WorkspacePaths,
-};
+use omnicrawl_tui::tools::{edit, sample, write, RegistryOptions, ToolRegistry, WorkspacePaths};
 
 const FIXTURE: &str = include_str!("fixtures/workspace_tools_parity.json");
 
@@ -102,24 +99,6 @@ fn declarations_match_python() {
 }
 
 #[test]
-fn read_cases_match_python() {
-    let cases = fixture()["files"]["read"]
-        .as_array()
-        .expect("read 用例")
-        .clone();
-    let (paths, _root) = prepare_workspace("read");
-    for case in cases {
-        match read::read(&paths, &arguments(&case["arguments"])) {
-            Ok(output) => {
-                assert_eq!(case["ok"], true, "用例 {:?}", case["arguments"]);
-                assert_eq!(output, case["output"], "用例 {:?}", case["arguments"]);
-            }
-            Err(error) => compare_failure(&case, &error),
-        }
-    }
-}
-
-#[test]
 #[cfg(windows)]
 // 数据集里的期望值一律是 Windows 形态（路径分隔符、盘符与平台常量），
 // 被测实现也按 win32 分支做字符串化：POSIX 主机上必然形态不符。
@@ -177,35 +156,4 @@ fn sampling_matches_python() {
             text.chars().count()
         );
     }
-}
-
-#[test]
-fn locator_cases_match_python() {
-    // `function_name` 定位与 Python 逐字对照：AST 路径与大括号扫描回退都在数据集里。
-    for case in fixture()["locators"].as_array().expect("定位用例") {
-        let (paths, root) = prepare_workspace("locators");
-        // 数据集自带每个用例的初始文件内容，避免用例间互相污染。
-        if let Some(files) = case["files"].as_object() {
-            for (name, content) in files {
-                std::fs::write(root.join(name), content.as_str().unwrap_or_default())
-                    .expect("写定位用例文件");
-            }
-        }
-        let label = case["label"].as_str().unwrap_or_default();
-        match read::read(&paths, &arguments(&case["arguments"])) {
-            Ok(output) => {
-                assert_eq!(case["ok"], true, "用例 {label}");
-                assert_eq!(output, case["output"], "用例 {label}");
-            }
-            Err(error) => {
-                assert_eq!(case["ok"], false, "用例 {label}");
-                assert_eq!(error.formatted(), case["output"], "用例 {label}");
-            }
-        }
-    }
-}
-
-#[test]
-fn long_line_truncation_constant_matches_python() {
-    assert_eq!(READ_MAX_LINE_LENGTH, 2000);
 }

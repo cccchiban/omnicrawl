@@ -159,7 +159,7 @@ fn missing_assignee(conn: &Rc<RefCell<Conn>>, payload: &Value) -> Option<(String
     }
     Some((
         "FORUM_ASSIGNEE_NOT_FOUND".to_string(),
-        format!("assignee 不存在：{assignee}。先用 subagent_run 建任务，再填它的 task id。"),
+        format!("assignee 不存在：{assignee}。先用 subagent(action=\"run\") 建任务，再填它的 task id。"),
     ))
 }
 

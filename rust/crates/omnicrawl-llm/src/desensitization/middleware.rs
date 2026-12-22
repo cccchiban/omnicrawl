@@ -9,17 +9,20 @@
 //! 先要有 Rust 侧的运行时抽象才能等价装饰（另开一片），因此本模块只提供可复用的编排件。
 //! 另未搬：`_MessageMaskMemo`（逐消息屏蔽结果缓存，纯性能优化）。
 
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use omnicrawl_protocol::{
-    ConversationMessage, MessageBlock, ModelStreamEvent, Role, ToolResultBlock, ToolSpec,
+    ConversationMessage, MessageBlock, ModelStreamEvent, Role, ToolSpec,
 };
-use serde_json::Value;
-use sha2::{Digest, Sha256};
+#[cfg(test)]
+use omnicrawl_protocol::ToolResultBlock;
+use serde_json::{Map, Value};
 
-use super::engine::{mask_structured_value, mask_text, MaskContext};
+use super::engine::{mask_structured_map, mask_text_opt, MaskContext};
 use super::stream::StreamRestorer;
 use super::DesensitizationError;
 use super::{find_placeholders, SequenceRegistry};
@@ -29,67 +32,84 @@ pub fn mask_message(
     message: &ConversationMessage,
     ctx: &mut MaskContext<'_>,
 ) -> ConversationMessage {
-    let blocks: Vec<MessageBlock> = message
-        .blocks
-        .iter()
-        .map(|block| mask_block(block, &message.role, ctx))
-        .collect();
-    let reasoning = if message.reasoning.is_empty() {
-        message.reasoning.clone()
+    let mut masked_blocks: Vec<Option<MessageBlock>> = Vec::with_capacity(message.blocks.len());
+    let mut any_changed = false;
+    for block in &message.blocks {
+        let masked = mask_block_opt(block, &message.role, ctx);
+        any_changed |= masked.is_some();
+        masked_blocks.push(masked);
+    }
+    let masked_reasoning = if message.reasoning.is_empty() {
+        None
     } else {
-        mask_text(&message.reasoning, ctx)
+        let masked = mask_text_opt(&message.reasoning, ctx);
+        if masked.as_ref() == message.reasoning {
+            None
+        } else {
+            Some(masked.into_owned())
+        }
     };
-    if blocks == message.blocks && reasoning == message.reasoning {
+    if !any_changed && masked_reasoning.is_none() {
         return message.clone();
     }
+    let blocks = message
+        .blocks
+        .iter()
+        .zip(masked_blocks)
+        .map(|(original, masked)| masked.unwrap_or_else(|| original.clone()))
+        .collect();
     ConversationMessage {
         role: message.role.clone(),
         blocks,
-        reasoning,
+        reasoning: masked_reasoning.unwrap_or_else(|| message.reasoning.clone()),
         tools: message.tools.clone(),
     }
 }
 
-fn mask_block(block: &MessageBlock, role: &Role, ctx: &mut MaskContext<'_>) -> MessageBlock {
+/// 屏蔽单个块；未发生变化时返回 `None`，让调用方避免为未变消息复制整棵结构。
+fn mask_block_opt(
+    block: &MessageBlock,
+    role: &Role,
+    ctx: &mut MaskContext<'_>,
+) -> Option<MessageBlock> {
     match block {
         // 只处理 user / assistant 文本；system 角色文本与工具声明属结构定义。
         MessageBlock::Text(text) => {
             let is_dialogue = matches!(role, Role::User | Role::Assistant);
             if !is_dialogue || text.text.is_empty() {
-                return block.clone();
+                return None;
             }
-            let masked = mask_text(&text.text, ctx);
-            if masked == text.text {
-                return block.clone();
+            let masked = mask_text_opt(&text.text, ctx);
+            if masked.as_ref() == text.text {
+                return None;
             }
-            MessageBlock::Text(omnicrawl_protocol::TextBlock::new(masked))
+            Some(MessageBlock::Text(omnicrawl_protocol::TextBlock::new(
+                masked.into_owned(),
+            )))
         }
         MessageBlock::ToolCall(call) => {
-            let masked = mask_structured_value(&Value::Object(call.arguments.clone()), ctx);
-            match masked {
-                Value::Object(arguments) if arguments != call.arguments => {
-                    let mut updated = call.clone();
-                    updated.arguments = arguments;
-                    MessageBlock::ToolCall(updated)
-                }
-                _ => block.clone(),
+            let arguments = mask_structured_map(&call.arguments, ctx)?;
+            if arguments == call.arguments {
+                return None;
             }
+            let mut updated = call.clone();
+            updated.arguments = arguments;
+            Some(MessageBlock::ToolCall(updated))
         }
         MessageBlock::ToolResult(result) => {
             if result.content.is_empty() {
-                return block.clone();
+                return None;
             }
-            let masked = mask_text(&result.content, ctx);
-            if masked == result.content {
-                return block.clone();
+            let masked = mask_text_opt(&result.content, ctx);
+            if masked.as_ref() == result.content {
+                return None;
             }
-            MessageBlock::ToolResult(ToolResultBlock {
-                content: masked,
-                ..result.clone()
-            })
+            let mut updated = result.clone();
+            updated.content = masked.into_owned();
+            Some(MessageBlock::ToolResult(updated))
         }
         // 图片块不参与文本匹配。
-        MessageBlock::Image(_) | MessageBlock::ResponsesCompaction(_) => block.clone(),
+        MessageBlock::Image(_) | MessageBlock::ResponsesCompaction(_) => None,
     }
 }
 
@@ -116,9 +136,7 @@ pub fn collect_request_texts(
         for block in &message.blocks {
             match block {
                 MessageBlock::Text(text) => texts.push(text.text.clone()),
-                MessageBlock::ToolCall(call) => {
-                    texts.push(json_text(&Value::Object(call.arguments.clone())))
-                }
+                MessageBlock::ToolCall(call) => texts.push(dumps_object(&call.arguments)),
                 MessageBlock::ToolResult(result) => texts.push(result.content.clone()),
                 MessageBlock::Image(_) | MessageBlock::ResponsesCompaction(_) => {}
             }
@@ -133,6 +151,72 @@ pub fn collect_request_texts(
     texts
 }
 
+/// 出站内容中已出现的占位符序号集合（碰撞扫描专用：直接遍历引用，不收集文本副本）。
+pub fn collect_request_placeholder_numbers(
+    system_prompt: &str,
+    messages: &[ConversationMessage],
+    tools: &[ToolSpec],
+) -> HashSet<u64> {
+    let mut numbers = HashSet::new();
+    scan_text_sequences(system_prompt, &mut numbers);
+    let mut visit = |text: &str| scan_text_sequences(text, &mut numbers);
+    for message in messages {
+        visit(&message.reasoning);
+        for block in &message.blocks {
+            match block {
+                MessageBlock::Text(text) => visit(&text.text),
+                MessageBlock::ToolCall(call) => {
+                    visit_json_map(&call.arguments, &mut visit)
+                }
+                MessageBlock::ToolResult(result) => visit(&result.content),
+                MessageBlock::Image(_) | MessageBlock::ResponsesCompaction(_) => {}
+            }
+        }
+        for spec in &message.tools {
+            visit_tool_spec(spec, &mut visit);
+        }
+    }
+    for spec in tools {
+        visit_tool_spec(spec, &mut visit);
+    }
+    numbers
+}
+
+fn visit_tool_spec(spec: &ToolSpec, visit: &mut impl FnMut(&str)) {
+    visit(&spec.name);
+    visit(&spec.description);
+    visit_json_map(&spec.parameters, visit);
+}
+
+fn visit_json_map(entries: &Map<String, Value>, visit: &mut impl FnMut(&str)) {
+    for (key, item) in entries {
+        visit(key);
+        visit_json_strings_values(item, visit);
+    }
+}
+
+fn visit_json_strings_values(value: &Value, visit: &mut impl FnMut(&str)) {
+    match value {
+        Value::String(text) => visit(text),
+        Value::Array(items) => {
+            for item in items {
+                visit_json_strings_values(item, visit);
+            }
+        }
+        Value::Object(entries) => visit_json_map(entries, visit),
+        _ => {}
+    }
+}
+
+fn scan_text_sequences(text: &str, numbers: &mut HashSet<u64>) {
+    if text.is_empty() {
+        return;
+    }
+    for (_, _, seq) in find_placeholders(text) {
+        numbers.insert(seq);
+    }
+}
+
 /// 消息自身参与屏蔽的文本字段（与屏蔽路径保持一致）。
 pub fn iter_message_texts(message: &ConversationMessage) -> Vec<String> {
     let mut texts = vec![message.reasoning.clone()];
@@ -140,9 +224,7 @@ pub fn iter_message_texts(message: &ConversationMessage) -> Vec<String> {
         match block {
             MessageBlock::Text(text) => texts.push(text.text.clone()),
             MessageBlock::ToolResult(result) => texts.push(result.content.clone()),
-            MessageBlock::ToolCall(call) => {
-                texts.push(json_text(&Value::Object(call.arguments.clone())))
-            }
+            MessageBlock::ToolCall(call) => texts.push(dumps_object(&call.arguments)),
             MessageBlock::Image(_) | MessageBlock::ResponsesCompaction(_) => {}
         }
     }
@@ -152,50 +234,44 @@ pub fn iter_message_texts(message: &ConversationMessage) -> Vec<String> {
 fn push_tool_spec_texts(texts: &mut Vec<String>, spec: &ToolSpec) {
     texts.push(spec.name.clone());
     texts.push(spec.description.clone());
-    texts.push(json_text(&Value::Object(spec.parameters.clone())));
+    texts.push(dumps_object(&spec.parameters));
 }
 
-/// Python `json.dumps(value, ensure_ascii=False, default=str)` 的等价写法：文本收集与碰撞扫描
-/// 逐字节比对，分隔符与键序都要一致。
-fn json_text(value: &Value) -> String {
-    crate::json::dumps(value)
+/// 直接序列化对象（不克隆整棵树）；文本收集与碰撞扫描的字节口径与 `json::dumps` 一致。
+fn dumps_object(entries: &serde_json::Map<String, Value>) -> String {
+    crate::json::dumps_object(entries)
 }
 
 /// 工具参数里「本进程分配过、但已无法还原」的占位符序号（写路径的 fail-closed 依据）。
 pub fn assigned_but_unresolved(registry: &SequenceRegistry, value: &Value) -> Vec<u64> {
     let index = registry.stable_index();
+    let state = index
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut found = Vec::new();
-    for text in iter_arg_strings(value) {
-        for (_, _, seq) in find_placeholders(&text) {
-            let assigned = index
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .assigned(seq);
-            if assigned && !found.contains(&seq) {
+    let mut check = |text: &str| {
+        for (_, _, seq) in find_placeholders(text) {
+            if state.assigned(seq) && !found.contains(&seq) {
                 found.push(seq);
             }
         }
-    }
+    };
+    visit_value_keys_and_strings(value, &mut check);
     found
 }
 
-fn iter_arg_strings(value: &Value) -> Vec<String> {
-    let mut texts = Vec::new();
-    collect_arg_strings(value, &mut texts);
-    texts
-}
-
-fn collect_arg_strings(value: &Value, texts: &mut Vec<String>) {
+fn visit_value_keys_and_strings(value: &Value, visit: &mut impl FnMut(&str)) {
     match value {
-        Value::String(text) => texts.push(text.clone()),
+        Value::String(text) => visit(text),
         Value::Object(entries) => {
-            for item in entries.values() {
-                collect_arg_strings(item, texts);
+            for (key, item) in entries {
+                visit(key);
+                visit_value_keys_and_strings(item, visit);
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_arg_strings(item, texts);
+                visit_value_keys_and_strings(item, visit);
             }
         }
         _ => {}
@@ -282,14 +358,53 @@ pub fn map_event(
 pub const MEMO_MAX_CHARS: usize = 1024 * 1024;
 
 /// 命中时返回的快照：屏蔽后的 blocks / reasoning、本周期新增的 (序号, 原文) 对、引用的序号。
+#[cfg(test)]
 type MemoSnapshot = (Vec<MessageBlock>, String, Vec<(u64, String)>, Vec<u64>);
+
+/// 按原消息比对后的命中结果：未变化消息不再复制 blocks / reasoning。
+enum MemoHit {
+    Unchanged {
+        pairs: Arc<Vec<(u64, String)>>,
+        seqs: Arc<Vec<u64>>,
+    },
+    Changed {
+        blocks: Vec<MessageBlock>,
+        reasoning: String,
+        pairs: Arc<Vec<(u64, String)>>,
+        seqs: Arc<Vec<u64>>,
+    },
+}
+
+impl MemoHit {
+    fn into_parts(
+        self,
+    ) -> (
+        Arc<Vec<(u64, String)>>,
+        Arc<Vec<u64>>,
+        bool,
+        Vec<MessageBlock>,
+        String,
+    ) {
+        match self {
+            MemoHit::Unchanged { pairs, seqs } => {
+                (pairs, seqs, true, Vec::new(), String::new())
+            }
+            MemoHit::Changed {
+                blocks,
+                reasoning,
+                pairs,
+                seqs,
+            } => (pairs, seqs, false, blocks, reasoning),
+        }
+    }
+}
 
 struct MemoEntry {
     blocks: Vec<MessageBlock>,
     reasoning: String,
-    pairs: Vec<(u64, String)>,
+    pairs: Arc<Vec<(u64, String)>>,
     chars: usize,
-    seqs: Vec<u64>,
+    seqs: Arc<Vec<u64>>,
 }
 
 #[derive(Default)]
@@ -344,24 +459,78 @@ impl MessageMaskMemo {
         )
     }
 
+    #[cfg(test)]
     fn get(&self, key: &[u8]) -> Option<MemoSnapshot> {
+        let hit = self.lookup_raw(key)?;
+        match hit {
+            MemoHit::Changed {
+                blocks,
+                reasoning,
+                pairs,
+                seqs,
+            } => Some((
+                blocks,
+                reasoning,
+                (*pairs).clone(),
+                (*seqs).clone(),
+            )),
+            MemoHit::Unchanged { pairs, seqs } => Some((
+                Vec::new(),
+                String::new(),
+                (*pairs).clone(),
+                (*seqs).clone(),
+            )),
+        }
+    }
+
+    /// 按原消息比对：未变化时不复制 blocks / reasoning（热路径只读比对）。
+    fn lookup(
+        &self,
+        key: &[u8],
+        original_blocks: &[MessageBlock],
+        original_reasoning: &str,
+    ) -> Option<MemoHit> {
+        let hit = self.lookup_raw_compared(key, Some((original_blocks, original_reasoning)))?;
+        Some(hit)
+    }
+
+    #[cfg(test)]
+    fn lookup_raw(&self, key: &[u8]) -> Option<MemoHit> {
+        self.lookup_raw_compared(key, None)
+    }
+
+    fn lookup_raw_compared(
+        &self,
+        key: &[u8],
+        original: Option<(&[MessageBlock], &str)>,
+    ) -> Option<MemoHit> {
         let mut state = memo_lock(&self.state);
-        let Some(entry) = state.entries.remove(key) else {
+        let Some(entry) = state.entries.get(key) else {
             drop(state);
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
         self.hits.fetch_add(1, Ordering::Relaxed);
-        let snapshot = (
-            entry.blocks.clone(),
-            entry.reasoning.clone(),
-            entry.pairs.clone(),
-            entry.seqs.clone(),
-        );
-        state.order.retain(|item| item != key);
+        let unchanged = original.is_some_and(|(blocks, reasoning)| {
+            entry.blocks == blocks && entry.reasoning == reasoning
+        });
+        let hit = if unchanged {
+            MemoHit::Unchanged {
+                pairs: Arc::clone(&entry.pairs),
+                seqs: Arc::clone(&entry.seqs),
+            }
+        } else {
+            MemoHit::Changed {
+                blocks: entry.blocks.clone(),
+                reasoning: entry.reasoning.clone(),
+                pairs: Arc::clone(&entry.pairs),
+                seqs: Arc::clone(&entry.seqs),
+            }
+        };
+        // 命中条目原地保留，只把它在「最近用过」队列里挪到末尾。
+        state.order.retain(|item| item.as_slice() != key);
         state.order.push(key.to_vec());
-        state.entries.insert(key.to_vec(), entry);
-        Some(snapshot)
+        Some(hit)
     }
 
     fn put(
@@ -388,9 +557,9 @@ impl MessageMaskMemo {
             MemoEntry {
                 blocks,
                 reasoning,
-                pairs,
+                pairs: Arc::new(pairs),
                 chars,
-                seqs,
+                seqs: Arc::new(seqs),
             },
         );
         while state.chars > self.max_chars && state.order.len() > 1 {
@@ -408,11 +577,115 @@ fn memo_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-fn digest_text(digest: &mut Sha256, tag: &[u8], text: &str) {
-    digest.update(tag);
-    digest.update(text.chars().count().to_string().as_bytes());
-    digest.update(b"\x1f");
-    digest.update(text.as_bytes());
+/// 内存级缓存键哈希：两个独立的 SipHash 通道拼 16 字节，避免对每条消息做 SHA-256。
+struct FastDigest {
+    primary: DefaultHasher,
+    secondary: DefaultHasher,
+}
+
+impl FastDigest {
+    fn new() -> Self {
+        Self {
+            primary: DefaultHasher::new(),
+            secondary: DefaultHasher::new(),
+        }
+    }
+
+    fn bytes(&mut self, tag: u8, bytes: &[u8]) {
+        self.primary.write_u8(tag);
+        self.primary.write_u64(bytes.len() as u64);
+        self.primary.write(bytes);
+        self.secondary.write_u8(tag ^ 0xa5);
+        self.secondary.write_u64(bytes.len() as u64);
+        self.secondary.write(bytes);
+    }
+
+    fn text(&mut self, tag: u8, text: &str) {
+        self.bytes(tag, text.as_bytes());
+    }
+
+    fn json_map(&mut self, tag: u8, entries: &serde_json::Map<String, Value>) {
+        self.primary.write_u8(tag);
+        self.primary.write_u8(5);
+        self.primary.write_u64(entries.len() as u64);
+        self.secondary.write_u8(tag ^ 0xa5);
+        self.secondary.write_u8(5 ^ 0xa5);
+        self.secondary.write_u64(entries.len() as u64);
+        for (key, item) in entries {
+            write_both(&mut self.primary, &mut self.secondary, 6, key.as_bytes());
+            walk_json(&mut self.primary, &mut self.secondary, item);
+        }
+    }
+
+    fn json_array(&mut self, tag: u8, items: &[Value]) {
+        self.primary.write_u8(tag);
+        self.primary.write_u8(4);
+        self.primary.write_u64(items.len() as u64);
+        self.secondary.write_u8(tag ^ 0xa5);
+        self.secondary.write_u8(4 ^ 0xa5);
+        self.secondary.write_u64(items.len() as u64);
+        for item in items {
+            walk_json(&mut self.primary, &mut self.secondary, item);
+        }
+    }
+
+    fn finish(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&self.primary.finish().to_le_bytes());
+        out.extend_from_slice(&self.secondary.finish().to_le_bytes());
+        out
+    }
+}
+
+fn write_both(primary: &mut DefaultHasher, secondary: &mut DefaultHasher, tag: u8, bytes: &[u8]) {
+    primary.write_u8(tag);
+    primary.write_u64(bytes.len() as u64);
+    primary.write(bytes);
+    secondary.write_u8(tag ^ 0xa5);
+    secondary.write_u64(bytes.len() as u64);
+    secondary.write(bytes);
+}
+
+fn walk_json(primary: &mut DefaultHasher, secondary: &mut DefaultHasher, value: &Value) {
+    match value {
+        Value::Null => {
+            primary.write_u8(0);
+            secondary.write_u8(0 ^ 0xa5);
+        }
+        Value::Bool(flag) => {
+            primary.write_u8(1);
+            primary.write_u8(*flag as u8);
+            secondary.write_u8(1 ^ 0xa5);
+            secondary.write_u8(*flag as u8);
+        }
+        Value::Number(number) => {
+            writing_number(primary, secondary, &number.to_string());
+        }
+        Value::String(text) => write_both(primary, secondary, 3, text.as_bytes()),
+        Value::Array(items) => {
+            primary.write_u8(4);
+            primary.write_u64(items.len() as u64);
+            secondary.write_u8(4 ^ 0xa5);
+            secondary.write_u64(items.len() as u64);
+            for item in items {
+                walk_json(primary, secondary, item);
+            }
+        }
+        Value::Object(entries) => {
+            primary.write_u8(5);
+            primary.write_u64(entries.len() as u64);
+            secondary.write_u8(5 ^ 0xa5);
+            secondary.write_u64(entries.len() as u64);
+            for (key, item) in entries {
+                write_both(primary, secondary, 6, key.as_bytes());
+                walk_json(primary, secondary, item);
+            }
+        }
+    }
+}
+
+fn writing_number(primary: &mut DefaultHasher, secondary: &mut DefaultHasher, text: &str) {
+    write_both(primary, secondary, 2, text.as_bytes());
 }
 
 /// 角色文本（缓存键用；与 Python 侧的字符串角色同形）。
@@ -431,41 +704,37 @@ fn role_text(role: &Role) -> String {
 /// 命中缓存后是整块复用缓存里的 blocks，因此任何决定消息身份的字段都必须进键
 /// （`call_id` / 函数名 / 图片数据 / `ok`）：只按正文做键会让两条正文相同的消息互相串号。
 pub fn message_digest(message: &ConversationMessage) -> Vec<u8> {
-    let mut digest = Sha256::new();
-    digest_text(&mut digest, b"r", &role_text(&message.role));
+    let mut digest = FastDigest::new();
+    digest.text(b'r', &role_text(&message.role));
     if !message.reasoning.is_empty() {
-        digest_text(&mut digest, b"q", &message.reasoning);
+        digest.text(b'q', &message.reasoning);
     }
     for block in &message.blocks {
         match block {
-            MessageBlock::Text(text) => digest_text(&mut digest, b"t", &text.text),
+            MessageBlock::Text(text) => digest.text(b't', &text.text),
             MessageBlock::ToolCall(call) => {
-                digest_text(&mut digest, b"c", &call.call_id);
-                digest_text(&mut digest, b"n", &call.name);
-                digest_text(&mut digest, b"p", &call.provider_call_id);
-                digest_text(
-                    &mut digest,
-                    b"a",
-                    &json_text(&Value::Object(call.arguments.clone())),
-                );
+                digest.text(b'c', &call.call_id);
+                digest.text(b'n', &call.name);
+                digest.text(b'p', &call.provider_call_id);
+                digest.json_map(b'a', &call.arguments);
             }
             MessageBlock::ToolResult(result) => {
-                digest_text(&mut digest, b"s", &result.call_id);
-                digest_text(&mut digest, b"k", if result.ok { "1" } else { "0" });
-                digest_text(&mut digest, b"v", &result.content);
+                digest.text(b's', &result.call_id);
+                digest.text(b'k', if result.ok { "1" } else { "0" });
+                digest.text(b'v', &result.content);
             }
             MessageBlock::ResponsesCompaction(items) => {
-                digest_text(&mut digest, b"x", &json_text(&Value::Array(items.clone())));
+                digest.json_array(b'x', items);
             }
             MessageBlock::Image(image) => {
-                digest_text(&mut digest, b"i", &image.media_type);
+                digest.text(b'i', &image.media_type);
                 // detail 是枚举：缓存键只要求稳定区分，取它的调试表示即可。
-                digest_text(&mut digest, b"d", &format!("{:?}", image.detail));
-                digest_text(&mut digest, b"b", &image.data_base64);
+                digest.text(b'd', &format!("{:?}", image.detail));
+                digest.text(b'b', &image.data_base64);
             }
         }
     }
-    digest.finalize()[..16].to_vec()
+    digest.finish()
 }
 
 /// 参与屏蔽的字符总数（预算口径）。
@@ -476,9 +745,7 @@ fn masked_chars(message: &ConversationMessage) -> usize {
             MessageBlock::Text(text) => total += text.text.chars().count(),
             MessageBlock::ToolResult(result) => total += result.content.chars().count(),
             MessageBlock::ToolCall(call) => {
-                total += json_text(&Value::Object(call.arguments.clone()))
-                    .chars()
-                    .count()
+                total += dumps_object(&call.arguments).chars().count()
             }
             MessageBlock::Image(_) | MessageBlock::ResponsesCompaction(_) => {}
         }
@@ -489,31 +756,28 @@ fn masked_chars(message: &ConversationMessage) -> usize {
 /// 消息文本里出现的占位符序号（缓存复用前据此确认本周期可还原）。
 pub fn referenced_sequences(message: &ConversationMessage) -> Vec<u64> {
     let mut seqs: Vec<u64> = Vec::new();
-    for text in message_texts(message) {
-        for (_, _, seq) in find_placeholders(&text) {
+    let mut collect = |text: &str| {
+        if text.is_empty() {
+            return;
+        }
+        for (_, _, seq) in find_placeholders(text) {
             if !seqs.contains(&seq) {
                 seqs.push(seq);
             }
+        }
+    };
+    collect(&message.reasoning);
+    for block in &message.blocks {
+        match block {
+            MessageBlock::Text(text) => collect(&text.text),
+            MessageBlock::ToolResult(result) => collect(&result.content),
+            MessageBlock::ToolCall(call) => visit_json_map(&call.arguments, &mut collect),
+            MessageBlock::Image(_) | MessageBlock::ResponsesCompaction(_) => {}
         }
     }
     seqs
 }
 
-/// 遍历消息中参与屏蔽的文本字段（与屏蔽路径保持一致）。
-fn message_texts(message: &ConversationMessage) -> Vec<String> {
-    let mut texts = vec![message.reasoning.clone()];
-    for block in &message.blocks {
-        match block {
-            MessageBlock::Text(text) => texts.push(text.text.clone()),
-            MessageBlock::ToolResult(result) => texts.push(result.content.clone()),
-            MessageBlock::ToolCall(call) => {
-                texts.push(json_text(&Value::Object(call.arguments.clone())))
-            }
-            MessageBlock::Image(_) | MessageBlock::ResponsesCompaction(_) => {}
-        }
-    }
-    texts
-}
 
 /// 带缓存的单条消息屏蔽：命中即复用，未命中才走引擎并记入缓存。
 pub fn mask_message_cached(
@@ -525,12 +789,13 @@ pub fn mask_message_cached(
         return mask_message(message, ctx);
     };
     let key = message_digest(message);
-    if let Some((blocks, reasoning, pairs, seqs)) = memo.get(&key) {
-        for (seq, value) in &pairs {
+    if let Some(hit) = memo.lookup(&key, &message.blocks, &message.reasoning) {
+        let (pairs, seqs, unchanged, blocks, reasoning) = hit.into_parts();
+        for (seq, value) in pairs.iter() {
             ctx.cycle.adopt(value, *seq);
         }
         if seqs.iter().all(|seq| ctx.cycle.lookup(*seq).is_some()) {
-            if blocks == message.blocks && reasoning == message.reasoning {
+            if unchanged {
                 return message.clone();
             }
             return ConversationMessage {

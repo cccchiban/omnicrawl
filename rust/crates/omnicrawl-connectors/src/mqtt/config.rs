@@ -22,14 +22,11 @@ pub const DEFAULT_RECENT_ACTIONS: usize = 5;
 /// 回合循环的超时：现场决策不能无限等，超时就取消并回落规则兜底。
 pub const DEFAULT_TURN_TIMEOUT_SECONDS: u64 = 120;
 
-/// 无人值守默认只开放工作日志搜索和读取，整项 worklog 会授权全部动作。
-pub const DEFAULT_AGENT_TOOLS: [&str; 10] = [
-    "read",
+/// 无人值守默认只开放工作日志搜索和读取，整项 worklog 会授权全部动作；
+/// 原 `read` 已移除，默认白名单不放开 shell（需要读取文件时由配置显式加入 `bash` 或 `powershell`）。
+pub const DEFAULT_AGENT_TOOLS: [&str; 6] = [
     "read_image",
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
+    "memory",
     "worklog.search",
     "worklog.read",
     "web_search",
@@ -599,9 +596,14 @@ mod tests {
     fn planner_defaults_to_the_agent_loop() {
         let config = load_mqtt_config(Some(&section())).expect("配置应当可用");
         assert_eq!(config.planner, PlannerMode::Agent);
-        assert!(config.tools.iter().any(|tool| tool == "read"));
+        assert!(config.tools.iter().any(|tool| tool == "read_image"));
+        assert!(config.tools.iter().any(|tool| tool == "memory"));
         assert!(
-            !config.tools.iter().any(|tool| tool == "bash"),
+            !config.tools.iter().any(|tool| tool == "read"),
+            "read 工具已移除，默认白名单不该包含它：{config:?}"
+        );
+        assert!(
+            !config.tools.iter().any(|tool| tool == "bash" || tool == "powershell"),
             "默认白名单不该包含 shell：{config:?}"
         );
         assert_eq!(config.turn_timeout_seconds, DEFAULT_TURN_TIMEOUT_SECONDS);
@@ -611,11 +613,11 @@ mod tests {
     fn planner_and_tools_can_be_overridden() {
         let mut data = section();
         data["planner"] = json!("decision");
-        data["tools"] = json!(["read", "memory_search"]);
+        data["tools"] = json!(["read_image", "memory"]);
         data["turn_timeout_seconds"] = json!(30);
         let config = load_mqtt_config(Some(&data)).expect("配置应当可用");
         assert_eq!(config.planner, PlannerMode::Decision);
-        assert_eq!(config.tools, vec!["read".to_string(), "memory_search".to_string()]);
+        assert_eq!(config.tools, vec!["read_image".to_string(), "memory".to_string()]);
         assert_eq!(config.turn_timeout_seconds, 30);
     }
 

@@ -80,6 +80,7 @@ impl ToolBatchHost for BatchScript {
         &mut self,
         calls: &[ToolCall],
         first_step: usize,
+        _messages: &mut Vec<Value>,
     ) -> Result<Vec<AgentLoopObservation>, LoopError> {
         let index = self.consumed.get() + 1;
         self.consumed.set(index);

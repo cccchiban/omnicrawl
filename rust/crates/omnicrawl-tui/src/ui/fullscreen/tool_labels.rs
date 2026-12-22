@@ -19,7 +19,6 @@ pub struct ToolStatus {
 }
 
 const TOOL_DISPLAY_ICONS: &[(&str, &str)] = &[
-    ("read", "R"),
     ("read_image", "▧"),
     ("web_search", "W"),
     ("fetcher", "⇣"),
@@ -35,18 +34,11 @@ const TOOL_DISPLAY_ICONS: &[(&str, &str)] = &[
     ("windows_input", "⌨"),
     ("windows_clipboard", "▣"),
     ("windows_screenshot", "▧"),
-    ("subagent_run", "◇"),
-    ("subagent_list", "◇"),
-    ("subagent_cancel", "◇"),
-    ("subagent_apply_worktree", "◇"),
-    ("subagent_discard_worktree", "◇"),
+    ("subagent", "◇"),
     ("thread_read", "◇"),
     ("forum", "◇"),
     ("update_todos", "☑"),
-    ("memory_search", "◎"),
-    ("memory_read", "◎"),
-    ("memory_expand_related", "◎"),
-    ("memory_write", "◎"),
+    ("memory", "◎"),
     ("worklog", "W"),
 ];
 

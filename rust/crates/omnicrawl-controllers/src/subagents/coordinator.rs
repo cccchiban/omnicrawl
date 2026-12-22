@@ -12,17 +12,12 @@ use crate::subagents::definitions::{AgentDefinition, AgentDefinitionRegistry};
 use crate::subagents::read_only::READ_ONLY_COMMAND_TOOL_NAMES;
 use crate::subagents::verify::VERIFY_COMMAND_TOOL_NAME;
 
-/// delegated-read-only 可直接继承的只读工具（旧 `list`/`find`/`grep` 已由 shell 替代表达，
-/// 这里不再放行它们自动免确认）。
-pub const READ_ONLY_TOOL_NAMES: [&str; 7] = [
-    "read",
-    "read_image",
-    "web_search",
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "thread_read",
-];
+/// delegated-read-only 可直接继承的只读工具（旧 `read` 已由读取型 shell 命令替代表达，
+/// 旧 `list`/`find`/`grep` 也由 shell 替代表达，这里不再放行它们自动免确认）。
+///
+/// 合并后的 `memory` 含 write/delete，不再整条视为只读；只读 profile 明确拒绝它，
+/// 避免子代理绕过「不得修改 Memory」的约束。
+pub const READ_ONLY_TOOL_NAMES: [&str; 3] = ["read_image", "web_search", "thread_read"];
 
 /// 子代理专属工具：父代理不声明，内核在子回合里按角色白名单补声明。
 ///
@@ -30,17 +25,14 @@ pub const READ_ONLY_TOOL_NAMES: [&str; 7] = [
 /// 真正的 schema 由 `subagent_child_tool_spec` 提供。
 pub const CHILD_ONLY_TOOL_NAMES: [&str; 1] = [crate::subagents::forum::THREAD_READ_TOOL_NAME];
 
-/// 只读 profile 硬拒绝的本地写入口与递归调度。
-pub const READ_ONLY_BLOCKED_TOOL_NAMES: [&str; 9] = [
+/// 只读 profile 硬拒绝的本地写入口、记忆入口与递归调度。
+pub const READ_ONLY_BLOCKED_TOOL_NAMES: [&str; 6] = [
     "write_file",
     "Edit_file",
-    "memory_write",
-    "subagent_run",
-    "subagent_list",
-    "subagent_cancel",
-    "subagent_apply_worktree",
-    "subagent_discard_worktree",
+    "memory",
+    "subagent",
     "worklog",
+    "session_context",
 ];
 
 /// standard 写 Agent 额外允许的写入与命令工具。
@@ -63,14 +55,20 @@ pub fn is_reserved_role(name: &str) -> bool {
     RESERVED_ROLE_NAMES.contains(&normalized.as_str())
 }
 
-/// `subagent_run` 允许的任务与运行方式。
-pub const RUN_FIELDS: [&str; 2] = ["tasks", "background"];
+/// `subagent(action="run")` 允许的任务与运行方式。
+pub const RUN_FIELDS: [&str; 3] = ["action", "tasks", "background"];
 /// 一次派发的任务数上限。
 pub const MAX_TASKS_PER_BATCH: usize = 8;
-/// `subagent_list` 允许的字段。
-pub const LIST_FIELDS: [&str; 2] = ["task_id", "batch_id"];
-/// `subagent_cancel` 允许的字段。
-pub const CANCEL_FIELDS: [&str; 2] = ["task_id", "batch_id"];
+/// `subagent(action="list")` 允许的字段。
+pub const LIST_FIELDS: [&str; 3] = ["action", "task_id", "batch_id"];
+/// `subagent(action="cancel")` 允许的字段。
+pub const CANCEL_FIELDS: [&str; 3] = ["action", "task_id", "batch_id"];
+/// `subagent(action="apply_worktree")` 允许的字段。
+pub const APPLY_WORKTREE_FIELDS: [&str; 5] =
+    ["action", "task_id", "branch", "strategy", "cleanup"];
+/// `subagent(action="discard_worktree")` 允许的字段。
+pub const DISCARD_WORKTREE_FIELDS: [&str; 5] =
+    ["action", "task_id", "branch", "remove_branch", "force"];
 
 /// 派发判定的事实面。
 ///
@@ -373,9 +371,9 @@ fn filter_profile_tools(
     }
 }
 
-/// `_validate_arguments`：返回 `None` 表示通过，否则是稳定的 `(code, message)`。
+/// `subagent(action="run")` 一类任务参数的校验：返回 `None` 表示通过，否则是稳定的 `(code, message)`。
 ///
-/// 只校验 `subagent_run` 一类的任务参数：改由工具名分发后，这里不再需要动作判定。
+/// 接受可选的 `action`（必须是 `run`）：直接来自合并工具的原始参数；宿主 IPC 入口不带它。
 /// `tasks` 是任务数组：一批里的每个任务各自成子回合，权限与定义校验逐项进行。
 pub fn validate_task_arguments(
     arguments: &Value,
@@ -385,9 +383,17 @@ pub fn validate_task_arguments(
     let Some(object) = arguments.as_object() else {
         return Some((
             "AGENT_DEFINITION_INVALID".to_string(),
-            "subagent_run 参数必须是对象。".to_string(),
+            "subagent 参数必须是对象。".to_string(),
         ));
     };
+    if let Some(action) = object.get("action") {
+        if action.as_str() != Some("run") {
+            return Some((
+                "AGENT_DEFINITION_INVALID".to_string(),
+                "action 必须是 run。".to_string(),
+            ));
+        }
+    }
     let mut unknown_top_level: Vec<String> = object
         .keys()
         .filter(|key| !RUN_FIELDS.contains(&key.as_str()))
@@ -397,10 +403,7 @@ pub fn validate_task_arguments(
         unknown_top_level.sort();
         return Some((
             "SUBAGENT_PERMISSION_DENIED".to_string(),
-            format!(
-                "subagent_run 不允许参数：{}。",
-                unknown_top_level.join(", ")
-            ),
+            format!("subagent 不允许参数：{}。", unknown_top_level.join(", ")),
         ));
     }
     if let Some(background) = object.get("background") {
@@ -415,7 +418,7 @@ pub fn validate_task_arguments(
     let Some(tasks_value) = object.get("tasks") else {
         return Some((
             "AGENT_DEFINITION_INVALID".to_string(),
-            "subagent_run 需要 tasks。".to_string(),
+            "subagent 需要 tasks。".to_string(),
         ));
     };
     let Some(tasks) = tasks_value.as_array() else {
@@ -563,24 +566,42 @@ fn validate_task_entry(
     None
 }
 
-/// worktree 控制工具（`subagent_apply_worktree` / `subagent_discard_worktree`）的参数判定。
+/// 合并后 `subagent` 工具两个 worktree 控制动作（`apply_worktree` / `discard_worktree`）的参数判定。
 ///
-/// 两个工具共用 `WorktreeControlRequest`，但各自只接受自己的字段：`strategy`/`cleanup`
+/// 两个动作共用 `WorktreeControlRequest`，但各自只接受自己的字段：`strategy`/`cleanup`
 /// 只对 apply 有意义，`force` 只对 discard 有意义。
 pub fn worktree_control_request(
-    tool_name: &str,
+    action: &str,
     arguments: &Value,
 ) -> Result<WorktreeControlRequest, (String, String)> {
     let Some(object) = arguments.as_object() else {
         return Err((
             "AGENT_DEFINITION_INVALID".to_string(),
-            format!("{tool_name} 参数必须是对象。"),
+            "subagent 参数必须是对象。".to_string(),
         ));
     };
-    let allowed: &[&str] = if tool_name == "subagent_apply_worktree" {
-        &["task_id", "branch", "strategy", "cleanup"]
+    let is_apply = match action {
+        "apply_worktree" => true,
+        "discard_worktree" => false,
+        _ => {
+            return Err((
+                "AGENT_DEFINITION_INVALID".to_string(),
+                format!("subagent 不支持 worktree 动作：{action}。"),
+            ))
+        }
+    };
+    if let Some(raw_action) = object.get("action") {
+        if raw_action.as_str() != Some(action) {
+            return Err((
+                "AGENT_DEFINITION_INVALID".to_string(),
+                "action 与当前 worktree 控制动作不一致。".to_string(),
+            ));
+        }
+    }
+    let allowed: &[&str] = if is_apply {
+        &APPLY_WORKTREE_FIELDS
     } else {
-        &["task_id", "branch", "remove_branch", "force"]
+        &DISCARD_WORKTREE_FIELDS
     };
     let mut unknown: Vec<String> = object
         .keys()
@@ -591,7 +612,7 @@ pub fn worktree_control_request(
         unknown.sort();
         return Err((
             "SUBAGENT_PERMISSION_DENIED".to_string(),
-            format!("{tool_name} 不允许参数：{}。", unknown.join(", ")),
+            format!("subagent 不允许参数：{}。", unknown.join(", ")),
         ));
     }
     let key = match object.get("task_id").and_then(Value::as_str) {
@@ -601,14 +622,14 @@ pub fn worktree_control_request(
             _ => {
                 return Err((
                     "AGENT_DEFINITION_INVALID".to_string(),
-                    format!("{tool_name} 需要 task_id 或 branch。"),
+                    "subagent 需要 task_id 或 branch。".to_string(),
                 ))
             }
         },
     };
     let key = key.trim().to_string();
 
-    if tool_name == "subagent_apply_worktree" {
+    if is_apply {
         let strategy = object
             .get("strategy")
             .and_then(Value::as_str)
@@ -646,20 +667,35 @@ pub fn worktree_control_request(
     })
 }
 
-/// `subagent_list` / `subagent_cancel` 的参数判定与请求投影。
+/// 合并后 `subagent` 工具查询动作（`list` / `cancel`）的参数判定与请求投影。
 ///
-/// `subagent_list` 带 `task_id` 即退化成单任务详情查询，因此不再需要独立的 get 工具。
-pub fn query_request(
-    tool_name: &str,
-    arguments: &Value,
-) -> Result<QueryRequest, (String, String)> {
+/// `list` 带 `task_id` 即退化成单任务详情查询，因此不再需要独立的 get 动作。
+pub fn query_request(action: &str, arguments: &Value) -> Result<QueryRequest, (String, String)> {
     let Some(object) = arguments.as_object() else {
         return Err((
             "AGENT_DEFINITION_INVALID".to_string(),
-            format!("{tool_name} 参数必须是对象。"),
+            "subagent 参数必须是对象。".to_string(),
         ));
     };
-    let allowed: &[&str] = if tool_name == "subagent_list" {
+    let is_list = match action {
+        "list" => true,
+        "cancel" => false,
+        _ => {
+            return Err((
+                "AGENT_DEFINITION_INVALID".to_string(),
+                format!("subagent 不支持查询动作：{action}。"),
+            ))
+        }
+    };
+    if let Some(raw_action) = object.get("action") {
+        if raw_action.as_str() != Some(action) {
+            return Err((
+                "AGENT_DEFINITION_INVALID".to_string(),
+                "action 与当前查询动作不一致。".to_string(),
+            ));
+        }
+    }
+    let allowed: &[&str] = if is_list {
         &LIST_FIELDS
     } else {
         &CANCEL_FIELDS
@@ -673,7 +709,7 @@ pub fn query_request(
         unknown.sort();
         return Err((
             "SUBAGENT_PERMISSION_DENIED".to_string(),
-            format!("{tool_name} 不允许参数：{}。", unknown.join(", ")),
+            format!("subagent 不允许参数：{}。", unknown.join(", ")),
         ));
     }
     let task_id = object
@@ -688,7 +724,7 @@ pub fn query_request(
         .unwrap_or_default()
         .trim()
         .to_string();
-    if tool_name == "subagent_list" {
+    if is_list {
         if !task_id.is_empty() {
             return Ok(QueryRequest::Get { task_id });
         }
@@ -697,7 +733,7 @@ pub fn query_request(
     if task_id.is_empty() && batch_id.is_empty() {
         return Err((
             "AGENT_DEFINITION_INVALID".to_string(),
-            "subagent_cancel 需要 task_id 或 batch_id。".to_string(),
+            "subagent 取消任务需要 task_id 或 batch_id。".to_string(),
         ));
     }
     Ok(QueryRequest::Cancel { task_id, batch_id })

@@ -41,13 +41,7 @@ pub const ASK_USER_TOOL_NAME: &str = "ask_user";
 pub const TODO_TOOL_NAME: &str = "update_todos";
 
 /// 记忆与工作日志工具的正文对远程用户没有展示价值，只保留摘要行。
-pub const MEMORY_TOOL_OPERATIONS: [&str; 5] = [
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
-    "memory_delete",
-];
+pub const MEMORY_TOOL_OPERATIONS: [&str; 1] = ["memory"];
 pub const KB_TOOL_OPERATIONS: [&str; 1] = ["worklog"];
 
 /// 文件变更工具：展示变更统计与预览，而不是采样后的原始输出。
@@ -410,7 +404,7 @@ pub fn tool_summary(tool_name: &str, arguments: &Value, result_text: &str) -> St
             );
             return format!("{name} {context} {detail}").trim_end().to_string();
         }
-        "subagent_run" => {
+        "subagent" if args.get("tasks").is_some() => {
             let tasks: Vec<&Value> = args
                 .get("tasks")
                 .and_then(Value::as_array)
@@ -438,31 +432,42 @@ pub fn tool_summary(tool_name: &str, arguments: &Value, result_text: &str) -> St
             if !description.is_empty() {
                 suffix.push_str(&format!(" · {description}"));
             }
-            return format!("{name}{suffix}");
+            let action = compact_line(args.get("action"), MAX_PATTERN_CHARS);
+            if action.is_empty() {
+                return format!("{name}{suffix}");
+            }
+            return format!("{name} {action}{suffix}");
         }
-        "subagent_list" | "subagent_cancel" => {
+        "subagent" => {
+            let action = compact_line(args.get("action"), MAX_PATTERN_CHARS);
             let target = compact_line(
-                args.get("task_id").or_else(|| args.get("batch_id")),
+                args.get("task_id")
+                    .or_else(|| args.get("batch_id"))
+                    .or_else(|| args.get("branch")),
                 MAX_PATTERN_CHARS,
             );
-            return format!("{name} {target}").trim_end().to_string();
-        }
-        "subagent_apply_worktree" | "subagent_discard_worktree" => {
-            let target = compact_line(
-                args.get("task_id").or_else(|| args.get("branch")),
-                MAX_PATTERN_CHARS,
-            );
-            return format!("{name} {target}").trim_end().to_string();
+            let mut parts = vec![name.to_string()];
+            if !action.is_empty() {
+                parts.push(action);
+            }
+            if !target.is_empty() {
+                parts.push(target);
+            }
+            return parts.join(" ");
         }
         _ if MEMORY_TOOL_OPERATIONS.contains(&operation.as_str()) => {
+            let action = compact_line(args.get("action"), MAX_PATTERN_CHARS);
             let query = compact_line(args.get("query"), MAX_PATH_CHARS);
+            let mut parts = vec![name.to_string()];
+            if !action.is_empty() {
+                parts.push(action);
+            }
             if !query.is_empty() {
-                return format!("{name} {query}");
+                parts.push(query);
+            } else if let Some(ids) = args.get("memory_ids").and_then(Value::as_array) {
+                parts.push(format!("{} 条记忆", ids.len()));
             }
-            if let Some(ids) = args.get("memory_ids").and_then(Value::as_array) {
-                return format!("{name} {} 条记忆", ids.len());
-            }
-            return name.to_string();
+            return parts.join(" ");
         }
         _ if KB_TOOL_OPERATIONS.contains(&operation.as_str()) => {
             let action = compact_line(args.get("action"), MAX_PATTERN_CHARS);

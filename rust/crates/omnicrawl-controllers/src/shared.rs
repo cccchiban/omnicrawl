@@ -62,18 +62,12 @@ pub const CONTINUE_LAST_TASK_TEXTS: [&str; 10] = [
     "continue",
 ];
 
-pub const READ_ONLY_UNDO_TOOLS: [&str; 6] = [
-    "read",
-    "read_image",
-    "recall_session_evidence",
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-];
+pub const READ_ONLY_UNDO_TOOLS: [&str; 2] = ["read_image", "recall_session_evidence"];
 
 pub const REVERSIBLE_UNDO_TOOLS: [&str; 2] = ["Edit_file", "write_file"];
 
-pub const MEMORY_UNDO_EXEMPT_TOOLS: [&str; 1] = ["memory_write"];
+/// `memory` 工具里不阻断事务式 undo 的 action：查询类只读，写入属于记忆豁免。
+pub const MEMORY_UNDO_SAFE_ACTIONS: [&str; 4] = ["search", "read", "expand_related", "write"];
 
 pub const ASK_USER_ADVISOR_HINT: &str = "（若用户暂时不在或无法作答：本环境已启用顾问策略，可调用一次 advisor 代替用户评估并给出合理的决策方向，避免任务空等；但高危或需审批的操作仍须获得用户的明确授权。）";
 

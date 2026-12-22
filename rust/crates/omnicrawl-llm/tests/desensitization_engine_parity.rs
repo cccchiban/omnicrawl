@@ -9,11 +9,45 @@ use std::sync::Arc;
 
 use omnicrawl_llm::desensitization::engine::is_word_shaped_letters;
 use omnicrawl_llm::desensitization::{
-    builtin_rules, find_entropy_spans, is_entropy_candidate, is_entropy_exempt,
-    mask_structured_value, mask_text, normalize_key, should_skip_value, DesensitizationStats,
-    MaskContext, SensitiveMatcher, SequenceRegistry,
+    builtin_rules, find_entropy_spans, find_placeholders, is_entropy_candidate, is_entropy_exempt,
+    mask_structured_value, mask_text, normalize_key, should_skip_value, words,
+    DesensitizationStats, MaskContext, SensitiveMatcher, SequenceRegistry,
 };
 use serde_json::{json, Value};
+
+/// 新占位符 `{{TYPE_token}}` 归一回 fixture 里的旧单词组形式，便于继续与 Python 夹具逐字比对。
+fn legacy_normalize(text: &str) -> String {
+    let found = find_placeholders(text);
+    if found.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, seq) in found {
+        out.push_str(&text[cursor..start]);
+        out.push('\u{ff5b}');
+        out.push_str("Desensitized:");
+        out.push_str(&words::encode(seq));
+        out.push('\u{ff5d}');
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn legacy_normalize_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(legacy_normalize(text)),
+        Value::Array(items) => Value::Array(items.iter().map(legacy_normalize_value).collect()),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(key, item)| (key.clone(), legacy_normalize_value(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
 
 const FIXTURE: &str = include_str!("fixtures/desensitization_engine_parity.json");
 
@@ -75,7 +109,7 @@ fn replay_texts(fixture: &Value, field: &str, pure_letters: bool, pure_digits: b
         let text = case["text"].as_str().expect("text");
         let masked = mask_text(text, &mut ctx);
         assert_eq!(
-            json!(masked),
+            json!(legacy_normalize(&masked)),
             case["masked"],
             "{field} 的屏蔽结果（{} / {text:?}）",
             case["note"].as_str().unwrap_or("")
@@ -124,7 +158,7 @@ fn mask_structured_value_matches_python() {
     };
     for case in fixture["structured"].as_array().expect("structured") {
         let value = &case["value"];
-        let masked = mask_structured_value(value, &mut ctx);
+        let masked = legacy_normalize_value(&mask_structured_value(value, &mut ctx));
         assert_eq!(json!(masked), case["masked"], "结构屏蔽（{value}）");
     }
 }

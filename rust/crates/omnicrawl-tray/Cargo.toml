@@ -17,5 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 omnicrawl-config = { path = "../omnicrawl-config" }
+# 后台常驻期间继续托管 Telegram / 飞书 / QQ 等连接器：复用连接器监督器的自动启动、
+# 平台单例锁与进程树回收，不在托盘里另写一份生命周期。
+omnicrawl-connectors = { path = "../omnicrawl-connectors" }
 # PID 存活探测复用工作区层的跨平台实现，不在这里再写一份。
 omnicrawl-workspace = { path = "../omnicrawl-workspace" }

@@ -2,24 +2,16 @@
 name: verify
 description: 运行受控的本地测试、编译与差异检查，并返回可复现的验证结论
 tools:
-  - read
   - read_image
-  - memory_search
-  - memory_read
-  - memory_expand_related
   - verify_command
 disallowedTools:
-  - subagent_run
-  - subagent_list
-  - subagent_cancel
-  - subagent_apply_worktree
-  - subagent_discard_worktree
+  - subagent
   - Edit_file
   - write_file
   - bash
   - powershell
   - monitor
-  - memory_write
+  - memory
   - display_html
 model: inherit
 permissionMode: explicit-command-allowlist

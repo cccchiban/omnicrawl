@@ -179,8 +179,8 @@ fn masks_outbound_and_restores_inbound() {
         "原文不得发给模型：{sent:?}"
     );
     assert!(
-        sent.iter().any(|text| text.contains("Desensitized")),
-        "出站请求应被屏蔽成占位符：{sent:?}"
+        sent.iter().any(|text| text.contains("{{API_KEY_")),
+        "出站请求应被屏蔽成新占位符：{sent:?}"
     );
     assert_eq!(
         text_of(&sink.events),

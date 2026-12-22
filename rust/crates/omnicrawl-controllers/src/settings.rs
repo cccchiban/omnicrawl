@@ -24,8 +24,7 @@ pub const VALID_APPROVAL_MODES: [&str; 3] = [
 
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: i64 = 128_000;
 
-pub const TOOL_SWITCH_KEYS: [&str; 28] = [
-    "read",
+pub const TOOL_SWITCH_KEYS: [&str; 21] = [
     "read_image",
     "web_search",
     "fetcher",
@@ -42,16 +41,10 @@ pub const TOOL_SWITCH_KEYS: [&str; 28] = [
     "windows_input",
     "windows_clipboard",
     "windows_screenshot",
-    "subagent_run",
-    "subagent_list",
-    "subagent_cancel",
-    "subagent_apply_worktree",
-    "subagent_discard_worktree",
+    "subagent",
+    "forum",
     "update_todos",
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
+    "memory",
     "config_edit",
 ];
 
@@ -140,7 +133,7 @@ pub fn validate_compaction_tokens(tokens: i64) -> Result<i64, AgentError> {
     Ok(tokens)
 }
 
-/// 内置工具开关名校验；旧版按作用域拆分的记忆开关会被映射回统一的 `memory_*`。
+/// 内置工具开关名校验；旧版按作用域拆分的记忆开关与旧版 `memory_*` 开关统一映射到 `memory`。
 pub fn validate_tool_switch_name(name: &str) -> Result<String, AgentError> {
     let normalized = name.trim();
     let normalized = legacy_tool_switch_alias(normalized).unwrap_or(normalized);
@@ -153,22 +146,21 @@ pub fn validate_tool_switch_name(name: &str) -> Result<String, AgentError> {
     Ok(normalized.to_string())
 }
 
-/// `project_memory_search` → `memory_search` 这类旧开关名。
+/// `project_memory_search`、`memory_write` 这类旧开关名 → `memory`。
 fn legacy_tool_switch_alias(name: &str) -> Option<&'static str> {
-    for prefix in ["project_", "session_", "user_"] {
-        let Some(rest) = name.strip_prefix(prefix) else {
-            continue;
-        };
-        let target = match rest {
-            "memory_search" => "memory_search",
-            "memory_read" => "memory_read",
-            "memory_expand_related" => "memory_expand_related",
-            "memory_write" => "memory_write",
-            _ => continue,
-        };
-        return Some(target);
+    let rest = if let Some(stripped) = ["project_", "session_", "user_"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+    {
+        stripped
+    } else {
+        name
+    };
+    match rest {
+        "memory_search" | "memory_read" | "memory_expand_related" | "memory_write"
+        | "memory_delete" => Some("memory"),
+        _ => None,
     }
-    None
 }
 
 /// 开关一个内置工具后的禁用集合；`None` 表示无需改动（集合未变化）。

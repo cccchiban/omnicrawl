@@ -43,14 +43,11 @@ pub const PRUNE_TASK_CHARS: usize = 1_200;
 ///   文件或配置已经变成什么样、也无从判断后续还要不要接着改（重跑一次未必得到同一结果，甚至冲突）。
 /// 让决策模型去判「还有没有用」既不可靠也不划算，因此直接从送审范围里排除。
 ///
-/// `read` 与 shell 命令**不在**名单里（用户指定）：文件内容与命令输出
-/// 重读重跑就能拿回，判错了也补得回来，所以交给决策模型判断。
-pub const PRUNE_EXCLUDED_TOOLS: [&str; 8] = [
-    // 记忆组（`omnicrawl_controllers::tool_catalog` 的 `memory` 组）。
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
+/// shell 命令（bash/powershell）**不在**名单里（用户指定）：命令输出
+/// 重跑就能拿回，判错了也补得回来，所以交给决策模型判断。
+pub const PRUNE_EXCLUDED_TOOLS: [&str; 5] = [
+    // 记忆工具：五种 action 合并后整条工具排除。
+    "memory",
     // 工作日志组：六种 action 合并后整条工具排除。
     "worklog",
     // 编辑、替换与配置写入：已落盘的副作用，记录本身就是要留的证据（注意大小写，写作 `Edit_file`）。

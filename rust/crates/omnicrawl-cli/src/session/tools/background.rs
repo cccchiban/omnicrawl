@@ -155,6 +155,7 @@ impl ToolBatchHost for BackgroundTools {
         &mut self,
         calls: &[ToolCall],
         _first_step: usize,
+        messages: &mut Vec<Value>,
     ) -> Result<Vec<AgentLoopObservation>, LoopError> {
         if self
             .conn
@@ -197,8 +198,9 @@ impl ToolBatchHost for BackgroundTools {
                 task_hint: String::new(),
                 previous_batch: Vec::new(),
                 previous_batch_event_ids: Vec::new(),
+                context_prefix_len: 0,
             };
-            let observations = tools.execute_tool_batch(calls, 0);
+            let observations = tools.execute_tool_batch(calls, 0, messages);
             self.review_history = tools.review_history;
             observations?
         };
@@ -538,7 +540,6 @@ impl BackgroundModelPort {
                 model: self.config.model.clone(),
                 content: reply.content.clone(),
                 tool_call_count: reply.tool_calls.len(),
-                model_health: None,
             }));
     }
 }

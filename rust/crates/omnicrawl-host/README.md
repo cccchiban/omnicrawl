@@ -16,7 +16,7 @@ TUI 与本地 API 共用这一层——界面状态留在 TUI，HTTP/SSE 留在 
 | `src/approval.rs` | 审批模式（`manual` / `auto`）与字面量解析 |
 | `src/turn.rs` | 无头回合运行器：握手、整批定调、并发执行、超时收口、取消与事件出口 |
 | `src/process_control.rs` | 跨平台进程树控制（对映 Python `workspace/process_control.py`）：Windows 的 kill-on-close Job Object、Unix 的进程组整组回收、进程组创建与 `process_group_of` 诊断；`spawn_shared_service` 拉起**独立于宿主生命周期**的常驻进程（脱离宿主 Job / 自成一组），`pid_is_running` 供跨实例的「服务还活着吗」判定 |
-| `src/prompt.rs` | 启动期提示词装配：模板 → system prompt、AGENTS.md 合并、Skill 目录扫描、模式切换与 `context_messages`（对映 `agent/controllers/tools/building.py` 与 `agent/core.py` 的启动准备）。Skill 索引不进上下文，改由 `skill_search` 工具按需检索 |
+| `src/prompt.rs` | 启动期提示词装配：模板 → system prompt、AGENTS.md 合并、Skill 目录扫描、模式切换与 `context_messages`（对映 `agent/controllers/tools/building.py` 与 `agent/core.py` 的启动准备）。Skill 元数据中的 `name` 列表注入上下文，介绍与位置由 `skill_search` 工具按需检索 |
 | `src/prompt_cache.rs` | 稳定 prompt 前缀的身份指纹：`initialize.model.prompt_cache_identity` 的七字段组装（对映 `agent/context/prompt_context.py::build_prompt_cache_identity`），与 Python 逐字节对齐；TUI 与无头运行器都在握手时调用 |
 
 ## 提示词装配
@@ -30,9 +30,10 @@ TUI 与本地 API 共用这一层——界面状态留在 TUI，HTTP/SSE 留在 
 - **项目规范**：用户级 `~/.OmniCrawl/AGENTS.md` 与项目级 `<工作区>/AGENTS.md` 合并，
   项目级排在后面并优先；**读不到文件不算错误**，没有规范时不注入该消息。
 - **Skill**：`SkillManager.discover(工作区, 额外路径)` 扫描企业 / 个人 / 项目 / 额外路径
-  （企业级取 `OMNICRAWL_ENTERPRISE_DIR`，额外路径取 `[skills].extra_paths`）。**索引不注入
-  上下文**：目录整份进提示词会随 Skill 数量膨胀、长索引里靠后的条目还容易被模型忽略，改由
-  `skill_search` 工具（`tools/skills.rs`）按作用域与关键词按需检索，正文仍走 `read` 读 `SKILL.md`。
+  （企业级取 `OMNICRAWL_ENTERPRISE_DIR`，额外路径取 `[skills].extra_paths`）。只把 Skill 元数据
+  中的 `name` 整理成列表注入上下文（`<available_skills>`）；描述、位置等细节与正文仍由
+  `skill_search` 工具（`tools/skills.rs`）按作用域与关键词按需检索，正文用 `bash`/`powershell`
+  打开结果里的 `location` 读 `SKILL.md`。
   `/skill:<名> [任务]` 在 `TurnRunner::submit` 里处理：命中时先用 `session.settings`
   把活动技能正文当本轮上下文下发，回合收尾再换回常规装配；未命中时把带可用列表的说明
   当本轮文本。两条路径都不改持久化历史。
@@ -194,7 +195,7 @@ TUI 和本地 API 通过 `rerank_options_from_config` 装配 `RegistryOptions.sk
 ## 新提问建议（可选，默认关闭）
 
 开启 `config.toml` 的 `[suggestion] skills` 后，每次提问都会把提问、操作系统、架构、工作目录、时区、
-已发现的 Skill 名称、描述及每份 `SKILL.md` 的前 1000 个 Unicode 字符发给建议模型。请确认所选渠道可接收这些内容。
+已发现的 Skill 清单发给建议模型。每个 Skill 仅包含元数据 YAML frontmatter 中的 `name` 与 `description`，不发送 `SKILL.md` 正文。请确认所选渠道可接收这些内容。
 指定普通模型时按返回顺序筛选已安装的 Skill，指定决策模型时按 `choice` 逐项判断并排序。渠道不可用时跳过建议。
 跟随主模型时，宿主从提问中提取关键词后进行本地 BM25 检索。三种方式都只向提问末尾追加最多三个名称。
 

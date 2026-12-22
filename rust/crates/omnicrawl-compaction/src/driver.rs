@@ -750,9 +750,14 @@ impl CompactionDriver {
 }
 
 /// 会话事件 → 压缩链路使用的只读事件视图。
+///
+/// 模型用 `session_context` 主动清理掉的消息对应事件不再进入压缩链路：否则被动压缩时
+/// 摘要模型会再次读到这些已被清理的旧内容，把它们重新写回压缩摘要。
 fn to_source_events(events: &[SessionEvent]) -> Vec<SourceEvent> {
+    let edited = omnicrawl_session::context_edited_event_ids(events);
     events
         .iter()
+        .filter(|event| !edited.contains(&event.event_id))
         .map(|event| SourceEvent {
             event_id: event.event_id.clone(),
             event_type: event.event_type.clone(),

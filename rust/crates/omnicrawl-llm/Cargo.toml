@@ -11,6 +11,8 @@ omnicrawl-protocol = { path = "../omnicrawl-protocol" }
 # 出站 User-Agent：未配置渠道时统一报 `omnicrawl/<产品版本>`。
 omnicrawl-version = { path = "../omnicrawl-version" }
 regex = { workspace = true }
+# gitleaks 规则关键词多模式预过滤（一次扫描 ≈ O(n)）。
+aho-corasick = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

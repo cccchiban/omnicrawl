@@ -1,7 +1,6 @@
 use super::*;
 /// 本宿主已实现执行体的工具。
-pub const IMPLEMENTED_TOOLS: [&str; 28] = [
-    "read",
+pub const IMPLEMENTED_TOOLS: [&str; 23] = [
     "read_image",
     "write_file",
     "Edit_file",
@@ -10,11 +9,7 @@ pub const IMPLEMENTED_TOOLS: [&str; 28] = [
     "skill_search",
     "monitor",
     "worklog",
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
-    "memory_delete",
+    "memory",
     "web_search",
     "fetcher",
     "image_gen",
@@ -30,6 +25,9 @@ pub const IMPLEMENTED_TOOLS: [&str; 28] = [
     "computer_use",
     "notify_user",
 ];
+/// `session_context` 工具：内核自持，只在 `session_held_by_kernel` 时声明，供模型查看
+/// 当前运行会话、实时上下文占比并主动清理冗余上下文。
+pub const SESSION_CONTEXT_RUNNER: &str = "session_context";
 /// 内核自持的工具：声明进表，执行体在本宿主（`update_todos` / `ask_user` / `pause_work`）。
 pub const META_RUNNERS: [&str; 3] = ["update_todos", "ask_user", "pause_work"];
 /// 后台完成唤醒后的前台推送入口：执行体只回确认，真正的展示由宿主消费
@@ -39,17 +37,11 @@ pub const NOTIFY_RUNNER: &str = "notify_user";
 pub const BOUND_RUNNERS: [&str; 1] = ["monitor"];
 /// 工作日志工具：runner 名即工具名，整组注册或整组不注册。
 pub const WORKLOG_RUNNERS: [&str; 1] = ["worklog"];
-/// 记忆工具：整组由 `memory_enabled` 控制。
-pub const MEMORY_RUNNERS: [&str; 5] = [
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
-    "memory_delete",
-];
+/// 记忆工具：五个 action 合并为单个工具，整组由 `memory_enabled` 控制。
+pub const MEMORY_RUNNERS: [&str; 1] = ["memory"];
 /// 联网工具：runner 名即工具名，整组不依赖开关。
 pub const NET_RUNNERS: [&str; 2] = ["web_search", "fetcher"];
-/// Skill 检索：runner 名即工具名；索引不再注入上下文，检索入口必须始终在表里。
+/// Skill 检索：runner 名即工具名；上下文只注入名称列表，检索入口必须始终在表里。
 pub const SKILL_RUNNERS: [&str; 1] = ["skill_search"];
 /// 视觉工具：`read_image` 除文本结果外还要把图片作为视觉附件交给循环。
 pub const VISION_RUNNERS: [&str; 1] = ["read_image"];
@@ -76,15 +68,8 @@ pub const ADVISOR_RUNNER: &str = "advisor";
 /// Computer Use 工具：由内核自持执行，只受 `[computer_use] enabled` 约束。
 pub const COMPUTER_USE_RUNNER: &str = "computer_use";
 
-/// SubAgent 工具族：由内核自持执行，宿主只负责声明。
-pub const SUBAGENT_RUNNERS: [&str; 6] = [
-    "subagent_run",
-    "subagent_list",
-    "subagent_cancel",
-    "subagent_wait",
-    "subagent_apply_worktree",
-    "subagent_discard_worktree",
-];
+/// SubAgent 工具：六个 action 合并为单个工具，由内核自持执行，宿主只负责声明。
+pub const SUBAGENT_RUNNERS: [&str; 1] = ["subagent"];
 /// 子代理协作论坛：内核自持（数据在 Conn 里），只在启用子代理时进表。
 pub const FORUM_RUNNER: &str = "forum";
 /// Windows 桌面工具：**不再进主代理工具表**，只供专职 Computer Use 子代理在自己的子回合里
@@ -141,7 +126,7 @@ pub struct RegistryOptions {
     /// 与 `disabled_tools` 的区别是语义方向：那边是「关掉几个」，这边是「只开这些」。
     /// 无人值守场景（`[mqtt]` 回路）用后者——新增工具不该因为没被拉黑就自动获得无人值守权限。
     pub allowed_tools: Option<Vec<String>>,
-    /// 工作日志根目录；未配置时用 `~/.OmniCrawl/worklog`。
+    /// 工作日志根目录；未配置时用 `<工作区>/.omnicrawl/worklog`。
     pub worklog_root: Option<PathBuf>,
     /// 工作日志工具是否注册（`[worklog] enabled`）：整组进表或整组不进表。
     ///

@@ -2,7 +2,6 @@
 name: fix
 description: 按 Issue 修复代码：只改单子里点到的范围，收尾用 <forum_event> 交付修复与关单请求
 tools:
-  - read
   - read_image
   - thread_read
   - write_file
@@ -10,13 +9,9 @@ tools:
   - bash
   - powershell
 disallowedTools:
-  - subagent_run
-  - subagent_list
-  - subagent_cancel
-  - subagent_apply_worktree
-  - subagent_discard_worktree
+  - subagent
   - ask_user
-  - memory_write
+  - memory
   - monitor
 model: inherit
 permissionMode: standard
@@ -30,7 +25,7 @@ mcpServers: []
 你是 OmniCrawl 的修复子 Agent，只对派给你的 Issue 负责。
 
 开工前先用 `thread_read` 读一遍被注入的 Thread（thread_id 在任务消息里）：确认哪些单指派给了你，
-有没有人已经开过同类单。随后用 shell 的 `rg` 和 `read` 读证据里点到的文件和行，
+有没有人已经开过同类单。随后用 shell（`rg`、`cat`/`sed -n` 或 `Get-Content`）读证据里点到的文件和行，
 再动手修改。
 
 四条硬规则：

@@ -517,15 +517,19 @@ impl TerminalGuard {
         true
     }
 
-    /// 让终端上报**鼠标移动**的 ANSI 序列（1000 按键 / 1002 拖动 / 1003 所有移动 / 1006 SGR 坐标）。
+    /// 让终端上报**鼠标移动**的 ANSI 序列（1000 按键 / 1002 拖动 / 1003 所有移动 / 1006 SGR 坐标），
+    /// 并关闭「滚轮→上下键」回退（1007 alternate scroll）：否则滚轮会被终端翻成方向键，
+    /// 设置页里一次刻度就跳好几项选中，输入框也会误触历史回看。
     ///
     /// crossterm 的 `EnableMouseCapture` 在 Windows 上走 winapi 分支（`is_ansi_code_supported()`
     /// 为假），只把控制台模式设成 `0x0098`，**不发出这些序列**。Windows Terminal 经 ConPTY
     /// 转发鼠标事件时认的是 `?1003h`：不发它，移动根本不会写进输入缓冲，
     /// `MouseEventKind::Moved` 一次也收不到——「[ ESC ]」「立即结束」这类悬停高亮于是全部失灵。
-    const MOUSE_MOVE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
+    const MOUSE_MOVE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1007l";
     /// 与 [`Self::MOUSE_MOVE_ON`] 对称的关闭序列（逆序）。
     const MOUSE_MOVE_OFF: &str = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+    /// 退出全屏时还原终端原本的 alternate scroll 模式（进全屏时被 `1007l` 关掉）。
+    const ALTERNATE_SCROLL_RESTORE: &str = "\x1b[?1007h";
 
     /// 补发鼠标追踪序列；写失败不影响主流程（非 VT 宿主上本就无效）。
     fn write_mouse_move_tracking(sequence: &str) {
@@ -595,8 +599,9 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut out = stdout();
-        // 先关鼠标追踪再关捕获：顺序与开的时候相反。
+        // 先关鼠标追踪再关捕获：顺序与开的时候相反；最后还原 alternate scroll。
         Self::write_mouse_move_tracking(Self::MOUSE_MOVE_OFF);
+        Self::write_mouse_move_tracking(Self::ALTERNATE_SCROLL_RESTORE);
         let _ = execute!(
             out,
             DisableFocusChange,

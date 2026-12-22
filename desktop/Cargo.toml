@@ -40,6 +40,8 @@ omnicrawl-ipc = { path = "../rust/crates/omnicrawl-ipc" }
 omnicrawl-onejev = { path = "../rust/crates/omnicrawl-onejev" }
 base64 = "0.22"
 omnicrawl-host = { path = "../rust/crates/omnicrawl-host" }
+# 后台常驻功能（托盘图标 + 连接器托管 + 记忆整理）：桌面端启动时复用它，桌面端退出后它留在后台。
+omnicrawl-tray = { path = "../rust/crates/omnicrawl-tray" }
 serde_json = "1"
 # 提示词历史的时间戳是 unix 秒，要本地化成「07-12 15:03」给人看。
 chrono = "0.4"

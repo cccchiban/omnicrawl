@@ -16,6 +16,9 @@ pub const PAUSE_WORK_TOOL_NAME: &str = "pause_work";
 
 pub const ADVISOR_TOOL_NAME: &str = "advisor";
 
+/// 模型主动查看/清理当前会话上下文的工具（内核自持，只在会话由内核持有时声明）。
+pub const SESSION_CONTEXT_TOOL_NAME: &str = "session_context";
+
 pub const INVOKE_TOOL_NAME: &str = "invoke_tool";
 
 /// 模型常见误写的工具名 → 真实工具名。
@@ -373,12 +376,21 @@ pub fn public_tool_arguments(tool_name: &str, arguments: &Map<String, Value>) ->
         return Value::Object(arguments.clone());
     }
 
+    let action = arguments
+        .get("action")
+        .map(python_text)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     // worktree 控制面：只暴露定位键与两种布尔开关，分支名照样过脱敏与截断。
     if matches!(
-        tool_name,
-        "subagent_apply_worktree" | "subagent_discard_worktree"
+        action.as_str(),
+        "apply_worktree" | "discard_worktree"
     ) {
         let mut public = Map::new();
+        if !action.is_empty() {
+            public.insert("action".to_string(), Value::from(action));
+        }
         for key in ["task_id", "batch_id", "branch", "strategy"] {
             let Some(value) = arguments.get(key) else {
                 continue;
@@ -400,8 +412,11 @@ pub fn public_tool_arguments(tool_name: &str, arguments: &Map<String, Value>) ->
         return Value::Object(public);
     }
 
-    // 任务投影：`subagent_run` 暴露目标与角色；查询与取消只暴露定位键。
+    // 任务投影：`run` 暴露目标与角色；等待、查询与取消只暴露定位键。
     let mut public = Map::new();
+    if !action.is_empty() {
+        public.insert("action".to_string(), Value::from(action));
+    }
     for key in ["task_id", "batch_id"] {
         let Some(value) = arguments.get(key) else {
             continue;
@@ -445,15 +460,8 @@ pub fn public_tool_arguments(tool_name: &str, arguments: &Map<String, Value>) ->
     Value::Object(public)
 }
 
-/// 六个 SubAgent 工具名：公开参数投影与角色枚举注入都按它们判定。
-pub const SUBAGENT_TOOL_NAMES: [&str; 6] = [
-    "subagent_run",
-    "subagent_list",
-    "subagent_cancel",
-    "subagent_wait",
-    "subagent_apply_worktree",
-    "subagent_discard_worktree",
-];
+/// 合并后的 SubAgent 工具名：公开参数投影与角色枚举注入都按它判定。
+pub const SUBAGENT_TOOL_NAMES: [&str; 1] = ["subagent"];
 
 /// 是否为 SubAgent 家族的工具名。
 pub fn is_subagent_tool(name: &str) -> bool {

@@ -36,14 +36,14 @@ use super::tts::TtsOptions;
 use super::web_search::{self, WebSearchOptions};
 use super::windows;
 use super::worklog::{self, WorklogBase};
-use super::{edit, read, read_image, skills, write};
+use super::{edit, read_image, skills, write};
 mod catalog;
 
 pub use catalog::{
     RegistryOptions, ToolExecution, ADVISOR_RUNNER, BASH_UNAVAILABLE_IN_SANDBOX, BOUND_RUNNERS,
     COMPUTER_USE_RUNNER, FORUM_RUNNER, IMAGE_RUNNERS, IMPLEMENTED_TOOLS, MEMORY_RUNNERS,
-    META_RUNNERS, NET_RUNNERS, NOTIFY_RUNNER, SKILL_RUNNERS, SUBAGENT_RUNNERS, TTS_RUNNERS,
-    VISION_RUNNERS, WINDOWS_RUNNERS, WORKLOG_RUNNERS,
+    META_RUNNERS, NET_RUNNERS, NOTIFY_RUNNER, SESSION_CONTEXT_RUNNER, SKILL_RUNNERS,
+    SUBAGENT_RUNNERS, TTS_RUNNERS, VISION_RUNNERS, WINDOWS_RUNNERS, WORKLOG_RUNNERS,
 };
 
 use catalog::build_sandbox;
@@ -127,6 +127,7 @@ impl ToolRegistry {
         available.extend(VISION_RUNNERS.iter().map(|name| (*name).to_string()));
         if options.session_held_by_kernel {
             available.push("evidence_recall".to_string());
+            available.push(SESSION_CONTEXT_RUNNER.to_string());
         }
         // SubAgent 工具族由内核自持执行（子回合需要模型运行时），宿主只把它们声明给模型；
         // 角色为空时不进表，避免模型看到必然失败的入口。
@@ -291,7 +292,7 @@ impl ToolRegistry {
             options
                 .worklog_root
                 .clone()
-                .unwrap_or_else(worklog::default_root),
+                .unwrap_or_else(|| worklog::default_root_for(paths.root())),
         );
         if options.worklog_enabled && options.search_embedding.active() {
             super::worklog_vector::prepare_worklog_vectors(&worklog, &options.search_embedding);
@@ -345,7 +346,7 @@ impl ToolRegistry {
             && registry
                 .specs
                 .iter()
-                .any(|spec| spec.name == "memory_search")
+                .any(|spec| spec.name == "memory")
         {
             registry.memory.prepare_vectors(true);
         }
@@ -515,7 +516,7 @@ impl ToolRegistry {
         let pairs = self.tool_pairs();
         let (name, arguments) = normalize_tool_call(&call.name, &call.arguments, &pairs);
         let Some(spec) = self.specs.iter().find(|spec| spec.name == name) else {
-            if let Some(message) = legacy_worklog_tool_hint(&name) {
+            if let Some(message) = legacy_tool_hint(&name) {
                 return Some(ToolExecution {
                     result: text_failure(&ToolError::new(message)),
                     ..ToolExecution::default()
@@ -620,7 +621,6 @@ impl ToolRegistry {
             return Some(self.get_mcp_prompt(logical_name, &arguments));
         }
         let result = match name.as_str() {
-            "read" => outcome_result(read::read(&self.paths, &arguments)),
             "write_file" => outcome_result(write::write_file(&self.paths, &arguments)),
             "Edit_file" => outcome_result(edit::edit_file(&self.paths, &arguments)),
             "bash" => self.run_command(&arguments, Shell::Bash, cancel),
@@ -638,13 +638,7 @@ impl ToolRegistry {
                 &self.search_embedding,
                 &arguments,
             )),
-            "memory_search" => outcome_result(memory::memory_search(&self.memory, &arguments)),
-            "memory_read" => outcome_result(memory::memory_read(&self.memory, &arguments)),
-            "memory_expand_related" => {
-                outcome_result(memory::memory_expand_related(&self.memory, &arguments))
-            }
-            "memory_write" => outcome_result(memory::memory_write(&self.memory, &arguments)),
-            "memory_delete" => outcome_result(memory::memory_delete(&self.memory, &arguments)),
+            "memory" => outcome_result(memory::memory_dispatch(&self.memory, &arguments)),
             "web_search" => outcome_result(web_search::web_search(&self.web_search, &arguments)),
             "fetcher" => outcome_result(fetcher::fetcher(&self.fetcher, &arguments)),
             "image_gen" => outcome_result(image_gen::image_gen(&self.image_gen, &arguments)),
@@ -775,19 +769,45 @@ impl ToolRegistry {
     }
 }
 
-/// 旧会话可能模仿历史转录调用 `worklog_*` 旧名：返回一次即可纠正的文本错误，不注册别名。
-fn legacy_worklog_tool_hint(name: &str) -> Option<String> {
-    let action = match name {
-        "worklog_search" => "search",
-        "worklog_read" => "read",
-        "worklog_write" => "write",
-        "worklog_append" => "append",
-        "worklog_list" => "list",
-        "worklog_delete" => "delete",
+/// 旧会话可能模仿历史转录调用已合并或已移除的旧工具名：返回一次即可纠正的文本错误，不注册别名。
+fn legacy_tool_hint(name: &str) -> Option<String> {
+    if name == "read" {
+        return Some(
+            "未知工具 read：read 工具已移除，读取文件请改用 bash 或 powershell 命令\
+             （如 cat/sed -n 或 Get-Content）重试。"
+                .to_string(),
+        );
+    }
+    let (tool, label, action) = match name {
+        "worklog_search" => ("worklog", "工作日志的六个工具已合并为 worklog", "search"),
+        "worklog_read" => ("worklog", "工作日志的六个工具已合并为 worklog", "read"),
+        "worklog_write" => ("worklog", "工作日志的六个工具已合并为 worklog", "write"),
+        "worklog_append" => ("worklog", "工作日志的六个工具已合并为 worklog", "append"),
+        "worklog_list" => ("worklog", "工作日志的六个工具已合并为 worklog", "list"),
+        "worklog_delete" => ("worklog", "工作日志的六个工具已合并为 worklog", "delete"),
+        "memory_search" => ("memory", "记忆的五个工具已合并为 memory", "search"),
+        "memory_read" => ("memory", "记忆的五个工具已合并为 memory", "read"),
+        "memory_expand_related" => ("memory", "记忆的五个工具已合并为 memory", "expand_related"),
+        "memory_write" => ("memory", "记忆的五个工具已合并为 memory", "write"),
+        "memory_delete" => ("memory", "记忆的五个工具已合并为 memory", "delete"),
+        "subagent_run" => ("subagent", "子代理的六个工具已合并为 subagent", "run"),
+        "subagent_wait" => ("subagent", "子代理的六个工具已合并为 subagent", "wait"),
+        "subagent_list" => ("subagent", "子代理的六个工具已合并为 subagent", "list"),
+        "subagent_cancel" => ("subagent", "子代理的六个工具已合并为 subagent", "cancel"),
+        "subagent_apply_worktree" => (
+            "subagent",
+            "子代理的六个工具已合并为 subagent",
+            "apply_worktree",
+        ),
+        "subagent_discard_worktree" => (
+            "subagent",
+            "子代理的六个工具已合并为 subagent",
+            "discard_worktree",
+        ),
         _ => return None,
     };
     Some(format!(
-        "未知工具 {name}：工作日志的六个工具已合并为 worklog，请改用 worklog(action=\"{action}\") 重试。"
+        "未知工具 {name}：{label}，请改用 {tool}(action=\"{action}\") 重试。"
     ))
 }
 
@@ -865,7 +885,8 @@ mod tests {
             !names.contains("web_search"),
             "关掉的工具不得进表：{names:?}"
         );
-        assert!(names.contains("read"), "其余工具照旧进表：{names:?}");
+        assert!(names.contains("read_image"), "其余工具照旧进表：{names:?}");
+        assert!(!names.contains("read"), "read 已移除，不得进表：{names:?}");
     }
 
     /// 编辑锁不落进工作区：`Edit_file` 的锁文件进用户配置目录，项目树保持干净。
@@ -950,12 +971,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("创建临时工作区");
         let options = RegistryOptions {
-            allowed_tools: Some(vec!["read".to_string(), "read_image".to_string()]),
+            allowed_tools: Some(vec!["read_image".to_string(), "config_edit".to_string()]),
             ..RegistryOptions::default()
         };
         let registry = ToolRegistry::new(&root, &options, 360).expect("工具表应当构建成功");
         let names = declared_names(&registry);
-        assert!(names.contains("read"), "白名单内工具应当进表：{names:?}");
+        assert!(names.contains("config_edit"), "白名单内工具应当进表：{names:?}");
         assert!(
             names.contains("read_image"),
             "白名单内工具应当进表：{names:?}"
@@ -977,7 +998,6 @@ mod tests {
         let (registry, _root) = registry("table");
         let names = declared_names(&registry);
         for expected in [
-            "read",
             "write_file",
             "Edit_file",
             "bash",
@@ -1001,18 +1021,15 @@ mod tests {
             "find",
             "grep",
             "git",
-            "subagent_run",
-            "subagent_list",
-            "subagent_cancel",
-            "subagent_apply_worktree",
-            "subagent_discard_worktree",
+            "read",
+            "subagent",
             "worklog_search",
             "worklog_read",
             "worklog_write",
             "worklog_append",
             "worklog_list",
             "worklog_delete",
-            "memory_search",
+            "memory",
             "windows_window",
             "windows_control",
             "windows_input",
@@ -1127,18 +1144,23 @@ mode = \"review\"
     fn declarations_carry_real_parameter_schemas() {
         let (registry, _root) = registry("declarations");
         let declarations = registry.declarations();
-        let read = declarations
+        assert!(
+            !declarations
+                .iter()
+                .any(|item| item["function"]["name"] == "read"),
+            "read 已移除，声明表里不应再有它"
+        );
+        let read_image = declarations
             .iter()
-            .find(|item| item["function"]["name"] == "read")
-            .expect("read 声明");
-        assert_eq!(read["type"], "function");
-        assert_eq!(read["function"]["parameters"]["type"], "object");
+            .find(|item| item["function"]["name"] == "read_image")
+            .expect("read_image 声明");
+        assert_eq!(read_image["type"], "function");
+        assert_eq!(read_image["function"]["parameters"]["type"], "object");
         assert_eq!(
-            read["function"]["parameters"]["properties"]["path"]["type"],
+            read_image["function"]["parameters"]["properties"]["path"]["type"],
             "string"
         );
-        assert_eq!(read["function"]["parameters"]["minProperties"], 1);
-        let description = read["function"]["description"].as_str().unwrap_or_default();
+        let description = read_image["function"]["description"].as_str().unwrap_or_default();
         assert!(!description.contains('\n'), "描述应当折叠空白");
 
         let bash = declarations
@@ -1149,29 +1171,32 @@ mode = \"review\"
     }
 
     #[test]
-    fn read_executes_through_the_registry() {
-        let (registry, root) = registry("read");
-        std::fs::write(root.join("a.txt"), "内容\n").expect("写测试文件");
+    fn read_is_removed_and_points_to_shell_tools() {
+        let (registry, _root) = registry("read-removed");
+        assert!(!declared_names(&registry).contains("read"));
+        assert!(registry.specs().iter().all(|spec| spec.name != "read"));
         let result = registry
             .execute(&call("read", json!({"path": "a.txt"})))
-            .expect("read 应当被本宿主处理");
-        assert!(result.ok, "{}", result.output);
-        assert_eq!(result.output, "1: 内容\n(End of file - total 1 lines)");
+            .expect("旧名应返回一次纠正提示");
+        assert!(!result.ok);
+        assert!(result.output.contains("read 工具已移除"), "{}", result.output);
+        assert!(result.output.contains("bash"), "{}", result.output);
+        assert!(result.output.contains("powershell"), "{}", result.output);
     }
 
     #[test]
     fn argument_aliases_are_normalized_before_execution() {
         let (registry, root) = registry("aliases");
         std::fs::write(root.join("a.txt"), "x\n").expect("写测试文件");
-        // maxLines / startLine 是工具表声明的别名。
+        // oldText / newText 是工具表声明的别名。
         let result = registry
             .execute(&call(
-                "read",
-                json!({"path": "a.txt", "startLine": 1, "maxLines": 5}),
+                "Edit_file",
+                json!({"path": "a.txt", "oldText": "x", "newText": "y"}),
             ))
             .expect("别名参数应当被归一化");
         assert!(result.ok, "{}", result.output);
-        assert!(result.output.starts_with("1: x"));
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "y\n");
     }
 
     #[test]
@@ -1263,10 +1288,7 @@ mode = \"review\"
         let registry = ToolRegistry::new(&root, &options, 360).expect("工具表应当构建成功");
         let names = declared_names(&registry);
         assert!(names.contains("computer_use"), "{names:?}");
-        assert!(
-            !names.iter().any(|name| name.starts_with("subagent_")),
-            "{names:?}"
-        );
+        assert!(!names.contains("subagent"), "{names:?}");
 
         // 桌面关：不进表。
         let options = RegistryOptions {
@@ -1395,19 +1417,30 @@ mode = \"review\"
     }
 
     #[test]
-    fn legacy_worklog_tool_names_return_correction_hint() {
+    fn legacy_tool_names_return_correction_hint() {
         let root = std::env::temp_dir().join("omnicrawl-tui-registry-worklog-legacy");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("创建临时工作区");
         let registry =
             ToolRegistry::new(&root, &RegistryOptions::default(), 360).expect("工具表应当构建成功");
-        for (legacy, action) in [
-            ("worklog_search", "search"),
-            ("worklog_read", "read"),
-            ("worklog_write", "write"),
-            ("worklog_append", "append"),
-            ("worklog_list", "list"),
-            ("worklog_delete", "delete"),
+        for (legacy, tool, action) in [
+            ("worklog_search", "worklog", "search"),
+            ("worklog_read", "worklog", "read"),
+            ("worklog_write", "worklog", "write"),
+            ("worklog_append", "worklog", "append"),
+            ("worklog_list", "worklog", "list"),
+            ("worklog_delete", "worklog", "delete"),
+            ("memory_search", "memory", "search"),
+            ("memory_read", "memory", "read"),
+            ("memory_expand_related", "memory", "expand_related"),
+            ("memory_write", "memory", "write"),
+            ("memory_delete", "memory", "delete"),
+            ("subagent_run", "subagent", "run"),
+            ("subagent_wait", "subagent", "wait"),
+            ("subagent_list", "subagent", "list"),
+            ("subagent_cancel", "subagent", "cancel"),
+            ("subagent_apply_worktree", "subagent", "apply_worktree"),
+            ("subagent_discard_worktree", "subagent", "discard_worktree"),
         ] {
             let result = registry
                 .execute(&call(legacy, json!({})))
@@ -1416,7 +1449,7 @@ mode = \"review\"
             assert!(
                 result
                     .output
-                    .contains(&format!("worklog(action=\"{action}\")")),
+                    .contains(&format!("{tool}(action=\"{action}\")")),
                 "{legacy}: {}",
                 result.output
             );
@@ -1488,7 +1521,7 @@ mode = \"review\"
             assert!(!names.contains(gone), "开关关闭时不该出现 {gone}");
         }
         // 别的组不受牵连（记忆组在 default() 里本就是关闭的，换 core 工具做对照）。
-        assert!(names.contains("read"), "核心工具不该被连坐");
+        assert!(names.contains("read_image"), "核心工具不该被连坐");
         assert!(names.contains("web_search"), "联网工具不该被连坐");
     }
 
@@ -1511,26 +1544,49 @@ mode = \"review\"
         for expected in MEMORY_RUNNERS {
             assert!(names.contains(expected), "缺少 {expected}：{names:?}");
         }
+        assert!(!names.iter().any(|name| name.starts_with("memory_")), "{names:?}");
+
+        let missing_action = registry
+            .execute(&call("memory", json!({"query": "Rust 化"})))
+            .expect("memory 应当被本宿主处理");
+        assert!(!missing_action.ok);
+        assert!(
+            missing_action.output.contains("invalid_arguments")
+                && missing_action.output.contains("action"),
+            "{}",
+            missing_action.output
+        );
+        let bad_action = registry
+            .execute(&call("memory", json!({"action": "bogus"})))
+            .expect("memory 应当被本宿主处理");
+        assert!(!bad_action.ok);
+        assert!(
+            bad_action.output.contains("invalid_arguments")
+                && bad_action.output.contains("action"),
+            "{}",
+            bad_action.output
+        );
 
         let written = registry
             .execute(&call(
-                "memory_write",
+                "memory",
                 json!({
+                    "action": "write",
                     "memories": [{
                         "content": "内核工具已经用 Rust 化。",
                         "related_directories": ["rust/crates"],
                     }],
                 }),
             ))
-            .expect("memory_write 应当被本宿主处理");
+            .expect("memory write 应当被本宿主处理");
         assert!(written.ok, "{}", written.output);
 
         let searched = registry
             .execute(&call(
-                "memory_search",
-                json!({"query": "Rust 化", "reason": "确认写入生效"}),
+                "memory",
+                json!({"action": "search", "query": "Rust 化", "reason": "确认写入生效"}),
             ))
-            .expect("memory_search 应当被本宿主处理");
+            .expect("memory search 应当被本宿主处理");
         assert!(searched.ok, "{}", searched.output);
         assert!(searched.output.contains("\"id\":"), "{}", searched.output);
 
@@ -1538,8 +1594,11 @@ mode = \"review\"
         let found: serde_json::Value = serde_json::from_str(&searched.output).expect("结果是 JSON");
         let memory_id = found[0]["id"].as_str().expect("有 id").to_string();
         let deleted = registry
-            .execute(&call("memory_delete", json!({"memory_ids": [memory_id]})))
-            .expect("memory_delete 应当被本宿主处理");
+            .execute(&call(
+                "memory",
+                json!({"action": "delete", "memory_ids": [memory_id]}),
+            ))
+            .expect("memory delete 应当被本宿主处理");
         assert!(deleted.ok, "{}", deleted.output);
         assert!(
             deleted.output.contains("\"deleted_count\": 1"),
@@ -1709,7 +1768,7 @@ mode = \"review\"
             );
         }
         assert!(
-            declared.iter().any(|name| name == "read"),
+            declared.iter().any(|name| name == "bash"),
             "其余工具照常声明：{declared:?}"
         );
     }

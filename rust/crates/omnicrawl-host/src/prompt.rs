@@ -361,19 +361,29 @@ impl PromptRuntime {
         self.build_context_messages_with(has_tools, Some(active_skill_context))
     }
 
-    /// 上下文消息装配的统一实现：注入常驻或本轮活动 Skill 正文。
+    /// 可用 Skill 名称列表（元数据 `name`，按名称排序）。
+    fn available_skill_names(&self) -> Vec<String> {
+        self.skill_metas()
+            .into_iter()
+            .map(|meta| meta.name)
+            .collect()
+    }
+
+    /// 上下文消息装配的统一实现：注入可用 Skill 名称列表、常驻或本轮活动 Skill 正文。
     ///
-    /// Skill 索引**不再**注入上下文：目录整份进提示词会随 Skill 数量线性膨胀，且长索引
-    /// 里靠后的条目容易被模型忽略；改由 `skill_search` 工具按作用域与关键词按需检索。
+    /// Skill 目录只把元数据里的 `name` 整理成列表注入上下文，不再整份注入描述与正文；
+    /// 需要介绍与位置时仍由 `skill_search` 按作用域与关键词按需检索。
     fn build_context_messages_with(
         &self,
         has_tools: bool,
         active_skill_context: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let project_instructions = self.project_instructions()?;
+        let available_skill_names = self.available_skill_names();
         let messages = build_context_messages(&ContextMessageInputs {
             workspace_root: &self.workspace_root.to_string_lossy(),
             project_instructions: &project_instructions,
+            available_skill_names: &available_skill_names,
             active_skill_context,
             has_tools,
             agent_temp_dir: &self.agent_temp_dir,
@@ -763,6 +773,28 @@ mod tests {
         );
         assert_eq!(manual.matches("BETA_INSTRUCTION").count(), 1);
         assert_eq!(manual.matches("ALPHA_INSTRUCTION").count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovered_skill_names_are_injected_as_a_list() {
+        let (runtime, root) = resident_runtime("names");
+        let messages = runtime.context_messages(true).expect("上下文消息");
+        let index = messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .find(|content| content.starts_with("<available_skills"))
+            .expect("应注入可用 Skill 名称列表");
+        assert!(index.contains("- oc-resident-alpha"), "{index}");
+        assert!(index.contains("- oc-resident-beta"), "{index}");
+        assert!(
+            !index.contains("ALPHA_INSTRUCTION"),
+            "只注入名称，不注入正文：{index}"
+        );
+        assert!(
+            !index.contains("Resident skill regression test"),
+            "只注入名称，不注入描述：{index}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -17,7 +17,8 @@ use sha2::{Digest, Sha256};
 use super::arguments::{limited_int, optional_text, raw_text};
 use super::error::{ToolError, ToolOutcome};
 use super::paths::WorkspacePaths;
-use super::read::READ_MAX_LINE_LENGTH;
+/// `Edit_file` 回显行与旧 `read` 工具共用同一截断长度。
+const READ_MAX_LINE_LENGTH: usize = 2_000;
 
 pub const EDIT_CONTEXT_LINES: i64 = 2;
 const LOCK_TIMEOUT_SECONDS: f64 = 30.0;

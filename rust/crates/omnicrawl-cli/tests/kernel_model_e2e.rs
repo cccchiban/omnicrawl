@@ -257,29 +257,7 @@ fn repeated_usage_snapshots_count_once_per_request() {
 }
 
 #[test]
-fn model_health_tracks_completed_requests_without_extra_calls() {
-    let server = StubServer::respond_with(|index| {
-        let tokens = if (6..=10).contains(&index) { 160 } else { 200 };
-        let text = "This is an ordinary business response with a stable length. ".repeat(12);
-        let content = json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]});
-        let usage = json!({"choices":[],"usage":{"completion_tokens":tokens + 10,"completion_tokens_details":{"reasoning_tokens":10}}});
-        (200, format!("data: {content}\n\ndata: {usage}\n\ndata: [DONE]\n\n"))
-    });
-    let mut kernel = Kernel::spawn();
-    kernel.initialize(Some(model_config(&server)));
-    for expected in [0,0,0,0,0,1,1,1,1,2,2,2,2,2,0] {
-        let frames = kernel.run_turn(None);
-        let health: Vec<_> = frames.iter().filter(|frame| frame["method"] == "turn.model_response_after")
-            .map(|frame| frame["params"]["model_health"].as_u64()).collect();
-        assert_eq!(health, [Some(expected)]);
-    }
-    let bodies = server.bodies();
-    assert_eq!(bodies.len(), 15);
-    assert!(bodies.iter().all(|body| body["stream_options"]["include_usage"] == true));
-}
-
-#[test]
-fn model_health_remembers_stream_options_rejection() {
+fn stream_options_rejection_is_remembered_for_runtime() {
     let server = StubServer::respond_with(|index| if index == 1 {
         (400, "unsupported parameter stream_options".to_owned())
     } else {

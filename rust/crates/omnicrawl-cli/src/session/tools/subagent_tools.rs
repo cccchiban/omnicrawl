@@ -23,8 +23,9 @@ use forum::{attach_thread_snapshots, run_forum_tool};
 use verify::{run_fixed_command, tail_chars};
 /// 内核侧的 SubAgent 所有者标识（协议一条连接只服务一个宿主）。
 pub(crate) const SUBAGENT_OWNER_ID: &str = "kernel";
-/// 内核自持的 SubAgent 工具入口：按工具名分发到任务执行、查询取消或 worktree 控制。
+/// 内核自持的 SubAgent 工具入口：按 `action` 分发到任务执行、等待、查询取消或 worktree 控制。
 ///
+/// 传入的 `tool_name` 是 `subagent`（合并后的统一工具）或 `forum`（独立工具名，自带 action）。
 /// `call_id` 是发起本次批次的工具调用 id：随 `subagent.batch.created` 外发后，宿主才能把
 /// 「查看会话」按钮挂到那张工具卡上（没有它的批次属于宿主自发入口，如 `/review`）。
 pub(crate) fn run_subagent_tool(
@@ -47,20 +48,25 @@ pub(crate) fn run_subagent_tool(
         return (false, runtime.disabled_text());
     }
     // 任务表与 worktree 元数据都在内核里：查询、取消与控制一律本地作答。
-    match tool_name {
-        "forum" => {
-            return run_forum_tool(
-                conn,
-                arguments,
-                runtime.config.task_retention_minutes as f64 * 60.0,
-                &runtime,
-            )
+    if tool_name == "forum" {
+        return run_forum_tool(
+            conn,
+            arguments,
+            runtime.config.task_retention_minutes as f64 * 60.0,
+            &runtime,
+        );
+    }
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    match action {
+        "list" | "cancel" => {
+            return run_subagent_query(action, conn, arguments)
         }
-        "subagent_list" | "subagent_cancel" => {
-            return run_subagent_query(tool_name, conn, arguments)
-        }
-        "subagent_wait" => return run_subagent_wait(conn, arguments),
-        "subagent_apply_worktree" | "subagent_discard_worktree" => {
+        "wait" => return run_subagent_wait(conn, arguments),
+        "apply_worktree" | "discard_worktree" => {
             let key = arguments
                 .get("task_id")
                 .or_else(|| arguments.get("branch"))
@@ -87,9 +93,21 @@ pub(crate) fn run_subagent_tool(
                     );
                 }
             }
-            return run_worktree_control(tool_name, arguments);
+            return run_worktree_control(action, arguments);
         }
-        _ => {}
+        "run" => {}
+        other => {
+            let received = if other.is_empty() { "（缺失）" } else { other };
+            return (
+                false,
+                json_result_text(&top_level_error(
+                    "SUBAGENT_ARGUMENT_INVALID",
+                    &format!(
+                        "subagent 需要 action：run、wait、list、cancel、apply_worktree、discard_worktree；收到：{received}。"
+                    ),
+                )),
+            );
+        }
     }
     let (model_config, fork_messages) = {
         let borrowed = conn.borrow();
@@ -141,7 +159,7 @@ pub(crate) fn run_subagent_tool(
         Err((code, message)) => (false, json_result_text(&top_level_error(&code, &message))),
     }
 }
-/// `subagent_wait`：显式等待后台批次落定，再按 `subagent_list` 的形状返回结果。
+/// `subagent(action="wait")`：显式等待后台批次落定，再按 `list` 的形状返回结果。
 ///
 /// 宿主现在会在后台批次完成后自动唤醒主代理；这个工具仍保留，用于主代理已经在前台
 /// 回合里、需要把「等结果」变成一次可阻塞调用，或唤醒回合想同步收口时。返回的仍是
@@ -206,7 +224,7 @@ fn run_subagent_wait(conn: &Rc<RefCell<Conn>>, arguments: &Map<String, Value>) -
                     false,
                     json_result_text(&top_level_error(
                         "SUBAGENT_NOT_FOUND",
-                        "当前会话中未找到匹配的任务或批次，请用 subagent_list 核对。",
+                        "当前会话中未找到匹配的任务或批次，请用 subagent(action=\"list\") 核对。",
                     )),
                 );
             };
@@ -236,7 +254,7 @@ fn run_subagent_wait(conn: &Rc<RefCell<Conn>>, arguments: &Map<String, Value>) -
     if !task_id.is_empty() {
         query.insert("task_id".to_string(), Value::String(task_id));
     }
-    let (ok, body) = run_subagent_query("subagent_list", conn, &query);
+    let (ok, body) = run_subagent_query("list", conn, &query);
     if cancelled {
         // 回合被取消：快照照常交回，但不要冒充「超时」。
         let mut value: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
@@ -257,13 +275,13 @@ fn run_subagent_wait(conn: &Rc<RefCell<Conn>>, arguments: &Map<String, Value>) -
     }
     (ok, body)
 }
-/// `subagent_list` / `subagent_cancel`：查询全部任务与取消活动任务。
+/// `subagent(action="list")` / `subagent(action="cancel")`：查询全部任务与取消活动任务。
 pub(crate) fn run_subagent_query(
-    tool_name: &str,
+    action: &str,
     conn: &Rc<RefCell<Conn>>,
     arguments: &Map<String, Value>,
 ) -> (bool, String) {
-    let request = match query_request(tool_name, &Value::Object(arguments.clone())) {
+    let request = match query_request(action, &Value::Object(arguments.clone())) {
         Ok(request) => request,
         Err((code, message)) => {
             return (false, json_result_text(&top_level_error(&code, &message)))
@@ -429,7 +447,7 @@ mod wait_tests {
     fn listing_one_batch_preserves_unrelated_notifications() {
         let conn = busy_connection();
         for (args, expected) in [(json!({"batch_id":"second"}), "other"), (json!({}), "done")] {
-            let (ok, body) = run_subagent_query("subagent_list", &conn, args.as_object().unwrap());
+            let (ok, body) = run_subagent_query("list", &conn, args.as_object().unwrap());
             assert!(ok, "{body}");
             let result: Value = serde_json::from_str(&body).unwrap();
             let notices = result["notifications"].as_array().unwrap();

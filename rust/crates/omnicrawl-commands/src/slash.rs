@@ -289,15 +289,18 @@ mod tests {
     }
 
     #[test]
-    fn read_only_tool_confirmation_hides_arguments() {
+    fn read_image_tool_confirmation_mentions_image_and_prompt() {
         let text = format_tool_confirmation(
-            "read",
-            &json!({"path": "a.py", "offset": 10})
+            "read_image",
+            &json!({"path": "a.png", "prompt": "识别文字"})
                 .as_object()
                 .unwrap()
                 .clone(),
         );
-        assert_eq!(text, "Agent 想要读取文件内容。\n\n是否允许执行？");
+        assert_eq!(
+            text,
+            "Agent 想要读取图片。\n文件：a.png，分析提示词：识别文字\n\n是否允许执行？"
+        );
     }
 
     #[test]

@@ -54,8 +54,7 @@ pub fn has_supported(text: &str) -> bool {
 
 /// 正文是否以块级语法开头（标题、列表、引用、图片、表格、分割线、围栏）。
 ///
-/// 块级语法必须顶格：连接器给正文段加 `◇ ` 前缀时，若首行是块级元素，前缀会吃掉它
-/// 的块属性（`◇ # 结论` 只会显示成普通文字），此时前缀要单独占一行。
+/// 块级语法必须顶格：正文段原样发送，首行是标题/列表/引用等块级元素时需保持其独立成块。
 pub fn starts_block(text: &str) -> bool {
     let Some(first) = text.lines().next() else {
         return false;

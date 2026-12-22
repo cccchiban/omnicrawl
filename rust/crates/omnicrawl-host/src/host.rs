@@ -274,11 +274,11 @@ impl PendingBatch {
                 // 后台唤醒回合只做协调：真正的代码改动必须派给隔离子代理。
                 // 这里是硬闸，不是提示词建议；模型即使执意调用也只会拿到拒绝结果。
                 // 放在 `pause_work` / `ask_user` 之前：后台回合不能停住等用户。
-                _ if ctx.background && !crate::wake::background_tool_allowed(&call.name) => {
+                _ if ctx.background && !crate::wake::background_tool_allowed(&call.name, &call.arguments) => {
                     self.results[self.cursor] = Some(denied_with_reason(
-                        "后台回合只允许协调工具（forum / subagent_run / subagent_list / \
-                         subagent_wait / subagent_cancel / notify_user / update_todos）；\
-                         需要实际改动时请用 subagent_run 派给子代理，应用结果留给前台回合。",
+                        "后台回合只允许协调工具（forum / subagent 的 run、list、wait、cancel / \
+                         notify_user / update_todos）；需要实际改动时请用 subagent(action=\"run\") \
+                         派给子代理，应用结果留给前台回合。",
                     ));
                     self.cursor += 1;
                 }

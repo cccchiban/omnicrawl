@@ -10,8 +10,7 @@ use crate::error::ConfigError;
 use crate::toml::Value;
 
 /// 可开关的内置工具（含条件注册工具；未注册条件下配置开关不会报错）。
-pub const TOOL_SWITCH_KEYS: [&str; 30] = [
-    "read",
+pub const TOOL_SWITCH_KEYS: [&str; 21] = [
     "read_image",
     "web_search",
     "fetcher",
@@ -28,18 +27,10 @@ pub const TOOL_SWITCH_KEYS: [&str; 30] = [
     "windows_input",
     "windows_clipboard",
     "windows_screenshot",
-    "subagent_run",
-    "subagent_list",
-    "subagent_cancel",
-    "subagent_apply_worktree",
-    "subagent_discard_worktree",
+    "subagent",
     "forum",
     "update_todos",
-    "memory_search",
-    "memory_read",
-    "memory_expand_related",
-    "memory_write",
-    "memory_delete",
+    "memory",
     "config_edit",
 ];
 
@@ -53,19 +44,18 @@ pub fn default_tool_switches() -> BTreeMap<&'static str, bool> {
     switches
 }
 
-/// 旧版按作用域拆分的记忆工具开关名 → 统一开关名。
+/// 旧版按作用域拆分的记忆工具开关名与旧的 `memory_<action>` 键 → 统一开关名 `memory`。
 pub fn legacy_tool_switch_alias(name: &str) -> Option<String> {
-    for prefix in ["project_", "session_", "user_"] {
-        let Some(rest) = name.strip_prefix(prefix) else {
-            continue;
-        };
-        for action in ["search", "read", "expand_related", "write", "delete"] {
-            if rest == format!("memory_{action}") {
-                return Some(format!("memory_{action}"));
-            }
-        }
+    let trimmed = name.trim();
+    let rest = ["project_", "session_", "user_"]
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix))
+        .unwrap_or(trimmed);
+    match rest {
+        "memory_search" | "memory_read" | "memory_expand_related" | "memory_write"
+        | "memory_delete" => Some("memory".to_string()),
+        _ => None,
     }
-    None
 }
 
 /// 校验工具名是否为可开关的内置工具，返回规范化后的开关名。
@@ -81,28 +71,18 @@ pub fn validate_tool_switch_name(name: &str) -> Result<String, ConfigError> {
     Ok(normalized)
 }
 
-/// `subagent` 拆分后留下的旧键 → 现行的 5 个独立工具名。
-const LEGACY_SUBAGENT_TOOLS: [&str; 5] = [
-    "subagent_run",
-    "subagent_list",
-    "subagent_cancel",
-    "subagent_apply_worktree",
-    "subagent_discard_worktree",
-];
-
-/// 拆分过的旧键 → 现行键（一对多）。
+/// 已下架或并回统一工具的老键 → 现行键。
 ///
-/// `05c86fcf` 把 `subagent` 一个工具拆成 5 个之后，老配置里那一行 `subagent = true`
-/// 会被当成「不支持的工具」，而 `load_tool_switches` 是整段一起失败的：桌面端工具页
-/// 只剩一句「没有读到 [tools] 配置」，宿主侧 `unwrap_or_default()` 又悄悄退回全默认表
-/// （连用户写的 `powershell = true` 都跟着失效）。认下旧键，整段就还能读。
+/// * `list` / `find` / `grep` 下架、`read` 移除后由 `bash` / `powershell` 承担读取：映射到空列表，
+///   老配置整段仍能读，但不会再注册对应工具。
+/// * `subagent` 的拆分时期留下的 `subagent_*` 键：合并回单个 `subagent` 工具后都并回 `subagent`。
 ///
-/// 下架的键映射到空列表；`project_memory_search` 那种一对一改名仍走
-/// `legacy_tool_switch_alias`。
+/// `project_memory_search` 那种一对一改名仍走 `legacy_tool_switch_alias`。
 pub fn legacy_tool_switch_targets(name: &str) -> Option<&'static [&'static str]> {
     match name.trim() {
-        "list" | "find" | "grep" => Some(&[]),
-        "subagent" => Some(LEGACY_SUBAGENT_TOOLS.as_slice()),
+        "list" | "find" | "grep" | "read" => Some(&[]),
+        "subagent_run" | "subagent_wait" | "subagent_list" | "subagent_cancel"
+        | "subagent_apply_worktree" | "subagent_discard_worktree" => Some(&["subagent"]),
         _ => None,
     }
 }
@@ -163,8 +143,8 @@ pub fn load_disabled_tools(
 /// 先校验全部名称与取值，再一次性写盘；任何一项非法都不会产生部分写入。
 /// 切片而不是映射：写回顺序要跟调用方给的一致（Python 侧就是 `dict.update` 的入参顺序）。
 ///
-/// 旧键（`subagent`）写回时摊成现行键，并把那一行旧键删掉：否则文件里会一直留着
-/// 一个界面读不懂、也不该再出现的键。
+/// 旧键（`subagent`、`subagent_*`、`memory_*`、`read` 等）写回时展开成现行键并把旧键删掉：
+/// 否则文件里会一直留着一个界面读不懂、也不该再出现的键。
 pub fn save_tool_switches(
     env: &ConfigEnvironment,
     switches: &[(String, bool)],
@@ -179,14 +159,24 @@ pub fn save_tool_switches(
             }
             legacy.push(raw_name.trim().to_string());
         }
+        if legacy_tool_switch_alias(raw_name).is_some() {
+            legacy.push(raw_name.trim().to_string());
+        }
         for name in expand_tool_switch_name(raw_name)? {
             validated.push((name, *enabled));
         }
     }
     let mut data = load_config_data(env, config_path)?;
     let mut section = get_section(&data, "tools")?;
-    for name in ["list", "find", "grep"] {
-        section.remove(name);
+    let stale_keys: Vec<String> = section
+        .keys()
+        .filter(|key| {
+            legacy_tool_switch_targets(key).is_some() || legacy_tool_switch_alias(key).is_some()
+        })
+        .cloned()
+        .collect();
+    for name in stale_keys {
+        section.remove(&name);
     }
     for name in legacy {
         section.remove(&name);

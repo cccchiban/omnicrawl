@@ -568,9 +568,9 @@ fn handshake(host: &mut Host, server: &StubServer, tools: Value, retry: Option<i
 
 #[test]
 fn read_only_shell_filters_mutations_before_dispatch() {
-    let args = json!({"tasks":[{"description":"只读检查","prompt":"查看状态","subagent_type":"review"}]});
+    let args = json!({"action":"run","tasks":[{"description":"只读检查","prompt":"查看状态","subagent_type":"review"}]});
     let server = StubServer::spawn(vec![
-        ok_stream(tool_call_stream("subagent_run", &args.to_string())),
+        ok_stream(tool_call_stream("subagent", &args.to_string())),
         ok_stream(multi_tool_call_stream(&[
             ("bash", r#"{"command":"git status --short"}"#),
             ("bash", r#"{"command":"git push origin main"}"#),
@@ -583,7 +583,7 @@ fn read_only_shell_filters_mutations_before_dispatch() {
     let mut host = Host::start(&workspace, &agents, &config);
     handshake(&mut host, &server, json!([
         {"type":"function","function":{"name":"bash"}},
-        {"type":"function","function":{"name":"subagent_run"}}
+        {"type":"function","function":{"name":"subagent"}}
     ]), None);
     host.run_turn("检查仓库");
     host.shutdown();
@@ -611,12 +611,12 @@ fn read_only_shell_filters_mutations_before_dispatch() {
     };
     assert_eq!(
         main_session_tools("tool.started"),
-        vec!["subagent_run".to_string()],
+        vec!["subagent".to_string()],
         "子代理的调用不该以主会话工具卡出现"
     );
     assert_eq!(
         main_session_tools("tool.finished"),
-        vec!["subagent_run".to_string()],
+        vec!["subagent".to_string()],
         "子代理的工具结果不该以主会话工具卡出现"
     );
     let _ = std::fs::remove_dir_all(root);
@@ -625,6 +625,7 @@ fn read_only_shell_filters_mutations_before_dispatch() {
 #[test]
 fn kernel_runs_subagent_with_host_tool_batch() {
     let tool_arguments = json!({
+        "action": "run",
         "tasks": [{
             "description": "看代码",
             "prompt": "读一下 a.py",
@@ -633,8 +634,8 @@ fn kernel_runs_subagent_with_host_tool_batch() {
     })
     .to_string();
     let server = StubServer::spawn(vec![
-        ok_stream(tool_call_stream("subagent_run", &tool_arguments)),
-        ok_stream(tool_call_stream("read", "{\"path\":\"a.py\"}")),
+        ok_stream(tool_call_stream("subagent", &tool_arguments)),
+        ok_stream(tool_call_stream("bash", "{\"command\":\"cat a.py\"}")),
         ok_stream(text_stream(CHILD_TEXT)),
         ok_stream(text_stream(PARENT_TEXT)),
     ]);
@@ -650,9 +651,9 @@ fn kernel_runs_subagent_with_host_tool_batch() {
         &mut host,
         &server,
         json!([
-            {"type": "function", "function": {"name": "read"}},
             {"type": "function", "function": {"name": "bash"}},
-            {"type": "function", "function": {"name": "subagent_run"}}
+            {"type": "function", "function": {"name": "bash"}},
+            {"type": "function", "function": {"name": "subagent"}}
         ]),
         &session_root,
     );
@@ -670,7 +671,7 @@ fn kernel_runs_subagent_with_host_tool_batch() {
     assert!(!host.batches.is_empty(), "子代理内部的工具调用应落到宿主");
     for (turn_id, names, _root) in &host.batches {
         assert!(
-            !names.iter().any(|name| name == "subagent_run"),
+            !names.iter().any(|name| name == "subagent"),
             "subagent 不该出现在宿主批次里：{turn_id} {names:?}"
         );
     }
@@ -749,7 +750,7 @@ fn kernel_runs_subagent_with_host_tool_batch() {
     assert_eq!(tool_started.len(), 1, "应有子代理工具开始事件");
     assert_eq!(tool_completed.len(), 1, "应有子代理工具完成事件");
     let payload = &tool_started[0]["params"]["payload"];
-    assert_eq!(payload["tool"], "read");
+    assert_eq!(payload["tool"], "bash");
     assert!(
         payload["batch_id"]
             .as_str()
@@ -767,11 +768,11 @@ fn kernel_runs_subagent_with_host_tool_batch() {
         Value::Bool(true)
     );
 
-    // 6. 工具事件只记父回合那一次 `subagent` 调用：子代理内部的 `read` 不落父会话
-    //    （父子共用一个会话根，落盘的若出现 `read` 就说明开关没生效）。
+    // 6. 工具事件只记父回合那一次 `subagent` 调用：子代理内部的 `bash` 不落父会话
+    //    （父子共用一个会话根，落盘的若出现子代理内部的 `bash` 就说明开关没生效）。
     assert_eq!(
         transcript_tools(&session_root),
-        vec!["subagent_run".to_string(), "subagent_run".to_string()],
+        vec!["subagent".to_string(), "subagent".to_string()],
         "父会话应只有 subagent 的请求与结果事件"
     );
 
@@ -813,10 +814,10 @@ fn kernel_runs_subagent_with_host_tool_batch() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 宿主入口 `subagent.run`（`/review` 用它）必须按 `subagent_run` 工具的现行入参形状派生任务。
+/// 宿主入口 `subagent.run`（`/review` 用它）必须按合并后 `subagent` 工具的现行入参形状派生任务。
 ///
-/// 工具拆成 5 个之后不再有 `action` 字段，入口若继续拼旧形状会被参数校验直接拒绝
-/// （`subagent_run 不允许参数：action。`），`/review` 因此永远走不到子回合。
+/// 合并后工具要求显式 `action: "run"`，入口若继续拼旧形状会被参数校验直接拒绝，
+/// `/review` 因此永远走不到子回合。
 #[test]
 fn host_entry_subagent_run_derives_the_task() {
     let server = StubServer::spawn(vec![ok_stream(text_stream(CHILD_TEXT))]);
@@ -826,7 +827,7 @@ fn host_entry_subagent_run_derives_the_task() {
     handshake(
         &mut host,
         &server,
-        json!([{"type": "function", "function": {"name": "read"}}]),
+        json!([{"type": "function", "function": {"name": "bash"}}]),
         None,
     );
 
@@ -908,12 +909,12 @@ fn subagent_usage_accumulates_per_model_turn() {
     let server = StubServer::spawn(vec![
         // 仅后段补输出：保留前段输入与缓存。
         ok_stream(with_usage_snapshots(
-            tool_call_stream("read", r#"{"path":"a.py"}"#),
+            tool_call_stream("bash", r#"{"command":"cat a.py"}"#),
             &[(100, 1, 40), (0, 10, 0)],
         )),
         // 快照增长后重复最终快照：取最新非零值，不叠加。
         ok_stream(with_usage_snapshots(
-            tool_call_stream("read", r#"{"path":"b.py"}"#),
+            tool_call_stream("bash", r#"{"command":"cat b.py"}"#),
             &[(120, 10, 0), (200, 20, 5), (200, 20, 5)],
         )),
         ok_stream(with_usage_snapshots(
@@ -927,7 +928,7 @@ fn subagent_usage_accumulates_per_model_turn() {
     handshake(
         &mut host,
         &server,
-        json!([{"type": "function", "function": {"name": "read"}}]),
+        json!([{"type": "function", "function": {"name": "bash"}}]),
         None,
     );
     let response = host.request(
@@ -971,7 +972,7 @@ fn child_failure_keeps_usage_and_redacts_gateway_detail() {
     let body = r#"{"error":{"message":"invalid_tool_state Bearer synthetic-secret-123456"}}"#;
     let server = StubServer::spawn(vec![
         ok_stream(with_usage_snapshots(
-            tool_call_stream("read", r#"{"path":"a.txt"}"#),
+            tool_call_stream("bash", r#"{"command":"cat a.txt"}"#),
             &[(120, 12, 64)],
         )),
         Reply::Raw(format!(
@@ -985,7 +986,7 @@ fn child_failure_keeps_usage_and_redacts_gateway_detail() {
     handshake(
         &mut host,
         &server,
-        json!([{"type": "function", "function": {"name": "read"}}]),
+        json!([{"type": "function", "function": {"name": "bash"}}]),
         Some(1),
     );
     let response = host.request(
@@ -1039,7 +1040,7 @@ fn custom_subagent_model_is_reloaded_between_calls() {
     )
     .unwrap();
     let mut host = Host::start(&workspace, &agents, &config);
-    let tools = json!([{"type": "function", "function": {"name": "read"}}]);
+    let tools = json!([{"type": "function", "function": {"name": "bash"}}]);
     let init = host.request("initialize", json!({
         "protocol_version": "1.0",
         "client": {"name": "subagent-e2e", "version": "0.1.0"},
@@ -1074,6 +1075,7 @@ fn custom_subagent_model_is_reloaded_between_calls() {
 fn two_subagent_calls_in_one_batch_run_concurrently() {
     // 同一个助手消息里的两次调用各自成批：两个批次号、两个窗口，互不影响。
     let first = json!({
+        "action": "run",
         "tasks": [{
             "description": "第一个",
             "prompt": "读一下 a.py",
@@ -1082,6 +1084,7 @@ fn two_subagent_calls_in_one_batch_run_concurrently() {
     })
     .to_string();
     let second = json!({
+        "action": "run",
         "tasks": [{
             "description": "第二个",
             "prompt": "读一下 b.py",
@@ -1091,8 +1094,8 @@ fn two_subagent_calls_in_one_batch_run_concurrently() {
     .to_string();
     let server = StubServer::spawn(vec![
         ok_stream(multi_tool_call_stream(&[
-            ("subagent_run", first.as_str()),
-            ("subagent_run", second.as_str()),
+            ("subagent", first.as_str()),
+            ("subagent", second.as_str()),
         ])),
         Reply::AlwaysText(CHILD_TEXT.to_string()),
     ]);
@@ -1106,8 +1109,8 @@ enabled = true
         &mut host,
         &server,
         json!([
-            {"type": "function", "function": {"name": "read"}},
-            {"type": "function", "function": {"name": "subagent_run"}}
+            {"type": "function", "function": {"name": "bash"}},
+            {"type": "function", "function": {"name": "subagent"}}
         ]),
         None,
     );
@@ -1158,6 +1161,7 @@ enabled = true
 #[test]
 fn worktree_isolation_creates_and_reports_isolated_workspace() {
     let tool_arguments = json!({
+        "action": "run",
         "tasks": [{
             "description": "写点东西",
             "prompt": "在隔离区里读一下 a.txt",
@@ -1166,8 +1170,8 @@ fn worktree_isolation_creates_and_reports_isolated_workspace() {
     })
     .to_string();
     let server = StubServer::spawn(vec![
-        ok_stream(tool_call_stream("subagent_run", &tool_arguments)),
-        ok_stream(tool_call_stream("read", "{\"path\":\"a.txt\"}")),
+        ok_stream(tool_call_stream("subagent", &tool_arguments)),
+        ok_stream(tool_call_stream("bash", "{\"command\":\"cat a.txt\"}")),
         ok_stream(text_stream(CHILD_TEXT)),
         ok_stream(text_stream(PARENT_TEXT)),
     ]);
@@ -1217,7 +1221,7 @@ model: inherit
 permissionMode: standard
 isolation: worktree
 tools:
-  - read
+  - bash
   - write_file
 ---
 你是写手子代理。
@@ -1239,9 +1243,9 @@ allow_standard_agent = true
         &mut host,
         &server,
         json!([
-            {"type": "function", "function": {"name": "read"}},
+            {"type": "function", "function": {"name": "bash"}},
             {"type": "function", "function": {"name": "write_file"}},
-            {"type": "function", "function": {"name": "subagent_run"}}
+            {"type": "function", "function": {"name": "subagent"}}
         ]),
         None,
     );
@@ -1333,6 +1337,7 @@ allow_standard_agent = true
 #[test]
 fn one_call_dispatches_multiple_tasks() {
     let tool_arguments = json!({
+        "action": "run",
         "tasks": [
             {
                 "description": "第一个",
@@ -1348,7 +1353,7 @@ fn one_call_dispatches_multiple_tasks() {
     })
     .to_string();
     let server = StubServer::spawn(vec![
-        ok_stream(tool_call_stream("subagent_run", &tool_arguments)),
+        ok_stream(tool_call_stream("subagent", &tool_arguments)),
         Reply::AlwaysText(CHILD_TEXT.to_string()),
     ]);
     let (root, workspace, agents, config) = prepare_root("multi", "[subagents]
@@ -1360,8 +1365,8 @@ enabled = true
         &mut host,
         &server,
         json!([
-            {"type": "function", "function": {"name": "read"}},
-            {"type": "function", "function": {"name": "subagent_run"}}
+            {"type": "function", "function": {"name": "bash"}},
+            {"type": "function", "function": {"name": "subagent"}}
         ]),
         None,
     );
@@ -1589,6 +1594,7 @@ fn computer_use_runs_dedicated_subagent_without_subagents_switch() {
 #[test]
 fn transient_subagent_model_error_is_retried() {
     let tool_arguments = json!({
+        "action": "run",
         "tasks": [{
             "description": "看代码",
             "prompt": "读一下 a.py",
@@ -1597,7 +1603,7 @@ fn transient_subagent_model_error_is_retried() {
     })
     .to_string();
     let server = StubServer::spawn(vec![
-        ok_stream(tool_call_stream("subagent_run", &tool_arguments)),
+        ok_stream(tool_call_stream("subagent", &tool_arguments)),
         Reply::Raw(
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_string(),
@@ -1612,8 +1618,8 @@ fn transient_subagent_model_error_is_retried() {
         &mut host,
         &server,
         json!([
-            {"type": "function", "function": {"name": "read"}},
-            {"type": "function", "function": {"name": "subagent_run"}}
+            {"type": "function", "function": {"name": "bash"}},
+            {"type": "function", "function": {"name": "subagent"}}
         ]),
         Some(3),
     );
@@ -1671,6 +1677,7 @@ fn transient_subagent_model_error_is_retried() {
 #[test]
 fn subagent_model_error_stops_at_retry_limit() {
     let tool_arguments = json!({
+        "action": "run",
         "tasks": [{
             "description": "看代码",
             "prompt": "读一下 a.py",
@@ -1685,7 +1692,7 @@ fn subagent_model_error_stops_at_retry_limit() {
         )
     };
     let server = StubServer::spawn(vec![
-        ok_stream(tool_call_stream("subagent_run", &tool_arguments)),
+        ok_stream(tool_call_stream("subagent", &tool_arguments)),
         failure(),
         failure(),
         failure(),
@@ -1699,8 +1706,8 @@ fn subagent_model_error_stops_at_retry_limit() {
         &mut host,
         &server,
         json!([
-            {"type": "function", "function": {"name": "read"}},
-            {"type": "function", "function": {"name": "subagent_run"}}
+            {"type": "function", "function": {"name": "bash"}},
+            {"type": "function", "function": {"name": "subagent"}}
         ]),
         Some(2),
     );

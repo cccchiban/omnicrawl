@@ -123,7 +123,7 @@ fn tasks_array_is_validated_as_a_whole_and_per_entry() {
     // 缺 tasks / 非数组 / 空数组：都按整批拒绝。
     assert_eq!(
         validate_task_arguments(&json!({}), &config, &registry).unwrap().1,
-        "subagent_run 需要 tasks。"
+        "subagent 需要 tasks。"
     );
     assert_eq!(
         validate_task_arguments(&json!({"tasks": {}}), &config, &registry).unwrap().1,
@@ -154,4 +154,11 @@ fn tasks_array_is_validated_as_a_whole_and_per_entry() {
         "task.prompt 必须是非空字符串。"
     );
     assert!(validate_task_arguments(&json!({"tasks": [first_ok]}), &config, &registry).is_none());
+    // 合并后的 subagent 工具显式声明 action：缺省由分发层拒绝，校验层只接受 run。
+    let with_run = json!({"action": "run", "tasks": [first_ok]});
+    assert!(validate_task_arguments(&with_run, &config, &registry).is_none());
+    assert_eq!(
+        validate_task_arguments(&json!({"action": "list", "tasks": [first_ok]}), &config, &registry).unwrap(),
+        ("AGENT_DEFINITION_INVALID".to_string(), "action 必须是 run。".to_string())
+    );
 }

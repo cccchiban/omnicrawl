@@ -35,12 +35,10 @@ use omnicrawl_session::{redact_sensitive_text, redact_sensitive_values};
 use super::api::{QqApi, Target, MAX_REPLIES_PER_GROUP_MESSAGE};
 use super::config::{effective_confirm_timeout, validate_config, AccessPolicy, QqBotConfig};
 use super::dispatch::{
-    classify, parse_thinking_command, route_event_with_bot, workspace_argument, BotIdentity,
-    Command, EventRoute, Inbound, ThinkingCommand,
+    classify, route_event_with_bot, workspace_argument, BotIdentity, Command, EventRoute, Inbound,
 };
 use super::gateway::{GatewayConnection, GatewaySignal};
-use super::history::GroupHistory;
-use super::summary::{summary_prompt, GroupSummarizer, SummaryJob};
+use super::history::GroupChatLog;
 use crate::agent::{AgentDriver, AskUserHandler, ConfirmHandler};
 use crate::platform::{BotSwitches, PendingSlot};
 
@@ -65,9 +63,6 @@ const MAX_BACKOFF_SECONDS: f64 = 30.0;
 /// 确认提示里参数 JSON 的最大长度。
 const CONFIRM_ARGUMENTS_LIMIT: usize = 1200;
 
-/// 简洁回复模式的模式标识（与主 Agent 模板 `templates/speaking-style.md` 同名）。
-const SPEAKING_STYLE_MODE: &str = "speaking-style";
-
 /// 中间过程占用的额度：留 1 条给最终回答（总额度按场景取，见 [`Target::max_replies`]）。
 pub const MAX_INTERMEDIATE_REPLIES: usize = MAX_REPLIES_PER_GROUP_MESSAGE - 1;
 
@@ -83,8 +78,6 @@ pub struct QqBot<D: AgentDriver> {
     access: AccessPolicy,
     confirm_timeout: Duration,
     intents: i64,
-    /// 注入 system prompt 末尾的预设提示词（`[qqbot] persona`）：`READY` 取到昵称后才下发。
-    persona: String,
     state: Mutex<BotState>,
     switches: BotSwitches,
     session: Mutex<GatewaySession>,
@@ -94,14 +87,8 @@ pub struct QqBot<D: AgentDriver> {
     bot_name: Mutex<String>,
     /// 主动消息额度：被动回复不可用时所有会话共用这一份。
     active_budget: Arc<ActiveBudget>,
-    /// 群聊消息记录：给「纯 @ 机器人」提供最近上下文，按群隔离。
-    pub(super) history: Arc<GroupHistory>,
-    /// 纯 @ 时带上的群消息条数（`[qqbot] history_context_size`）。
-    pub(super) context_size: usize,
-    /// 定时总结是否启用（`[qqbot] summary_interval_hours > 0`）。
-    summary_enabled: bool,
-    /// 群聊总结的调度器：间隔与每群上次成功时间。
-    summarizer: Arc<GroupSummarizer>,
+    /// 群聊文字消息记录：静默保存到单个 Markdown 文件，供模型回复时参考。
+    pub(super) history: Arc<GroupChatLog>,
 }
 
 impl<D: AgentDriver> QqBot<D> {
@@ -120,66 +107,19 @@ impl<D: AgentDriver> QqBot<D> {
                 config.confirm_timeout_seconds,
             )),
             intents: config.intents,
-            persona: config.persona.clone(),
             state: Mutex::new(BotState::default()),
             switches: BotSwitches::new(false),
             session: Mutex::new(GatewaySession::default()),
             bot_openid: Mutex::new(String::new()),
             bot_name: Mutex::new(String::new()),
             active_budget: Arc::new(ActiveBudget::per_minute()),
-            history: Arc::new(GroupHistory::open(records_root)),
-            summarizer: Arc::new(GroupSummarizer::new(Duration::from_secs_f64(
-                config.summary_interval_hours * 3600.0,
-            ))),
-            context_size: config.history_context_size,
-            summary_enabled: config.summary_interval_hours > 0.0,
+            history: Arc::new(GroupChatLog::open(records_root)),
         })
     }
 
-    /// 群聊记录窗口：纯 @ 时注入最近多少条群消息。
-    pub fn history(&self) -> Arc<GroupHistory> {
+    /// 群聊文字消息记录文件句柄（测试或诊断用）。
+    pub fn history(&self) -> Arc<GroupChatLog> {
         Arc::clone(&self.history)
-    }
-
-    /// 替换总结器（配置化间隔与测试用）。
-    pub fn with_summarizer(mut self, summarizer: Arc<GroupSummarizer>) -> QqBot<D> {
-        self.summarizer = summarizer;
-        self
-    }
-
-    /// 起后台总结线程：每 `summarizer.interval()` 把到期群的记录交独立回合总结并落记忆。
-    ///
-    /// 间隔配成 0（`summary_interval_hours = 0`）时用 `with_summarizer` 传一个关闭态进来，
-    /// 这里只按 `enabled` 判断是否真起线程。
-    pub fn start_summarizer(self: &Arc<Self>) {
-        if !self.summary_enabled {
-            eprintln!("[qqbot] 已关闭群聊消息定时总结（summary_interval_hours = 0）。");
-            return;
-        }
-        let history = Arc::clone(&self.history);
-        let summarizer = Arc::clone(&self.summarizer);
-        let bot = Arc::clone(self);
-        // 线程随连接器进程存在：不保留句柄，进程退出时自然结束。
-        let _handle =
-            super::summary::spawn_scheduler(history, summarizer, move |job| {
-                bot.summarize_group(job)
-            });
-        eprintln!(
-            "[qqbot] 群聊消息总结已启动：每 {} 小时一次（独立回合，不影响主循环）。",
-            self.summarizer.interval().as_secs() / 3600
-        );
-    }
-
-    /// 跑一个群的总结：独立回合 → Agent 自己 `memory_write` 落项目级记忆。
-    fn summarize_group(&self, job: &SummaryJob) -> Result<(), String> {
-        if self.is_stopped() {
-            return Err("服务已停止。".to_string());
-        }
-        let prompt = summary_prompt(&job.group, &job.records);
-        self.driver
-            .run_isolated_turn(&prompt)
-            .map(|_reply| ())
-            .map_err(|error| redact_sensitive_text(&error))
     }
 
     /// 测试与自定义传输用：替换平台端口。
@@ -197,38 +137,7 @@ impl<D: AgentDriver> QqBot<D> {
     /// 绑定确认桥并进入网关主循环，直到 [`QqBot::request_stop`]。
     pub fn run(self: Arc<Self>) -> Result<(), String> {
         self.bind_handlers();
-        // 远程端默认要短回复：平台单条消息有上限、回复条数也有限，长文体验很差。
-        self.enable_default_speaking_style();
-        // 独立回合的定时总结：与主循环并行，不占对话名额。
-        self.start_summarizer();
         self.run_forever()
-    }
-
-    /// 把机器人身份注入 system prompt 末尾：模型因此知道自己在 QQ 上、叫什么名字。
-    ///
-    /// 昵称要等网关 `READY` 才拿到，所以这件事不能在构造时做。宿主不支持提示词装配
-    /// （内核自持的 `omnicrawl --connector qqbot` 等）时只记日志，不影响收发消息。
-    pub fn apply_persona(&self, bot_name: &str) {
-        let append = super::config::prompt_append(&self.persona, bot_name);
-        match self.driver.set_system_prompt_append(&append) {
-            Ok(()) => eprintln!("[qqbot] 已注入预设提示词：{append}"),
-            Err(error) => eprintln!("[qqbot] 注入预设提示词失败：{error}"),
-        }
-    }
-
-    /// 启动时默认开启简洁回复模式；已有其他模式时不动，失败只记日志不阻断启动。
-    pub fn enable_default_speaking_style(&self) {
-        let active = self.driver.active_mode();
-        if !active.is_empty() {
-            if active != SPEAKING_STYLE_MODE {
-                eprintln!("[qqbot] 当前已启用模式 {active}，跳过默认简洁回复模式。");
-            }
-            return;
-        }
-        match self.driver.activate_mode(SPEAKING_STYLE_MODE) {
-            Ok(_) => eprintln!("[qqbot] 已默认开启简洁回复模式（/speaking-style off 可关闭）。"),
-            Err(error) => eprintln!("[qqbot] 默认开启简洁回复模式失败：{error}"),
-        }
     }
 
     /// 网关主循环：取 token → 取网关地址 → 连接 → 收事件，断线按退避重连。
@@ -330,7 +239,7 @@ impl<D: AgentDriver> QqBot<D> {
         }
     }
 
-    /// 处理网关 `READY`：记住会话、机器人身份，并把平台身份注入 system prompt。
+    /// 处理网关 `READY`：记住会话与机器人身份（用于识别群内 @），不注入任何提示词。
     pub fn handle_ready(self: &Arc<Self>, data: &Value) {
         let session_id = data
             .get("session_id")
@@ -390,7 +299,6 @@ impl<D: AgentDriver> QqBot<D> {
         } else {
             eprintln!("[qqbot] 机器人身份：{name_text}（openid={id_text}），用于识别群内 @");
         }
-        self.apply_persona(&name_text);
         if let Ok(mut session) = self.session.lock() {
             session.session_id = session_id;
         }
@@ -470,8 +378,8 @@ impl<D: AgentDriver> QqBot<D> {
         }
         if inbound.content.is_empty() && inbound.attachments.is_empty() && inbound.quoted.is_empty()
         {
-            // 群里的纯 @（只 @ 机器人、没有正文）不是空消息：它靠该群最近的消息提供
-            // 上下文，历史本身就是这次提问的全部内容。历史也空才算真的没事可做。
+            // 群里的纯 @（只 @ 机器人、没有正文）不是空消息：只要该群已有文字记录，
+        // 任务文本里的记录文件路径就能让模型自行参考；连记录都空才算真的没事可做。
             if !matches!(inbound.target, Target::Group(_)) || !self.has_group_context(inbound) {
                 return;
             }
@@ -530,7 +438,9 @@ impl<D: AgentDriver> QqBot<D> {
             Command::Cancel => self.request_cancel(inbound),
             Command::Approve => self.handle_approval(inbound, true),
             Command::Reject => self.handle_approval(inbound, false),
-            Command::Thinking => self.handle_thinking(&inbound.content, &reply),
+            Command::Thinking => {
+                reply.send_final("QQ 回复仅发送文字、图片和文件，不发送思考或工具调用过程。");
+            }
             Command::Workspace => self.handle_workspace(&inbound.content, &reply),
             Command::Harness => match self.driver.handle_command(&inbound.content, "qqbot") {
                 Ok(Some(text)) => {
@@ -623,41 +533,11 @@ impl<D: AgentDriver> QqBot<D> {
                 question.resolve(None);
             }
         }
+        // 显式 /cancel 连抢占等待中的最新消息一并取消，避免它随后又自动开跑。
+        if let Ok(mut state) = self.state.lock() {
+            state.pending_task = None;
+        }
         reply.send_final("⏹ 已请求取消当前任务，请稍候……");
-        // 队列里还有任务时要说清楚：取消只停当前这条，剩下的会接着跑。
-        let waiting = {
-            let state = self.state.lock().expect("状态锁中毒");
-            state.queue.len()
-        };
-        if waiting > 0 {
-            reply.send_notice(&format!("队列里还有 {waiting} 条会继续执行。"));
-        }
-    }
-
-    fn handle_thinking(self: &Arc<Self>, text: &str, reply: &ReplyHandle) {
-        match parse_thinking_command(text) {
-            ThinkingCommand::Query => {
-                let state = if self.show_thinking() {
-                    "开启"
-                } else {
-                    "关闭"
-                };
-                reply.send_final(&format!(
-                    "思考内容显示：{state}（默认关闭）。\n/thinking on 开启，/thinking off 关闭。"
-                ));
-            }
-            ThinkingCommand::Enable => {
-                self.switches.set_show_thinking(true);
-                let _ = reply.send_final("已开启思考内容显示（🧠 独立消息）。");
-            }
-            ThinkingCommand::Disable => {
-                self.switches.set_show_thinking(false);
-                let _ = reply.send_final("已关闭思考内容显示。");
-            }
-            ThinkingCommand::Usage => {
-                let _ = reply.send_final("用法：/thinking on 或 /thinking off。");
-            }
-        }
     }
 
     fn handle_workspace(self: &Arc<Self>, text: &str, reply: &ReplyHandle) {
@@ -693,10 +573,6 @@ impl<D: AgentDriver> QqBot<D> {
         }
     }
 
-
-    pub fn show_thinking(&self) -> bool {
-        self.switches.show_thinking()
-    }
 
     pub fn is_stopped(&self) -> bool {
         self.switches.is_stopped()
@@ -754,8 +630,8 @@ impl<D: AgentDriver> QqBot<D> {
                     task.started_at.elapsed().as_secs()
                 ));
             }
-            if !state.queue.is_empty() {
-                lines.push(format!("排队等待：{} 条", state.queue.len()));
+            if state.pending_task.is_some() {
+                lines.push("有新消息，正在中断当前任务并切换。".to_string());
             }
         }
         lines.join("\n")
@@ -774,8 +650,7 @@ const HELP_TEXT: &str = "\
 /new 开启新会话
 /cancel 取消当前任务
 /workspace <路径> 切换工作区
-/thinking on|off 显示或隐藏思考内容
-/speaking-style on|off 开关简洁回复模式（默认开启）
+/speaking-style on|off 开关简洁回复模式
 /approve 批准敏感工具调用，/reject 拒绝
 /start 显示本帮助
 
@@ -827,8 +702,11 @@ impl<D: AgentDriver> ConfirmHandler for QqBot<D> {
         match decided {
             Some(decision) => decision,
             None => {
-                task.reply
-                    .send_intermediate("⏰ 确认超时，已自动拒绝该操作。");
+                // 被新消息抢占或显式取消时静默退出，不再补发「确认超时」占用额度。
+                if !task.cancel.load(Ordering::SeqCst) {
+                    task.reply
+                        .send_intermediate("⏰ 确认超时，已自动拒绝该操作。");
+                }
                 false
             }
         }

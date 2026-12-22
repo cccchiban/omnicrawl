@@ -4,9 +4,7 @@
 //! 「这条入站消息最终以什么文本交给 Agent」，改动理由一致。
 
 use crate::qqbot::dispatch::Inbound;
-use crate::qqbot::history::GroupMessage;
 use crate::qqbot::api::Target;
-use crate::qqbot::history::MAX_RECORD_CHARS;
 
 pub(super) fn suggest_command(text: &str, menu: &[(String, String)]) -> Option<String> {
     let token = text
@@ -111,18 +109,17 @@ pub(super) fn quoted_context(inbound: &Inbound, saved: &[String]) -> Option<Stri
 
 /// 交给 Agent 的完整任务文本：谁在哪里发来、同时 @ 了谁、引用了什么，最后才是这句话。
 ///
-/// 连接器只发用户原话时，模型看不出这句话是在 QQ 群里被 @ 出来的、也不知道发言人是谁，
-/// 于是会拿「用户」当本地终端里的人。这里把来源写成结构化的一行，让模型自己判断语气。
-/// `context` 非空时插入群聊历史段（在来源行之后、用户消息之前）。
-pub(super) fn task_text_with_context(inbound: &Inbound, context: Option<String>) -> String {
+/// `reference` 非空时插入连接器提供的参考信息（群聊为文字记录文件路径），
+/// 在来源行之后、用户消息之前。
+pub(super) fn task_text_with_context(inbound: &Inbound, reference: Option<String>) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push(source_line(inbound));
     let others = crate::qqbot::dispatch::mention_others_text(&inbound.others);
     if !others.is_empty() {
         parts.push(others);
     }
-    if let Some(context) = context {
-        parts.push(context);
+    if let Some(reference) = reference {
+        parts.push(reference);
     }
     if !inbound.quoted.is_empty() {
         let mut lines = vec!["用户引用的消息：".to_string()];
@@ -135,36 +132,6 @@ pub(super) fn task_text_with_context(inbound: &Inbound, context: Option<String>)
         parts.push(format!("用户消息：{}", inbound.content));
     }
     parts.join("\n\n")
-}
-
-/// 群聊历史段：`最近的群聊消息（新→旧）`。
-///
-/// 只在群聊里出现，且**不含本次提问本身**——它在记录里也有一份，重复一遍会让 Agent 以为
-/// 有人说了两次。
-pub(super) fn group_context_of(records: &[GroupMessage], inbound: &Inbound) -> Option<String> {
-    let lines: Vec<String> = records
-        .iter()
-        .filter(|record| record.sender != inbound.sender || record.content != inbound.content)
-        .map(GroupMessage::line)
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "这个群最近的消息（共 {} 条，供你理解上下文；不含多媒体内容）：\n{}",
-        lines.len(),
-        lines.join("\n")
-    ))
-}
-
-/// 记录里的正文上限：超长只留开头。
-pub(super) fn clamp_content(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= MAX_RECORD_CHARS {
-        return trimmed.to_string();
-    }
-    let head: String = trimmed.chars().take(MAX_RECORD_CHARS).collect();
-    format!("{head}…")
 }
 
 /// 来源行：`来自 QQ 群 <群 openid> 的 <昵称>（<openid>）` 等。

@@ -253,9 +253,13 @@ cpui 一行只有一种字号、一种颜色，`\frac{a}{b}` 原样贴出来就�
    `Shell_NotifyIconW`，主窗口按「进程号 + 标题 `OmniCrawl Desktop`」枚举找到。
    左键单击切换显隐，右键菜单是「显示主窗口 / 新建会话 / 停止当前回合 / 隐藏到托盘 /
    退出 OmniCrawl」，显隐两项按现状灰度，没回合时「停止」也是灰的。
-2. **关窗即入托盘**：`App::close_requested` 交给我们判断——托盘挂上了就 `SW_HIDE` 并留住
-   窗口；托盘没挂上（`--no-tray`、挂载失败、非 Windows）就按老规矩关。真正退出走托盘菜单
-   的「退出」或 `Ctrl+Q`。
+2. **关窗即入托盘，退出只退桌面端**：`App::close_requested` 交给我们判断——托盘挂上了就
+   `SW_HIDE` 并留住窗口；托盘没挂上（`--no-tray`、挂载失败、非 Windows）就按老规矩关。
+   真正退出走托盘菜单的「退出 OmniCrawl」或 `Ctrl+Q`，它只结束桌面端进程：桌面端启动时会
+   复用（没有则按 `--tray-daemon` 拉起）`omnicrawl-tray` 的后台常驻进程，桌面端退出后后台
+   与连接器继续留守，任务栏图标换成后台托盘挂回的同一枚 logo（两者共用
+   `desktop/assets/omnicrawl.ico` 的像素）。后台托盘在桌面端运行期间会收起自己的图标，
+   因此任务栏始终只看到一枚图标。
 3. **开机自启**（`autostart.rs`）：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
    的 `OmniCrawl Desktop = "<exe 绝对路径>" --minimized`，写完立刻回读，开关状态以注册表
    为准。`--minimized` 的实例在首帧把窗口藏进托盘（cpui 没有「以隐藏状态建窗」的开关）。

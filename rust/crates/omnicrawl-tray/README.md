@@ -10,8 +10,8 @@
 | `src/main.rs` | 二进制入口：`run` / `--background` / `stop` / `status` |
 | `src/tray.rs` | 隐藏消息窗口 + 任务栏图标 + 右键菜单（`run` 的消息循环实体） |
 | `src/icon.rs` | 内嵌 ICO 的取帧与 `HICON` 生命周期（按 `SM_CXSMICON` 选尺寸，失败回落系统图标） |
-| `assets/omnicrawl.ico` | 托盘图标：7 个尺寸（16–64px）、32 位 DIB 帧、带 alpha |
-| `assets/make_tray_icon.py` | 图标生成脚本（PIL，几何参数在文件头部） |
+| `assets/omnicrawl.ico` | 托盘图标：与桌面端 `desktop/assets/omnicrawl.ico` 同一份像素（9 个尺寸 16–256px、32 位 DIB 帧、带 alpha） |
+| `assets/make_tray_icon.py` | 从桌面端 `desktop/assets/omnicrawl.ico` 同步到本目录的脚本 |
 | `src/resident.rs` | PID 记录、单例复用、脱离式拉起与停止、日志落点 |
 | `src/autostart.rs` | 用户级 `Run` 项的登记、撤销与查询 |
 | `src/dream.rs` | 记忆整理（做梦）的定时拉起：轮询、程序与工作区解析 |
@@ -33,6 +33,10 @@
 - **托盘图标内嵌进二进制**：`build-host.mjs` 只复制可执行文件与 `rust/assets/extensions/`，
   放在旁边的 `.ico` 会随安装丢失；`include_bytes!` 让图标跟着二进制走，也避免引入资源编译器。
   运行时按 `SM_CXSMICON` 挑最贴近的一帧（DPI 变化时边长会变），全无可用帧才回落系统图标。
+  这份 ICO 与桌面端托盘图标逐字节一致（单测钉住）：桌面端运行时后台托盘收起自己的图标，
+  桌面端退出后再挂回同一枚图标，任务栏不会出现两个不同 logo，也不会在退出后换脸。
+  桌面端启动时通过 `ensure_running_with(env, current_exe, &["--tray-daemon"], ..)` 复用/拉起后台，
+  右键桌面端图标退出只结束桌面端，后台进程继续保留。
 - **做梦的判定不在托盘里**：托盘只按时敲一下门（拉起 `omnicrawl-dream run`），判定要用记忆
   根与变更水位（`omnicrawl-session`），执行要用整条 Agent 栈（`omnicrawl-api`）。把判定搬进来
   就得让托盘二进制从几百 KB 涨到几十 MB，而托盘的全部价值就是「小、静、常驻」。

@@ -1,10 +1,9 @@
-//! 运行态类型：审批/提问桥、任务队列与网关会话。
+//! 运行态类型：审批/提问桥、当前任务与网关会话。
 //!
-//! 这些结构彼此强耦合（`BotState` 同时持有审批与提问的槽位，`ActiveTask` 由任务队列排队），
+//! 这些结构彼此强耦合（`BotState` 同时持有审批与提问的槽位，`ActiveTask` 由任务队列切换），
 //! 又与网关循环、消息记录无关，因此独立成模块。可见性统一放宽到 `pub(super)`：只有
 //! `bot` 主模块及其子模块读写它们，对外部 crate 不暴露。
 
-use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -91,18 +90,17 @@ impl PendingQuestion {
 pub(super) struct ActiveTask {
     pub sender: String,
     pub text: String,
-    /// 群聊历史里的图片（`(url, 建议文件名)`）：任务线程开工前尽量补下来交给 Agent。
-    pub photos: Vec<(String, String)>,
     pub reply: Arc<ReplyHandle>,
+    /// 取消标志：显式 `/cancel` 或收到新消息抢占都会置位（效果同 TUI 按 ESC）。
     pub cancel: Arc<AtomicBool>,
+    /// 被新消息抢占：取消后静默收尾，不再补发「任务已取消」提示。
+    pub preempted: AtomicBool,
     pub started_at: Instant,
     pub(super) running: Arc<AtomicBool>,
-    /// 入队序号：>0 表示这条任务是排队进来的（不是到来即执行）。
-    pub queued: u64,
 }
 
-/// 排队等待执行的任务。
-pub(super) struct QueuedTask {
+/// 等待接替当前任务的**最新**一条新消息：当前任务中断收尾后立刻由它启动。
+pub(super) struct PendingTask {
     pub inbound: Inbound,
     pub reply: Arc<ReplyHandle>,
 }
@@ -110,10 +108,8 @@ pub(super) struct QueuedTask {
 #[derive(Default)]
 pub(super) struct BotState {
     pub(super) active: Option<Arc<ActiveTask>>,
-    /// 等待执行的任务（先进先出）。忙碌时新消息进这里，而不是被拒绝。
-    pub(super) queue: VecDeque<QueuedTask>,
-    /// 入队计数：只用于给任务编号、判断「这条是不是排队进来的」。
-    pub(super) queued_total: u64,
+    /// 抢占等待槽：同一时刻只保留最新一条，旧任务一收尾就立刻接上。
+    pub(super) pending_task: Option<PendingTask>,
     pub(super) pending: Option<Arc<PendingConfirm>>,
     pub(super) question: Option<Arc<PendingQuestion>>,
 }

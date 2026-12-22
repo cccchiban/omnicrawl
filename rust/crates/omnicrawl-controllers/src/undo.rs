@@ -4,7 +4,9 @@
 //! git 子进程、会话存储、线程与锁留给宿主。宿主只需实现 [`SnapshotStore`]。
 
 use crate::error::AgentError;
-use crate::shared::{MEMORY_UNDO_EXEMPT_TOOLS, READ_ONLY_UNDO_TOOLS, REVERSIBLE_UNDO_TOOLS};
+use crate::shared::{
+    MEMORY_UNDO_SAFE_ACTIONS, READ_ONLY_UNDO_TOOLS, REVERSIBLE_UNDO_TOOLS,
+};
 use serde_json::{Map, Value};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -91,15 +93,16 @@ pub enum TurnCaptureNeed {
 
 /// 工具调用是否不阻断事务式 undo：只读、可回退、记忆豁免与只读 action 的工具。
 pub fn tool_is_undo_safe(name: &str, arguments: &Map<String, Value>) -> bool {
-    if READ_ONLY_UNDO_TOOLS.contains(&name)
-        || REVERSIBLE_UNDO_TOOLS.contains(&name)
-        || MEMORY_UNDO_EXEMPT_TOOLS.contains(&name)
-    {
+    if READ_ONLY_UNDO_TOOLS.contains(&name) || REVERSIBLE_UNDO_TOOLS.contains(&name) {
         return true;
     }
     match name {
-        // 查询类工具只读；`subagent_run` 会改工作区，`*_worktree` 会动主工作区，都不算安全。
-        "subagent_list" | "subagent_cancel" => true,
+        // 记忆的查询/写入不阻断 undo；`delete` 不可撤销，不算安全。
+        "memory" => action_of(arguments, "")
+            .is_some_and(|action| MEMORY_UNDO_SAFE_ACTIONS.contains(&action.as_str())),
+        // 查询与等待类 action 只读；`run` 会改工作区，`apply_worktree`/`discard_worktree` 会动主工作区，都不算安全。
+        "subagent" => action_of(arguments, "")
+            .is_some_and(|action| matches!(action.as_str(), "list" | "cancel" | "wait")),
         "monitor" => action_of(arguments, "list")
             .is_some_and(|action| matches!(action.as_str(), "list" | "poll")),
         "windows_window" => action_of(arguments, "list")

@@ -16,8 +16,10 @@
 //!
 //! 未搬：`locality` 局部化扫描（纯性能优化，不影响命中集合）。
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use regex::{Regex, RegexBuilder};
 
 use super::rules::{shannon_entropy_bits, CATEGORY_GITLEAKS, TRAILING_TRIM_CHARS};
@@ -585,6 +587,117 @@ fn as_array(value: Option<&toml::Value>) -> Vec<&toml::Value> {
     }
 }
 
+/// 关键词预过滤的多模式匹配器：一次 Aho-Corasick 扫描替代「每条规则各自全文 contains」。
+///
+/// 规则集不可变、按内容指纹缓存（最多保留 8 份，避免自定义配置反复切换时无限增长）。
+struct KeywordMatcher {
+    automaton: Option<AhoCorasick>,
+    /// 每条规则对应的关键字模式下标；空表示该规则没有关键字门禁。
+    rule_patterns: Vec<Vec<usize>>,
+    has_keywords: bool,
+}
+
+impl KeywordMatcher {
+    fn build(rules: &[GitleaksRule]) -> Self {
+        let mut pattern_index: HashMap<String, usize> = HashMap::new();
+        let mut patterns: Vec<String> = Vec::new();
+        let mut rule_patterns: Vec<Vec<usize>> = Vec::with_capacity(rules.len());
+        let mut has_keywords = false;
+        for rule in rules {
+            let mut list = Vec::new();
+            for keyword in &rule.keywords {
+                has_keywords = true;
+                let key = keyword.to_ascii_lowercase();
+                let index = match pattern_index.get(&key) {
+                    Some(&existing) => existing,
+                    None => {
+                        let next = patterns.len();
+                        patterns.push(key.clone());
+                        pattern_index.insert(key, next);
+                        next
+                    }
+                };
+                list.push(index);
+            }
+            rule_patterns.push(list);
+        }
+        let automaton = if patterns.is_empty() {
+            None
+        } else {
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .build(&patterns)
+                .ok()
+        };
+        Self {
+            automaton,
+            rule_patterns,
+            has_keywords,
+        }
+    }
+
+    /// 返回每条规则是否通过关键字预过滤（调用方保证 `rules.len() == rule_patterns.len()`）。
+    fn enabled_rules(&self, text: &str, rules: &[GitleaksRule]) -> Vec<bool> {
+        let mut enabled = vec![true; rules.len()];
+        if !self.has_keywords {
+            return enabled;
+        }
+        let Some(automaton) = &self.automaton else {
+            // 构建失败时保守放行，交给正则层判定（不会漏脱敏）。
+            return enabled;
+        };
+        let mut matched = vec![false; automaton.patterns_len()];
+        for found in automaton.find_iter(text) {
+            matched[found.pattern()] = true;
+        }
+        for (index, patterns) in self.rule_patterns.iter().enumerate() {
+            if !patterns.is_empty() && !patterns.iter().any(|pattern| matched[*pattern]) {
+                enabled[index] = false;
+            }
+        }
+        enabled
+    }
+}
+
+static KEYWORD_MATCHER_CACHE: OnceLock<Mutex<HashMap<u64, Arc<KeywordMatcher>>>> = OnceLock::new();
+
+fn keyword_rules_fingerprint(rules: &[GitleaksRule]) -> u64 {
+    let mut hash = 1469598103934665603u64;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(1099511628211);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(1099511628211);
+    };
+    for rule in rules {
+        mix(rule.rule_id.as_bytes());
+        for keyword in &rule.keywords {
+            mix(keyword.as_bytes());
+        }
+    }
+    hash
+}
+
+fn keyword_matcher_for(rules: &[GitleaksRule]) -> Arc<KeywordMatcher> {
+    let fingerprint = keyword_rules_fingerprint(rules);
+    let cache = KEYWORD_MATCHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(matcher) = guard.get(&fingerprint) {
+            return Arc::clone(matcher);
+        }
+    }
+    let matcher = Arc::new(KeywordMatcher::build(rules));
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= 8 {
+        guard.clear();
+    }
+    guard.insert(fingerprint, Arc::clone(&matcher));
+    matcher
+}
+
 /// 按规则优先级扫描文本；`accepted` 是「已占位区间」（升序、互不重叠），命中即登记。
 pub fn scan_gitleaks_rules(
     text: &str,
@@ -594,16 +707,12 @@ pub fn scan_gitleaks_rules(
     if text.is_empty() || rules.is_empty() {
         return Vec::new();
     }
-    let lowered = text.to_lowercase();
+    let keyword_matcher = keyword_matcher_for(rules);
+    let enabled = keyword_matcher.enabled_rules(text, rules);
     let mut matches: Vec<GitleaksMatch> = Vec::new();
 
-    for rule in rules {
-        if !rule.keywords.is_empty()
-            && !rule
-                .keywords
-                .iter()
-                .any(|keyword| lowered.contains(keyword.as_str()))
-        {
+    for (rule_index, rule) in rules.iter().enumerate() {
+        if !enabled[rule_index] {
             continue;
         }
         for captures in rule.pattern.captures_iter(text) {

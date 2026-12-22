@@ -199,6 +199,9 @@ const SCROLL_STEP: isize = 1;
 const PAGE_STEP: isize = 10;
 /// 鼠标滚轮一格滚动的行数（Textual 的滚轮一步也是按行推进，这里取同一观感）。
 const WHEEL_STEP: isize = 3;
+/// 设置面板滚轮合并窗口：部分终端/触控板会把一个滚轮刻度拆成一串紧邻的滚动事件，
+/// 同方向连续事件只折算一步，避免选中项一次跳过好几项。
+const SETTINGS_WHEEL_COALESCE: Duration = Duration::from_millis(50);
 
 mod approval_keys;
 mod host_commands;
@@ -609,6 +612,8 @@ pub struct App {
     /// 不能只看「当前有没有选区」——只按一下不拖是**空选区**，那一下的作用是定位插入点，
     /// 不是选取；有了这个标记，拖动中的「只剩光标」与「选区折叠」才能分开。
     composer_drag: bool,
+    /// 设置面板上一次生效的滚轮方向与时刻：同方向的连发事件在合并窗口内只走一步。
+    settings_wheel: Option<(Instant, isize)>,
     /// 内核 stderr 的逐行通道：运行期报错转成会话区提示，不再直接写终端盖住输入框。
     kernel_logs: Option<Receiver<String>>,
     /// 运行期诊断通道：库里（宿主与 TUI 自身）的诊断经它进会话流，不再直接写 stderr 盖住画布。
@@ -1040,6 +1045,7 @@ impl App {
             slow_task: None,
             scrollbar_drag: conversation::ScrollbarDrag::default(),
             composer_drag: false,
+            settings_wheel: None,
             agent_temp,
             startup_service_lines: Vec::new(),
             kernel_logs: None,

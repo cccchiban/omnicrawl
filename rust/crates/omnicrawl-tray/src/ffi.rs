@@ -40,6 +40,7 @@ pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_TIMER: u32 = 0x0113;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONUP: u32 = 0x0205;
@@ -249,6 +250,13 @@ unsafe extern "system" {
         rect: *const c_void,
     ) -> c_int;
     pub fn GetCursorPos(point: *mut Point) -> c_int;
+    /// 按类名/窗口标题找顶层窗口（隐藏窗口也能找到）；标题传空指针表示不限。
+    pub fn FindWindowW(class_name: Pcwstr, window_name: Pcwstr) -> Hwnd;
+    /// 取窗口所属进程号；返回线程号（失败为 0）。
+    pub fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+    /// 给窗口挂/摘定时器（托盘用它周期检查桌面端是否在运行）。
+    pub fn SetTimer(hwnd: Hwnd, id: usize, elapse: u32, func: *const c_void) -> usize;
+    pub fn KillTimer(hwnd: Hwnd, id: usize) -> c_int;
 }
 
 #[link(name = "shell32")]

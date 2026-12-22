@@ -278,11 +278,11 @@ fn shared_constants_match_python() {
             .map(String::as_str)
             .collect::<Vec<_>>()
     );
-    let mut exempt = shared::MEMORY_UNDO_EXEMPT_TOOLS.to_vec();
-    exempt.sort_unstable();
+    let mut memory_actions = shared::MEMORY_UNDO_SAFE_ACTIONS.to_vec();
+    memory_actions.sort_unstable();
     assert_eq!(
-        exempt,
-        strings(&expected["memory_undo_exempt_tools"])
+        memory_actions,
+        strings(&expected["memory_undo_safe_actions"])
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>()

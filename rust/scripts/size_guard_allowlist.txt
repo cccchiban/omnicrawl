@@ -39,5 +39,4 @@ crates/omnicrawl-controllers/src/subagents/definitions.rs  1073
 crates/omnicrawl-jsdom/src/engine.rs  1067
 crates/omnicrawl-controllers/src/context_compaction/policy.rs  1048
 crates/omnicrawl-api/src/shared_store.rs  1043
-crates/omnicrawl-api/src/connector.rs  1014
 crates/omnicrawl-host/src/review.rs  1012

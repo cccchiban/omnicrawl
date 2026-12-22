@@ -22,8 +22,11 @@ use super::middleware::MessageMaskMemo;
 use super::plan_cache::MaskPlanCache;
 use super::rules::{build_enabled_rules, PatternRule};
 use super::stream::StreamRestorer;
+use sha2::{Digest, Sha256};
+
 use super::{
-    collect_placeholder_numbers, DesensitizationError, DesensitizationStats, SequenceRegistry,
+    collect_request_placeholder_numbers, DesensitizationError, DesensitizationStats,
+    SequenceRegistry,
 };
 use crate::errors::RuntimeError;
 use crate::request::ChatRequestInput;
@@ -152,6 +155,10 @@ impl DesensitizationRuntime {
         let mut registry = lock(&self.registry);
         let mut stats = lock(&self.stats);
         let (mut cycle, _reused) = registry.begin_cycle(&fingerprint);
+        // 请求里已经写好的占位符样式序号要登记为保留号，避免新值抢号。
+        // 直接扫原始请求（不复制文本、不等屏蔽结果）；本层新分配的占位符本身已避开保留号。
+        cycle.reserved =
+            collect_request_placeholder_numbers(input.system_prompt, input.messages, input.tools);
 
         let masked_messages = {
             let mut context = MaskContext {
@@ -172,13 +179,6 @@ impl DesensitizationRuntime {
             // 未命中才走引擎（引擎内部再走文本级的计划缓存）。
             super::middleware::mask_messages_cached(input.messages, &mut context, Some(&self.memo))
         };
-        // 请求里已经写好的占位符样式序号要登记为保留号，避免新值抢号。
-        let request_texts = super::middleware::collect_request_texts(
-            input.system_prompt,
-            &masked_messages,
-            input.tools,
-        );
-        cycle.reserved = collect_placeholder_numbers(request_texts.iter().map(String::as_str));
 
         let masked_input = ChatRequestInput {
             model: input.model,
@@ -329,10 +329,6 @@ impl TurnSink for ForwardingSink<'_, '_, '_> {
         self.sink.request_stream_usage()
     }
 
-    fn on_wire_reply(&mut self, reply: &ModelReply, meta: &crate::ResponseMeter) {
-        self.sink.on_wire_reply(reply, meta);
-    }
-
     /// 取消语义必须透传：外层（界面 / 回合注册表）停流时内层要立刻看见。
     fn cancelled(&self) -> bool {
         self.sink.cancelled()
@@ -363,14 +359,32 @@ fn split_tails(text: String, reasoning: String) -> Vec<ModelStreamEvent> {
 }
 
 /// 周期复用的判定依据：同一份请求（模型 + 系统提示 + 消息 + 工具）才算同一个逻辑请求。
+///
+/// 直接流式哈希各字段（serde 序列化进 SHA-256 适配器），不再构造整棵 `Value` 树再 dumps。
 fn request_fingerprint(input: &ChatRequestInput<'_>) -> String {
-    let payload = serde_json::json!({
-        "model": input.model,
-        "system_prompt": input.system_prompt,
-        "messages": input.messages,
-        "tools": input.tools,
-    });
-    crate::json::dumps(&payload)
+    struct HashWriter<'a>(&'a mut Sha256);
+    impl std::io::Write for HashWriter<'_> {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buffer);
+            Ok(buffer.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn feed(hasher: &mut Sha256, tag: u8, text: &str) {
+        hasher.update([tag]);
+        hasher.update((text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+    let mut hasher = Sha256::new();
+    feed(&mut hasher, b'm', input.model);
+    feed(&mut hasher, b's', input.system_prompt);
+    hasher.update([b'q']);
+    let _ = serde_json::to_writer(&mut HashWriter(&mut hasher), input.messages);
+    hasher.update([b'q']);
+    let _ = serde_json::to_writer(&mut HashWriter(&mut hasher), input.tools);
+    format!("{:x}", hasher.finalize())
 }
 
 fn desensitization_error(message: &str) -> RuntimeError {

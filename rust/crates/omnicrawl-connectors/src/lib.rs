@@ -24,7 +24,7 @@ pub use autostart::{
     auto_start_decision, child_environment, connector_log_path, current_environment,
     default_connector_specs, default_log_root, safe_error_text, start_configured_connectors,
     AutoStartDecision, ConnectorManagerOptions, ConnectorProcessManager, ConnectorSpec,
-    OutputTarget, ProcessSpawner, SpawnRequest, StdProcessSpawner, AUTO_START_ENV,
+    OutputTarget, ProcessSpawner, ReconcileReport, SpawnRequest, StdProcessSpawner, AUTO_START_ENV,
     CONNECTOR_LOG_DIRNAME, CONNECTOR_SUBCOMMAND, DISABLED_VALUES, ENABLED_VALUES, FEISHU_PLATFORM,
     MQTT_PLATFORM, QQ_PLATFORM, TELEGRAM_PLATFORM, WATCHER_JOIN_TIMEOUT_SECONDS, WATCH_POLL_SECONDS,
 };

@@ -1,6 +1,6 @@
 # AI Skill 安装使用规范
 
-本文档说明如何为本项目安装、编写和使用 AI Skill。目标是用渐进式披露控制上下文成本：启动时只索引 Skill 元数据，默认只有任务命中或用户手动调用时才读取完整 `SKILL.md`；也可显式选择一个常驻 Skill。
+本文档说明如何为本项目安装、编写和使用 AI Skill。目标是用渐进式披露控制上下文成本：启动时只索引 Skill 元数据，并把元数据中的 `name` 整理成列表注入上下文；默认只有任务命中或用户手动调用时才读取完整 `SKILL.md`；也可显式选择一个常驻 Skill。
 
 ## 1. 先知道怎么用
 
@@ -15,7 +15,7 @@ Skill 是一组面向特定任务的专用指令。它不会替代工具权限�
 
 - `/skills`：查看当前已加载的 Skill；发现阶段的问题（路径不存在、同名冲突、名称不合法）会附在列表后面。
 - `/skill:<skill-name>`：手动指定本轮使用某个 Skill（命中后正文注入本轮，未命中会列出可用名称）。
-- 普通输入：Agent 用 `skill_search` 按 BM25 检索（范围含名称、描述与正文），命中后读取对应正文。
+- 普通输入：上下文中已注入可用 Skill 名称列表；需要介绍与位置时用 `skill_search` 按 BM25 检索（范围含名称、描述与正文），命中后读取对应正文。
 - 设置 → skills管理 → 常驻 Skill：可以勾选**多个**已安装的 Skill（也可以只勾一个，或一个都不勾）。勾选后正文每轮按勾选顺序注入稳定上下文，手动 Skill 回合结束和会话压缩不会移除常驻正文。手动调用某个常驻 Skill 时它只注入一次，其余常驻仍随上下文带上；其他 Skill 仍按需读取。展开候选后用空格逐条勾选，`Enter`/`Esc` 收起浮层。
 - 配置为 `[skills] resident_skills = ["skill-a", "skill-b"]`；清空该数组表示无常驻。旧版的单值键 `resident_skill = "skill-a"` 仍可读，下一次在界面里改动时会自动写成 `resident_skills`。常驻会增加每轮输入上下文，应选择与长期工作匹配的 Skill。安全、审批和用户最新指令仍优先。
 
@@ -80,7 +80,7 @@ disable-model-invocation: false
 |------|------|------|
 | `name` | 是 | 1-64 字符；仅 `a-z`、`0-9`、`-`；不能首尾为 `-`；不能连续 `--` |
 | `description` | 是 | 不为空，最长 1024 字符；用于 `skill_search` 的 BM25 检索与浏览 |
-| `disable-model-invocation` | 否 | `true` 时不会被 `read` 主动加载，只能 `/skill:name` 手动调用 |
+| `disable-model-invocation` | 否 | `true` 时不会被模型通过 shell 主动读取，只能 `/skill:name` 手动调用 |
 
 `description` 支持 YAML 块标量：`>-`（折叠成一行）或 `|`（保留换行），长描述可跨多行书写。
 
@@ -94,8 +94,9 @@ Agent 对 Skill 的读取分三层：
 | L2 匹配 | 用户输入一轮任务时 | 用 `skill_search` 按需检索的索引元数据 | 判断是否需要某个 Skill |
 | L3 加载 | 自动命中或 `/skill:name` 时 | 完整 `SKILL.md` 正文 | 注入专用流程和约束 |
 
-L1 的索引**不再**拼进模型上下文：Skill 目录整份注入会随数量线性膨胀，长索引里靠后的
-条目也容易被模型忽略。L2 的匹配改由 `skill_search` 工具承担：
+L1 只把 Skill 元数据中的 `name` 整理成列表注入上下文（`<available_skills>`），不再整份拼进
+描述与正文：完整目录会随数量线性膨胀，长索引里靠后的条目也容易被模型忽略。描述、位置等细节由
+L2 的 `skill_search` 工具按需检索：
 
 ```text
 skill_search(query="提取 B 站视频笔记", scope="project")
@@ -118,7 +119,7 @@ skill_search(query="提取 B 站视频笔记", scope="project")
 
 返回项只有索引元数据（`name`、`description`、`scope`、`location`、`score`、`reason`），
 不含正文。`score` 是 BM25 的值；走重排时顺序由决策模型给出，可能与 `score` 的高低不一致。
-判断命中后用 `read` 打开 `location` 指向的 `SKILL.md` 读正文——这就是 L3。
+判断命中后用 `bash`（`cat`/`sed -n`）或 `powershell`（`Get-Content`）打开 `location` 指向的 `SKILL.md` 读正文——这就是 L3。
 `location` 可能落在工作区之外（个人级、企业级目录），因此不要用 `find`/`grep` 去找 Skill，
 它们只看工作区。
 

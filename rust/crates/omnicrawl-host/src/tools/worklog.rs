@@ -1,8 +1,8 @@
 //! 工作日志工具执行体：Markdown + YAML frontmatter + 自动索引。
 //!
 //! 语义基准是 `omnicrawl/worklog/__init__.py`（笔记读写、检索与 `INDEX.md` 维护）与
-//! `omnicrawl/agent/toolkit/worklog_tools.py`（工具参数与结果适配）。工作日志默认位于用户
-//! 主目录的 `.OmniCrawl/worklog`，与工作区无关；所有读写路径都必须落在根目录内，`..` 拒绝。
+//! `omnicrawl/agent/toolkit/worklog_tools.py`（工具参数与结果适配）。工作日志默认位于
+//! 当前工作区根目录的 `.omnicrawl/worklog`，随项目隔离；所有读写路径都必须落在根目录内，`..` 拒绝。
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -109,36 +109,12 @@ pub struct WriteRequest<'a> {
     pub mode: &'a str,
 }
 
-/// 默认工作日志根：`~/.OmniCrawl/worklog`（Windows 上 `USERPROFILE` 优先，与 `Path.home()` 同序）。
-///
-/// 旧版本把同一份内容放在 `knowledge`，升级后仍旧目录：改名不该让用户的记录消失，
-/// 因此这里优先认旧目录，并在写盘时由 [`migrate_legacy_root`] 把它搬到新名字下。
-pub fn default_root() -> PathBuf {
-    for name in ["USERPROFILE", "HOME"] {
-        if let Ok(value) = std::env::var(name) {
-            if !value.trim().is_empty() {
-                let parent = PathBuf::from(value).join(".OmniCrawl");
-                return migrate_legacy_root(&parent);
-            }
-        }
-    }
-    migrate_legacy_root(&PathBuf::from(".").join(".OmniCrawl"))
-}
+/// 项目级配置目录名（相对工作区根目录）。
+pub const PROJECT_CONFIG_DIRNAME: &str = ".omnicrawl";
 
-/// 旧目录 `knowledge` 存在、新目录 `worklog` 不存在时，把前者整目录改名成后者。
-///
-/// 两侧都在时保持现状（不合并：两份内容可能已经各自演进，静默合并会丢东西），
-/// 改名失败也只回落旧目录——工作日志照旧能用，比报错更符合「读一次目录」这件事。
-fn migrate_legacy_root(parent: &Path) -> PathBuf {
-    let current = parent.join(DEFAULT_WORKLOG_DIRNAME);
-    let legacy = parent.join("knowledge");
-    if current.is_dir() || !legacy.is_dir() {
-        return current;
-    }
-    match fs::rename(&legacy, &current) {
-        Ok(()) => current,
-        Err(_) => legacy,
-    }
+/// 默认工作日志根：`<工作区根>/.omnicrawl/worklog`，随项目隔离，不再写用户主目录。
+pub fn default_root_for(workspace: &Path) -> PathBuf {
+    workspace.join(PROJECT_CONFIG_DIRNAME).join(DEFAULT_WORKLOG_DIRNAME)
 }
 
 pub struct WorklogBase {
@@ -1522,37 +1498,10 @@ mod tests {
     }
 
     #[test]
-    fn the_legacy_directory_is_renamed_once_and_found_afterwards() {
-        let parent = std::env::temp_dir().join("omnicrawl-worklog-migrate");
-        let _ = std::fs::remove_dir_all(&parent);
-        std::fs::create_dir_all(parent.join("knowledge")).expect("建旧目录");
-        std::fs::write(parent.join("knowledge").join("note.md"), "正文").expect("写旧笔记");
-
-        let root = migrate_legacy_root(&parent);
-        assert_eq!(root, parent.join("worklog"));
-        assert!(
-            parent.join("worklog").join("note.md").is_file(),
-            "内容跟着搬过去"
-        );
-        assert!(!parent.join("knowledge").exists(), "旧目录不留副本");
-        // 再调一次是幂等的：新目录已在，直接返回它。
-        assert_eq!(migrate_legacy_root(&parent), parent.join("worklog"));
-
-        let _ = std::fs::remove_dir_all(&parent);
-    }
-
-    #[test]
-    fn two_directories_are_never_merged() {
-        let parent = std::env::temp_dir().join("omnicrawl-worklog-migrate-both");
-        let _ = std::fs::remove_dir_all(&parent);
-        std::fs::create_dir_all(parent.join("knowledge")).expect("建旧目录");
-        std::fs::create_dir_all(parent.join("worklog")).expect("建新目录");
-
-        // 两侧都在时不合并：静默合并可能丢掉各自已经演进的内容。
-        assert_eq!(migrate_legacy_root(&parent), parent.join("worklog"));
-        assert!(parent.join("knowledge").exists(), "旧目录原样保留");
-
-        let _ = std::fs::remove_dir_all(&parent);
+    fn the_default_root_lives_under_the_workspace_dot_omnicrawl() {
+        let workspace = std::env::temp_dir().join("omnicrawl-worklog-workspace");
+        let root = default_root_for(&workspace);
+        assert_eq!(root, workspace.join(".omnicrawl").join("worklog"));
     }
 
     fn arguments(value: Value) -> Map<String, Value> {

@@ -478,6 +478,15 @@ impl App {
                 });
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                    -1
+                } else {
+                    1
+                };
+                // 一次滚轮刻度只选一项：连发的同方向事件合并成一步，反向立即生效。
+                if !self.settings_wheel_step(delta) {
+                    return;
+                }
                 let Some(settings) = self.settings.as_mut() else {
                     return;
                 };
@@ -490,11 +499,7 @@ impl App {
                         None => {}
                     }
                 }
-                settings.scroll(if mouse.kind == MouseEventKind::ScrollUp {
-                    -1
-                } else {
-                    1
-                });
+                settings.scroll(delta);
             }
             MouseEventKind::Moved => {
                 if let Some(settings) = self.settings.as_mut() {
@@ -517,6 +522,23 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// 设置面板滚轮的合并闸门：同方向的连发事件在窗口内只放行一次。
+    ///
+    /// 一些终端/触控板会把一个滚轮刻度拆成一串紧邻的 `ScrollUp`/`ScrollDown`；
+    /// 逐个都吃会让选中项一次跳过好几项（跳跃式选中）。反向滚立刻放行，避免回滚迟滞。
+    fn settings_wheel_step(&mut self, delta: isize) -> bool {
+        let now = Instant::now();
+        if let Some((last_at, last_delta)) = self.settings_wheel {
+            if last_delta == delta
+                && now.saturating_duration_since(last_at) < SETTINGS_WHEEL_COALESCE
+            {
+                return false;
+            }
+        }
+        self.settings_wheel = Some((now, delta));
+        true
     }
 
     /// 左键点击：先在排队预览条上找命中，再到消息区找工具卡/思考段命中。
