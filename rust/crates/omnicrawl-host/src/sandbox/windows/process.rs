@@ -501,27 +501,49 @@ mod tests {
         )
     }
 
+    fn job_process_count(job: &OwnedHandle) -> u32 {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.get(),
+                JobObjectBasicAccountingInformation,
+                std::ptr::addr_of_mut!(info).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        info.ActiveProcesses
+    }
+
+    /// 等 Job 内进程数降到 `expected`（通常为 0）。
     fn wait_for_count(job: &OwnedHandle, expected: u32) {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
-            let ok = unsafe {
-                QueryInformationJobObject(
-                    job.get(),
-                    JobObjectBasicAccountingInformation,
-                    std::ptr::addr_of_mut!(info).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    std::ptr::null_mut(),
-                )
-            };
-            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
-            if info.ActiveProcesses == expected {
+            let count = job_process_count(job);
+            if count == expected {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "Job 进程数 {}，预期 {expected}",
-                info.ActiveProcesses
+                "Job 进程数 {count}，预期 {expected}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 等 Job 内至少出现 `minimum` 个进程：不同 Windows 环境可能给子进程附带
+    /// conhost 等辅助进程，不能把「父 + 叶子」精确钉成 2。
+    fn wait_for_at_least(job: &OwnedHandle, minimum: u32) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let count = job_process_count(job);
+            if count >= minimum {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Job 进程数 {count}，预期至少 {minimum}"
             );
             thread::sleep(Duration::from_millis(20));
         }
@@ -531,7 +553,7 @@ mod tests {
         let job = Isolation::create_job(&SandboxLimits::default()).unwrap();
         let (process, thread, pid) = suspended_helper();
         let child = attach_and_resume(process, thread, job, pid).unwrap();
-        wait_for_count(&child.job, 2);
+        wait_for_at_least(&child.job, 2);
         child
     }
 
