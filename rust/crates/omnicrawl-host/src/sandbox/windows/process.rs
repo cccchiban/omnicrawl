@@ -448,11 +448,16 @@ mod tests {
             return;
         };
         if role == "parent" {
-            let mut leaf = std::process::Command::new(std::env::current_exe().unwrap())
+            use std::os::windows::process::CommandExt;
+
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            // 不挂控制台：部分 Windows 运行环境会为带控制台的子进程再拉一个 conhost，
+            // 它同样会被算进 Job 的 ActiveProcesses（2 个脚本进程就成了 3）。
+            command
                 .args(["--exact", HELPER])
                 .env("OMNICRAWL_JOB_TEST_ROLE", "leaf")
-                .spawn()
-                .unwrap();
+                .creation_flags(CREATE_NO_WINDOW);
+            let mut leaf = command.spawn().unwrap();
             leaf.wait().unwrap();
         } else {
             thread::sleep(Duration::from_secs(25));
