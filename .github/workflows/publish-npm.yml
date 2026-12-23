@@ -76,6 +76,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 与 ci.yml 保持一致：`kernel_e2e` 的真实内核检索用例会调用系统 PATH 上的 rg。
+      - name: 安装 ripgrep（Linux）
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: 安装 ripgrep（Windows）
+        if: runner.os == 'Windows'
+        run: choco install ripgrep -y --no-progress
+
       # ubuntu 镜像自带 .NET / Android SDK / GHC 等大件（合计 15 GB 上下）。本工作区的
       # `cargo test --workspace` 会为 20 个 crate 编译带调试信息的测试二进制，实测不先腾地方
       # 会在链接阶段把根分区写满——现象是 rust-lld 直接 SIGBUS（Bus error）并伴随 runner 的

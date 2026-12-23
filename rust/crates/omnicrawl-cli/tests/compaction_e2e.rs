@@ -336,12 +336,20 @@ impl Drop for Kernel {
     }
 }
 
+static TEMP_ROOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn temp_root(tag: &str) -> PathBuf {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("时钟可用")
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("omnicrawl-cli-compaction-{tag}-{unique}"));
+    // 同一标签的用例会并行跑：Windows 的系统时钟粒度可能让两条用例拿到同一个时间戳，
+    // 共享临时目录后一边清目录会把另一边正在写的索引删掉。进程号 + 递增序号保证互不撞车。
+    let sequence = TEMP_ROOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "omnicrawl-cli-compaction-{tag}-{}-{sequence}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&path).expect("建临时目录");
     path
 }
