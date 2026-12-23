@@ -364,6 +364,8 @@ pub struct Desktop {
     /// 提交历史（输入框空着时按上下键翻）与当前翻到的位置。
     history: Vec<String>,
     history_cursor: Option<usize>,
+    /// 是否已从跨会话提示历史回填过输入框历史（只在首次 Ready 拉一次）。
+    input_history_loaded: bool,
     view: View,
     sessions: Vec<SessionRow>,
     tasks: Vec<TaskRow>,
@@ -392,6 +394,10 @@ pub struct Desktop {
     mcp_busy: bool,
     /// MCP 栏：已经点过一次「删」、等第二次确认的那台 Server。
     mcp_pending: Option<String>,
+    /// CLI 设置栏：CLI 注册表（名称, 介绍）。
+    clis: Vec<(String, String)>,
+    /// CLI 设置栏：已经点过一次「删」、等第二次确认的那一条。
+    cli_pending: Option<String>,
     skills: Vec<(String, String)>,
     projects: Vec<(String, String, bool)>,
     diagnostics: String,
@@ -658,6 +664,7 @@ impl Desktop {
             session_action_pending: false,
             history: Vec::new(),
             history_cursor: None,
+            input_history_loaded: false,
             view: View::Chat,
             sessions: Vec::new(),
             tasks: Vec::new(),
@@ -676,6 +683,8 @@ impl Desktop {
             mcp_error: String::new(),
             mcp_busy: false,
             mcp_pending: None,
+            clis: Vec::new(),
+            cli_pending: None,
             skills: Vec::new(),
             projects: Vec::new(),
             diagnostics: String::new(),
@@ -771,6 +780,11 @@ impl Desktop {
                     // 命令候选里的 `/skill:<名>` 来自工作区已装载的 Skill：启动时就拉一次，
                     // 否则菜单里只剩注册表命令（设置页的「Skills」栏读的是同一份）。
                     self.backend.send(Command::LoadSkills);
+                    // 空输入框按上键回看的跨会话历史：和 TUI 一样只回填一次（旧 → 新）。
+                    if !self.input_history_loaded {
+                        self.input_history_loaded = true;
+                        self.backend.send(Command::LoadInputHistory);
+                    }
                     // 会话 ID 与列表要主动拉一次：内核把 ID 报在就绪回调里，
                     // 界面不主动问就只能在侧栏看到「内核未返回会话 ID」。
                     self.backend.send(Command::ListSessions);
@@ -1072,6 +1086,10 @@ impl Desktop {
                     self.mcp_busy = false;
                 }
                 Update::Skills(rows) => self.skills = rows,
+                Update::Clis(rows) => {
+                    self.clis = rows;
+                    self.cli_pending = None;
+                }
                 Update::Projects(rows) => self.projects = rows,
                 Update::Diagnostics(text) => self.diagnostics = text,
                 Update::ToolSwitches(rows) => {
@@ -1090,6 +1108,24 @@ impl Desktop {
                     self.prompt_templates = dir;
                 }
                 Update::PromptHistory(rows) => self.prompt_history = rows,
+                Update::InputHistory(rows) => {
+                    // 与 TUI 的 seed_history 同口径：清空重填、跳过空串与相邻重复、
+                    // 封顶 200 条（旧 → 新，上键从末尾开始翻）。
+                    self.history.clear();
+                    for text in rows {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if self.history.last().map(String::as_str) != Some(text.as_str()) {
+                            self.history.push(text);
+                        }
+                    }
+                    if self.history.len() > 200 {
+                        let overflow = self.history.len() - 200;
+                        self.history.drain(..overflow);
+                    }
+                    self.history_cursor = None;
+                }
                 Update::Agents(catalog) => {
                     self.agents = Some(catalog);
                     self.agent_busy = false;
@@ -2284,6 +2320,7 @@ impl Desktop {
             }
             Action::OpenSettings(tab) => {
                 self.reset_mcp_transient();
+                self.cli_pending = None;
                 self.settings_tab = tab;
                 self.load_settings_tab(tab);
                 self.view = View::Settings;
@@ -2429,6 +2466,7 @@ impl Desktop {
             SettingsTab::Tools => Command::LoadToolSwitches,
             SettingsTab::Prompt => Command::LoadPromptAppend,
             SettingsTab::Mcp => Command::LoadMcp,
+            SettingsTab::Clis => Command::LoadClis,
             SettingsTab::Skills => Command::LoadSkills,
             SettingsTab::Projects => Command::LoadProjects,
             SettingsTab::Diagnostics => Command::LoadDiagnostics,
@@ -2851,6 +2889,9 @@ pub fn probe() -> i32 {
     backend.send(Command::LoadConfig);
     backend.send(Command::LoadSandbox);
     backend.send(Command::ProbeReview);
+    // CLI 注册表与输入框历史：本轮新增的两条设置读路径。
+    backend.send(Command::LoadClis);
+    backend.send(Command::LoadInputHistory);
     // 对象栏：六份清单各读一遍（字段表与行一起回来），验「清单 → 载荷 → 界面」这条链。
     for collection in [
         "models",
@@ -2870,8 +2911,10 @@ pub fn probe() -> i32 {
     let mut review = false;
     let mut boot = false;
     let mut entities = 0usize;
+    let mut clis = false;
+    let mut input_history = false;
     while Instant::now() < deadline
-        && (sections.is_none() || !sandbox || !review || !boot || entities < 6)
+        && (sections.is_none() || !sandbox || !review || !boot || entities < 6 || !clis || !input_history)
     {
         for update in backend.drain() {
             match update {
@@ -2883,6 +2926,14 @@ pub fn probe() -> i32 {
                 Update::SandboxNote(note) => {
                     println!("沙盒：{}", note.lines().next().unwrap_or(""));
                     sandbox = true;
+                }
+                Update::Clis(rows) => {
+                    println!("CLI 登记 {} 条", rows.len());
+                    clis = true;
+                }
+                Update::InputHistory(rows) => {
+                    println!("输入历史 {} 条", rows.len());
+                    input_history = true;
                 }
                 Update::ReviewProbe(line) => {
                     println!("{line}");
@@ -3165,6 +3216,8 @@ impl App for Desktop {
                 mcp_error,
                 mcp_busy,
                 mcp_pending,
+                clis,
+                cli_pending,
                 skills,
                 projects,
                 diagnostics,
@@ -3486,6 +3539,8 @@ impl App for Desktop {
                                     diagnostics: diagnostics.as_str(),
                                     models,
                                     skills,
+                                    clis: clis.as_slice(),
+                                    cli_pending: cli_pending.as_deref(),
                                     projects,
                                     tool_switches,
                                     tool_error: tool_error.as_str(),
@@ -3705,6 +3760,7 @@ impl App for Desktop {
             SettingsAction::None => {}
             SettingsAction::Tab(tab) => {
                 self.entity_pending = None;
+                self.cli_pending = None;
                 // 清单的报错与配置草稿都只对「当时那一栏」成立，换栏必须作废：
                 // 报错留着会挂到另一份清单头上，草稿留着会把 A 段的键写进 B 段
                 // （`ConfigSave` 用的是当前段 + 草稿里的键）。
@@ -3747,6 +3803,11 @@ impl App for Desktop {
                 self.backend.send(Command::LoadSystemPrompt);
             }
             SettingsAction::ReloadPrompt => self.backend.send(Command::LoadSystemPrompt),
+            SettingsAction::CliArmDelete(name) => self.cli_pending = Some(name),
+            SettingsAction::CliDelete(name) => {
+                self.cli_pending = None;
+                self.backend.send(Command::DeleteCli(name));
+            }
             SettingsAction::SearchPromptHistory => {
                 let query = self.prompt_query.clone();
                 self.backend.send(Command::LoadPromptHistory(query));

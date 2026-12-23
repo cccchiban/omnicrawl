@@ -334,6 +334,13 @@ pub(crate) fn run_turn(conn: &Rc<RefCell<Conn>>, request_id: Id, params: TurnSub
     run_guard.todos = active_todos.borrow().clone();
     if !retrying && !resuming {
         if let Some(session) = conn.borrow_mut().session.as_mut() {
+            // 提示历史与转录分开写：只供输入框上键回看与 `/history` 查询跨会话串联，
+            // 不进入模型上下文。后台自动回调不是用户亲手提交的问题，不记录。
+            if !background {
+                if let Err(detail) = session.record_prompt_history(&run_guard.user_text) {
+                    eprintln!("[kernel] 会话写入提示历史失败：{detail}");
+                }
+            }
             let mut payload = run_guard.user_message_payload(&user_images);
             if background {
                 if let Some(object) = payload.as_object_mut() {

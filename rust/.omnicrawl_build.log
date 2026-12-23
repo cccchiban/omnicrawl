@@ -1,6 +1,6 @@
 [host] 内置 ripgrep v14.1.1 校验通过：D:\PythonProject\omnicrawl仓库\rust\assets\rg
 [host] cargo build --release -p omnicrawl-entry -p omnicrawl-cli -p omnicrawl-tui -p omnicrawl-api -p omnicrawl-decision -p omnicrawl-fetch -p omnicrawl-trigger -p omnicrawl-mcp -p omnicrawl-brush -p omnicrawl-tray -p omnicrawl-dream
-   Compiling omnicrawl-controllers v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-controllers)
+   Compiling omnicrawl-config v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-config)
 warning: unreachable pattern
    --> crates\omnicrawl-tts\src\deepseek.rs:271:27
     |
@@ -18,19 +18,23 @@ warning: unreachable pattern
     |         --------------- matches all the relevant values       ^^^^^^^^^^^^^^^ no value can reach this
 
 warning: `omnicrawl-tts` (lib) generated 2 warnings
-   Compiling omnicrawl-entry v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-entry)
-   Compiling omnicrawl-mcp v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-mcp)
-   Compiling omnicrawl-commands v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-commands)
-   Compiling omnicrawl-compaction v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-compaction)
-   Compiling omnicrawl-cli v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-cli)
-   Compiling omnicrawl-host v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-host)
+   Compiling omnicrawl-controllers v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-controllers)
+   Compiling omnicrawl-workspace v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-workspace)
+   Compiling omnicrawl-connectors v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-connectors)
+   Compiling omnicrawl-mcp v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-mcp)
+   Compiling omnicrawl-commands v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-commands)
+   Compiling omnicrawl-compaction v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-compaction)
+   Compiling omnicrawl-tray v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tray)
+   Compiling omnicrawl-cli v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-cli)
+   Compiling omnicrawl-entry v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-entry)
+   Compiling omnicrawl-host v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-host)
 warning: method `history_released` is never used
-   --> crates\omnicrawl-cli\src\compaction.rs:117:12
+   --> crates\omnicrawl-cli\src\compaction.rs:122:12
     |
  44 | impl KernelSession {
     | ------------------ method in this implementation
 ...
-117 |     pub fn history_released(&self) -> bool {
+122 |     pub fn history_released(&self) -> bool {
     |            ^^^^^^^^^^^^^^^^
     |
     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
@@ -63,11 +67,11 @@ warning: method `session_id` is never used
 682 |     fn session_id(&self) -> Option<String> {
     |        ^^^^^^^^^^
 
-   Compiling omnicrawl-decision v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-decision)
-   Compiling omnicrawl-fetch v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-fetch)
-   Compiling omnicrawl-onejev v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-onejev)
-   Compiling omnicrawl-api v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-api)
-   Compiling omnicrawl-tui v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tui)
+   Compiling omnicrawl-decision v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-decision)
+   Compiling omnicrawl-fetch v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-fetch)
+   Compiling omnicrawl-onejev v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-onejev)
+   Compiling omnicrawl-api v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-api)
+   Compiling omnicrawl-tui v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-tui)
 warning: method `execute_run` is never used
    --> crates\omnicrawl-api\src\service\runs.rs:475:23
     |
@@ -90,11 +94,11 @@ warning: method `index` is never used
     |
     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
 
-   Compiling omnicrawl-dream v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-dream)
-   Compiling omnicrawl-trigger v0.6.1 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-trigger)
 warning: `omnicrawl-cli` (lib) generated 1 warning
+   Compiling omnicrawl-dream v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-dream)
+   Compiling omnicrawl-trigger v0.6.2 (D:\PythonProject\omnicrawl仓库\rust\crates\omnicrawl-trigger)
 warning: `omnicrawl-tui` (lib) generated 1 warning
 warning: `omnicrawl-api` (lib) generated 1 warning
 warning: `omnicrawl-host` (lib) generated 3 warnings
-    Finished `release` profile [optimized] target(s) in 5m 59s
-[host] 载荷就绪：D:\PythonProject\omnicrawl仓库\dist\host\win32-x64\payload（121.3 MB，omnicrawl 0.6.1）
+    Finished `release` profile [optimized] target(s) in 9m 34s
+[host] 载荷就绪：D:\PythonProject\omnicrawl仓库\dist\host\win32-x64\payload（121.5 MB，omnicrawl 0.6.2）

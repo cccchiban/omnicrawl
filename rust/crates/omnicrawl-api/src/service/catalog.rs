@@ -351,6 +351,54 @@ impl AgentService {
             Ok(deleted)
         }
 
+        /// CLI 注册表（`cli_registry.toml`）里的全部登记，按名称排序。
+        pub fn cli_registrations(
+            &self,
+        ) -> Vec<omnicrawl_config::features::cli_registry::CliRegistration> {
+            omnicrawl_config::features::cli_registry::load_cli_registry(&self.options.env, None)
+                .unwrap_or_default()
+        }
+
+        /// 删除一条 CLI 登记并写回 `cli_registry.toml`。
+        pub fn delete_cli_registration(&self, name: &str) -> Result<(), ApiError> {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(ApiError::new(
+                    "INVALID_REQUEST",
+                    "CLI 名称不能为空。",
+                    StatusCode::BAD_REQUEST,
+                    None,
+                ));
+            }
+            let removed = omnicrawl_config::features::cli_registry::remove_cli_registration(
+                &self.options.env,
+                name,
+                None,
+            )
+            .map_err(|error| {
+                ApiError::new(
+                    "INVALID_REQUEST",
+                    error.message(),
+                    StatusCode::BAD_REQUEST,
+                    None,
+                )
+            })?;
+            if !removed {
+                return Err(ApiError::new(
+                    "NOT_FOUND",
+                    format!("没有找到 CLI 登记：{name}"),
+                    StatusCode::NOT_FOUND,
+                    None,
+                ));
+            }
+            // 删完立即重建一次提示词装配：CLI 注册表随上下文消息注入，不重建的话
+            // 当前会话下一回合还会把已删的 CLI 当可用项告诉模型（与 TUI 的删除路径同效）。
+            // 回合在途拿不到运行器锁时当场放弃，配置已经落盘，下次重建自然生效。
+            let mode = self.active_mode();
+            let _ = self.rebuild_prompt(&mode);
+            Ok(())
+        }
+
 }
 
 /// 会话工作区 → 项目根：在 git 工作树里的收仓库根，其余丢弃（去重排序）。

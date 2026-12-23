@@ -6,15 +6,21 @@
 //! 于是"能不能出网"完全由代理的判定决定，而且绕过代理的裸 `socket()` 是**失败**而非泄漏。
 //!
 //! 代理形态是 HTTP 代理（`HTTP_PROXY`/`HTTPS_PROXY` 注入），因为 `curl`、`pip`、`npm`、
-//! `git http(s)`、`cargo`、`go mod` 都尊重它。覆盖不到的是裸 TCP/UDP、SSH 等非 HTTP 协议——
-//! 它们在容器里直接失败，这是清晰的边界，不是静默放行。
+//! `git http(s)`、`cargo`、`go mod` 都尊重它；同时起一个 **SOCKS5** 端口并以
+//! `ALL_PROXY=socks5h://…` 注入，覆盖只认 SOCKS 的客户端（`ssh -o ProxyCommand`、
+//! 部分 `git`/数据库/游戏/自定义 TCP 客户端）。两个端口共用同一套 [`Shared::decide`] 判定。
+//! 覆盖不到的仍是裸 UDP 等非 TCP 协议——它们在容器里直接失败，这是清晰的边界，不是静默放行。
+//!
+//! 解析纪律：域名**先过策略/审批，再解析**；解析结果里只要出现私网 / 链路本地 / 回环映射等
+//! 非公网地址就拒绝（防 DNS rebinding / 内网探测，除非 `allow_private` 或 `allow` 名单），
+//! 连接时直连**已校验过的 IP**（不再按域名二次解析），消除检查与连接之间的 TOCTOU。
 //!
 //! 审批顺序严格照设计文档 §7.3：回环 → 已批准缓存 → 明确拒绝 → 策略（offline/ask/allowlist/online）。
 //! 任何一步判定失败都**关闭**，不放行。
 
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -57,9 +63,9 @@ pub type Approver = Arc<dyn Fn(&ApprovalRequest) -> bool + Send + Sync>;
 /// 一个运行中的代理。
 pub struct Proxy {
     port: u16,
+    /// SOCKS5 端口；`[sandbox.net] socks5 = false` 时为 `None`。
+    socks_port: Option<u16>,
     stop: Arc<AtomicBool>,
-    /// 判定器：每次连接都回问 `Sandbox`，因此策略改动无需重启代理。
-    sandbox: Arc<Sandbox>,
     approver: Option<Approver>,
     /// 本次会话已批准的 `host:port`。
     approved: Arc<Mutex<HashSet<String>>>,
@@ -67,7 +73,7 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    /// 启动代理：绑定回环随机端口，后台线程接受连接。
+    /// 启动代理：绑定回环随机端口，后台线程接受连接。HTTP 与（默认开启的）SOCKS5 各一个端口。
     ///
     /// `approver` 为 `None` 时 `ask` 策略下的目标全部拒绝。
     pub fn start(sandbox: Arc<Sandbox>, approver: Option<Approver>) -> Result<Self, String> {
@@ -77,14 +83,26 @@ impl Proxy {
             .local_addr()
             .map_err(|error| format!("无法取得代理端口：{error}"))?
             .port();
+        let socks_listener = if sandbox.config().net_socks5 {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .map_err(|error| format!("无法绑定回环 SOCKS5 端口：{error}"))?;
+            let socks_port = listener
+                .local_addr()
+                .map_err(|error| format!("无法取得 SOCKS5 端口：{error}"))?
+                .port();
+            Some((listener, socks_port))
+        } else {
+            None
+        };
+        let socks_port = socks_listener.as_ref().map(|(_, socks_port)| *socks_port);
         let stop = Arc::new(AtomicBool::new(false));
         let approved = Arc::new(Mutex::new(HashSet::new()));
         let refused = Arc::new(Mutex::new(Vec::new()));
 
         let proxy = Self {
             port,
+            socks_port,
             stop: Arc::clone(&stop),
-            sandbox: Arc::clone(&sandbox),
             approver,
             approved: Arc::clone(&approved),
             refused: Arc::clone(&refused),
@@ -97,28 +115,12 @@ impl Proxy {
             refused,
             stop: Arc::clone(&stop),
         });
-        std::thread::spawn(move || {
-            for incoming in listener.incoming() {
-                if shared.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                match incoming {
-                    Ok(stream) => {
-                        let shared = Arc::clone(&shared);
-                        std::thread::spawn(move || {
-                            if let Err(error) = shared.handle(stream) {
-                                if error.kind() != ErrorKind::UnexpectedEof
-                                    && error.kind() != ErrorKind::ConnectionReset
-                                {
-                                    shared.note_refusal("代理处理失败", &error.to_string());
-                                }
-                            }
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        spawn_acceptor(listener, Arc::clone(&shared), |shared, stream| shared.handle(stream));
+        if let Some((socks_listener, _)) = socks_listener {
+            spawn_acceptor(socks_listener, shared, |shared, stream| {
+                shared.handle_socks(stream)
+            });
+        }
 
         Ok(proxy)
     }
@@ -128,9 +130,20 @@ impl Proxy {
         self.port
     }
 
+    /// SOCKS5 监听端口（注入 `ALL_PROXY` 用）。
+    pub fn socks_port(&self) -> Option<u16> {
+        self.socks_port
+    }
+
     /// 注入沙盒环境的代理地址。
     pub fn proxy_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// 注入沙盒环境的 SOCKS5 地址（`socks5h`：域名解析也交给代理解，保证解析结果同样被校验）。
+    pub fn socks_url(&self) -> Option<String> {
+        self.socks_port
+            .map(|socks_port| format!("socks5h://127.0.0.1:{socks_port}"))
     }
 
     /// 本次会话已批准的目标（诊断用）。
@@ -159,6 +172,37 @@ impl Drop for Proxy {
     }
 }
 
+/// 后台接受循环：每个连接一个线程，交给 `handler`。
+fn spawn_acceptor<F>(listener: TcpListener, shared: Arc<Shared>, handler: F)
+where
+    F: Fn(&Shared, TcpStream) -> std::io::Result<()> + Send + Sync + 'static,
+{
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if shared.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match incoming {
+                Ok(stream) => {
+                    let shared = Arc::clone(&shared);
+                    let handler = Arc::clone(&handler);
+                    std::thread::spawn(move || {
+                        if let Err(error) = handler(&shared, stream) {
+                            if error.kind() != ErrorKind::UnexpectedEof
+                                && error.kind() != ErrorKind::ConnectionReset
+                            {
+                                shared.note_refusal("代理处理失败", &error.to_string());
+                            }
+                        }
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
 /// 后台线程共享的状态。
 struct Shared {
     sandbox: Arc<Sandbox>,
@@ -179,16 +223,18 @@ impl Shared {
         }
     }
 
-    /// 判定一个目标能否出网。所有路径都经过这里，规则只有一处。
-    fn decide(&self, host: &str, port: u16, scheme: &'static str) -> Result<(), String> {
+    /// 判定一个目标能否出网，并返回**已校验的**上游地址（连接时直连这些地址，不再按域名重解析）。
+    ///
+    /// 所有路径都经过这里，规则只有一处：策略判定 → 审批 → DNS 解析 → 私网 / rebinding 校验。
+    fn decide(&self, host: &str, port: u16, scheme: &'static str) -> Result<Vec<SocketAddr>, String> {
         let target = format!("{host}:{port}");
         // 代理自己不能被代理：客户端把同一条连接指回来会成环。
         let verdict = self.sandbox.check_target(&target);
         match verdict {
-            Verdict::Allow => Ok(()),
+            Verdict::Allow => {}
             Verdict::Deny(reason) => {
                 self.note_refusal(&target, &reason);
-                Err(reason)
+                return Err(reason);
             }
             Verdict::Ask(reason) => {
                 // 会话内已批准过同一目标，直接放行。
@@ -197,34 +243,49 @@ impl Shared {
                     .lock()
                     .map(|guard| guard.contains(&target))
                     .unwrap_or(false);
-                if remembered {
-                    return Ok(());
-                }
-                match &self.approver {
-                    Some(approver) => {
-                        let request = ApprovalRequest {
-                            host: host.to_string(),
-                            port,
-                            scheme,
-                        };
-                        if approver(&request) {
-                            if let Ok(mut guard) = self.approved.lock() {
-                                guard.insert(target);
+                if !remembered {
+                    match &self.approver {
+                        Some(approver) => {
+                            let request = ApprovalRequest {
+                                host: host.to_string(),
+                                port,
+                                scheme,
+                            };
+                            if approver(&request) {
+                                if let Ok(mut guard) = self.approved.lock() {
+                                    guard.insert(target.clone());
+                                }
+                            } else {
+                                self.note_refusal(&target, "审批被拒绝");
+                                return Err(format!("{reason}（审批被拒绝）"));
                             }
-                            Ok(())
-                        } else {
-                            self.note_refusal(&target, "审批被拒绝");
-                            Err(format!("{reason}（审批被拒绝）"))
                         }
-                    }
-                    // 没有审批通道时 ask 等于拒绝：默认配置不能变成静默放行。
-                    None => {
-                        self.note_refusal(&target, "ask 策略但没有审批通道");
-                        Err(format!("{reason}（无审批通道，按拒绝处理）"))
+                        // 没有审批通道时 ask 等于拒绝：默认配置不能变成静默放行。
+                        None => {
+                            self.note_refusal(&target, "ask 策略但没有审批通道");
+                            return Err(format!("{reason}（无审批通道，按拒绝处理）"));
+                        }
                     }
                 }
             }
         }
+        // 只有策略放行 / 审批通过后才做 DNS 解析：解析动作本身不会先于审批泄漏意图。
+        let addrs = match resolve_target(host, port) {
+            Ok(addrs) => addrs,
+            Err(reason) => {
+                self.note_refusal(&target, &reason);
+                return Err(reason);
+            }
+        };
+        // 解析完再校验一次：私网默认屏蔽 + DNS rebinding 兜底。
+        let resolved = self
+            .sandbox
+            .check_resolved_target(&target, &addrs.iter().map(|addr| addr.ip()).collect::<Vec<_>>());
+        if let Verdict::Deny(reason) = resolved {
+            self.note_refusal(&target, &reason);
+            return Err(reason);
+        }
+        Ok(addrs)
     }
 
     fn handle(&self, mut client: TcpStream) -> std::io::Result<()> {
@@ -244,11 +305,14 @@ impl Shared {
 
         match &request {
             Request::Connect { host, port } => {
-                if let Err(reason) = self.decide(host, *port, "https") {
-                    respond(&mut client, 403, &reason)?;
-                    return Ok(());
-                }
-                let upstream = match TcpStream::connect((host.as_str(), *port)) {
+                let addrs = match self.decide(host, *port, "https") {
+                    Ok(addrs) => addrs,
+                    Err(reason) => {
+                        respond(&mut client, 403, &reason)?;
+                        return Ok(());
+                    }
+                };
+                let upstream = match connect_any(&addrs) {
                     Ok(stream) => stream,
                     Err(error) => {
                         respond(
@@ -274,11 +338,14 @@ impl Shared {
                 port,
                 rest,
             } => {
-                if let Err(reason) = self.decide(host, *port, "http") {
-                    respond(&mut client, 403, &reason)?;
-                    return Ok(());
-                }
-                let mut upstream = match TcpStream::connect((host.as_str(), *port)) {
+                let addrs = match self.decide(host, *port, "http") {
+                    Ok(addrs) => addrs,
+                    Err(reason) => {
+                        respond(&mut client, 403, &reason)?;
+                        return Ok(());
+                    }
+                };
+                let mut upstream = match connect_any(&addrs) {
                     Ok(stream) => stream,
                     Err(error) => {
                         respond(
@@ -302,6 +369,145 @@ impl Shared {
             }
         }
     }
+
+    /// SOCKS5（RFC 1928）入口：只支持无认证 + CONNECT（CMD=0x01）。
+    ///
+    /// 域名解析交给代理做（客户端用 `socks5h` 或 ATYP=DOMAIN），这样私网 / rebinding
+    /// 校验与 HTTP 代理走的是同一条判定路径，客户端本地解析绕过不了。
+    fn handle_socks(&self, mut client: TcpStream) -> std::io::Result<()> {
+        client.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+        client.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+        // 握手：VER NMETHODS METHODS...
+        let mut greeting = [0u8; 2];
+        if client.read_exact(&mut greeting).is_err() || greeting[0] != SOCKS_VERSION {
+            return Ok(());
+        }
+        let mut methods = vec![0u8; greeting[1] as usize];
+        if greeting[1] > 0 && client.read_exact(&mut methods).is_err() {
+            return Ok(());
+        }
+        if !methods.contains(&SOCKS_AUTH_NONE) {
+            let _ = client.write_all(&[SOCKS_VERSION, 0xFF]);
+            return Ok(());
+        }
+        client.write_all(&[SOCKS_VERSION, SOCKS_AUTH_NONE])?;
+        client.flush()?;
+
+        // 请求：VER CMD RSV ATYP DST.ADDR DST.PORT
+        let mut head = [0u8; 4];
+        if client.read_exact(&mut head).is_err() {
+            return Ok(());
+        }
+        if head[0] != SOCKS_VERSION {
+            let _ = socks_reply(&mut client, SOCKS_REP_GENERAL_FAILURE);
+            return Ok(());
+        }
+        let Some((host, port)) = read_socks_address(&mut client, head[3]) else {
+            let _ = socks_reply(&mut client, SOCKS_REP_ADDRESS_NOT_SUPPORTED);
+            return Ok(());
+        };
+        if head[1] != SOCKS_CMD_CONNECT {
+            let _ = socks_reply(&mut client, SOCKS_REP_COMMAND_NOT_SUPPORTED);
+            return Ok(());
+        }
+        let upstream = match self.decide(&host, port, "socks5") {
+            Ok(addrs) => match connect_any(&addrs) {
+                Ok(stream) => stream,
+                Err(_) => {
+                    let _ = socks_reply(&mut client, SOCKS_REP_CONNECTION_REFUSED);
+                    return Ok(());
+                }
+            },
+            // 规则拒绝（策略 / 私网 / 解析失败）统一回 0x02（not allowed by ruleset）。
+            Err(_) => {
+                let _ = socks_reply(&mut client, SOCKS_REP_NOT_ALLOWED);
+                return Ok(());
+            }
+        };
+        upstream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+        upstream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+        socks_reply(&mut client, SOCKS_REP_SUCCEEDED)?;
+        client.flush()?;
+        tunnel(client, upstream);
+        Ok(())
+    }
+}
+
+/// 解析域名 / IP 字面量得到可连接地址。解析失败或空结果都算错误（按拒绝处理）。
+fn resolve_target(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    match (host, port).to_socket_addrs() {
+        Ok(iter) => {
+            let addrs: Vec<SocketAddr> = iter.collect();
+            if addrs.is_empty() {
+                Err(format!("DNS 解析 {host} 无结果，按拒绝处理（防 DNS rebinding）"))
+            } else {
+                Ok(addrs)
+            }
+        }
+        Err(error) => Err(format!(
+            "DNS 解析 {host} 失败：{error}（按拒绝处理，防 DNS rebinding）"
+        )),
+    }
+}
+
+/// 依次尝试连接已校验过的地址（只在 DNS 解析结果内重试，不按域名重新解析）。
+fn connect_any(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    let mut last_error = std::io::Error::new(ErrorKind::NotFound, "没有可连接的地址");
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+const SOCKS_VERSION: u8 = 0x05;
+const SOCKS_AUTH_NONE: u8 = 0x00;
+const SOCKS_CMD_CONNECT: u8 = 0x01;
+const SOCKS_REP_SUCCEEDED: u8 = 0x00;
+const SOCKS_REP_GENERAL_FAILURE: u8 = 0x01;
+const SOCKS_REP_NOT_ALLOWED: u8 = 0x02;
+const SOCKS_REP_CONNECTION_REFUSED: u8 = 0x05;
+const SOCKS_REP_COMMAND_NOT_SUPPORTED: u8 = 0x07;
+const SOCKS_REP_ADDRESS_NOT_SUPPORTED: u8 = 0x08;
+
+/// 读 SOCKS5 请求里的地址与端口（ATYP 已在 `head[3]` 里）。
+fn read_socks_address(client: &mut TcpStream, atyp: u8) -> Option<(String, u16)> {
+    let host = match atyp {
+        0x01 => {
+            let mut octets = [0u8; 4];
+            client.read_exact(&mut octets).ok()?;
+            IpAddr::from(octets).to_string()
+        }
+        0x03 => {
+            let mut length = [0u8; 1];
+            client.read_exact(&mut length).ok()?;
+            if length[0] == 0 {
+                return None;
+            }
+            let mut name = vec![0u8; length[0] as usize];
+            client.read_exact(&mut name).ok()?;
+            String::from_utf8(name).ok()?
+        }
+        0x04 => {
+            let mut octets = [0u8; 16];
+            client.read_exact(&mut octets).ok()?;
+            IpAddr::from(octets).to_string()
+        }
+        _ => return None,
+    };
+    let mut port = [0u8; 2];
+    client.read_exact(&mut port).ok()?;
+    Some((host, u16::from_be_bytes(port)))
+}
+
+/// 回一条 SOCKS5 应答（BND.ADDR 固定 0.0.0.0:0）。
+fn socks_reply(client: &mut TcpStream, code: u8) -> std::io::Result<()> {
+    client.write_all(&[SOCKS_VERSION, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
 }
 
 /// 解析出来的代理请求。
@@ -470,6 +676,168 @@ pub fn is_local_address(address: &SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omnicrawl_config::features::sandbox::{SandboxConfig, SandboxMode};
+
+    fn sandbox_for_proxy(policy: NetPolicy) -> Arc<Sandbox> {
+        let config = SandboxConfig {
+            enabled: true,
+            mode: SandboxMode::Off,
+            net_policy: policy,
+            ..SandboxConfig::default()
+        };
+        Arc::new(Sandbox::new(
+            config,
+            "/work",
+            "/work/.omnicrawl/.agent_tmp",
+        ))
+    }
+
+    #[test]
+    fn http_connect_tunnels_to_loopback_server() {
+        let echo = TcpListener::bind("127.0.0.1:0").expect("应能绑定回环");
+        let echo_port = echo.local_addr().expect("回环地址").port();
+        let echo_thread = std::thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("应能接受连接");
+            let mut buffer = [0u8; 4];
+            stream.read_exact(&mut buffer).expect("应能读到数据");
+            stream.write_all(&buffer).expect("应能回写数据");
+        });
+        let proxy = Proxy::start(sandbox_for_proxy(NetPolicy::Ask), None).expect("代理应能启动");
+        let mut client = TcpStream::connect(("127.0.0.1", proxy.port())).expect("应能连上代理");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("设置超时");
+        write!(
+            client,
+            "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .expect("写 CONNECT");
+        let mut established = [0u8; 39];
+        client
+            .read_exact(&mut established)
+            .expect("应读到 200 响应");
+        assert_eq!(&established[..12], b"HTTP/1.1 200");
+        client.write_all(b"ping").expect("写数据");
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).expect("应读到回显");
+        assert_eq!(&echoed, b"ping");
+        echo_thread.join().expect("echo 线程应正常结束");
+    }
+
+    #[test]
+    fn socks5_connect_tunnels_to_loopback_server() {
+        let echo = TcpListener::bind("127.0.0.1:0").expect("应能绑定回环");
+        let echo_port = echo.local_addr().expect("回环地址").port();
+        let echo_thread = std::thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("应能接受连接");
+            let mut buffer = [0u8; 4];
+            stream.read_exact(&mut buffer).expect("应能读到数据");
+            stream.write_all(&buffer).expect("应能回写数据");
+        });
+        let proxy = Proxy::start(sandbox_for_proxy(NetPolicy::Ask), None).expect("代理应能启动");
+        let socks_port = proxy.socks_port().expect("默认应启用 SOCKS5");
+        let mut client = TcpStream::connect(("127.0.0.1", socks_port)).expect("应能连上代理");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("设置超时");
+        // 握手：无认证。
+        client.write_all(&[SOCKS_VERSION, 1, SOCKS_AUTH_NONE]).expect("握手");
+        let mut auth = [0u8; 2];
+        client.read_exact(&mut auth).expect("读握手应答");
+        assert_eq!(auth, [SOCKS_VERSION, SOCKS_AUTH_NONE]);
+        // CONNECT 127.0.0.1:echo_port（IPv4 ATYP）。
+        let mut request = vec![SOCKS_VERSION, SOCKS_CMD_CONNECT, 0x00, 0x01, 127, 0, 0, 1];
+        request.extend_from_slice(&echo_port.to_be_bytes());
+        client.write_all(&request).expect("写 CONNECT");
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).expect("读 CONNECT 应答");
+        assert_eq!(reply[0], SOCKS_VERSION);
+        assert_eq!(reply[1], SOCKS_REP_SUCCEEDED);
+        client.write_all(b"ping").expect("写数据");
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).expect("应读到回显");
+        assert_eq!(&echoed, b"ping");
+        echo_thread.join().expect("echo 线程应正常结束");
+    }
+
+    #[test]
+    fn socks5_domain_target_is_resolved_by_proxy_and_loopback_is_tunneled() {
+        // ATYP=DOMAIN 的 `localhost` 走代理解析：解析出回环仍放行（回环语义不变）。
+        let echo = TcpListener::bind("127.0.0.1:0").expect("应能绑定回环");
+        let echo_port = echo.local_addr().expect("回环地址").port();
+        let echo_thread = std::thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("应能接受连接");
+            let mut buffer = [0u8; 4];
+            stream.read_exact(&mut buffer).expect("应能读到数据");
+            stream.write_all(&buffer).expect("应能回写数据");
+        });
+        let proxy = Proxy::start(sandbox_for_proxy(NetPolicy::Ask), None).expect("代理应能启动");
+        let mut client =
+            TcpStream::connect(("127.0.0.1", proxy.socks_port().expect("SOCKS5 端口"))).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(&[SOCKS_VERSION, 1, SOCKS_AUTH_NONE]).unwrap();
+        let mut auth = [0u8; 2];
+        client.read_exact(&mut auth).unwrap();
+        let host = b"localhost";
+        let mut request = vec![SOCKS_VERSION, SOCKS_CMD_CONNECT, 0x00, 0x03, host.len() as u8];
+        request.extend_from_slice(host);
+        request.extend_from_slice(&echo_port.to_be_bytes());
+        client.write_all(&request).unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[1], SOCKS_REP_SUCCEEDED, "reply={reply:?}");
+        client.write_all(b"ping").unwrap();
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"ping");
+        echo_thread.join().unwrap();
+    }
+
+    #[test]
+    fn private_targets_are_rejected_by_default_on_both_ports() {
+        let proxy = Proxy::start(sandbox_for_proxy(NetPolicy::Online), None).expect("代理应能启动");
+        // SOCKS5：10.1.2.3 是私网字面量 → 0x02（not allowed by ruleset）。
+        let mut client =
+            TcpStream::connect(("127.0.0.1", proxy.socks_port().expect("SOCKS5 端口"))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(&[SOCKS_VERSION, 1, SOCKS_AUTH_NONE]).unwrap();
+        let mut auth = [0u8; 2];
+        client.read_exact(&mut auth).unwrap();
+        client
+            .write_all(&[SOCKS_VERSION, SOCKS_CMD_CONNECT, 0x00, 0x01, 10, 1, 2, 3, 0, 80])
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[1], SOCKS_REP_NOT_ALLOWED);
+
+        // HTTP CONNECT：403，并在正文里说明如何显式放行。
+        let mut client = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"CONNECT 10.1.2.3:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut text = String::new();
+        client.read_to_string(&mut text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+        assert!(text.contains("allow_private"), "{text}");
+    }
+
+    #[test]
+    fn socks5_can_be_disabled_by_config() {
+        let config = SandboxConfig {
+            enabled: true,
+            mode: SandboxMode::Off,
+            net_socks5: false,
+            ..SandboxConfig::default()
+        };
+        let sandbox = Arc::new(Sandbox::new(config, "/work", "/work/.omnicrawl/.agent_tmp"));
+        let proxy = Proxy::start(sandbox, None).expect("代理应能启动");
+        assert!(proxy.socks_port().is_none());
+    }
 
     #[test]
     fn connect_line_is_parsed_with_default_port() {

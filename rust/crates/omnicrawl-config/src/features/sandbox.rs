@@ -119,17 +119,29 @@ impl Default for SandboxLimits {
 pub struct SandboxConfig {
     pub enabled: bool,
     pub mode: SandboxMode,
-    /// 额外可写路径（相对路径按工作区根）。
+    /// 额外可写路径（相对路径按工作区根；支持 glob）。
     pub writable: Vec<String>,
-    /// 额外可读路径。
+    /// 额外可读路径（同上）。
     pub readable: Vec<String>,
+    /// 显式拒绝（读与写都拒，优先级高于任何放行；支持 glob，相对路径按工作区根）。
+    pub deny: Vec<String>,
+    /// 只读档：工作区默认可读可执行、不可写；`.omnicrawl/.agent_tmp` 与沙盒临时目录仍可写。
+    pub read_only: bool,
     pub net_policy: NetPolicy,
     /// `allowlist` 用的域名；支持 `*.suffix` 后缀匹配。
     pub net_allow: Vec<String>,
     /// 永远拒绝，优先级高于放行。
     pub net_deny: Vec<String>,
+    /// 是否允许访问私网/链路本地/回环（默认 false：非回环目标解析到这些地址一律拒绝，
+    /// 同时挡住 DNS rebinding 把公网域名指回内网）。
+    pub net_allow_private: bool,
+    /// 是否同时启动 SOCKS5 代理（默认 true；`offline` 下不适用）。
+    pub net_socks5: bool,
     pub net_approval_timeout_seconds: u64,
     pub net_log_all: bool,
+    /// Linux 可选加固：seccomp 过滤 `ptrace`/`process_vm_*`、Landlock 信号域（ABI ≥ 6）、
+    /// 隐藏 `/proc` 里其它进程的视图。默认 false。
+    pub harden: bool,
     pub limits: SandboxLimits,
 }
 
@@ -140,11 +152,16 @@ impl Default for SandboxConfig {
             mode: SandboxMode::Off,
             writable: Vec::new(),
             readable: Vec::new(),
+            deny: Vec::new(),
+            read_only: false,
             net_policy: NetPolicy::Ask,
             net_allow: Vec::new(),
             net_deny: Vec::new(),
+            net_allow_private: false,
+            net_socks5: true,
             net_approval_timeout_seconds: 60,
             net_log_all: true,
+            harden: false,
             limits: SandboxLimits::default(),
         }
     }
@@ -170,18 +187,32 @@ impl SandboxConfig {
             return "沙盒：关闭（`[sandbox] enabled = false`）。子进程以宿主身份运行，".to_string()
                 + "仅受审批约束。";
         }
+        let fs_note = if self.read_only {
+            "工作区只读档（工作区可读可执行、不可写；临时目录仍可写）"
+        } else {
+            "工作区可读写"
+        };
+        let deny_note = if self.deny.is_empty() {
+            String::new()
+        } else {
+            format!("；显式拒绝 {} 条", self.deny.len())
+        };
         if self.is_dry_run() {
             return format!(
-                "沙盒：dry-run（`mode = off`）。只判定并记录「本会拦什么」，不真隔离；网络策略 {}。",
-                self.net_policy.as_str()
+                "沙盒：dry-run（`mode = off`）。只判定并记录「本会拦什么」，不真隔离；{}；网络策略 {}{}。",
+                fs_note,
+                self.net_policy.as_str(),
+                deny_note
             );
         }
         match self.mode {
             SandboxMode::AppContainer => format!(
-                "沙盒：appcontainer（真隔离，`bash` 不进工具表，`powershell` 自动启用）。             网络策略 {}，进程上限 {}，内存上限 {}MB。",
+                "沙盒：appcontainer（真隔离，`bash` 不进工具表，`powershell` 自动启用）。             网络策略 {}，{}，进程上限 {}，内存上限 {}MB{}。",
                 self.net_policy.as_str(),
+                fs_note,
                 self.limits.max_processes,
-                self.limits.max_memory_mb
+                self.limits.max_memory_mb,
+                deny_note
             ),
             SandboxMode::Landlock => string_landlock_status(self),
             // `is_dry_run` 已排除 Off，这里只是让 match 穷尽。
@@ -197,11 +228,28 @@ fn string_landlock_status(config: &SandboxConfig) -> String {
     } else {
         "网络为应用层代理级（仅 offline 是内核级）"
     };
+    let fs_note = if config.read_only {
+        "工作区只读档"
+    } else {
+        "工作区可读写"
+    };
+    let harden = if config.harden {
+        "已开启可选加固（seccomp 禁 ptrace/process_vm_*，Landlock 信号域按内核 ABI 生效，/proc 仅暴露自身进程视图）"
+    } else {
+        "同 UID 的沙盒进程仍可向宿主进程发信号、可读 /proc；要堵可在 `[sandbox]` 设 `harden = true`（seccomp + Landlock 信号域），或使用 user namespace 或 root"
+    };
     format!(
-        "沙盒：landlock（真隔离，命令经 `sandbox-exec` 施加文件与网络规则）。网络策略 {}（{}）。\
-         注意：同 UID 的沙盒进程仍可向宿主进程发信号、可读 `/proc`，要堵需 user namespace 或 root。",
+        "沙盒：landlock（真隔离，命令经 `sandbox-exec` 施加文件与网络规则）。{}，网络策略 {}（{}）；{}。\
+         注意：{}。",
+        fs_note,
         config.net_policy.as_str(),
-        offline
+        offline,
+        if config.deny.is_empty() {
+            String::new()
+        } else {
+            format!("显式拒绝 {} 条", config.deny.len())
+        },
+        harden
     )
 }
 
@@ -235,6 +283,10 @@ pub fn load_sandbox_config(
     if let Some(list) = string_list(&fs, "readable", "sandbox.fs.readable")? {
         config.readable = list;
     }
+    if let Some(list) = string_list(&fs, "deny", "sandbox.fs.deny")? {
+        config.deny = list;
+    }
+    config.read_only = flag(&fs, "read_only", "sandbox.fs.read_only", false)?;
 
     let net = nested(&section, "net")?;
     if let Some(value) = text(&net, "policy", "sandbox.net.policy")? {
@@ -254,6 +306,9 @@ pub fn load_sandbox_config(
         config.net_approval_timeout_seconds = value.max(1) as u64;
     }
     config.net_log_all = flag(&net, "log_all", "sandbox.net.log_all", true)?;
+    config.net_allow_private = flag(&net, "allow_private", "sandbox.net.allow_private", false)?;
+    config.net_socks5 = flag(&net, "socks5", "sandbox.net.socks5", true)?;
+    config.harden = flag(&section, "harden", "sandbox.harden", false)?;
 
     let limits = nested(&section, "limits")?;
     if let Some(value) = integer(&limits, "max_processes", "sandbox.limits.max_processes")? {
@@ -319,6 +374,8 @@ pub fn save_sandbox_config(
     let mut fs = nested(&section, "fs")?;
     fs.insert("writable".to_string(), string_array(&config.writable));
     fs.insert("readable".to_string(), string_array(&config.readable));
+    fs.insert("deny".to_string(), string_array(&config.deny));
+    fs.insert("read_only".to_string(), Value::Boolean(config.read_only));
     section.insert("fs".to_string(), Value::Table(fs));
 
     let mut net = nested(&section, "net")?;
@@ -333,7 +390,13 @@ pub fn save_sandbox_config(
         Value::Integer(config.net_approval_timeout_seconds as i64),
     );
     net.insert("log_all".to_string(), Value::Boolean(config.net_log_all));
+    net.insert(
+        "allow_private".to_string(),
+        Value::Boolean(config.net_allow_private),
+    );
+    net.insert("socks5".to_string(), Value::Boolean(config.net_socks5));
     section.insert("net".to_string(), Value::Table(net));
+    section.insert("harden".to_string(), Value::Boolean(config.harden));
 
     let mut limits = nested(&section, "limits")?;
     limits.insert(
@@ -529,6 +592,49 @@ mod tests {
         assert_eq!(config.limits.max_processes, 8);
         assert_eq!(config.limits.max_memory_mb, 2048);
         assert_eq!(config.limits.cpu_rate_percent, 50);
+    }
+
+    #[test]
+    fn read_only_deny_and_hardening_fields_roundtrip() {
+        let (written, config) = save_roundtrip(
+            "[sandbox]\nenabled = true\nmode = \"landlock\"\nharden = true\n\
+             [sandbox.fs]\nread_only = true\ndeny = [\"**/*.env\", \"secrets/**\"]\n\
+             [sandbox.net]\nallow_private = true\nsocks5 = false\n",
+            |config| {
+                config.deny.push("~/.ssh".to_string());
+            },
+        );
+        assert!(config.read_only, "只读档应读回");
+        assert!(config.harden, "可选加固应读回");
+        assert!(config.net_allow_private, "allow_private 应读回");
+        assert!(!config.net_socks5, "socks5 应读回");
+        assert_eq!(
+            config.deny,
+            vec!["**/*.env".to_string(), "secrets/**".to_string(), "~/.ssh".to_string()]
+        );
+        assert!(written.contains("read_only = true"), "{written}");
+        assert!(written.contains("allow_private = true"), "{written}");
+        assert!(written.contains("harden = true"), "{written}");
+        // 默认值：只读档关、私网屏蔽开、SOCKS5 开、加固关。
+        let config = load_from("").expect("空配置可用");
+        assert!(!config.read_only);
+        assert!(!config.net_allow_private);
+        assert!(config.net_socks5);
+        assert!(!config.harden);
+        assert!(config.deny.is_empty());
+    }
+
+    #[test]
+    fn landlock_status_mentions_read_only_deny_and_harden() {
+        let config = load_from(
+            "[sandbox]\nenabled = true\nmode = \"landlock\"\nharden = true\n\
+             [sandbox.fs]\nread_only = true\ndeny = [\"**/*.env\"]\n",
+        )
+        .expect("应可读");
+        let line = config.status_line();
+        assert!(line.contains("只读档"), "{line}");
+        assert!(line.contains("显式拒绝 1 条"), "{line}");
+        assert!(line.contains("seccomp"), "{line}");
     }
 
     #[test]

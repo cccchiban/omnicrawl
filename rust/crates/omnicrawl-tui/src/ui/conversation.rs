@@ -237,6 +237,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     apply_link_overlays(frame.buffer_mut(), text, &window_links);
     // 欢迎页徽标的三段跳转：渲染时把各段的屏幕矩形登记给鼠标命中（面板不画徽标时清空）。
     state.set_welcome_badge_areas(welcome_badge_areas(state, text, total, start));
+    let wordmark = welcome_geometry(state, text, total, start).wordmark;
+    state.logo.paint_light(frame.buffer_mut(), wordmark);
     // 图片必须画在文本之后：占位行是空白格，先铺白再把图片写进同一批格子。
     for block in blocks {
         render_image_block(frame, text, state, &block);
@@ -959,16 +961,16 @@ struct RuntimeStatusLine {
     esc: Option<(u16, u16)>,
 }
 
-/// 欢迎块的行数：下移留白 + 块字 + 徽标。
+/// 欢迎块的行数：下移留白 + 点阵字标 + 徽标。
 fn welcome_block_len(state: &AppState) -> usize {
-    LOGO_OFFSET_ROWS + state.logo.text().split_lines().len()
+    LOGO_OFFSET_ROWS + welcome_logo::WELCOME_LOGO_LINES.len() + 2 * usize::from(state.logo.subtitle().is_some())
 }
 
 /// 欢迎字标/徽标在屏幕上的实际行带（启动转场逐格遮罩用，与正常渲染同源）。
 pub(crate) struct WelcomeScreenGeometry {
-    /// 8 行块字的屏幕区域（只包含当前窗口里可见的行），逐列从左到右显露。
+    /// 6 行 Braille 点阵字标的屏幕区域（只包含当前窗口里可见的行）。
     pub wordmark: Option<Rect>,
-    /// 块字下方会话徽标所在的行，完成字标后再淡入。
+    /// 字标下方会话徽标所在的行，点阵聚合完成后再淡入。
     pub badge: Option<Rect>,
 }
 
@@ -986,6 +988,10 @@ pub(crate) fn welcome_screen_geometry(
     }
     let total = display_line_count(state, text.width);
     let (start, _) = window_range(total, usize::from(text.height), state.scroll_from_bottom);
+    welcome_geometry(state, text, total, start)
+}
+
+fn welcome_geometry(state: &AppState, text: Rect, total: usize, start: usize) -> WelcomeScreenGeometry {
     let visible_row = |line_index: usize| -> Option<u16> {
         if line_index >= total || line_index < start {
             return None;
@@ -993,13 +999,14 @@ pub(crate) fn welcome_screen_geometry(
         let row = line_index - start;
         (row < usize::from(text.height)).then(|| text.y + row as u16)
     };
-    let wordmark_first = LOGO_OFFSET_ROWS;
-    let wordmark_end = LOGO_OFFSET_ROWS + welcome_logo::WELCOME_LOGO_LINES.len();
+    let mark = welcome_logo::Wordmark::fitting(text.width);
+    let wordmark_first = LOGO_OFFSET_ROWS + mark.top();
+    let wordmark_end = wordmark_first + mark.lines.len();
     let visible_first = wordmark_first.max(start);
     let visible_end = wordmark_end.min(start + usize::from(text.height));
-    // 块字按最宽一行在文本区居中（与 centered_line 同一算法）；遮罩只覆盖
-    // 实际字形包络列，避免把两侧空白算进「从左到右」的进度。
-    let full_width = welcome_logo::welcome_logo_width();
+    // 点阵字标按最宽一行在文本区居中（与 centered_line 同一算法）；遮罩只覆盖
+    // 实际字形包络列，避免把两侧空白算进范围。
+    let full_width = usize::from(mark.width);
     let content_left = usize::from(text.width).saturating_sub(full_width) / 2;
     let content_width = full_width.min(usize::from(text.width)) as u16;
     let wordmark = (visible_end > visible_first && content_width > 0).then(|| Rect {
@@ -1024,25 +1031,23 @@ pub(crate) fn welcome_screen_geometry(
 /// 对映 CSS `#welcome-logo { position: absolute; offset: 0 4; padding: 0 2;
 /// content-align: center top; text-wrap: nowrap }`。
 ///
-/// 垂直下移 [`LOGO_OFFSET_ROWS`] 行、水平居中；块字比多数窗口宽，这里不折行：
-/// 超出部分按 ratatui 的默认行为裁掉，避免把块字拆成两段错位。
+/// 窄屏选用较小字形，保留相同行数以固定徽标和会话正文的位置。
 fn welcome_logo_lines(state: &AppState, width: u16) -> Vec<DisplayLine> {
-    let width = width as usize;
-    let mut lines: Vec<DisplayLine> = (0..LOGO_OFFSET_ROWS)
+    let mark = welcome_logo::Wordmark::fitting(width);
+    let width = usize::from(width);
+    let mut lines: Vec<DisplayLine> = (0..LOGO_OFFSET_ROWS + welcome_logo::WELCOME_LOGO_LINES.len())
         .map(|_| DisplayLine::plain(Line::raw("")))
         .collect();
-    let rendered = state.logo.text().split_lines();
-    let last = rendered.len().saturating_sub(1);
-    for (index, line) in rendered.iter().enumerate() {
-        // 徽标是最后一行：鼠标停在某一小段时只把那段描成淡黄色（块字与标签不动）。
-        let line = match (
-            index == last,
-            state.welcome_badge_hover(),
-            state.logo.subtitle(),
-        ) {
-            (true, Some(segment), Some(badge)) => highlight_badge_segment(line, badge, segment),
-            _ => line.clone(),
+    for row in 0..mark.lines.len() {
+        lines[LOGO_OFFSET_ROWS + mark.top() + row] =
+            DisplayLine::plain(centered_line(&mark.styled_row(row), width));
+    }
+    if let Some(badge) = state.logo.subtitle() {
+        let line = match state.welcome_badge_hover() {
+            Some(segment) => highlight_badge_segment(badge, segment),
+            None => badge.clone(),
         };
+        lines.push(DisplayLine::plain(Line::raw("")));
         lines.push(DisplayLine::plain(centered_line(&line, width)));
     }
     lines
@@ -1051,8 +1056,8 @@ fn welcome_logo_lines(state: &AppState, width: u16) -> Vec<DisplayLine> {
 /// 把徽标的第 `index` 段描成淡黄色（悬停态）。
 ///
 /// 按**字符区间**重铺样式；启动转场只遮罩不改字形，同一个区间始终对得上。
-fn highlight_badge_segment(line: &StyledText, badge: &StyledText, index: usize) -> StyledText {
-    let Some(segment) = welcome_logo::badge_segments(badge).get(index).copied() else {
+fn highlight_badge_segment(line: &StyledText, index: usize) -> StyledText {
+    let Some(segment) = welcome_logo::badge_segments(line).get(index).copied() else {
         return line.clone();
     };
     let plain: Vec<char> = line.plain().chars().collect();
@@ -1092,11 +1097,7 @@ fn welcome_badge_areas(
     if index < start || index - start >= usize::from(text.height) {
         return areas;
     }
-    let rendered = state.logo.text().split_lines();
-    let Some(line) = rendered.last() else {
-        return areas;
-    };
-    let left = usize::from(text.width).saturating_sub(line.display_width()) / 2;
+    let left = usize::from(text.width).saturating_sub(badge.display_width()) / 2;
     let plain: Vec<char> = badge.plain().chars().collect();
     let column = |position: usize| -> usize {
         let prefix: String = plain[..position.min(plain.len())].iter().collect();
@@ -3362,45 +3363,68 @@ mod tests {
     }
 
     #[test]
+    fn wordmark_fits_without_moving_the_badge_or_lighting_history() {
+        let mut state = AppState::new("demo".into(), "m".into(), ApprovalMode::Manual);
+        state.logo.set_subtitle(welcome_logo::session_badge_text("m", "high", "manual", 0));
+        for (width, expected) in [(1, 1), (8, 2), (9, 9), (35, 9), (36, 36), (47, 36), (48, 48), (71, 48), (72, 72), (110, 72)] {
+            let mark = welcome_logo::Wordmark::fitting(width);
+            assert_eq!(mark.width, expected);
+            let lines = plain(&display_lines(&state, width));
+            assert!(lines[11].contains("THINKING"));
+            let start = LOGO_OFFSET_ROWS + mark.top();
+            for (row, source) in mark.lines.iter().enumerate() {
+                let line = &lines[start + row];
+                assert_eq!(line.trim(), source.trim());
+                assert!(display_width(line) <= usize::from(width));
+            }
+        }
+        let text = Rect::new(3, 2, 97, 12);
+        let clipped = welcome_geometry(&state, text, 32, LOGO_OFFSET_ROWS + 3);
+        assert_eq!(clipped.wordmark, Some(Rect::new(15, 2, 72, 3)));
+        assert_eq!(welcome_geometry(&state, text, 32, 10).wordmark, None);
+    }
+
+    #[test]
     fn empty_conversation_shows_welcome_logo_only() {
         let mut state = AppState::new("demo".to_string(), "m".to_string(), ApprovalMode::Manual);
+        let rows = welcome_logo::WELCOME_LOGO_LINES.len();
         let rendered = plain(&display_lines(&state, 40));
         assert_eq!(
             rendered.len(),
-            LOGO_OFFSET_ROWS + 8,
-            "空会话首屏是下移四行的 8 行块字：{rendered:?}"
+            LOGO_OFFSET_ROWS + rows,
+            "空会话首屏是下移四行的 Braille 点阵字标：{rendered:?}"
         );
         assert!(
             rendered[..LOGO_OFFSET_ROWS].iter().all(String::is_empty),
             "Logo 上方是空白行（对映 offset: 0 4）：{rendered:?}"
         );
-        // 水平居中：块字行首有居中留白（对映 `content-align: center`）。
-        assert!(
-            rendered[LOGO_OFFSET_ROWS + 2]
-                .trim_start()
-                .starts_with("██████"),
-            "{:?}",
-            rendered[LOGO_OFFSET_ROWS + 2]
+        let mark = welcome_logo::Wordmark::fitting(40);
+        let first = LOGO_OFFSET_ROWS + mark.top();
+        assert_eq!(rendered[first].trim(), mark.lines[0].trim());
+        // 水平居中：宽终端下点阵行首有居中留白（对映 `content-align: center`）。
+        let centered = plain(&display_lines(&state, 100));
+        let expected_prefix = format!(
+            "{}{}",
+            " ".repeat((100 - welcome_logo::welcome_logo_width()) / 2),
+            welcome_logo::WELCOME_LOGO_LINES[0]
         );
         assert!(
-            rendered[LOGO_OFFSET_ROWS + 2].starts_with(' '),
+            centered[LOGO_OFFSET_ROWS].starts_with(&expected_prefix),
             "Logo 应居中而非贴左边：{:?}",
-            rendered[LOGO_OFFSET_ROWS + 2]
+            centered[LOGO_OFFSET_ROWS]
         );
 
         // 系统提示（`/new` 的回执就是这一种）不算对话内容：Logo 留在原处，提示排在它后面。
         state.notice("已新开会话。".to_string());
         let with_notice = plain(&display_lines(&state, 40));
         assert!(
-            with_notice[LOGO_OFFSET_ROWS + 2]
-                .trim_start()
-                .starts_with("██████"),
+            with_notice[first] == rendered[first],
             "一条提示不该把欢迎 Logo 顶掉（`/new` 之后只剩空白即此）：{with_notice:?}"
         );
         assert!(
             with_notice
                 .iter()
-                .skip(LOGO_OFFSET_ROWS + 8)
+                .skip(LOGO_OFFSET_ROWS + rows)
                 .any(|line| line.trim_start().starts_with("· 已新开会话")),
             "提示行要接在 Logo 之后，不能连回执一起丢掉：{with_notice:?}"
         );
@@ -3413,9 +3437,7 @@ mod tests {
             .push(Record::User(crate::state::UserRecord::text_only("你好")));
         let with_record = plain(&display_lines(&state, 40));
         assert!(
-            with_record[LOGO_OFFSET_ROWS + 2]
-                .trim_start()
-                .starts_with("██████"),
+            with_record[first] == rendered[first],
             "发消息后 Logo 应留在会话最上方：{with_record:?}"
         );
         assert_eq!(
@@ -3426,14 +3448,14 @@ mod tests {
         assert!(
             with_record
                 .iter()
-                .skip(LOGO_OFFSET_ROWS + 8)
+                .skip(LOGO_OFFSET_ROWS + rows)
                 .any(|line| line.contains("你好")),
             "用户消息应出现在 Logo 与模型信息下方：{with_record:?}"
         );
         state.records.clear();
         assert_eq!(
             plain(&display_lines(&state, 40)).len(),
-            LOGO_OFFSET_ROWS + 8
+            LOGO_OFFSET_ROWS + rows
         );
     }
 
@@ -4467,7 +4489,7 @@ mod tests {
         assert!(
             top.lines
                 .iter()
-                .any(|line| text_of(&line.line).contains("██████")),
+                .any(|line| text_of(&line.line).contains(welcome_logo::Wordmark::fitting(60).lines[1])),
             "显示流最上面是欢迎 Logo"
         );
         let total = display_line_count(&state, 60);
@@ -4959,7 +4981,7 @@ mod tests {
         assert!(
             top.lines
                 .iter()
-                .any(|line| text_of(&line.line).contains("██████")),
+                .any(|line| text_of(&line.line).contains(welcome_logo::WELCOME_LOGO_LINES[2])),
             "滚到顶先是欢迎块（可上滑回看）"
         );
         let earliest = visible_window(&state, 80, 12, window.total - 12 - welcome);
@@ -5074,7 +5096,7 @@ mod tests {
         assert!(
             top.lines
                 .iter()
-                .any(|line| text_of(&line.line).contains("██████")),
+                .any(|line| text_of(&line.line).contains(welcome_logo::WELCOME_LOGO_LINES[2])),
             "滚到顶先看到欢迎块"
         );
         let earliest = visible_window(&state, 80, 12, window.total - 12 - welcome);
@@ -5211,3 +5233,4 @@ mod scrollbar_tests {
         assert_eq!(layout.drag_scroll(layout.thumb_row(mid), mid, 9), 0);
     }
 }
+

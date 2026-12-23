@@ -1,4 +1,4 @@
-//! 整页视图：会话列表、设置（九栏）、子代理与后台任务。
+//! 整页视图：会话列表、设置（十栏）、子代理与后台任务。
 //!
 //! 与 `ui` 的分工：`ui` 画对话那条主链路，这里画侧栏切出来的三个整页。
 //! 同样只读数据、只回动作，不碰后端。
@@ -34,7 +34,7 @@ pub enum SessionsAction {
 
 /// 设置页的分栏。
 ///
-/// 前九栏是拼装好的东西（运行期、模型、工具开关、提示词、MCP、Skills、项目、诊断、子代理）；
+/// 前十栏是拼装好的东西（运行期、模型、工具开关、子代理、提示词、MCP、CLI 设置、Skills、项目、诊断）；
 /// 后面用 `Config(段名)` 覆盖 TUI 那 24 页里所有的纯配置页——每一栏就是把
 /// `config.toml` 的一个段逐键铺开。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +44,7 @@ pub enum SettingsTab {
     Tools,
     Prompt,
     Mcp,
+    Clis,
     Skills,
     Projects,
     Diagnostics,
@@ -55,13 +56,14 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const BASE: [SettingsTab; 9] = [
+    pub const BASE: [SettingsTab; 10] = [
         SettingsTab::Runtime,
         SettingsTab::Models,
         SettingsTab::Tools,
         SettingsTab::Agents,
         SettingsTab::Prompt,
         SettingsTab::Mcp,
+        SettingsTab::Clis,
         SettingsTab::Skills,
         SettingsTab::Projects,
         SettingsTab::Diagnostics,
@@ -75,6 +77,7 @@ impl SettingsTab {
             SettingsTab::Agents => "子代理".to_string(),
             SettingsTab::Prompt => "提示词".to_string(),
             SettingsTab::Mcp => "MCP".to_string(),
+            SettingsTab::Clis => "CLI 设置".to_string(),
             SettingsTab::Skills => "Skills".to_string(),
             SettingsTab::Projects => "项目".to_string(),
             SettingsTab::Diagnostics => "诊断".to_string(),
@@ -95,6 +98,7 @@ impl SettingsTab {
             SettingsTab::Tools => "tools".to_string(),
             SettingsTab::Prompt => "prompt".to_string(),
             SettingsTab::Mcp => "mcp".to_string(),
+            SettingsTab::Clis => "clis".to_string(),
             SettingsTab::Skills => "skills".to_string(),
             SettingsTab::Projects => "projects".to_string(),
             SettingsTab::Diagnostics => "diagnostics".to_string(),
@@ -136,6 +140,10 @@ pub struct SettingsData<'a> {
     pub diagnostics: &'a str,
     pub models: &'a ModelList,
     pub skills: &'a [(String, String)],
+    /// CLI 注册表：(名称, 介绍)。
+    pub clis: &'a [(String, String)],
+    /// CLI 设置栏：已经点过一次「删」、等第二次确认的那一条。
+    pub cli_pending: Option<&'a str>,
     pub projects: &'a [(String, String, bool)],
     pub tool_switches: &'a [(String, bool)],
     /// `[tools]` 读不出来的原因（空串表示没问题）。
@@ -227,6 +235,10 @@ pub enum SettingsAction {
     },
     /// 保存提示词附加段。
     SavePrompt,
+    /// CLI 设置栏：第一次点删除，进入待确认态。
+    CliArmDelete(String),
+    /// CLI 设置栏：第二次点删除，真正删掉这条登记。
+    CliDelete(String),
     /// 提示词页：重读一遍装配好的 system prompt（切模式、改附加段之后用）。
     ReloadPrompt,
     /// 提示词管理：按当前搜索词重查历史提问。
@@ -569,7 +581,7 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
             }
         });
 
-        // 三组选择各用一件 cpui 组件：八栏与六份对象清单是页签（`Tabs`，选中底纹会滑
+        // 三组选择各用一件 cpui 组件：十栏与六份对象清单是页签（`Tabs`，选中底纹会滑
         // 过去、左右键可切），25 个配置段是下拉（`Combobox`，能打字筛）。原先这里是
         // 39 个 `button().primary()` 铺成四行，既是「按钮墙」，选中态也靠底色自己蹭。
         let mut picked = data.tab;
@@ -867,6 +879,41 @@ pub fn settings(ui: &mut Ui<'_>, data: &mut SettingsData<'_>) -> SettingsAction 
                     ui.empty("还没有读到 MCP 状态").icon(IconName::PanelRight);
                 }
                 text_box(ui, data.mcp, 380.0);
+            }
+            SettingsTab::Clis => {
+                ui.text(format_args!("已登记 {} 个 CLI", data.clis.len()))
+                    .text_sm()
+                    .muted();
+                ui.text("CLI 注册表保存在 ~/.OmniCrawl/cli_registry.toml；模型使用 CLI 后可通过 config_edit 登记，登记表随 Skill 列表一起发给 Agent。")
+                    .text_sm()
+                    .muted();
+                if data.clis.is_empty() {
+                    ui.empty("还没有登记 CLI").icon(IconName::Sparkle);
+                }
+                for (name, detail) in data.clis {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        ui.text(name.as_str()).text_sm().font_bold();
+                        ui.spacer();
+                        let armed = data.cli_pending == Some(name.as_str());
+                        if ui
+                            .button(if armed { "确认删除" } else { "删除" })
+                            .small()
+                            .clicked()
+                        {
+                            action = if armed {
+                                SettingsAction::CliDelete(name.clone())
+                            } else {
+                                SettingsAction::CliArmDelete(name.clone())
+                            };
+                        }
+                    });
+                    if detail.is_empty() {
+                        ui.text("（暂无介绍）").text_sm().muted();
+                    } else {
+                        ui.text(detail.as_str()).text_sm().muted();
+                    }
+                    ui.separator();
+                }
             }
             SettingsTab::Skills => {
                 ui.text(format_args!("已装载 {} 个 Skill", data.skills.len()))

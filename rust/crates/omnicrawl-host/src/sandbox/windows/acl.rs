@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
-    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, DENY_ACCESS,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     GetAce, InitializeSecurityDescriptor, MakeSelfRelativeSD, SetFileSecurityW,
@@ -59,6 +59,32 @@ pub(super) fn apply_grant(
     edit_ace(path, sid, access, inherit, GRANT_ACCESS)
 }
 
+/// 给 `path` 加一条针对容器 SID 的**显式拒绝** ACE（`[sandbox.fs] deny`）。
+///
+/// Windows 访问检查里拒绝 ACE 优先于允许 ACE，所以它压得过继承下来的工作区全控授权：
+/// 不需要先把允许 ACE 删掉。目录用可继承拒绝 ACE，把整棵子树一起封住。
+pub(super) fn deny(
+    path: &Path,
+    sid: *mut c_void,
+    access: u32,
+    inherit: bool,
+) -> Result<(), String> {
+    if crate::sandbox::elevation::is_elevated() {
+        return apply_deny(path, sid, access, inherit);
+    }
+    crate::sandbox::elevation::request_deny(&format_sid(sid), path, access, inherit)
+}
+
+/// 实际写拒绝 ACE：只在当前进程已是管理员令牌（或由提权辅助进程调用）时使用。
+pub(super) fn apply_deny(
+    path: &Path,
+    sid: *mut c_void,
+    access: u32,
+    inherit: bool,
+) -> Result<(), String> {
+    edit_ace(path, sid, access, inherit, DENY_ACCESS)
+}
+
 /// 容器身份对 `path` 是否已具备 `access` 所需的权限（不写任何东西）。
 ///
 /// **不能用 `GetEffectiveRightsFromAclW`**：它对 AppContainer 的 package SID 会给出
@@ -90,7 +116,7 @@ pub(super) fn has_access(path: &Path, sid: *mut c_void, access: u32) -> bool {
         let allowed = unsafe { std::ptr::read_unaligned((ace as *const u8).add(4) as *const u32) };
         let ace_sid = unsafe { (ace as *const u8).add(8) as *mut c_void };
         // SAFETY: ace_sid 指向 ACE 内嵌的 SID；与容器 SID 比较是纯读取。
-        if unsafe { equal_sid_in_ace(ace_sid, sid) } {
+        if equal_sid_in_ace(ace_sid, sid) {
             rights |= allowed;
         }
     }

@@ -678,15 +678,6 @@ impl TurnRunner {
         }
     }
 
-    /// 会话标识：`session` 块里的会话 id；空串表示由内核新建，此时不作为 Hook 的会话键。
-    fn session_id(&self) -> Option<String> {
-        self.options
-            .session
-            .as_ref()
-            .filter(|session| !session.session_id.trim().is_empty())
-            .map(|session| session.session_id.clone())
-    }
-
     /// 在 user 尾部拼上 Skill 建议；开关没开或没有命中时原文照发。
     ///
     /// 指定渠道直接选择 Skill，跟随主模型时使用关键词做本地检索。

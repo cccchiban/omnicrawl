@@ -2758,6 +2758,47 @@ mod history_tests {
         assert_eq!(composer.text(), "第二条补充");
     }
 
+    /// 跨会话种子按旧 → 新排列：上键先翻最近一条，再连续翻更早的会话。
+    #[test]
+    fn seeded_history_chains_older_sessions_before_current_entries() {
+        let mut composer = Composer::default();
+        composer.seed_history(
+            ["上一会话第一问", "上一会话第二问", "上一会话第二问", "", "更早会话"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        assert_eq!(composer.history.len(), 3, "空串与相邻重复不入列");
+        composer.history_record("本会话提问");
+
+        assert!(composer.navigate_history(-1));
+        assert_eq!(composer.text(), "本会话提问", "先看到最新一条");
+        assert!(composer.navigate_history(-1));
+        assert_eq!(composer.text(), "更早会话", "继续向上要能跨到更早的会话");
+        assert!(composer.navigate_history(-1));
+        assert_eq!(composer.text(), "上一会话第二问");
+        assert!(composer.navigate_history(-1));
+        assert_eq!(composer.text(), "上一会话第一问");
+    }
+
+    /// 种子同样受条数上限约束，只保留时间线上最新的那一段。
+    #[test]
+    fn seeded_history_keeps_the_newest_entries_within_the_cap() {
+        let mut composer = Composer::default();
+        composer.seed_history(
+            (0..COMPOSER_HISTORY_LIMIT + 30).map(|index| format!("历史 {index}")),
+        );
+        assert_eq!(composer.history.len(), COMPOSER_HISTORY_LIMIT);
+        assert_eq!(
+            composer.history.first().map(String::as_str),
+            Some("历史 30")
+        );
+        let newest = format!("历史 {}", COMPOSER_HISTORY_LIMIT + 29);
+        assert_eq!(
+            composer.history.last().map(String::as_str),
+            Some(newest.as_str())
+        );
+    }
+
     #[test]
     fn browsing_does_not_leave_the_command_menu_open() {
         let mut composer = Composer::default();
@@ -2811,6 +2852,69 @@ mod streaming_tests {
             partial_arguments("not json"),
             serde_json::Value::Object(serde_json::Map::new())
         );
+    }
+
+    #[test]
+    fn partial_arguments_keeps_fields_when_a_chunk_splits_an_escape() {
+        // 分片正好切在 `\` 与 `n` 之间：补引号时要先摘掉挂着的反斜杠，
+        // 不能退回「最后一个完整字段」把 content 整段丢掉。
+        let split_newline = "{\"path\": \"a.py\", \"mode\": \"rewrite\", \"content\": \"第一\\";
+        let value = partial_arguments(split_newline);
+        assert_eq!(value["path"], json!("a.py"));
+        assert_eq!(value["mode"], json!("rewrite"));
+        assert_eq!(value["content"], json!("第一"));
+        // 切在 `\u` 与十六进制之间。
+        let split_unicode = "{\"path\": \"a.py\", \"content\": \"中\\u4e";
+        assert_eq!(partial_arguments(split_unicode)["content"], json!("中"));
+        // 切在代理对的半个转义上：孤立代理项 serde_json 不接受，摘掉后前面的内容仍要在。
+        let split_surrogate = "{\"path\": \"a.py\", \"content\": \"x\\ud83d";
+        assert_eq!(partial_arguments(split_surrogate)["content"], json!("x"));
+        // 已经成对的代理项不受影响。
+        let paired = "{\"path\": \"a.py\", \"content\": \"x\\ud83d\\ude00";
+        assert_eq!(partial_arguments(paired)["content"], json!("x\u{1f600}"));
+        // 完整转义的反斜杠（偶数个）原样保留成内容里的一个反斜杠。
+        let escaped = "{\"path\": \"a.py\", \"content\": \"a\\\\";
+        assert_eq!(partial_arguments(escaped)["content"], json!("a\\"));
+    }
+
+    #[test]
+    fn partial_arguments_content_grows_monotonically_across_every_chunk_boundary() {
+        // 任意切片位置都模拟一次 `ToolCallArguments` 到达：content 一旦出现，
+        // 后面每一片都必须还是完整内容的前缀，不能中途塌回空/缺失（界面抽搐的根因）。
+        let full = r#"{"path":"src/a.rs","mode":"rewrite","content":"fn main() {\n    let s = \"引号\";\n    let e = \"😀\";\n}\n"}"#;
+        let expected: String = serde_json::from_str::<serde_json::Value>(full).unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut previous: Option<String> = None;
+        let mut cuts: Vec<usize> = full.char_indices().map(|(index, _)| index).collect();
+        cuts.push(full.len());
+        for cut in cuts {
+            let value = partial_arguments(&full[..cut]);
+            if let Some(path) = value["path"].as_str() {
+                assert!(
+                    "src/a.rs".starts_with(path),
+                    "cut={cut} path 字段必须是完整路径的前缀: {path:?}"
+                );
+            }
+            let content = value["content"].as_str().map(str::to_string);
+            if let Some(content) = &content {
+                assert!(
+                    expected.starts_with(content),
+                    "cut={cut} 解析出的内容必须是完整内容的前缀: {content:?}"
+                );
+                if let Some(previous) = &previous {
+                    assert!(
+                        content.starts_with(previous.as_str()),
+                        "cut={cut} 内容回退了: {previous:?} → {content:?}"
+                    );
+                }
+            } else {
+                assert!(previous.is_none(), "cut={cut} content 字段已出现却再次消失");
+            }
+            previous = content;
+        }
+        assert_eq!(previous.as_deref(), Some(expected.as_str()));
     }
 
     #[test]

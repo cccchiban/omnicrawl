@@ -45,6 +45,7 @@ impl SettingsState {
             | Pane::Memory
             | Pane::Worklog
             | Pane::Background
+            | Pane::Clis
             | Pane::Pending => None,
         }
     }

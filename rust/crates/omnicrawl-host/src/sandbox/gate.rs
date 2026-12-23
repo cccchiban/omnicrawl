@@ -132,16 +132,20 @@ fn platform_plan(gate: &IsolationGate, mode: SandboxMode) -> Result<Plan, String
     // `offline` 承诺的是内核级断网；内核管不了网络时必须拒绝，不能口头保证。
     capability.check_network_policy(gate.sandbox.config().net_policy)?;
 
+    // 可选加固（`harden = true`）由 launcher 按 ABI 落地：seccomp 过滤总是可用，
+    // Landlock 信号域要 ABI ≥ 6，低内核自动退化并在诊断里如实说明。
+
     // Linux 侧在网络上的分工（设计文档 §7.2）：端口规则只留代理这一扇门，
     // 域名判定全在代理里。因此 `offline` 不必起代理（它连代理端口都不放行），
     // 其余三档必须有代理——没有代理就等于断网，这正是失败方向为关闭。
     let proxy = match gate.sandbox.config().net_policy {
         omnicrawl_config::features::sandbox::NetPolicy::Offline => None,
-        _ => match gate.sandbox.ensure_network(None) {
-            super::NetStatus::Proxy(port) => Some(port),
-            // 拉不起来就当作断网：策略里不放行任何端口，命令照跑但出不去。
-            _ => None,
-        },
+        _ => {
+            gate.sandbox.ensure_network(None);
+            gate.sandbox
+                .network_ports()
+                .map(|(http, socks)| super::linux::policy::ProxyPort { http, socks })
+        }
     };
 
     let isolation = super::linux::Isolation::prepare(

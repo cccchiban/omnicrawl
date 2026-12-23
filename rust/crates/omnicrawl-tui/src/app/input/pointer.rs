@@ -7,6 +7,17 @@ impl App {
         let interactive = self.state.waiting().is_none();
         // 按住 Shift 的拖选留给终端自己做（Windows Terminal 支持），否则会与应用抢选择。
         let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        let ripple = mouse.kind == MouseEventKind::Down(MouseButton::Left);
+        if !shift
+            && (mouse.kind == MouseEventKind::Moved || (ripple && interactive))
+            && self.state.logo.illuminate(
+                Position::new(mouse.column, mouse.row),
+                ripple,
+                Instant::now(),
+            )
+        {
+            self.state.touch_conversation_view();
+        }
         // 点输入区边框上的 `[ ESC ]` 等同于按键盘 Esc（取消回合）——不受「等审批」限制。
         let on_esc = self
             .state
@@ -466,16 +477,23 @@ impl App {
                 if self
                     .settings
                     .as_ref()
-                    .is_some_and(|settings| settings.suggestion_detail_open()) =>
+                    .is_some_and(|settings| {
+                        settings.suggestion_detail_open() || settings.cli_detail_open()
+                    }) =>
             {
                 let Some(settings) = self.settings.as_mut() else {
                     return;
                 };
-                settings.scroll_suggestion_detail(if mouse.kind == MouseEventKind::ScrollUp {
+                let delta = if mouse.kind == MouseEventKind::ScrollUp {
                     -1
                 } else {
                     1
-                });
+                };
+                if settings.suggestion_detail_open() {
+                    settings.scroll_suggestion_detail(delta);
+                } else {
+                    settings.scroll_clis_detail(delta);
+                }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let delta = if mouse.kind == MouseEventKind::ScrollUp {

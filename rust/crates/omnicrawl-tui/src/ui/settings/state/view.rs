@@ -282,6 +282,7 @@ impl SettingsState {
             Pane::Mcp => &self.mcp.status,
             Pane::Subagents => &self.subagents.status,
             Pane::Suggestion => &self.suggestion.status,
+            Pane::Clis => &self.clis.status,
             Pane::Vision => &self.vision.status,
             Pane::ModelManagement => &self.model_management.status,
             Pane::DecisionModels => &self.decision_models.status,
@@ -315,6 +316,13 @@ impl SettingsState {
                     SUGGESTION_DETAIL_HINT
                 } else {
                     SUGGESTION_HINT
+                }
+            }
+            Pane::Clis => {
+                if self.clis.detail.is_some() {
+                    CLIS_DETAIL_HINT
+                } else {
+                    CLIS_HINT
                 }
             }
             Pane::Vision => VISION_HINT,

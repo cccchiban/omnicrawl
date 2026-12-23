@@ -1298,6 +1298,65 @@ fn title_context(tool: &Tool, changes: Option<&ToolDiff>) -> String {
             }
             context
         }
+        "subagent" => {
+            let action = arg_text(args, "action").trim().to_string();
+            if action == "run" || (action.is_empty() && args.get("tasks").is_some()) {
+                let tasks = args
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if tasks > 1 {
+                    return format!("{tasks} 个任务");
+                }
+                let first = args
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first());
+                let mut context = String::new();
+                if let Some(task) = first {
+                    let agent = arg_text(task, "subagent_type").trim().to_string();
+                    if !agent.is_empty() {
+                        context.push_str(&agent);
+                    }
+                    let description = arg_text(task, "description").trim().to_string();
+                    if !description.is_empty() {
+                        if !context.is_empty() {
+                            context.push_str("  ");
+                        }
+                        context.push_str(&description);
+                    }
+                }
+                return if context.is_empty() {
+                    "任务".to_string()
+                } else {
+                    context
+                };
+            }
+            let target = arg_text(args, "task_id").trim().to_string();
+            let target = if target.is_empty() {
+                let batch = arg_text(args, "batch_id").trim().to_string();
+                if batch.is_empty() {
+                    arg_text(args, "branch").trim().to_string()
+                } else {
+                    batch
+                }
+            } else {
+                target
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if !action.is_empty() {
+                parts.push(action);
+            }
+            if !target.is_empty() {
+                parts.push(target);
+            }
+            return if parts.is_empty() {
+                "任务".to_string()
+            } else {
+                parts.join(" ")
+            };
+        }
         "subagent_run" => {
             let tasks = args
                 .get("tasks")
@@ -1393,24 +1452,35 @@ fn title_context(tool: &Tool, changes: Option<&ToolDiff>) -> String {
                 format!("{path} · 目标: {pattern}")
             }
         }
-        "memory_search"
+        "memory" | "memory_search"
         | "memory_read"
         | "memory_expand_related"
         | "memory_write"
         | "memory_delete" => {
+            let action = arg_text(args, "action").trim().to_ascii_lowercase();
             let query = arg_text(args, "query").trim().to_string();
-            if !query.is_empty() {
-                return query;
+            let detail = if !query.is_empty() {
+                query
+            } else {
+                let ids = args
+                    .get("memory_ids")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if ids > 0 {
+                    format!("{ids} 条记忆")
+                } else {
+                    arg_text(args, "id").trim().to_string()
+                }
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if !action.is_empty() {
+                parts.push(action);
             }
-            let ids = args
-                .get("memory_ids")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0);
-            if ids > 0 {
-                return format!("{ids} 条记忆");
+            if !detail.is_empty() {
+                parts.push(detail);
             }
-            arg_text(args, "id").trim().to_string()
+            return parts.join(" ");
         }
         "worklog" => {
             let action = arg_text(args, "action").trim().to_ascii_lowercase();
@@ -1529,6 +1599,7 @@ fn hidden_body(op: &str, args: &Value) -> bool {
         "read"
             | "read_image"
             | "windows_screenshot"
+            | "memory"
             | "memory_search"
             | "memory_read"
             | "memory_expand_related"
@@ -1751,6 +1822,45 @@ mod tests {
             title_context(&tool("mcp_call", json!({ "whatever": "值" })), None),
             "值"
         );
+        // 合并后的 memory / subagent：title_context 按 action 给上下文。
+        assert_eq!(
+            title_context(
+                &tool("memory", json!({ "action": "search", "query": "偏好" })),
+                None
+            ),
+            "search 偏好"
+        );
+        assert_eq!(
+            title_context(
+                &tool("memory", json!({ "action": "read", "memory_ids": ["a", "b"] })),
+                None
+            ),
+            "read 2 条记忆"
+        );
+        assert_eq!(
+            title_context(
+                &tool(
+                    "subagent",
+                    json!({ "action": "run", "tasks": [{
+                        "subagent_type": "code-review",
+                        "description": "审查改动"
+                    }] })
+                ),
+                None
+            ),
+            "code-review  审查改动"
+        );
+        assert_eq!(
+            title_context(
+                &tool("subagent", json!({ "action": "cancel", "task_id": "t-1" })),
+                None
+            ),
+            "cancel t-1"
+        );
+        assert_eq!(
+            title_context(&tool("subagent", json!({ "action": "list" })), None),
+            "list"
+        );
     }
 
     #[test]
@@ -1761,6 +1871,9 @@ mod tests {
         let mut memory = tool("memory_read", json!({ "memory_ids": ["a"] }));
         memory.output = "很长的记忆".to_string();
         assert!(body_layout(&memory, None).head.is_empty());
+        let mut merged = tool("memory", json!({ "action": "search", "query": "偏好" }));
+        merged.output = "很长的记忆".to_string();
+        assert!(body_layout(&merged, None).head.is_empty());
     }
 
     /// 估高与画出来的高度必须是同一个数：展开 / 收起的那一帧，对话区先按估的值排整列，

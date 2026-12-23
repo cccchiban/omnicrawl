@@ -4,7 +4,6 @@
 //! 拆分时期留在配置里的 `subagent_*` 键与更早的 `memory_*` 键仍要能读出来并并回
 //! 现行工具开关；已下架/移除的 `list`/`find`/`grep`/`read` 读取时静默忽略，新写入拒绝。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use omnicrawl_config::core::runtime as R;

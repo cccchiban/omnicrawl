@@ -47,6 +47,18 @@ impl SettingsState {
                 self.suggestion.selected = target;
                 already
             }
+            Pane::Clis => {
+                // 与提问建议页同形：点击落在详情外时先回列表再定位。
+                self.clis.detail = None;
+                self.clis.pending_delete = None;
+                if self.clis.rows.is_empty() {
+                    return false;
+                }
+                let target = index.min(self.clis.rows.len() - 1);
+                let already = self.clis.selected == target;
+                self.clis.selected = target;
+                already
+            }
             Pane::Vision => {
                 let target = index.min(self.vision.models.len().saturating_sub(1));
                 let already = self.vision.selected == target;

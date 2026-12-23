@@ -597,6 +597,22 @@ impl App {
             .insert(id, KernelCommand::Replay { fallback, notice });
     }
 
+    /// 启动时用内核的提示历史给输入框回看打底：把多个会话的 user 消息串成一条时间线。
+    ///
+    /// 内核 `session.history` 返回按时间倒序的去重结果（最多 100 条）；输入框约定
+    /// 旧 → 新，反转后交给 [`Composer::seed_history`]。失败只影响上键回看，不阻断启动。
+    pub fn seed_composer_history(&mut self) -> Result<usize, String> {
+        let entries = self.command_session_history("", 100)?;
+        let count = entries.len();
+        let texts: Vec<String> = entries
+            .into_iter()
+            .rev()
+            .map(|entry| entry.display)
+            .collect();
+        self.state.composer.seed_history(texts);
+        Ok(count)
+    }
+
     /// 提示历史（`/history`）：只读展示，不注入模型上下文。
     pub(crate) fn command_session_history(
         &mut self,

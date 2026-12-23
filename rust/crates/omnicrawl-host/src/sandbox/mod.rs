@@ -19,6 +19,7 @@ use omnicrawl_config::features::sandbox::{NetPolicy, SandboxConfig, SandboxMode}
 pub mod elevation;
 pub mod escape;
 pub mod gate;
+pub(crate) mod glob;
 pub mod net_approval;
 pub mod proxy;
 pub mod runtime;
@@ -59,6 +60,17 @@ impl Verdict {
             Self::Ask(reason) => format!("待审批（{reason}）"),
         }
     }
+}
+
+/// 路径的访问档：`None`（拒绝读也拒绝写）/ `Read`（只读）/ `Write`（可读写）。
+///
+/// 判定顺序固定：**`[sandbox.fs] deny` 最高**，其次临时目录（永远可写）、工作区
+/// （由 `read_only` 决定只读或可写）、显式 `writable`、显式 `readable`，都不命中即拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAccess {
+    None,
+    Read,
+    Write,
 }
 
 /// 判定类别，用于 `/sandbox` 分组与日志前缀。
@@ -369,6 +381,108 @@ mod tests {
         assert!(!sandbox
             .check_write(Path::new(r"C:\tools\node.exe"))
             .is_allowed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_only_mode_freezes_the_workspace_but_not_temp_or_explicit_writable() {
+        let mut config = enabled(SandboxMode::Off);
+        config.read_only = true;
+        config.writable = vec![r"D:\data".to_string()];
+        let sandbox = sandbox(config);
+        // 工作区：可读、可执行，不可写。
+        assert!(sandbox
+            .check_read(Path::new(r"D:\work\src\main.rs"))
+            .is_allowed());
+        let verdict = sandbox.check_write(Path::new(r"D:\work\src\main.rs"));
+        assert!(!verdict.is_allowed());
+        assert!(verdict.label().contains("只读档"), "{}", verdict.label());
+        // 临时目录（`.agent_tmp`）仍然可写。
+        assert!(sandbox
+            .check_write(Path::new(r"D:\work\.omnicrawl\.agent_tmp\a.txt"))
+            .is_allowed());
+        // 显式 writable 的额外目录不受只读档影响。
+        assert!(sandbox.check_write(Path::new(r"D:\data\a.csv")).is_allowed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn glob_deny_blocks_reads_and_writes_inside_the_workspace() {
+        let mut config = enabled(SandboxMode::Off);
+        config.deny = vec!["**/*.env".to_string(), "secrets/**".to_string()];
+        let sandbox = sandbox(config);
+        for path in [
+            r"D:\work\.env",
+            r"D:\work\apps\api\.env",
+            r"D:\work\secrets\a.txt",
+        ] {
+            let read = sandbox.check_read(Path::new(path));
+            assert!(!read.is_allowed(), "{path} 应被 deny 拦下");
+            assert!(read.label().contains("deny"), "{}", read.label());
+            assert!(!sandbox.check_write(Path::new(path)).is_allowed(), "{path}");
+        }
+        // 名字相近但不在规则内的不受影响。
+        assert!(sandbox
+            .check_write(Path::new(r"D:\work\secrets2\a.txt"))
+            .is_allowed());
+        assert!(sandbox
+            .check_write(Path::new(r"D:\work\src\main.rs"))
+            .is_allowed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deny_beats_explicit_writable_and_readable() {
+        let mut config = enabled(SandboxMode::Off);
+        config.writable = vec![r"D:\data".to_string()];
+        config.readable = vec![r"D:\tools".to_string()];
+        config.deny = vec![r"D:\data\secret*".to_string(), r"D:\tools\private.key".to_string()];
+        let sandbox = sandbox(config);
+        assert!(sandbox.check_write(Path::new(r"D:\data\a.csv")).is_allowed());
+        assert!(!sandbox
+            .check_write(Path::new(r"D:\data\secret.csv"))
+            .is_allowed());
+        assert!(!sandbox
+            .check_read(Path::new(r"D:\tools\private.key"))
+            .is_allowed());
+        assert!(sandbox
+            .check_read(Path::new(r"D:\tools\node.exe"))
+            .is_allowed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn glob_writable_and_readable_entries_work() {
+        let mut config = enabled(SandboxMode::Off);
+        config.writable = vec![r"D:\build\**\out".to_string()];
+        config.readable = vec![r"D:\tools\*\bin".to_string()];
+        let sandbox = sandbox(config);
+        assert!(sandbox
+            .check_write(Path::new(r"D:\build\app\out\x.o"))
+            .is_allowed());
+        assert!(sandbox
+            .check_read(Path::new(r"D:\tools\gcc\bin\gcc.exe"))
+            .is_allowed());
+        assert!(!sandbox
+            .check_write(Path::new(r"D:\tools\gcc\bin\gcc.exe"))
+            .is_allowed());
+        assert!(!sandbox
+            .check_write(Path::new(r"D:\build\wrong.txt"))
+            .is_allowed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn escape_detection_counts_read_only_workspace_writes_as_outside() {
+        let mut config = enabled(SandboxMode::AppContainer);
+        config.read_only = true;
+        let readonly = sandbox(config);
+        let reason = readonly.escape_reason_for_command("echo hi > out/a.txt");
+        assert!(reason.is_some(), "只读档下写工作区应触发跳出沙盒判定");
+        let mut config = enabled(SandboxMode::AppContainer);
+        config.mode = SandboxMode::AppContainer;
+        let writable = sandbox(config);
+        assert!(writable.escape_reason_for_command("echo hi > out/a.txt").is_none());
     }
 
     #[test]

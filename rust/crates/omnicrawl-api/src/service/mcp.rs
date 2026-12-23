@@ -577,7 +577,7 @@ enabled = true
             omnicrawl_mcp::McpConfig::default(),
             workspace.clone(),
         ));
-        let mut cancel = CancelToken::new();
+        let cancel = CancelToken::new();
         cancel.cancel();
 
         let mut base = RegistryOptions {

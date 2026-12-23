@@ -4,6 +4,7 @@
 //! 都是 I/O，留在宿主（`omnicrawl-host` 的 `prompt` 模块）。收进来的判定与文案与 Python
 //! 逐字一致，便于宿主与内核两侧共用同一份顺序契约。
 
+use omnicrawl_config::features::cli_registry::CliRegistration;
 use serde_json::{json, Value};
 
 use crate::error::AgentError;
@@ -104,6 +105,37 @@ pub fn available_skills_message(names: &[String]) -> Option<Value> {
     Some(json!({"role": "user", "content": lines.join("\n")}))
 }
 
+/// 已登记 CLI 注册表消息：紧跟在 Skill 列表之后，把模型登记过的 CLI 名称与介绍
+/// 一并发给 Agent，方便直接按命令名调用。
+///
+/// 名称为空或列表为空时不产生消息；同名条目只保留第一条。
+pub fn registered_clis_message(clis: &[CliRegistration]) -> Option<Value> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for cli in clis {
+        let name = cli.name.trim();
+        if name.is_empty() || seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        let description = cli.description.trim();
+        if description.is_empty() {
+            lines.push(format!("- {}", escape_xml(name)));
+        } else {
+            lines.push(format!("- {}：{}", escape_xml(name), escape_xml(description)));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut content =
+        vec!["<registered_clis source=\"cli-registry\" trust=\"local-host\">".to_string()];
+    content.push("以下 CLI 已登记在 CLI 注册表，可直接通过 shell 工具按名称调用：".to_string());
+    content.extend(lines);
+    content.push("</registered_clis>".to_string());
+    Some(json!({"role": "user", "content": content.join("\n")}))
+}
+
 /// Skill 上下文消息：命中活动 Skill 时给正文；没有活动 Skill 时不再注入活动 Skill 内容。
 pub fn skill_context_message(active_skill_context: Option<&str>) -> Option<Value> {
     let active = active_skill_context.unwrap_or("").trim();
@@ -164,6 +196,8 @@ pub struct ContextMessageInputs<'a> {
     pub project_instructions: &'a str,
     /// 可用 Skill 名称列表（元数据 `name`，按名称排序）。
     pub available_skill_names: &'a [String],
+    /// 已登记的 CLI 注册表条目（名称与介绍）。
+    pub registered_clis: &'a [CliRegistration],
     pub active_skill_context: Option<&'a str>,
     /// 工具面是否非空（决定是否注入工具能力说明）。
     pub has_tools: bool,
@@ -175,6 +209,9 @@ pub struct ContextMessageInputs<'a> {
 pub fn build_context_messages(input: &ContextMessageInputs<'_>) -> Vec<Value> {
     let mut messages = project_instructions_messages(input.project_instructions);
     if let Some(message) = available_skills_message(input.available_skill_names) {
+        messages.push(message);
+    }
+    if let Some(message) = registered_clis_message(input.registered_clis) {
         messages.push(message);
     }
     if let Some(message) = skill_context_message(input.active_skill_context) {
@@ -224,6 +261,7 @@ mod tests {
             workspace_root: "/w",
             project_instructions: "项目规范",
             available_skill_names: &[],
+            registered_clis: &[],
             active_skill_context: None,
             has_tools: true,
             agent_temp_dir: ".omnicrawl/.agent_tmp",
@@ -252,6 +290,7 @@ mod tests {
             workspace_root: "/w",
             project_instructions: "",
             available_skill_names: &names,
+            registered_clis: &[],
             active_skill_context: None,
             has_tools: false,
             agent_temp_dir: ".omnicrawl/.agent_tmp",
@@ -269,6 +308,45 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("<runtime_context"));
+    }
+
+    #[test]
+    fn registered_clis_follow_the_skill_list() {
+        let names = vec!["alpha".to_string()];
+        let clis = vec![
+            CliRegistration {
+                name: "gh".to_string(),
+                description: "GitHub CLI <操作仓库>".to_string(),
+            },
+            CliRegistration {
+                name: "ffmpeg".to_string(),
+                description: String::new(),
+            },
+        ];
+        let messages = build_context_messages(&ContextMessageInputs {
+            workspace_root: "/w",
+            project_instructions: "",
+            available_skill_names: &names,
+            registered_clis: &clis,
+            active_skill_context: None,
+            has_tools: false,
+            agent_temp_dir: ".omnicrawl/.agent_tmp",
+            workspace_detection_summary: "",
+        });
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<available_skills"));
+        let cli_text = messages[1]["content"].as_str().unwrap();
+        assert!(cli_text.starts_with("<registered_clis"), "{cli_text}");
+        assert!(cli_text.contains("- gh：GitHub CLI &lt;操作仓库&gt;"), "{cli_text}");
+        assert!(cli_text.contains("- ffmpeg"), "{cli_text}");
+        assert!(messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<runtime_context"));
+        assert!(registered_clis_message(&[]).is_none());
     }
 
     #[test]

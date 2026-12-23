@@ -188,6 +188,9 @@ impl AppState {
             let transition = self.startup_transition.next_frame_delay(now);
             let caret = self.caret_blink_due(now);
             let mut next = transition.map_or(caret, |transition| transition.min(caret));
+            if let Some(delay) = self.logo.next_frame_delay(now) {
+                next = next.min(delay);
+            }
             if self.hud_progress_active() {
                 let frame = Duration::from_millis(crate::ui::hud::PROGRESS_FRAME_MS);
                 let elapsed = now.saturating_duration_since(self.hud_progress_epoch);

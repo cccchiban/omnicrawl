@@ -21,6 +21,8 @@ pub const DEFAULT_MODELS_FILENAME: &str = "models.toml";
 pub const DEFAULT_SUBAGENTS_FILENAME: &str = "subagents.toml";
 pub const DEFAULT_DECISION_MODELS_FILENAME: &str = "decision_models.toml";
 pub const DEFAULT_EMBEDDING_MODELS_FILENAME: &str = "embedding_models.toml";
+/// CLI 注册表：模型登记的 CLI 名称与介绍（`[clis.<name>] description = "..."`）。
+pub const DEFAULT_CLI_REGISTRY_FILENAME: &str = "cli_registry.toml";
 pub const GLOBAL_AGENTS_FILENAME: &str = "AGENTS.md";
 pub const USER_CONFIG_DIRNAME: &str = ".OmniCrawl";
 
@@ -214,6 +216,11 @@ pub fn default_subagents_path(env: &ConfigEnvironment) -> PathBuf {
     user_config_dir(env).join(DEFAULT_SUBAGENTS_FILENAME)
 }
 
+/// 用户默认 CLI 注册表路径。
+pub fn default_cli_registry_path(env: &ConfigEnvironment) -> PathBuf {
+    user_config_dir(env).join(DEFAULT_CLI_REGISTRY_FILENAME)
+}
+
 /// 用户默认结构化决策模型配置路径。
 pub fn default_decision_models_path(env: &ConfigEnvironment) -> PathBuf {
     user_config_dir(env).join(DEFAULT_DECISION_MODELS_FILENAME)
@@ -293,6 +300,27 @@ pub fn resolve_decision_models_write_path(
     decision_models_path: Option<&Path>,
 ) -> Result<PathBuf, ConfigError> {
     resolve_decision_models_path(env, decision_models_path)
+}
+
+/// 显式路径优先；否则始终使用用户目录配置。
+pub fn resolve_cli_registry_path(
+    env: &ConfigEnvironment,
+    cli_registry_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    resolve_path(
+        env,
+        cli_registry_path,
+        DEFAULT_CLI_REGISTRY_FILENAME,
+        "CLI 注册表",
+    )
+}
+
+/// 解析 CLI 注册表写入路径；未显式指定时始终写入用户目录。
+pub fn resolve_cli_registry_write_path(
+    env: &ConfigEnvironment,
+    cli_registry_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    resolve_cli_registry_path(env, cli_registry_path)
 }
 
 /// 显式路径优先；否则始终使用用户目录配置。

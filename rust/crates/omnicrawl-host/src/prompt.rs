@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use omnicrawl_config::core::runtime::{global_agents_path, ConfigEnvironment};
+use omnicrawl_config::features::cli_registry::{load_cli_registry, CliRegistration};
 use omnicrawl_config::features::skills::load_skills_config;
 use omnicrawl_controllers::building::{
     advisor_guidelines_block, normalize_mode_name, system_prompt_with_mode,
@@ -369,7 +370,16 @@ impl PromptRuntime {
             .collect()
     }
 
-    /// 上下文消息装配的统一实现：注入可用 Skill 名称列表、常驻或本轮活动 Skill 正文。
+    /// 已登记的 CLI 注册表（`cli_registry.toml`）。
+    ///
+    /// 每次装配上下文都重新读盘：模型在本会话里用 `config_edit` 登记的新 CLI，
+    /// 下次装配（新会话、技能切换或设置变更触发）即可见。读盘失败不阻断对话。
+    fn registered_clis(&self) -> Vec<CliRegistration> {
+        load_cli_registry(&self.env, None).unwrap_or_default()
+    }
+
+    /// 上下文消息装配的统一实现：注入可用 Skill 名称列表、已登记 CLI 注册表、
+    /// 常驻或本轮活动 Skill 正文。
     ///
     /// Skill 目录只把元数据里的 `name` 整理成列表注入上下文，不再整份注入描述与正文；
     /// 需要介绍与位置时仍由 `skill_search` 按作用域与关键词按需检索。
@@ -380,10 +390,12 @@ impl PromptRuntime {
     ) -> Result<Vec<Value>, String> {
         let project_instructions = self.project_instructions()?;
         let available_skill_names = self.available_skill_names();
+        let registered_clis = self.registered_clis();
         let messages = build_context_messages(&ContextMessageInputs {
             workspace_root: &self.workspace_root.to_string_lossy(),
             project_instructions: &project_instructions,
             available_skill_names: &available_skill_names,
+            registered_clis: &registered_clis,
             active_skill_context,
             has_tools,
             agent_temp_dir: &self.agent_temp_dir,
@@ -645,6 +657,65 @@ mod tests {
         // 没有工具面时不注入工具能力说明。
         let without_tools = runtime.context_messages(false).expect("上下文消息");
         assert_eq!(without_tools.len(), messages.len() - 1);
+    }
+
+    #[test]
+    fn context_messages_carry_registered_clis_from_registry_file() {
+        let root =
+            std::env::temp_dir().join(format!("oc-cli-registry-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let env = ConfigEnvironment::new(&root, "test");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let runtime =
+            PromptRuntime::load(&env, PromptOptions::new(&workspace)).expect("装配提示词");
+        let before = runtime.context_messages(false).expect("上下文消息");
+        assert!(
+            before.iter().all(|message| !message["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("<registered_clis")),
+            "空注册表不产生 CLI 消息"
+        );
+
+        omnicrawl_config::features::cli_registry::upsert_cli_registration(
+            &env,
+            "gh",
+            "GitHub CLI：操作仓库",
+            None,
+        )
+        .expect("登记 CLI");
+        let messages = runtime.context_messages(false).expect("上下文消息");
+        let contents: Vec<String> = messages
+            .iter()
+            .map(|message| message["content"].as_str().unwrap_or("").to_string())
+            .collect();
+        let cli_message = contents
+            .iter()
+            .find(|content| content.starts_with("<registered_clis"))
+            .expect("应注入 CLI 注册表消息");
+        assert!(cli_message.contains("- gh：GitHub CLI：操作仓库"), "{cli_message}");
+        assert!(contents.last().unwrap().starts_with("<runtime_context"));
+
+        // 模型用 config_edit 改写注册表后，下次装配直接读到新介绍。
+        let args = serde_json::json!({
+            "action": "set",
+            "file": "cli_registry",
+            "path": "clis.gh.description",
+            "value": "GitHub CLI：新版介绍",
+        });
+        let applied = crate::tools::config_tool::config_edit(
+            &env,
+            args.as_object().expect("参数是对象"),
+        )
+        .expect("config_edit 写入注册表");
+        assert!(applied.contains("GitHub CLI：新版介绍"), "{applied}");
+        let updated = runtime.context_messages(false).expect("上下文消息");
+        assert!(updated.iter().any(|message| message["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("GitHub CLI：新版介绍")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

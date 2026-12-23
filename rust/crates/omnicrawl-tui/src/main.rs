@@ -229,6 +229,16 @@ fn prepare_startup(
     app.attach_kernel_logs(kernel_logs);
     sink.write_line("等待内核握手", LogLevel::Info);
     app.handshake()?;
+    // 输入框上键回看跨会话提问：新会话启动时把内核里所有会话的提示历史灌进输入框。
+    match app.seed_composer_history() {
+        Ok(count) if count > 0 => {
+            sink.write_line(&format!("已载入 {count} 条跨会话输入历史"), LogLevel::Info);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            sink.write_line(&format!("跨会话输入历史载入失败：{error}"), LogLevel::Warning);
+        }
+    }
     Ok(app)
 }
 

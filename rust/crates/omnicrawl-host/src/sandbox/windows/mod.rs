@@ -30,7 +30,9 @@ mod network;
 mod process;
 mod toolchain;
 
-pub use broker::{dispatch_broker, request_grant, request_loopback, request_revoke, start_broker};
+pub use broker::{
+    dispatch_broker, request_deny, request_grant, request_loopback, request_revoke, start_broker,
+};
 
 pub use environment::{build_environment, debug_environment};
 pub use isolation::{Container, Isolation};

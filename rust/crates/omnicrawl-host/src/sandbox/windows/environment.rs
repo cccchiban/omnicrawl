@@ -8,11 +8,11 @@ use crate::sandbox::runtime::RuntimeRoot;
 /// `TEMP`/`TMP`/`USERPROFILE`/`HOME` 全部改指向沙盒专用目录：否则子进程往真实 `%TEMP%`
 /// 写临时文件会 ACL 被拒，而报错位置离真正原因很远。
 pub fn debug_environment(temp_dir: &Path, workspace: &Path) -> Vec<u16> {
-    build_environment_with(temp_dir, workspace, &[], None)
+    build_environment_with(temp_dir, workspace, &[], None, None)
 }
 
 pub fn build_environment(temp_dir: &Path, workspace: &Path, runtimes: &[RuntimeRoot]) -> Vec<u16> {
-    build_environment_with(temp_dir, workspace, runtimes, None)
+    build_environment_with(temp_dir, workspace, runtimes, None, None)
 }
 
 /// 宿主的 `RUSTUP_HOME`：显式设置了就用它，否则回落到 `%USERPROFILE%\.rustup`。
@@ -36,17 +36,19 @@ fn rustup_home() -> Option<String> {
     path.is_dir().then(|| path.to_string_lossy().to_string())
 }
 
-/// 同 [`build_environment`]，但可注入出网代理。
+/// 同 [`build_environment`]，但可注入出网代理（HTTP 与 SOCKS5）。
 ///
 /// `proxy` 是 `http://127.0.0.1:<port>`：注入 `HTTP_PROXY`/`HTTPS_PROXY` 后，
 /// `curl`/`pip`/`npm`/`git http(s)`/`cargo`/`go mod` 都会走宿主代理，
-/// 由它按 `[sandbox.net]` 判定。**不给值时也会清空代理变量**——不能让容器
+/// 由它按 `[sandbox.net]` 判定。`socks` 是 `socks5h://127.0.0.1:<port>`，注入
+/// `ALL_PROXY`，覆盖只认 SOCKS 的客户端。**不给值时也会清空代理变量**——不能让容器
 /// 继承宿主的代理设置，否则出网绕过我们的判定。
 pub(super) fn build_environment_with(
     temp_dir: &Path,
     workspace: &Path,
     runtimes: &[RuntimeRoot],
     proxy: Option<&str>,
+    socks: Option<&str>,
 ) -> Vec<u16> {
     let temp = temp_dir.to_string_lossy().to_string();
     let home = temp_dir.join("home").to_string_lossy().to_string();
@@ -180,6 +182,12 @@ pub(super) fn build_environment_with(
         // 小写形式：部分工具（curl、git、pip）只认小写。
         vars.push(("http_proxy".to_string(), proxy.to_string()));
         vars.push(("https_proxy".to_string(), proxy.to_string()));
+        if let Some(socks) = socks {
+            // `ALL_PROXY` 只给 SOCKS5：HTTP 客户端走上面的 HTTP(S)_PROXY，
+            // 只认 ALL_PROXY 的客户端（ssh/自定义 TCP）则走 SOCKS5。
+            vars.push(("ALL_PROXY".to_string(), socks.to_string()));
+            vars.push(("all_proxy".to_string(), socks.to_string()));
+        }
         vars.push((
             "NO_PROXY".to_string(),
             "127.0.0.1,localhost,::1".to_string(),

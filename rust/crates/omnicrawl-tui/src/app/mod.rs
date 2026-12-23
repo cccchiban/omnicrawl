@@ -173,6 +173,7 @@ use crate::ui::settings::{
     nearest_compaction_percent, reasoning_label, resident_skills_label, split_token,
     subagent_model_key, subagent_switch_value, BackgroundValues,
     ChannelRow,
+    CliRow,
     DecisionLocalChange,
     DecisionLocalValues, DecisionRow, DecisionSwitchRow, EmbeddingRow, FetcherRow, FieldValue,
     FormKind,

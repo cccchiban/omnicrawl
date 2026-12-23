@@ -23,7 +23,7 @@ pub use hit::{HitAction, HitRegion};
 pub use picker::{split_token, ModelDiscovery};
 
 pub use state::{
-    channel_field_value, decision_field_value, display_value, embedding_field_value,
+    channel_field_value, CliRow, decision_field_value, display_value, embedding_field_value,
     BackgroundRow, BackgroundValues,
     ChannelDropdown, ChannelField, ChannelFormView, ChannelRow, DecisionDropdown,
     DecisionField, DecisionFormView, DecisionLocalChange, DecisionLocalRow, DecisionLocalValues,
@@ -48,11 +48,12 @@ pub use state::{
 /// `mcp` 是 Rust 宿主额外暴露的一级项：Python 把 MCP 设置做成独立弹层
 /// （`MCPSettingsScreen`）并由 `SettingsAction("mcp_settings")` 打开，Rust 的设置面板
 /// 没有独立导航层，因此把它并入左侧列表，键名与 Python 的 `_build_complex_pane("mcp")` 一致。
-pub const ROW_ORDER: [&str; 23] = [
+pub const ROW_ORDER: [&str; 24] = [
     "model_management",
     "background",
     "decision_models",
     "embedding_models",
+    "clis",
     "suggestion",
     "advisor",
     "tool_output_compression",
@@ -81,6 +82,7 @@ pub fn row_label(key: &str) -> String {
         "background" => "后台活跃",
         "decision_models" => "结构化决策模型",
         "embedding_models" => "向量模型",
+        "clis" => "CLI 设置",
         "suggestion" => "skills管理",
         "advisor" => "顾问设置",
         "tool_output_compression" => "工具输出压缩",

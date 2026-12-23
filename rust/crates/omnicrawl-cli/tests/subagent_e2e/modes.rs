@@ -160,7 +160,7 @@ fn missing_git_uses_local_isolation_and_keeps_the_original_workspace_untouched()
         ok_stream(text_stream(CHILD_TEXT)),
         ok_stream(text_stream(PARENT_TEXT)),
     ]);
-    let (root, workspace, agents, config) = prepare_root("missing-git", "[subagents]\nenabled = true\nallow_worktree = true\nallow_standard_agent = true\n");
+    let (root, workspace, agents, _config) = prepare_root("missing-git", "[subagents]\nenabled = true\nallow_worktree = true\nallow_standard_agent = true\n");
     std::fs::write(workspace.join("a.txt"), "original").unwrap();
     std::fs::write(agents.join("writer.md"), "---\nname: writer\ndescription: 本地隔离写入\npermissionMode: standard\nisolation: worktree\ntools:\n  - bash\n---\n实现指定任务。\n").unwrap();
     let mut host = Host::start_with_path(&workspace, Some(""));

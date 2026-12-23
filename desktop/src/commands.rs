@@ -121,6 +121,10 @@ pub const LIST: &[Item] = &[
         hint: "Skills 列表（设置页）",
     },
     Item {
+        name: "/clis",
+        hint: "CLI 设置（设置页）",
+    },
+    Item {
         name: "/clear",
         hint: "清空当前对话视图",
     },
@@ -265,6 +269,7 @@ pub fn parse(input: &str) -> Action {
         "/models" | "/模型" => Action::Models,
         "/mcp" => Action::OpenSettings(crate::views::SettingsTab::Mcp),
         "/skills" => Action::OpenSettings(crate::views::SettingsTab::Skills),
+        "/clis" | "/cli" => Action::OpenSettings(crate::views::SettingsTab::Clis),
         "/diagnostics" => Action::OpenSettings(crate::views::SettingsTab::Diagnostics),
         "/memory:clean" => Action::CleanMemory,
         "/history" => Action::History(rest.to_string()),

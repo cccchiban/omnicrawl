@@ -1,15 +1,18 @@
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget};
 use ratatui::Frame;
 
 use crate::ui::fullscreen::terminal::theme;
 
-use super::draw::row_hit;
+use super::draw::{body_text_style, menu_text_style, row_hit};
 use super::helpers::{fit, window_offset};
 use super::list::render_pane_tail;
 use super::super::hit::HitAction;
-use super::super::state::{BackgroundRow, WorklogRow, MemoryRow, SettingsState};
+use super::super::state::{
+    BackgroundRow, WorklogRow, MemoryRow, SettingsState, SUGGESTION_DETAIL_ROWS,
+};
 use super::FORM_TAIL_HEIGHT;
 
 /// 会话管理页：一列会话（标题 + 条数），底部状态行给出结果或确认提示。
@@ -180,6 +183,129 @@ pub(super) fn render_worklog(frame: &mut Frame, area: Rect, state: &SettingsStat
         frame,
         tail,
         &status,
+        state.pane_hint(),
+        theme::rich_style(theme::TEXT_MUTED),
+    );
+}
+
+/// CLI 设置页：已登记的 CLI 列表（名称 + 介绍），Enter 看完整介绍，连按两次 D 删除。
+pub(super) fn render_clis(frame: &mut Frame, area: Rect, state: &SettingsState, focused: bool) {
+    if state.cli_detail_row().is_some() {
+        render_cli_detail(frame, area, state);
+        return;
+    }
+    let tail_height = FORM_TAIL_HEIGHT.min(area.height);
+    let list_area = Rect {
+        height: area.height.saturating_sub(tail_height),
+        ..area
+    };
+    let width = list_area.width as usize;
+    let visible = list_area.height.max(1) as usize;
+    let rows = state.cli_rows();
+    let selected = state.cli_selected();
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if rows.is_empty() {
+        lines.push(Line::styled(
+            fit("还没有登记 CLI。", width),
+            body_text_style(),
+        ));
+        for line in crate::ui::wrap_display(
+            "模型使用 CLI 后可通过 config_edit（file=\"cli_registry\"）登记；登记表会随 Skill 列表一起发给 Agent。",
+            width,
+        ) {
+            lines.push(Line::styled(fit(&line, width), theme::rich_style(theme::TEXT_MUTED)));
+        }
+    } else {
+        lines.push(Line::styled(
+            fit(&format!("已登记 CLI（{}）", rows.len()), width),
+            theme::rich_style(theme::TEXT_MUTED).add_modifier(Modifier::BOLD),
+        ));
+        let body_visible = visible.saturating_sub(lines.len());
+        let offset = window_offset(selected, rows.len(), body_visible);
+        for (index, row) in rows.iter().enumerate().skip(offset).take(body_visible) {
+            let current = index == selected;
+            let pending = state.cli_pending_delete() == Some(row.name.as_str());
+            state.record_hit(
+                row_hit(list_area, lines.len()),
+                HitAction::PaneRow(index),
+            );
+            let description = if row.description.is_empty() {
+                "（暂无介绍）"
+            } else {
+                row.description.as_str()
+            };
+            let prefix = if pending {
+                "删除? "
+            } else if current {
+                "› "
+            } else {
+                "  "
+            };
+            let text = format!("{prefix}{} — {description}", row.name);
+            let style = if current && focused {
+                theme::rich_style(theme::ACCENT_AMBER).add_modifier(Modifier::BOLD)
+            } else if current {
+                menu_text_style()
+            } else {
+                theme::rich_style(theme::TEXT_MUTED)
+            };
+            lines.push(Line::styled(fit(&text, width), style));
+        }
+    }
+    Paragraph::new(lines).render(list_area, frame.buffer_mut());
+
+    let tail = Rect {
+        y: area.y + area.height.saturating_sub(tail_height),
+        height: tail_height,
+        ..area
+    };
+    render_pane_tail(
+        frame,
+        tail,
+        state.status(),
+        state.pane_hint(),
+        theme::rich_style(theme::TEXT_MUTED),
+    );
+}
+
+fn render_cli_detail(frame: &mut Frame, area: Rect, state: &SettingsState) {
+    let tail_height = FORM_TAIL_HEIGHT.min(area.height);
+    let list_area = Rect {
+        height: area.height.saturating_sub(tail_height),
+        ..area
+    };
+    let width = list_area.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(row) = state.cli_detail_row() {
+        lines.push(Line::styled(
+            fit(&row.name, width),
+            theme::rich_style(theme::ACCENT_WHITE).add_modifier(Modifier::BOLD),
+        ));
+        let description = if row.description.is_empty() {
+            "（暂无介绍）"
+        } else {
+            row.description.as_str()
+        };
+        let wrapped = crate::ui::wrap_display(description, width);
+        state.set_cli_detail_total(wrapped.len());
+        let start = state
+            .cli_detail_scroll()
+            .min(wrapped.len().saturating_sub(1));
+        for line in wrapped.iter().skip(start).take(SUGGESTION_DETAIL_ROWS) {
+            lines.push(Line::styled(fit(line, width), body_text_style()));
+        }
+    }
+    Paragraph::new(lines).render(list_area, frame.buffer_mut());
+    let tail = Rect {
+        y: area.y + area.height.saturating_sub(tail_height),
+        height: tail_height,
+        ..area
+    };
+    render_pane_tail(
+        frame,
+        tail,
+        state.status(),
         state.pane_hint(),
         theme::rich_style(theme::TEXT_MUTED),
     );

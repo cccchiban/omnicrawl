@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::PSID;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS};
+use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
@@ -127,6 +128,8 @@ pub struct Isolation {
     pub(super) capability_owned: Vec<CapabilitySids>,
     /// 出网代理地址（`http://127.0.0.1:<port>`）：`None` 表示不注入，容器无出网通路。
     pub(super) proxy_url: std::sync::Mutex<Option<String>>,
+    /// SOCKS5 代理地址（`socks5h://127.0.0.1:<port>`）；`None` 表示不注入 `ALL_PROXY`。
+    pub(super) socks_url: std::sync::Mutex<Option<String>>,
     /// 容器内实测可用的 PowerShell（`None` 表示尚未探测或一个都不通）。探测要起进程，
     /// 一次约 1–2 秒，因此结果缓存。
     pub(super) powershell: std::sync::Mutex<Option<Option<PathBuf>>>,
@@ -153,12 +156,27 @@ impl Isolation {
         let name = container_name(&workspace);
         let container = Container::ensure(&name)?;
         let sid = container.sid();
+        let config = sandbox.config();
 
+        // 只读档（`[sandbox.fs] read_only = true`）：工作区只授「读 + 执行」，不授写与删。
+        // 之前的运行可能已给容器 SID 留下工作区全控 ACE（本文件下面的授权是保留式的），
+        // 必须先撤掉再按只读重授——否则旧 ACE 还在，只读只是「多了一条读 ACE」而已。
         let mut granted: Vec<PathBuf> = Vec::new();
         for path in [&workspace, &temp] {
             grant_ancestors(path, sid, &mut granted);
             grant_ancestors(&temp.join("home"), sid, &mut granted);
-            grant(path, sid, FULL_CONTROL_FOR_SANDBOX, true)
+            let workspace_only_read = config.read_only && path == &workspace;
+            if workspace_only_read && has_access(path, sid, FILE_GENERIC_WRITE) {
+                revoke(path, sid).map_err(|error| {
+                    format!("无法把 {} 收回为只读档：{error}", path.display())
+                })?;
+            }
+            let access = if workspace_only_read {
+                READ_EXECUTE
+            } else {
+                FULL_CONTROL_FOR_SANDBOX
+            };
+            grant(path, sid, access, true)
                 .map_err(|error| format!("无法给 {} 授予沙盒访问权：{error}", path.display()))?;
         }
         // 系统盘根必须可遍历，否则 PowerShell 7 **一个 cmdlet 都加载不出来**。
@@ -188,7 +206,17 @@ impl Isolation {
             granted.push(root);
         }
 
-        let config = sandbox.config();
+        // `[sandbox.fs] deny`：工作区原本是整体授全控的，拒绝规则靠显式拒绝 ACE 压过它
+        // （Windows 访问检查里拒绝先于允许），目录用可继承拒绝把整棵子树一起封住。
+        // 与 Linux 侧不同，这里**不需要**拆分授权：一条拒绝 ACE 就够了。
+        let home = crate::sandbox::glob::home_dir();
+        let denied = crate::sandbox::glob::expand(&config.deny, &workspace, home.as_deref());
+        for path in denied {
+            deny(&path, sid, FULL_CONTROL_FOR_SANDBOX, path.is_dir()).map_err(|error| {
+                format!("无法给 {} 添加沙盒拒绝规则：{error}", path.display())
+            })?;
+        }
+
         // `[sandbox.fs] writable` 是用户显式选择的可写目录，可能尚不存在（例如构建输出目录）。
         // 以前这里对不存在的路径直接跳过，导致「配置了但不生效」；现在先创建再授权。
         // 仍然只在显式配置时放行，绝不自动放开任意写目录。
@@ -241,6 +269,7 @@ impl Isolation {
             capabilities: Vec::new(),
             capability_owned: Vec::new(),
             proxy_url: std::sync::Mutex::new(None),
+            socks_url: std::sync::Mutex::new(None),
             powershell: std::sync::Mutex::new(None),
         }))
     }
@@ -280,6 +309,23 @@ impl Isolation {
     /// 当前注入的代理地址。
     pub fn proxy_url(&self) -> Option<String> {
         self.proxy_url
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 设定 SOCKS5 代理地址（注入 `ALL_PROXY`）；`None` 表示不注入。
+    pub fn set_socks(&self, socks_url: Option<String>) {
+        let mut guard = self
+            .socks_url
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = socks_url;
+    }
+
+    /// 当前注入的 SOCKS5 地址。
+    pub fn socks_url(&self) -> Option<String> {
+        self.socks_url
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -472,11 +518,13 @@ impl Isolation {
         let mut command_line = build_command_line(args);
         let directory = wide(&self.workspace.to_string_lossy());
         let proxy = self.proxy_url();
+        let socks = self.socks_url();
         let mut environment = build_environment_with(
             &self.temp,
             &self.workspace,
             &self.runtimes,
             proxy.as_deref(),
+            socks.as_deref(),
         );
 
         let (stdout_read, stdout_write) = pipe().map_err(other)?;
@@ -720,6 +768,7 @@ mod tests {
             capabilities: vec![],
             capability_owned: vec![],
             proxy_url: Default::default(),
+            socks_url: Default::default(),
             powershell: Default::default(),
         };
         let run = |shell, command: &str| {

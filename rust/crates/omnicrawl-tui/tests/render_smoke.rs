@@ -15,7 +15,7 @@ use omnicrawl_tui::args::ApprovalMode;
 use omnicrawl_tui::host::{ASK_USER_TOOL, TODO_TOOL};
 use omnicrawl_tui::state::{AppState, Record};
 use omnicrawl_tui::ui;
-use omnicrawl_tui::ui::fullscreen::rendering::welcome_logo::BadgeLink;
+use omnicrawl_tui::ui::fullscreen::rendering::welcome_logo::{welcome_logo_lines, BadgeLink};
 
 /// 渲染一帧并返回可见文本行。
 ///
@@ -573,19 +573,20 @@ fn history_scroll_hides_the_newest_lines() {
     state.scroll_by(-999);
     let top = screen(&state, 80, 14).join("\n");
     assert!(
-        top.contains("██████"),
+        top.contains(welcome_logo_lines()[2].trim()),
         "上翻到顶先看到欢迎块（Logo 随显示流滚动、可回看）：{top}"
     );
     assert!(
         !top.contains("最后一条"),
         "上翻后不该再跟最新：{top}"
     );
-    // 越过欢迎块（宽 80 时 4 行留白 + 8 行 Logo）就能看到最早的消息。
+    // 越过欢迎块就能看到最早的消息。
     let viewport = ratatui::layout::Rect::new(0, 0, 80, 14);
     let area = ui::layout(viewport, &state).conversation;
     let text = ui::conversation::text_area(area);
     let total = ui::conversation::display_line_count(&state, text.width);
-    let offset_to_first = total - usize::from(text.height) - 12;
+    let welcome_rows = 4 + state.logo.text().split_lines().len();
+    let offset_to_first = total - usize::from(text.height) - welcome_rows;
     state.scroll_to_bottom();
     state.scroll_by(-(offset_to_first as isize));
     let scrolled = screen(&state, 80, 14).join("\n");

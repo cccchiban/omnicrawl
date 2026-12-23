@@ -29,6 +29,8 @@ use omnicrawl_core::diagnostics;
 
 use crate::ui::fullscreen::terminal::console_heal::ensure_output_vt_mode;
 
+mod dissolve;
+
 // ANSI 转义序列
 const CLEAR: &str = "\x1b[2J";
 const HOME: &str = "\x1b[H";
@@ -306,13 +308,15 @@ fn render_splash<T, E>(
         );
     }
     draw_box_border(out, &layout);
-    draw_box_content(out, &layout, &sink.snapshot());
+    let initial_entries = sink.snapshot();
+    draw_box_content(out, &layout, &initial_entries);
     let _ = out.flush();
 
     let start = Instant::now();
     let mut done_at: Option<f64> = None;
     let mut frame: u64 = 0;
-    let mut last_entries: Option<Vec<(LogLevel, String)>> = None;
+    let mut last_bar_frame: u64 = 0;
+    let mut last_entries: Option<Vec<(LogLevel, String)>> = Some(initial_entries);
     let mut finished: Option<PrepareOutcome<T, E>> = None;
     loop {
         if finished.is_none() {
@@ -341,14 +345,21 @@ fn render_splash<T, E>(
             last_entries = Some(entries);
         }
         draw_progress_bar(out, &layout, frame);
+        last_bar_frame = frame;
         frame += 1;
         thread::sleep(FRAME_INTERVAL);
     }
 
-    // 收尾：成功交给工作台前只留下原色 Braille 薯片，且坐标与原 Layout 完全一致；
-    // 失败路径仍复位光标并清屏，让错误信息留在普通终端上清楚可见。
+    // 收尾：成功路径播放消散动画——除原色 Braille 薯片外，日志框、文字与滚动条逐格
+    // 像素化散射消失，只留薯片原位交给工作台首帧；失败路径仍复位光标并清屏，让错误
+    // 信息留在普通终端上清楚可见。
     match &finished {
-        Some(Ok(Ok(_))) => clear_loading_details(out, &layout),
+        Some(Ok(Ok(_))) => dissolve::dissolve_loading_details(
+            out,
+            &layout,
+            last_entries.as_deref().unwrap_or(&[]),
+            last_bar_frame,
+        ),
         _ => {
             let _ = write!(out, "{SHOW_CURSOR}{RESET}{CLEAR}{HOME}");
             let _ = out.flush();
@@ -397,13 +408,39 @@ pub(crate) fn logo_geometry(terminal_width: u16, terminal_height: u16) -> LogoGe
     }
 }
 
-fn clear_loading_details(out: &mut impl Write, layout: &Layout) {
-    let _ = write!(out, "{RESET}");
-    for row in layout.box_top + 1..=layout.box_top + layout.box_inner_rows + 2 {
-        let _ = write!(out, "\x1b[{row};{}H\x1b[K", layout.box_left + 1);
-    }
-    let _ = write!(out, "\x1b[{};1H\x1b[2K{HOME}{SHOW_CURSOR}", layout.bar_row);
-    let _ = out.flush();
+/// 启动页 Braille 薯片实际用到的 24 位真彩色，按亮度从暗到亮排序去重。
+///
+/// 会话页欢迎 Logo 复用同一组色阶（见 `welcome_logo`），保证 Logo 与薯片同色。
+pub(crate) fn chip_palette() -> &'static [(u8, u8, u8)] {
+    static PALETTE: OnceLock<Vec<(u8, u8, u8)>> = OnceLock::new();
+    PALETTE.get_or_init(|| {
+        let mut colors: Vec<(u8, u8, u8)> = Vec::new();
+        for line in LOGO_LINES {
+            let mut rest = line;
+            while let Some(pos) = rest.find("\x1b[38;2;") {
+                rest = &rest[pos + "\x1b[38;2;".len()..];
+                let Some(end) = rest.find('m') else {
+                    break;
+                };
+                let parts: Vec<&str> = rest[..end].split(';').collect();
+                if parts.len() == 3 {
+                    if let (Ok(r), Ok(g), Ok(b)) = (
+                        parts[0].parse::<u8>(),
+                        parts[1].parse::<u8>(),
+                        parts[2].parse::<u8>(),
+                    ) {
+                        colors.push((r, g, b));
+                    }
+                }
+                rest = &rest[end..];
+            }
+        }
+        colors.sort_by_key(|(r, g, b)| {
+            u32::from(*r) * 299 + u32::from(*g) * 587 + u32::from(*b) * 114
+        });
+        colors.dedup();
+        colors
+    })
 }
 
 /// 返回实际渲染的 Logo 行：去掉所有行共有的前导空格并清掉行尾空白。
@@ -548,32 +585,9 @@ fn draw_box_border(out: &mut impl Write, layout: &Layout) {
 /// 信息「- 」默认前景色，警告「! 」黄色，错误「× 」红色；每行按框内宽度折行并
 /// 补齐空白，重绘时不残留旧文本。
 fn draw_box_content(out: &mut impl Write, layout: &Layout, entries: &[(LogLevel, String)]) {
-    let mut display: Vec<String> = Vec::new();
-    for (level, text) in entries {
-        let prefix = level.marker();
-        let prefix_width = prefix.chars().count();
-        for (index, chunk) in
-            wrap_text(text, layout.inner_width.saturating_sub(prefix_width).max(1))
-                .iter()
-                .enumerate()
-        {
-            if index == 0 {
-                display.push(format!("{prefix}{chunk}"));
-            } else {
-                display.push(format!("{}{chunk}", " ".repeat(prefix_width)));
-            }
-        }
-    }
-
-    let visible = &display[display.len().saturating_sub(layout.box_inner_rows)..];
-    for (row, line) in visible.iter().enumerate() {
-        let style = if line.starts_with("! ") {
-            FG_YELLOW
-        } else if line.starts_with("× ") {
-            FG_RED
-        } else {
-            ""
-        };
+    let display = display_lines(entries, layout.inner_width);
+    for (row, line) in visible_display_lines(&display, layout.box_inner_rows).iter().enumerate() {
+        let style = display_line_style(line);
         let _ = write!(
             out,
             "\x1b[{};{}H{style}{}{RESET}",
@@ -584,14 +598,51 @@ fn draw_box_content(out: &mut impl Write, layout: &Layout, entries: &[(LogLevel,
     }
 }
 
-/// 在指定行绘制一帧滚动条（灰色轨道 + 黄色滑块循环滑动）。
+/// 把启动日志折成日志框内的展示行（级别前缀 + 续行缩进）。
+fn display_lines(entries: &[(LogLevel, String)], inner_width: usize) -> Vec<String> {
+    let mut display: Vec<String> = Vec::new();
+    for (level, text) in entries {
+        let prefix = level.marker();
+        let prefix_width = prefix.chars().count();
+        for (index, chunk) in
+            wrap_text(text, inner_width.saturating_sub(prefix_width).max(1))
+                .iter()
+                .enumerate()
+        {
+            if index == 0 {
+                display.push(format!("{prefix}{chunk}"));
+            } else {
+                display.push(format!("{}{chunk}", " ".repeat(prefix_width)));
+            }
+        }
+    }
+    display
+}
+
+/// 日志展示行的前景样式：警告黄色、错误红色、其余默认色。
+fn display_line_style(line: &str) -> &'static str {
+    if line.starts_with("! ") {
+        FG_YELLOW
+    } else if line.starts_with("× ") {
+        FG_RED
+    } else {
+        ""
+    }
+}
+
+/// 日志框当前可见的尾部窗口：只保留最新 `inner_rows` 行。
+fn visible_display_lines(lines: &[String], inner_rows: usize) -> &[String] {
+    &lines[lines.len().saturating_sub(inner_rows)..]
+}
+
+/// 当前帧滑块在轨道内的可见区间 `[start, end)`（列偏移）。
 ///
 /// 动画流程（每周期 `滑入 + 横穿 + 滑出 + 空档` 帧，约 2 秒）：
 /// 1. 滑入：滑块从轨道左侧外右移进入，可见部分逐帧变宽，直到完整出现在左端；
 /// 2. 横穿：滑块保持全宽匀速滑过整个轨道，到达右端；
 /// 3. 滑出：滑块整体继续右移、滑出右边界，可见部分逐帧变窄直至完全消失；
 /// 4. 空档：轨道上无滑块，停顿片刻后重新从左侧滑入，形成单向循环。
-fn draw_progress_bar(out: &mut impl Write, layout: &Layout, frame: u64) {
+fn progress_bar_slider_bounds(layout: &Layout, frame: u64) -> (usize, usize) {
     let width = layout.bar_width;
     let slider_width = layout.slider_width;
     let fade = slider_width; // 滑入/滑出各占 slider_width 帧
@@ -614,9 +665,16 @@ fn draw_progress_bar(out: &mut impl Write, layout: &Layout, frame: u64) {
         width as isize
     };
 
-    // 统一裁剪：只绘制滑块与轨道 [0, width) 相交的可见部分
+    // 统一裁剪：只保留滑块与轨道 [0, width) 相交的可见部分
     let start = offset.max(0) as usize;
     let end = (offset + slider_width as isize).clamp(0, width as isize) as usize;
+    (start, end)
+}
+
+/// 在指定行绘制一帧滚动条（灰色轨道 + 黄色滑块循环滑动）。
+fn draw_progress_bar(out: &mut impl Write, layout: &Layout, frame: u64) {
+    let width = layout.bar_width;
+    let (start, end) = progress_bar_slider_bounds(layout, frame);
 
     let mut line = format!("\x1b[{};{}H{TRACK_BG}", layout.bar_row, layout.bar_left + 1);
     line.push_str(&" ".repeat(start));

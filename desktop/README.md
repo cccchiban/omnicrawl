@@ -28,7 +28,7 @@ stdin/stdout。所以发布物只有一个 `omnicrawl-desktop.exe`，不用再�
 | 审批 / 提问 | `decide_confirmation(..)` / `decide_question(..)` |
 | 会话 | `list_sessions` / `switch_session` / `rename_current_session` / `delete_session` / `session_events` |
 | 运行期设置 | `set_runtime_approval_mode` / `apply_reasoning_effort` / `runtime_snapshot` / `activate_mode` / `deactivate_mode` |
-| 设置页数据 | `model_options` / `switch_model` / `tool_switches` / `set_tool_switch` / `prompt_append` / `set_prompt_append` / `mcp_status` / `skills` / `list_projects` / `session_diagnostics` / `clean_memory` |
+| 设置页数据 | `model_options` / `switch_model` / `tool_switches` / `set_tool_switch` / `prompt_append` / `set_prompt_append` / `mcp_status` / `skills` / `cli_registrations` / `delete_cli_registration` / `search_prompt_history` / `list_projects` / `session_diagnostics` / `clean_memory` |
 | 通用配置读写 | `settings_sections()`（整份 `config.toml` 按段摊平，凭据脱敏）/ `set_setting_leaf(段, 键, 值)` |
 | 沙盒与评审 | `sandbox_status()` / `start_review(scope)` / `review_precheck(scope)` |
 | 启动期外部服务 | `autostart_services()`（决策接口 / 抓取接口 / OneJev 自部署，幂等）/ `onejev_status()` |
@@ -55,7 +55,7 @@ stdin/stdout。所以发布物只有一个 `omnicrawl-desktop.exe`，不用再�
 | `commands.rs` | 斜杠命令表：解析、筛选出候选（含运行期 `/skill:<名>`）、未接的命令给出说明 |
 | `chatview.rs` | 对话区（按实测块高取一屏；空对话时铺欢迎页）+ 输入区（排队/命令菜单/输入框） |
 | `ui.rs` | 外壳：侧栏（四入口 + 工作区/模型/会话/用量/任务清单）、顶栏、底栏 |
-| `views.rs` | 整页视图：会话（含删除）、设置（8 个拼装栏 + 配置栏）、任务 |
+| `views.rs` | 整页视图：会话（含删除）、设置（10 个拼装栏 + 配置栏）、任务 |
 | `configview.rs` | 配置栏的字段表：段 → 字段（中文名 / 说明 / 控件 / 候选值），段的中文名与顺序 |
 | `attach.rs` | 「路径即附件」：拖入文件/粘贴路径的识别与分类、图片解码缓存、手搓的图片预览控件（`ui.image(&Bitmap)`） |
 | `tray.rs` | 系统托盘：后台线程 + 隐藏窗口 + `Shell_NotifyIconW`，左键显隐、右键菜单（直达新会话/停止回合）、气泡通知、悬停提示；顺带负责按进程号找主窗口 |
@@ -95,8 +95,9 @@ cargo run -- --probe
 
 起后端、等内核握手（最多 60 秒），打印模型与工作区后按 `Shutdown` 正常收尾。
 退出码 0 = 就绪、1 = 启动失败（会打印原因）、2 = 超时。用来确认「界面 → 后端 → 内核」这段没断。
-握手成功后还会额外走三条真实读路径：配置段快照（打印段数与行数）、沙盒状态一行、
-评审前置检查——这三条读的都是真实 `config.toml` 与 git 工作区，握手成功不代表它们能用。
+握手成功后还会额外走五条真实读路径：配置段快照（打印段数与行数）、沙盒状态一行、
+评审前置检查、CLI 注册表条数与输入历史条数——这些读的都是真实配置与工作区，
+握手成功不代表它们能用。
 最后再按配置把外部服务准备一次（决策接口 / 抓取接口 / OneJev 自部署），并打印自部署现状。
 
 ### 系统集成自检
@@ -133,8 +134,8 @@ cargo run -- --snapshot G:\compile\shots\attach.bmp chat --attach C:\Users\Admin
 cargo run -- --snapshot G:\compile\shots\md_light.bmp md --light --tall
 ```
 
-`settings:<栏名>` 里的栏名就是设置页的八个拼装栏：`runtime`（默认）、`models`、`tools`、
-`prompt`、`mcp`、`skills`、`projects`、`diagnostics`；配置栏写成 `settings:config:<段名>`，
+`settings:<栏名>` 里的栏名就是设置页的十个拼装栏：`runtime`（默认）、`models`、`tools`、
+`agents`、`prompt`、`mcp`、`clis`、`skills`、`projects`、`diagnostics`；配置栏写成 `settings:config:<段名>`，
 例如 `settings:config:sandbox`、`settings:config:llm`。`--tall` 拍 1280×1400 的高图，
 用来看一屏装不下的上半段；`--net` 把沙盒联网审批弹层支起来；`--attach <文件>` 给输入区挂
 一个附件（图片自动展开预览），用来核对「路径 → 附件 → 预览」这条链；`--light` 用浅色主题出图。

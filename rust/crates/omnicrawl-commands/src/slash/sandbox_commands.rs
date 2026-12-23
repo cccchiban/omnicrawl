@@ -38,6 +38,22 @@ pub fn handle_sandbox_command(ctx: &CommandContext<'_>) -> CommandResult {
         if !config.readable.is_empty() {
             lines.push(format!("额外可读：{}", config.readable.join("、")));
         }
+        if config.read_only {
+            lines.push("只读档：工作区只读（仅 `.agent_tmp` 与沙盒临时目录可写）".to_string());
+        }
+        if !config.deny.is_empty() {
+            lines.push(format!(
+                "拒绝访问（优先级最高）：{}",
+                config.deny.join("、")
+            ));
+        }
+        if config.net_policy != NetPolicy::Offline {
+            lines.push(format!(
+                "网络限制：SOCKS5 {}，私网/链路本地目标{}",
+                if config.net_socks5 { "已开启" } else { "已关闭" },
+                if config.net_allow_private { "允许（allow_private = true）" } else { "默认拒绝" }
+            ));
+        }
         if config.net_policy == NetPolicy::Allowlist && !config.net_allow.is_empty() {
             lines.push(format!("网络白名单：{}", config.net_allow.join("、")));
         }

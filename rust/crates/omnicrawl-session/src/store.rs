@@ -33,7 +33,7 @@ use crate::naming::{
     EMPTY_SESSION_EVENT_TYPES,
 };
 use crate::projection::{active_session_events_owned, TURN_UNDONE_EVENT_TYPE};
-use crate::prompt_history::PromptHistoryStore;
+use crate::prompt_history::{clean_prompt_display, PromptHistoryEntry, PromptHistoryStore};
 use crate::records::{
     read_session_events_with_diagnostics as read_events_with_diagnostics, SessionEventReadResult,
 };
@@ -317,6 +317,105 @@ impl SessionStore {
     /// 提示历史存储（`history.jsonl`）：与 Python `SessionStore.prompt_history` 同义。
     pub fn prompt_history(&self) -> PromptHistoryStore {
         PromptHistoryStore::open(&self.history_path, self.policy.fsync)
+    }
+
+    /// 追加一条用户提示历史（`history.jsonl`），与其它会话写入共用同一把跨进程写锁。
+    ///
+    /// 提示历史独立于会话转录：只供输入框上箭头回看与 `/history` 查询，不进入模型上下文。
+    pub fn append_prompt_history(
+        &self,
+        display: &str,
+        project: &str,
+        session_id: &str,
+        pasted_contents: Option<Map<String, Value>>,
+        now: Option<DateTime<Utc>>,
+    ) -> Result<Option<PromptHistoryEntry>, SessionStoreError> {
+        let _access = self.exclusive_write()?;
+        self.ensure()?;
+        self.prompt_history()
+            .append(display, project, session_id, pasted_contents, now)
+    }
+
+    /// `history.jsonl` 尚无有效记录时，用各会话转录里的 `user_message` 回填提示历史。
+    ///
+    /// 补齐提示历史写入之前，用户提问只落在会话转录里；升级后首次打开会话时从索引里
+    /// 有消息的会话重建一次，输入框上键才能串起升级前各会话的提问。已有提示历史时
+    /// 直接返回 0，不重复扫描转录。后台回合（`visibility=background`）与已回退的回合
+    /// 不算用户亲手提交的提示，跳过。
+    pub fn backfill_prompt_history_from_sessions(&self) -> Result<usize, SessionStoreError> {
+        let _access = self.exclusive_write()?;
+        self.ensure()?;
+        let history = self.prompt_history();
+        let (existing, _) = history.read_entries_with_diagnostics()?;
+        if !existing.is_empty() {
+            return Ok(0);
+        }
+        let entries = self.load_entries()?;
+        let mut records: Vec<(DateTime<Utc>, String, String, String)> = Vec::new();
+        for entry in &entries {
+            if entry.message_count == 0 {
+                continue;
+            }
+            let Ok(events) = self.read_events_locked(entry) else {
+                continue;
+            };
+            for event in active_session_events_owned(events) {
+                if event.event_type != "user_message" {
+                    continue;
+                }
+                if event.payload.get("visibility").and_then(Value::as_str)
+                    == Some("background")
+                {
+                    continue;
+                }
+                let Some(content) = event.payload.get("content").and_then(Value::as_str) else {
+                    continue;
+                };
+                let display = clean_prompt_display(content);
+                if display.trim().is_empty() {
+                    continue;
+                }
+                records.push((
+                    event.created_at,
+                    display,
+                    entry.workspace_root.clone(),
+                    entry.session_id.clone(),
+                ));
+            }
+        }
+        records.sort_by_key(|(created_at, ..)| *created_at);
+        let fallback_project = std::env::current_dir()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".".to_string());
+        let mut lines: Vec<String> = Vec::with_capacity(records.len());
+        for (created_at, display, project, session_id) in records {
+            let created =
+                PromptHistoryEntry::create(&display, &project, &session_id, None, Some(created_at))
+                    .or_else(|_| {
+                        PromptHistoryEntry::create(
+                            &display,
+                            &fallback_project,
+                            &session_id,
+                            None,
+                            Some(created_at),
+                        )
+                    });
+            let Ok(item) = created else {
+                continue;
+            };
+            lines.push(serde_json::to_string(&item.to_dict()).expect("提示历史可序列化"));
+        }
+        if lines.is_empty() {
+            return Ok(0);
+        }
+        append_text_line(&self.history_path, &lines.join("\n"), self.policy.fsync)
+            .map_err(|error| {
+                SessionStoreError::new(format!(
+                    "写入提示历史失败：{}，{error}",
+                    self.history_path.display()
+                ))
+            })?;
+        Ok(lines.len())
     }
 
     /// 读取转录并收集版本/损坏诊断（对应 Python `read_session_events_with_diagnostics`）。
@@ -1619,6 +1718,139 @@ mod tests {
             store.has_session(&talked.session_id).expect("应当能查会话"),
             "丢掉占位不该波及别的会话"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 旧的会话转录只在事件流里留有提问：history.jsonl 为空时按时间顺序回填一次。
+    #[test]
+    fn prompt_history_backfills_from_existing_sessions_once() {
+        let root = std::env::temp_dir().join(format!(
+            "omnicrawl-session-history-backfill-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = SessionStore::open(&root);
+        store.ensure().expect("会话根应当就绪");
+
+        let base = Utc::now() - chrono::Duration::hours(1);
+        let at = |seconds: i64| base + chrono::Duration::seconds(seconds);
+        let first = store
+            .start_session("D:/work/a", "", at(0))
+            .expect("应当能建会话");
+        let append = |session_id: &str, event_type: &str, payload: Value, seconds: i64| {
+            store
+                .append_event(
+                    session_id,
+                    event_type,
+                    payload.as_object().cloned().expect("载荷是对象"),
+                    None,
+                    at(seconds),
+                )
+                .expect("应当能追加事件")
+        };
+        append(
+            &first.session_id,
+            "user_message",
+            json!({"content": "第一问", "pending_user_text": "第一问"}),
+            1,
+        );
+        let undone = append(
+            &first.session_id,
+            "user_message",
+            json!({"content": "被撤销的问", "pending_user_text": "被撤销的问"}),
+            2,
+        );
+        append(
+            &first.session_id,
+            "turn_undone",
+            json!({"event_ids": [undone.event_id]}),
+            3,
+        );
+        append(
+            &first.session_id,
+            "user_message",
+            json!({"content": "后台唤醒", "visibility": "background"}),
+            4,
+        );
+        append(
+            &first.session_id,
+            "user_message",
+            json!({"content": "第二问", "pending_user_text": "第二问"}),
+            5,
+        );
+        let second = store
+            .start_session("D:/work/b", "", at(6))
+            .expect("应当能建会话");
+        append(
+            &second.session_id,
+            "user_message",
+            json!({"content": "第三问", "pending_user_text": "第三问"}),
+            7,
+        );
+
+        assert_eq!(
+            store
+                .backfill_prompt_history_from_sessions()
+                .expect("应当能回填提示历史"),
+            3,
+            "只回填有效会话里的真实用户提问"
+        );
+        assert_eq!(
+            store
+                .backfill_prompt_history_from_sessions()
+                .expect("再次回填应当直接跳过"),
+            0,
+            "已有提示历史时不重复扫描"
+        );
+
+        let entries = store
+            .prompt_history()
+            .search(None, None, "", 20)
+            .expect("应当能读提示历史");
+        let displays: Vec<&str> = entries.iter().map(|entry| entry.display.as_str()).collect();
+        assert_eq!(
+            displays,
+            vec!["第三问", "第二问", "第一问"],
+            "按时间倒序返回，撤销与后台回合不入列"
+        );
+        let sessions: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        assert_eq!(
+            sessions,
+            vec![
+                second.session_id.as_str(),
+                first.session_id.as_str(),
+                first.session_id.as_str()
+            ],
+            "每条提示都归属到原会话"
+        );
+        let projects: Vec<String> = entries
+            .iter()
+            .map(|entry| entry.project.replace('\\', "/"))
+            .collect();
+        assert!(
+            projects[0].ends_with("work/b") && projects[1].ends_with("work/a"),
+            "项目归属按原会话的工作区记录：{projects:?}"
+        );
+
+        // 正常追加走同一把写锁，追加后不再触发回填。
+        store
+            .append_prompt_history("新提问", "D:/work/b", &second.session_id, None, None)
+            .expect("应当能追加提示历史");
+        assert_eq!(
+            store
+                .backfill_prompt_history_from_sessions()
+                .expect("已有提示历史时跳过"),
+            0
+        );
+        let latest = store
+            .prompt_history()
+            .search(None, None, "", 1)
+            .expect("应当能查到新提问");
+        assert_eq!(latest[0].display, "新提问");
 
         let _ = fs::remove_dir_all(&root);
     }

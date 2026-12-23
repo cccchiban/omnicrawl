@@ -197,6 +197,9 @@ impl SettingsState {
                 self.suggestion.model_key = key.clone();
                 self.suggestion.status = message;
             }
+            SettingsChange::CliDelete { name } => {
+                self.remove_cli_row(name, message);
+            }
             SettingsChange::Vision(change) => {
                 self.vision.enabled = change.enabled;
                 self.vision.models = change.models.clone();
@@ -362,6 +365,7 @@ impl SettingsState {
             Pane::Mcp => self.mcp.status = message,
             Pane::Subagents => self.subagents.status = message,
             Pane::Suggestion => self.suggestion.status = message,
+            Pane::Clis => self.clis.status = message,
             Pane::Vision => self.vision.status = message,
             // 模型管理页失败时保留表单，方便就地改错再按 Ctrl+S。
             Pane::ModelManagement => self.model_management.status = message,
@@ -433,6 +437,7 @@ impl SettingsState {
                 }
             }
             SettingsChange::Tts(_) => self.tts.status.push_str(note),
+            SettingsChange::CliDelete { .. } => self.clis.status.push_str(note),
             SettingsChange::MemoryForgetAfter { .. } => self.memory.status.push_str(note),
             SettingsChange::MemoryDream { .. } => self.memory.status.push_str(note),
             SettingsChange::Background { .. } => self.background.status.push_str(note),

@@ -207,6 +207,8 @@ impl Sandbox {
         let proxy = proxy::Proxy::start(sandbox, approver)?;
         #[cfg(windows)]
         let url = proxy.proxy_url();
+        #[cfg(windows)]
+        let socks = proxy.socks_url();
 
         // 把代理地址接到隔离环境上：下一次 `spawn` 就会注入 `HTTP_PROXY`。
         // 用共享引用改而不是 `Arc::get_mut`——隔离环境是 `Arc` 且可能已被工具调用共享，
@@ -215,6 +217,7 @@ impl Sandbox {
         {
             let isolation = self.isolation()?;
             isolation.set_proxy(Some(url));
+            isolation.set_socks(socks);
         }
 
         Ok(NetRuntime {
@@ -222,6 +225,20 @@ impl Sandbox {
             #[cfg(windows)]
             _exemption: exemption,
         })
+    }
+
+    /// 本次会话网络通道的两个端口：`(HTTP 代理端口, SOCKS5 端口)`。
+    ///
+    /// `runtime` 没起来（offline / dry-run / 失败）时返回 `None`。
+    pub fn network_ports(&self) -> Option<(u16, Option<u16>)> {
+        let guard = self
+            .net
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .running
+            .as_ref()
+            .map(|runtime| (runtime.proxy.port(), runtime.proxy.socks_port()))
     }
 
     /// 复制一份策略，但不共享网络通道：给代理线程判定用，避免自己锁自己。

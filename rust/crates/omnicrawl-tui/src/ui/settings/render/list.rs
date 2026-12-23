@@ -12,7 +12,9 @@ use super::helpers::{fit, window_offset};
 use super::overlay::{render_dropdown_overlay, render_pending, render_suggestion};
 use super::pages_decision::render_decision_models;
 use super::pages_embedding::render_embedding_models;
-use super::pages_library::{render_background, render_worklog, render_memory, render_sessions};
+use super::pages_library::{
+    render_background, render_clis, render_worklog, render_memory, render_sessions,
+};
 use super::pages_mcp::render_mcp;
 use super::pages_misc::{render_subagents, render_tts, render_vision};
 use super::pages_model::render_model_management;
@@ -90,6 +92,7 @@ pub(super) fn render_pane(frame: &mut Frame, area: Rect, state: &SettingsState) 
         Pane::Mcp => render_mcp(frame, body, state, focused),
         Pane::Subagents => render_subagents(frame, body, state, focused),
         Pane::Suggestion => render_suggestion(frame, body, state, focused),
+        Pane::Clis => render_clis(frame, body, state, focused),
         Pane::Vision => render_vision(frame, body, state, focused),
         Pane::ModelManagement => render_model_management(frame, body, state, focused),
         Pane::DecisionModels => render_decision_models(frame, body, state, focused),

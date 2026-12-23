@@ -338,7 +338,12 @@ pub(crate) fn partial_arguments(text: &str) -> serde_json::Value {
     }
     let trimmed = text.trim_end();
     let quote = '"';
-    let mut candidates = vec![format!("{trimmed}{quote}}}"), format!("{trimmed}}}")];
+    // 流式分片可能正好切在转义序列中间（`\` 与 `n` 之间、`\u` 与十六进制之间，
+    // 或代理对只到了前半个）：先摘掉这段还没到齐的尾巴，补上的收尾引号才不会被
+    // 转义吃掉。否则整段字符串解析失败会退回「最后一个完整字段」，write_file 预览
+    // 瞬间塌成空卡片、下一片又弹回来——编辑过程中界面像抽搐一样来回闪。
+    let closable = close_partial_string(trimmed);
+    let mut candidates = vec![format!("{closable}{quote}}}"), format!("{trimmed}}}")];
     if let Some(cut) = last_complete_field(trimmed) {
         // 截到最后一个完整字段：末尾那个逗号要去掉，否则补出来的对象带尾逗号仍然不合法。
         candidates.push(format!(
@@ -354,6 +359,106 @@ pub(crate) fn partial_arguments(text: &str) -> serde_json::Value {
         }
     }
     serde_json::Value::Object(serde_json::Map::new())
+}
+
+/// 把半截 JSON 文本末尾尚未到齐的转义序列摘掉，好让补上的收尾引号真正闭合字符串。
+///
+/// 只处理停在字符串里的尾巴（反斜杠奇数个 / 不完整的 `\uXXXX` / 孤立的代理项转义）；
+/// 其余文本原样返回，交给后面的候选兜底。
+fn close_partial_string(trimmed: &str) -> String {
+    let mut text = trimmed.to_string();
+    loop {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            break;
+        }
+        // 末尾连续的反斜杠是奇数个：最后一个反斜杠正等着它的转义字符，摘掉。
+        let trailing_backslashes = bytes.iter().rev().take_while(|&&b| b == b'\\').count();
+        if trailing_backslashes % 2 == 1 {
+            text.pop();
+            continue;
+        }
+        // 末尾是 `\u` + 不足 4 位十六进制：摘掉这段不完整的转义。
+        if let Some(start) = trailing_incomplete_unicode_start(bytes) {
+            text.truncate(start);
+            continue;
+        }
+        // 末尾是完整但还没配对的代理项（`\ud83d`）：serde_json 不接受孤立代理项，摘掉。
+        if let Some(start) = trailing_lone_surrogate_start(bytes) {
+            text.truncate(start);
+            continue;
+        }
+        break;
+    }
+    text
+}
+
+/// `bytes[index]` 处的反斜杠是否是一个转义序列的起点（它前面连续的反斜杠是奇数个）。
+fn is_escape_backslash(bytes: &[u8], index: usize) -> bool {
+    let mut count = 0usize;
+    let mut cursor = index as isize;
+    while cursor >= 0 && bytes[cursor as usize] == b'\\' {
+        count += 1;
+        cursor -= 1;
+    }
+    count % 2 == 1
+}
+
+/// 文本末尾若是 `\u` + 0..=3 位十六进制（`\u4e` 这种还没收齐的 Unicode 转义），返回它的起点。
+fn trailing_incomplete_unicode_start(bytes: &[u8]) -> Option<usize> {
+    let len = bytes.len();
+    for digits in 0..=3usize {
+        let Some(start) = len.checked_sub(2 + digits) else {
+            continue;
+        };
+        if bytes[start] != b'\\' || bytes[start + 1] != b'u' {
+            continue;
+        }
+        let hex = &bytes[start + 2..len];
+        if hex.iter().all(u8::is_ascii_hexdigit) && is_escape_backslash(bytes, start) {
+            return Some(start);
+        }
+    }
+    None
+}
+
+/// 文本末尾若是一个完整但没有配对的代理项转义（高代理项缺后半，或落单的低代理项），
+/// 返回它的起点。
+fn trailing_lone_surrogate_start(bytes: &[u8]) -> Option<usize> {
+    let len = bytes.len();
+    let start = len.checked_sub(6)?;
+    if bytes[start] != b'\\' || bytes[start + 1] != b'u' || !is_escape_backslash(bytes, start) {
+        return None;
+    }
+    let hex = std::str::from_utf8(&bytes[start + 2..len]).ok()?;
+    let value = u16::from_str_radix(hex, 16).ok()?;
+    match value {
+        // 高代理项：后半还没到，摘掉等下一片补全。
+        0xD800..=0xDBFF => Some(start),
+        0xDC00..=0xDFFF => {
+            // 低代理项：紧跟在完整高代理项后面是合法配对，不摘。
+            if paired_with_preceding_high(bytes, start) {
+                None
+            } else {
+                Some(start)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `low_start` 处的低代理项转义前面是否紧挨着一个完整的高代理项转义。
+fn paired_with_preceding_high(bytes: &[u8], low_start: usize) -> bool {
+    let Some(start) = low_start.checked_sub(6) else {
+        return false;
+    };
+    if bytes[start] != b'\\' || bytes[start + 1] != b'u' || !is_escape_backslash(bytes, start) {
+        return false;
+    }
+    let Ok(hex) = std::str::from_utf8(&bytes[start + 2..low_start]) else {
+        return false;
+    };
+    matches!(u16::from_str_radix(hex, 16), Ok(0xD800..=0xDBFF))
 }
 
 /// 半截 JSON 里最后一个「完整顶层字段」的结束位置（逗号之后），没有就返回 None。

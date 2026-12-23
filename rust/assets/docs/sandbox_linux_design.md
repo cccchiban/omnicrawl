@@ -959,3 +959,72 @@ P2 时 `ensure_network` 两处调用都传 `None`，而 `proxy.rs` 的既有语�
 42 个 `/tmp/oc-review-watch-*`、`/root/.OmniCrawl`、`/root/.omnicrawl`、以及全部
 测试 cgroup 残留都已删除并逐项复核（`/tmp` 回到 4.0K，磁盘 36%，cgroup 残留 0）。
 
+## 23. P5 实施记录（2026-12-23）：路径规则 v2、SOCKS5、私网/rebinding 与可选加固
+
+### 23.1 配置面
+
+`SandboxConfig` 新增：`[sandbox.fs] deny`（拒绝列表，支持 glob）、`[sandbox.fs] read_only`（只读档）、
+`[sandbox.net] allow_private`（默认 `false`：默认屏蔽私网/链路本地目标）、`[sandbox.net] socks5`
+（默认 `true`）、`[sandbox] harden`（默认 `false`，可选加固）。`status_line` 与 `/sandbox`
+输出同步展示这些新字段。
+
+### 23.2 路径规则引擎（`sandbox/glob.rs` + `sandbox/policy.rs`）
+
+- 判定顺序：**deny（一票否决）→ 临时目录（恒可写）→ 工作区（只读档下只读+执行，否则读写）→
+  writable → readable → 拒绝**。deny 优先于任何允许。
+- 模式语法：`~` 按宿主 HOME、相对路径按工作区根、绝对路径原样；`*` 不跨目录，`**` 跨任意层，
+  `?` 单字符；模式若匹配到某个目录前缀，该目录下的后代一并命中；Windows 比较大小写不敏感。
+  展开有界（上限 512 条、深度 12 层）。
+- Linux Landlock 只能对允许规则做**并集**，不能在一个已授权的读写目录里再"挖掉"一个子项：
+  `deny` 因此在**启动时快照**展开，由 `split_denied_grants` 改写规则——覆盖被拒项的目录降为
+  `Access::ListOnly`（只给 `FS_READ_DIR`：能列出/穿过，不能读写、也不能在该混合目录里新建或删除条目），
+  未命中的子项各自保留原权限，命中的子项完全不给规则。拆分超过 `DENY_SPLIT_LIMIT=2048` 条或目录
+  不可读时记入 `deny_error`，`validate` 直接拒绝执行（fail closed）。
+
+### 23.3 Linux 侧实现
+
+- 只读档：工作区规则为 `ReadExecute`，`.omnicrawl/.agent_tmp` 与沙盒临时目录恒为 `ReadWrite`。
+  策略行格式新增 `fs ls <path>`（ListOnly）与 `harden 0|1`。
+- **真机暴露的修复**：`landlock_add_rule` 对非目录路径带目录专用位（`FS_READ_DIR`、`FS_MAKE_*`、
+  `FS_REMOVE_*`、`FS_REFER`）会直接 `EINVAL`。此前 `/etc/ld.so.cache`（文件却给 `rx`）、
+  `/dev/null`（字符设备却给 `rw`，含 MAKE/REMOVE/REFER 位）都会让整条命令失败。现在 launcher
+  对非目录规则只保留 `FS_READ_FILE | FS_WRITE_FILE | FS_EXECUTE`（ABI ≥ 3 再加 `FS_TRUNCATE`），
+  剪完为空则跳过该规则。
+- 可选加固（`harden = true`）：
+  - seccomp-BPF（`PR_SET_SECCOMP` + `SECCOMP_MODE_FILTER`，依赖已设的 `no_new_privs`）拒绝
+    `ptrace`、`process_vm_readv`、`process_vm_writev`、`pidfd_getfd`，返回 `EPERM`；
+  - Landlock ABI ≥ 6 时 `RulesetAttr` 扩为 24 字节并填 `scoped = LANDLOCK_SCOPE_SIGNAL`，
+    禁止向域外进程发信号（同 UID 下打死宿主进程的入口）；低内核自动退化，长度按 ABI 裁剪；
+  - `/proc` 不再整棵授权，只授 `/proc/self`、`/proc/thread-self`、`/proc/cpuinfo`、`/proc/meminfo`、
+    `/proc/stat`、`/proc/loadavg`、`/proc/uptime`、`/proc/version`、`/proc/filesystems`、
+    `/proc/mounts`、`/proc/sys`；
+  - 安装失败按 `SANDBOX_UNAVAILABLE` 拒绝执行。
+- 文件规则改为逐条 `open(O_PATH)` → `add_path_rule` → `close`：deny 拆分可能产生上千条规则，
+  一次性持有全部 fd 会撞 `RLIMIT_NOFILE`（默认 1024）。
+
+### 23.4 网络：SOCKS5 + 默认屏蔽私网 + DNS rebinding 检查
+
+- 代理新增 RFC1928 SOCKS5 监听（无认证，仅 `CMD=0x01 CONNECT`，ATYP 1/3/4）：规则拒绝回
+  `0x02`、连接失败 `0x05`、不支持的命令 `0x07`、地址类型 `0x08`。`net.socks5 = true` 时
+  `ALL_PROXY`/`all_proxy` 注入 `socks5h://127.0.0.1:<port>`（域名解析也交给代理），
+  `HTTP(S)_PROXY` 仍注入 HTTP 代理；Windows 沙盒（`windows/isolation.rs`）同样注入 `ALL_PROXY`。
+- 判定顺序：`net_deny` → 回环放行 → 非公网 IP 字面量默认拒绝（`allow_private = true` 或命中
+  `net_allow` 才放行）→ 白名单/审批。`check_resolved_target` 在解析之后再验一遍解析出的全部地址：
+  任一地址非公网且未显式允许即拒绝（DNS rebinding 防护）；解析失败或空结果按拒绝。
+- 连接直接使用**已校验的 IP**（`connect_any`），不再二次解析目标域名，避免 check 与 connect
+  之间的 TOCTOU 重解析。
+
+### 23.5 验证
+
+- Windows 侧：`cargo test -p omnicrawl-host --lib sandbox::` **116 passed / 0 failed**（1 ignored）；
+  `cargo test -p omnicrawl-config --lib sandbox::` **25 passed**。
+- Linux 侧在一台云主机（Ubuntu 22.04，内核 6.6.95，Landlock 实际生效）上实跑：
+  `cargo test -p omnicrawl-host --lib sandbox::` **137 passed / 0 failed**（5 ignored），其中包含：
+  - `deny_and_read_only_are_enforced_by_the_kernel`：真实 `sh` 在沙盒里读不到被 deny 的
+    `secret/key.txt`、未命中的 `keep/ok.txt` 可读；只读档下工作区新建文件失败。
+  - `harden_blocks_ptrace_in_a_real_sandbox`：`harden = true` 施加后子进程 `PR_GET_SECCOMP == 2`，
+    `ptrace(PTRACE_TRACEME)` 返回 `EPERM`。
+  - `applies_rules_and_executes_a_real_command` 仍通过。
+  - 全量 `omnicrawl-host --lib`：722 passed / 1 failed，唯一失败是 `prompt::tests::templates_dir_prefers_rust_assets`
+    （克隆副本缺模板目录的环境问题，与沙盒无关）。
+

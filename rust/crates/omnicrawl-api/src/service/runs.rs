@@ -472,10 +472,6 @@ impl AgentService {
             (payload.name.clone(), data)
         }
 
-        pub(super) fn execute_run(self: Arc<Self>, run_id: &str, message: &str) {
-            self.execute_run_with_images(run_id, message, &[], TurnMode::User);
-        }
-
         /// 回合主体：`images` 原样交给宿主走视觉通道；`background` 为真时只把
         /// `notify_user` 投影成前台消息，其余增量与工具过程都不进 SSE。
         pub(super) fn execute_run_with_images(

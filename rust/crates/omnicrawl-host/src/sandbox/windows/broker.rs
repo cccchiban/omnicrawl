@@ -15,7 +15,7 @@
 //!   核对管道服务端进程号是否等于命令行里的发起进程号，不符立刻退出——别的进程即使猜到
 //!   管道名也无法借用这个高权限通道。
 //! - 管道关闭（发起进程退出）即 EOF，辅助进程随之退出，不留常驻进程。
-//! - 协议是按行文本的请求/响应：请求 `GRANT` / `REVOKE` / `LOOPBACK`，响应 `OK` 或
+//! - 协议是按行文本的请求/响应：请求 `GRANT` / `DENY` / `REVOKE` / `LOOPBACK`，响应 `OK` 或
 //!   `ERR\t<原因>`（原因里的换行会被压成空格）。
 
 use std::ffi::c_void;
@@ -489,6 +489,15 @@ pub fn request_grant(sid: &str, path: &Path, access: u32, inherit: bool) -> Resu
     ))
 }
 
+/// 请求辅助进程给 `path` 加一条针对容器 SID 的**拒绝** ACE（`[sandbox.fs] deny`）。
+pub fn request_deny(sid: &str, path: &Path, access: u32, inherit: bool) -> Result<(), String> {
+    let path_text = path_text(path)?;
+    request(&format!(
+        "DENY\t{}\t{access}\t{sid}\t{path_text}",
+        u8::from(inherit)
+    ))
+}
+
 /// 请求辅助进程撤掉 `path` 上针对容器 SID 的 ACE。
 pub fn request_revoke(sid: &str, path: &Path) -> Result<(), String> {
     let path_text = path_text(path)?;
@@ -599,22 +608,35 @@ fn serve(pipe_name: &str, expected_pid: u32) -> i32 {
 fn execute_request(line: &str) -> Result<(), String> {
     let (command, rest) = line.split_once('\t').unwrap_or((line, ""));
     match command {
-        "GRANT" => {
+        "GRANT" | "DENY" => {
+            let is_deny = command == "DENY";
             let mut fields = rest.splitn(4, '\t');
-            let inherit_text = fields.next().ok_or("GRANT 缺少继承标志")?;
-            let access_text = fields.next().ok_or("GRANT 缺少访问掩码")?;
-            let sid_text = fields.next().ok_or("GRANT 缺少 SID")?;
-            let path = fields.next().ok_or("GRANT 缺少路径")?;
+            let inherit_text = fields
+                .next()
+                .ok_or(if is_deny { "DENY 缺少继承标志" } else { "GRANT 缺少继承标志" })?;
+            let access_text = fields
+                .next()
+                .ok_or(if is_deny { "DENY 缺少访问掩码" } else { "GRANT 缺少访问掩码" })?;
+            let sid_text = fields
+                .next()
+                .ok_or(if is_deny { "DENY 缺少 SID" } else { "GRANT 缺少 SID" })?;
+            let path = fields
+                .next()
+                .ok_or(if is_deny { "DENY 缺少路径" } else { "GRANT 缺少路径" })?;
             let inherit = match inherit_text {
                 "0" => false,
                 "1" => true,
-                _ => return Err(format!("GRANT 的继承标志无效：{inherit_text:?}")),
+                _ => return Err(format!("{command} 的继承标志无效：{inherit_text:?}")),
             };
             let access: u32 = access_text
                 .parse()
-                .map_err(|_| format!("GRANT 的访问掩码无效：{access_text:?}"))?;
+                .map_err(|_| format!("{command} 的访问掩码无效：{access_text:?}"))?;
             with_sid(sid_text, |sid| {
-                super::acl::apply_grant(Path::new(path), sid, access, inherit)
+                if is_deny {
+                    super::acl::apply_deny(Path::new(path), sid, access, inherit)
+                } else {
+                    super::acl::apply_grant(Path::new(path), sid, access, inherit)
+                }
             })
         }
         "REVOKE" => {

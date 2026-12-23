@@ -849,3 +849,88 @@ fn subagent_query_lists_worktrees_from_the_managed_root() {
 
     kernel.shutdown();
 }
+
+/// 提示历史跨会话、跨进程串联：上个会话的提问写进 history.jsonl，新会话照样能查到。
+#[test]
+fn prompt_history_chains_across_sessions_and_restarts() {
+    let root = temp_root("prompt-history");
+    {
+        let mut kernel = Kernel::spawn();
+        kernel.initialize(json!({"root": root_param(&root)}));
+        let (frames, _) = kernel.run_turn("上个会话的问题", "好的");
+        assert_eq!(final_text(&frames), "好的");
+
+        let started = kernel.request_ok(3, "session.new", json!({}));
+        let new_id = started["session_id"].as_str().unwrap_or_default().to_string();
+        assert!(!new_id.is_empty(), "session.new 应当返回新会话：{started}");
+        kernel.run_turn("新会话的问题", "收到");
+
+        let history =
+            kernel.request_ok(4, "session.history", json!({"query": "", "limit": 100}));
+        let entries = history["entries"].as_array().cloned().unwrap_or_default();
+        let displays: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry["display"].as_str())
+            .collect();
+        assert_eq!(
+            displays,
+            vec!["新会话的问题", "上个会话的问题"],
+            "提示历史应按时间倒序串起两个会话：{history}"
+        );
+        kernel.shutdown();
+    }
+
+    // 再起一个内核进程（新会话）：提示历史持久化在 history.jsonl，重启后仍在。
+    let mut kernel = Kernel::spawn();
+    kernel.initialize(json!({"root": root_param(&root)}));
+    let history = kernel.request_ok(2, "session.history", json!({"query": ""}));
+    let entries = history["entries"].as_array().cloned().unwrap_or_default();
+    let displays: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry["display"].as_str())
+        .collect();
+    assert_eq!(
+        displays,
+        vec!["新会话的问题", "上个会话的问题"],
+        "重启后的新会话也应当能翻到之前的提示：{history}"
+    );
+    kernel.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 旧版本只留会话转录、`history.jsonl` 为空：内核打开会话时自动按转录回填一次。
+#[test]
+fn prompt_history_backfills_from_transcripts_when_history_file_is_empty() {
+    let root = temp_root("prompt-history-backfill");
+    {
+        let mut kernel = Kernel::spawn();
+        kernel.initialize(json!({"root": root_param(&root)}));
+        let (frames, _) = kernel.run_turn("升级前的提问", "好的");
+        assert_eq!(final_text(&frames), "好的");
+        kernel.shutdown();
+    }
+    // 模拟旧版本留下的状态：提示历史文件存在但为空。
+    std::fs::write(root.join("history.jsonl"), b"").expect("清空提示历史");
+
+    let mut kernel = Kernel::spawn();
+    kernel.initialize(json!({"root": root_param(&root)}));
+    let history = kernel.request_ok(2, "session.history", json!({"query": ""}));
+    let entries = history["entries"].as_array().cloned().unwrap_or_default();
+    let displays: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry["display"].as_str())
+        .collect();
+    assert_eq!(
+        displays,
+        vec!["升级前的提问"],
+        "空 history.jsonl 应从会话转录回填旧提问：{history}"
+    );
+    let persisted =
+        std::fs::read_to_string(root.join("history.jsonl")).expect("回填后应落盘");
+    assert!(
+        persisted.contains("升级前的提问"),
+        "回填结果写回 history.jsonl：{persisted}"
+    );
+    kernel.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

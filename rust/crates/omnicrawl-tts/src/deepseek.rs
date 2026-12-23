@@ -267,9 +267,9 @@ pub fn billed_chars(text: &str) -> usize {
 }
 
 fn is_wide(ch: char) -> bool {
+    // 0x2E80..=0x9FFF 已覆盖 CJK 部首补充、假名、CJK 扩展 A/B 与兼容表意文字。
     matches!(ch as u32,
-        0x2E80..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF
-        | 0xAC00..=0xD7AF | 0x20000..=0x3FFFF)
+        0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0x20000..=0x3FFFF)
 }
 
 /// 共用的 ureq 代理：4xx/5xx 不当作传输错误，交给调用方读状态码与响应体。

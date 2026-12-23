@@ -51,6 +51,9 @@ impl App {
         self.state.refresh_hud();
         // 徽标跟着配置走：设置里换模型 / 推理档 / 审批模式或 MCP 后下一帧就对齐。
         self.refresh_welcome_badge();
+        if self.state.logo.tick(Instant::now()) {
+            self.state.touch_conversation_view();
+        }
     }
 
 

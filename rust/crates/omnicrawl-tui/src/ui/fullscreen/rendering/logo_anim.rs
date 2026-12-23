@@ -22,12 +22,9 @@ use crate::ui::fullscreen::round_half_even;
 use crate::ui::fullscreen::terminal::theme::TEXT_MUTED;
 use crate::ui::fullscreen::text::{span_char_styles, StyleRuns, StyledText};
 
-/// 乱码字符集：纯 ASCII 单宽字符，按列原位替换不会破坏块字对齐。
-pub const GARBLE_CHARS: &str =
-    "#@%&*+=<>/\\?^$!~|0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
-/// 乱码字符集按字节抽样；字符集是纯 ASCII，字节索引等价于字符索引。
-const GARBLE_BYTES: &[u8] = GARBLE_CHARS.as_bytes();
+/// 乱码字符集：Braille 点阵区（跳过空白 ⠀），按格原位替换不破坏字标对齐。
+pub const GARBLE_BRAILLE_START: u32 = 0x2801;
+pub const GARBLE_BRAILLE_COUNT: usize = 255;
 
 /// 乱码右侧区间内偶发闪现真实目标字符，形成「解码中」的闪烁观感。
 pub const SHIMMER_CHANCE: f64 = 0.16;
@@ -64,28 +61,32 @@ fn col_progress(row_progress: f64, column: usize, row_len: usize) -> f64 {
     ((row_progress - COL_STAGGER * column as f64) / span).clamp(0.0, 1.0)
 }
 
-/// 生成替换乱码；块字字符本身单宽，按 1:1 替换保持宽度。
+/// 生成替换乱码；Braille 字符本身单宽，按 1:1 替换保持点阵对齐。
 fn garble(rand: &mut Rng) -> char {
-    *rand.choice(GARBLE_BYTES) as char
+    let offset = rand.index(GARBLE_BRAILLE_COUNT) as u32;
+    char::from_u32(GARBLE_BRAILLE_START + offset).unwrap_or('⠿')
 }
 
 /// 生成欢迎 Logo 解密扫描入场动画的一帧。
 ///
-/// 进度 `0.0` 为纯乱码、`1.0` 为完整白色 Logo；每一行先被乱码波前从左到右侵蚀、
-/// 随后由清晰字形波前从左到右吐出。行首缩进与行内空格始终保留（它们决定块字
-/// 对齐，不做乱码化）；乱码统一使用弱化灰色，清晰字形使用白色。`rand` 传入固定
-/// 种子时输出可复现。
+/// 进度 `0.0` 为纯乱码、`1.0` 为完整琥珀色 Braille 点阵 Logo；每一行先被乱码波前
+/// 从左到右侵蚀、随后由清晰字形波前从左到右吐出。空格与行首定位空白始终保留；
+/// 乱码统一使用弱化灰色，解出的字形沿用静态点阵的逐格琥珀色。
 pub fn welcome_logo_frame(progress: f64, rand: &mut Rng) -> StyledText {
     let progress = progress.clamp(0.0, 1.0);
+    let static_logo = welcome_logo_text();
     if progress >= 1.0 {
         // 终态快路径：列错位会残留极少量乱码，这里直接落定完整字形，
         // 保证动画收口与静态 Logo 逐字符一致。
-        return welcome_logo_text();
+        return static_logo;
     }
+    let static_styles = static_logo.char_styles();
     let mut runs = StyleRuns::new();
+    let mut style_cursor = 0usize;
     for (row_index, line) in welcome_logo_lines().iter().enumerate() {
         if row_index > 0 {
             runs.push_str("\n", "");
+            style_cursor += 1; // 静态文本行间的 '\n'
         }
         let row_prog = row_progress(progress, row_index);
         // 行尚未进入扫描窗：字形先以乱码形态占位（行首缩进/内部空格保留），
@@ -97,6 +98,7 @@ pub fn welcome_logo_frame(progress: f64, rand: &mut Rng) -> StyledText {
                 } else {
                     runs.push_char(garble(rand), TEXT_MUTED);
                 }
+                style_cursor += 1;
             }
             continue;
         }
@@ -104,6 +106,11 @@ pub fn welcome_logo_frame(progress: f64, rand: &mut Rng) -> StyledText {
         // 字形区相对列号：从第一个非空格字符起算（行首缩进不参与进度错位）。
         let mut glyph_col: usize = 0;
         for ch in line.chars() {
+            let style = static_styles
+                .get(style_cursor)
+                .map(String::as_str)
+                .unwrap_or(LOGO_STYLE);
+            style_cursor += 1;
             if ch == ' ' {
                 runs.push_char(' ', TEXT_MUTED);
                 continue;
@@ -111,10 +118,10 @@ pub fn welcome_logo_frame(progress: f64, rand: &mut Rng) -> StyledText {
             let col_prog = col_progress(row_prog, glyph_col, visible_len);
             glyph_col += 1;
             if col_prog >= 1.0 {
-                runs.push_char(ch, LOGO_STYLE);
+                runs.push_char(ch, style);
             } else if col_prog > 0.0 && rand.random() < SHIMMER_CHANCE {
                 // 波前：未解密部分偶发闪现真实字符。
-                runs.push_char(ch, LOGO_STYLE);
+                runs.push_char(ch, style);
             } else {
                 runs.push_char(garble(rand), TEXT_MUTED);
             }
@@ -311,8 +318,7 @@ mod tests {
         let garbled = welcome_logo_frame(1.0, &mut with_seed(3));
         let static_logo = welcome_logo_text();
         assert_eq!(garbled.plain(), static_logo.plain());
-        assert_eq!(garbled.spans().len(), 1);
-        assert_eq!(garbled.spans()[0].style, LOGO_STYLE);
+        assert_eq!(garbled.char_styles(), static_logo.char_styles());
         assert_eq!(
             welcome_logo_frame(1.5, &mut with_seed(3)).plain(),
             static_logo.plain(),
@@ -338,15 +344,20 @@ mod tests {
         }
         for (rendered, original) in frame.plain().lines().zip(lines.iter()) {
             assert_eq!(
-                rendered.len(),
+                rendered.chars().count(),
                 original.chars().count(),
-                "乱码按列 1:1 替换，不改变块字对齐"
+                "乱码按格 1:1 替换，不改变点阵对齐"
             );
             for (out, source) in rendered.chars().zip(original.chars()) {
                 if source == ' ' {
-                    assert_eq!(out, ' ', "行首缩进/内部空格不参与乱码化");
+                    assert_eq!(out, ' ', "定位空白不参与乱码化");
                 } else {
-                    assert!(GARBLE_CHARS.contains(out), "乱码字符取自共享字符集：{out}");
+                    let code = out as u32;
+                    assert!(
+                        (GARBLE_BRAILLE_START..GARBLE_BRAILLE_START + GARBLE_BRAILLE_COUNT as u32)
+                            .contains(&code),
+                        "乱码字形取自 Braille 点阵区：{out}"
+                    );
                 }
             }
         }

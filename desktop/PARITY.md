@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 源码 | 52,024 行（`src/`） | 11,306 行（26 个文件，另有 `build.rs`） |
 | 斜杠命令 | 20 个 + `/skill:<名>` | 25 条 + `/skill:<名>`（按工作区实际装载） |
-| 设置页 | 24 页 | 8 个拼装栏 + 6 栏对象清单 + 25 个配置段 |
+| 设置页 | 24 页 | 10 个拼装栏 + 6 栏对象清单 + 25 个配置段 |
 | 会话管理 | 列表/切换/改名/归档/删除/回看 | 列表/新建/切换/改名/归档/删除/回看 |
 
 行数不是对齐指标：TUI 的体量大头是字符网格上的排版算法（latex、highlight、image_preview），
@@ -548,6 +548,18 @@ diff / 输出正文），`--light` 出一版浅色，深/浅两份对着看对�
 段落顺序与下拉选项都来自同一张字段表，所以新增一个配置项只要在 `configview.rs` 里补一行，
 界面、候选值、说明一起到位。
 
+## 同步本轮改动（2026-12-24）：CLI 设置、沙盒新字段、工具合并与提示历史
+
+| 能力 | 实现位置 |
+| --- | --- |
+| CLI 设置栏（与 TUI 的 `cli_registry.toml` 对齐） | `AgentService::cli_registrations()` / `delete_cli_registration()` + `Command::LoadClis` / `DeleteCli` + 设置页「CLI 设置」栏（删除两下确认）；`/clis`、`/cli` 直达 |
+| 删除后即时刷新上下文 | `delete_cli_registration` 删完重建提示词装配，当前会话下一回合不再把已删 CLI 当可用项（与 TUI 删除路径同效） |
+| 沙盒配置新字段 | `configview::SECTIONS` 的 `sandbox` 段补齐 `fs.deny`、`fs.read_only`、`net.allow_private`、`net.socks5`、`harden`，`sandbox_status()` 的新增说明原样进配置栏顶部 |
+| 工具合并后的展示 | `toolcard` 的 `memory` / `subagent` 按 `action` 生成标题上下文，`memory` 正文隐藏（与 TUI `tool_diff` 同口径）；旧工具名保留兼容 |
+| 工具开关字段表 | `configview` 的 `tools` 段同步到 21 个现行开关（`Edit_file`、`subagent`、`memory`、`config_edit` 等）；演示配置与子代理示例同步 |
+| 跨会话输入历史 | 首次 `Ready` 时经 `Command::LoadInputHistory` 读 `search_prompt_history("", 100)`，旧 → 新回填输入框上键历史（与 TUI `seed_composer_history` 同口径，封顶 200 条） |
+| 自检加强 | `--probe` 追加两条读路径：CLI 注册表条数、输入历史条数 |
+
 ## 验证方式
 
 ```powershell
@@ -614,7 +626,7 @@ cargo test
 `cd rust; cargo test -p omnicrawl-api`（含实体端点所在的 settings 路由组）、
 `cargo test -p omnicrawl-config entities`（字段表、模型增改删、TTS 切服务商、渠道凭据脱敏
 四条用例，全部在临时目录里跑，不碰真实配置）。
-`--probe` 在握手之后还会走过配置段快照、沙盒状态、评审前置检查这三条真实读路径。
+`--probe` 在握手之后还会走过配置段快照、沙盒状态、评审前置检查、CLI 注册表与输入历史这五条真实读路径。
 
 `OMNI_DEBUG_LAYOUT=1` 会把对话区高度、预算、可见块区间、估算/实测块高和正文列的
 顶边/高度/底边打到 stderr，用来查「一屏取几块、末尾有没有被切」这类排版问题。

@@ -2,27 +2,74 @@ use super::command::{
     collect_env_paths, command_paths, command_stem, command_targets, command_tokens,
     external_toolchain_reasons, looks_like_path, split_shell_segments,
 };
-use super::path_rules::{is_loopback, is_within, matches_any, normalize, path_text, split_target};
+use super::path_rules::{
+    any_rule_matches, is_loopback, is_non_public_ip, is_within, matches_any, normalize, path_text,
+    split_target,
+};
 use super::*;
 impl Sandbox {
     // ── 判定 ─────────────────────────────────────────────────
 
+    /// 路径的访问档（[`PathAccess`]）。
+    ///
+    /// 优先级：`deny`（一票否决）→ 临时目录（永远可写）→ 工作区（受 `read_only` 影响）
+    /// → `writable` → `readable` → 拒绝。`writable` / `readable` / `deny` 都支持 glob。
+    pub fn path_access(&self, path: &Path) -> PathAccess {
+        if !self.is_on() {
+            return PathAccess::Write;
+        }
+        let resolved = self.resolve(path);
+        if self.matches_fs_rules(&self.config.deny, &resolved) {
+            return PathAccess::None;
+        }
+        // `.omnicrawl/.agent_tmp` 与沙盒临时目录永远可写：工具链、输出物要落在这里，
+        // 只读档也不该把它们冻住。
+        let agent_tmp = self.root.join(".omnicrawl").join(".agent_tmp");
+        if is_within(&resolved, &self.temp_dir)
+            || is_within(&resolved, &self.sandbox_temp())
+            || is_within(&resolved, &agent_tmp)
+        {
+            return PathAccess::Write;
+        }
+        if is_within(&resolved, &self.root) {
+            return if self.config.read_only {
+                PathAccess::Read
+            } else {
+                PathAccess::Write
+            };
+        }
+        if self.matches_fs_rules(&self.config.writable, &resolved) {
+            return PathAccess::Write;
+        }
+        if self.matches_fs_rules(&self.config.readable, &resolved) {
+            return PathAccess::Read;
+        }
+        PathAccess::None
+    }
+
+    fn matches_fs_rules(&self, entries: &[String], resolved: &Path) -> bool {
+        any_rule_matches(entries, resolved, &self.root)
+    }
+
     /// 判定一个路径能不能读。
     pub fn check_read(&self, path: &Path) -> Verdict {
-        let verdict = if !self.is_on()
-            || self.is_inside_allowed(
-                path,
-                self.config
-                    .writable
-                    .iter()
-                    .chain(self.config.readable.iter()),
-            ) {
+        let verdict = if !self.is_on() {
             Verdict::Allow
         } else {
-            Verdict::Deny(format!(
-                "{} 不在沙盒可读范围（工作区与 `[sandbox.fs]` 之外）",
-                path.display()
-            ))
+            match self.path_access(path) {
+                PathAccess::None => {
+                    let resolved = self.resolve(path);
+                    if self.matches_fs_rules(&self.config.deny, &resolved) {
+                        Verdict::Deny(format!("{} 命中 `[sandbox.fs] deny`", path.display()))
+                    } else {
+                        Verdict::Deny(format!(
+                            "{} 不在沙盒可读范围（工作区与 `[sandbox.fs]` 之外）",
+                            path.display()
+                        ))
+                    }
+                }
+                PathAccess::Read | PathAccess::Write => Verdict::Allow,
+            }
         };
         self.record(Kind::Read, path_text(path), &verdict);
         verdict
@@ -32,14 +79,37 @@ impl Sandbox {
     ///
     /// 注意 P0 里这是**软**判定：真正拦住写入的是 P1/P2 的 ACL。这里只负责"本会拦"。
     pub fn check_write(&self, path: &Path) -> Verdict {
-        let verdict = if !self.is_on() || self.is_inside_allowed(path, self.config.writable.iter())
-        {
+        let verdict = if !self.is_on() {
             Verdict::Allow
         } else {
-            Verdict::Deny(format!(
-                "{} 不在沙盒可写范围（工作区与 `[sandbox.fs] writable` 之外）",
-                path.display()
-            ))
+            match self.path_access(path) {
+                PathAccess::Write => Verdict::Allow,
+                PathAccess::Read => {
+                    let resolved = self.resolve(path);
+                    if is_within(&resolved, &self.root) && self.config.read_only {
+                        Verdict::Deny(format!(
+                            "{} 在工作区内，但当前是只读档（`[sandbox.fs] read_only = true`）",
+                            path.display()
+                        ))
+                    } else {
+                        Verdict::Deny(format!(
+                            "{} 只有读授权（命中 `[sandbox.fs] readable`），不可写",
+                            path.display()
+                        ))
+                    }
+                }
+                PathAccess::None => {
+                    let resolved = self.resolve(path);
+                    if self.matches_fs_rules(&self.config.deny, &resolved) {
+                        Verdict::Deny(format!("{} 命中 `[sandbox.fs] deny`", path.display()))
+                    } else {
+                        Verdict::Deny(format!(
+                            "{} 不在沙盒可写范围（工作区与 `[sandbox.fs] writable` 之外）",
+                            path.display()
+                        ))
+                    }
+                }
+            }
         };
         self.record(Kind::Write, path_text(path), &verdict);
         verdict
@@ -65,6 +135,14 @@ impl Sandbox {
         if matches_any(host, &self.config.net_deny) {
             return Verdict::Deny(format!("命中 `[sandbox.net] deny`：{host}"));
         }
+        // 非公网 IP 字面量（私网 / 链路本地 / CGNAT / 回环映射等）默认拒绝。
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if is_non_public_ip(ip) && !self.private_target_allowed(host) {
+                return Verdict::Deny(format!(
+                    "目标 {host} 是非公网地址，默认屏蔽（可设 `[sandbox.net] allow_private = true` 或加入 `allow` 名单）"
+                ));
+            }
+        }
         match self.config.net_policy {
             NetPolicy::Offline => Verdict::Deny("网络策略 offline".to_string()),
             NetPolicy::Online => Verdict::Allow,
@@ -79,18 +157,57 @@ impl Sandbox {
         }
     }
 
-    /// 路径是否落在允许集合内。相对路径按工作区根解析——**不是**进程当前目录。
-    fn is_inside_allowed<'a>(&self, path: &Path, extra: impl Iterator<Item = &'a String>) -> bool {
-        let resolved = self.resolve(path);
-        if is_within(&resolved, &self.root)
-            || is_within(&resolved, &self.temp_dir)
-            || is_within(&resolved, &self.sandbox_temp())
-        {
-            return true;
+    /// 私网目标是否被显式放行（`allow_private = true` 或 host 命中 `allow` 名单）。
+    fn private_target_allowed(&self, host: &str) -> bool {
+        self.config.net_allow_private || matches_any(host, &self.config.net_allow)
+    }
+
+    /// 带 DNS 解析结果的目标判定：在纯策略判定之上加「私网默认屏蔽 + DNS rebinding 检查」。
+    ///
+    /// - `addrs` 为空（且 host 不是 IP 字面量）→ 视为解析失败，按拒绝处理（失败即关闭）；
+    /// - 回环字面量（`localhost` / `127.x` / `::1`）沿用原语义，始终放行（本地 dev server
+    ///   与沙盒代理自身都在回环上）；
+    /// - 域名解析出的地址里只要有一个是非公网（含解析回 `127.0.0.1` 这种 rebinding 形态），
+    ///   默认拒绝，除非 `[sandbox.net] allow_private = true` 或 host 命中 `allow` 名单。
+    ///
+    /// 代理在**拿到解析结果后**调用它，并且只连接这里校验过的地址（连接时不再按域名重解析），
+    /// 避免「检查用公网 IP、连接时 DNS 换回内网 IP」的 TOCTOU。
+    pub fn check_resolved_target(&self, target: &str, addrs: &[std::net::IpAddr]) -> Verdict {
+        let verdict = self.resolved_verdict(target, addrs);
+        self.record(Kind::Net, target.to_string(), &verdict);
+        verdict
+    }
+
+    fn resolved_verdict(&self, target: &str, addrs: &[std::net::IpAddr]) -> Verdict {
+        if !self.is_on() {
+            return Verdict::Allow;
         }
-        extra
-            .map(|entry| self.resolve(Path::new(entry)))
-            .any(|allowed| is_within(&resolved, &allowed))
+        let (host, _port) = split_target(target);
+        if is_loopback(host) {
+            return Verdict::Allow;
+        }
+        let base = self.target_verdict(target);
+        if let Verdict::Deny(reason) = base {
+            return Verdict::Deny(reason);
+        }
+        // IP 字面量已在 `target_verdict` 里查过，这里只看域名解析结果。
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return base;
+        }
+        let Some(first) = addrs.first() else {
+            return Verdict::Deny(format!(
+                "{host} 的 DNS 解析失败，按拒绝处理（防 DNS rebinding）"
+            ));
+        };
+        let _ = first;
+        if !self.private_target_allowed(host) {
+            if let Some(ip) = addrs.iter().find(|ip| is_non_public_ip(**ip)) {
+                return Verdict::Deny(format!(
+                    "{host} 解析到非公网地址 {ip}，默认屏蔽（防 DNS rebinding；可设 `[sandbox.net] allow_private = true` 或加入 `allow` 名单）"
+                ));
+            }
+        }
+        base
     }
 
     /// 相对路径按工作区根展开；`..` 在这里就被折掉，避免 `..\..\etc` 绕过前缀比较。
@@ -179,13 +296,7 @@ impl Sandbox {
         let mut out: Vec<String> = Vec::new();
         for candidate in command_paths(command) {
             let path = Path::new(&candidate);
-            if self.is_inside_allowed(
-                path,
-                self.config
-                    .writable
-                    .iter()
-                    .chain(self.config.readable.iter()),
-            ) {
+            if self.path_access(path) != PathAccess::None {
                 continue;
             }
             let resolved = path_text(&self.resolve(path));
@@ -267,8 +378,13 @@ impl Sandbox {
             }
             for candidate in candidates {
                 let path = Path::new(&candidate);
-                let readable = self.config.readable.iter().filter(|_| !write);
-                if !self.is_inside_allowed(path, self.config.writable.iter().chain(readable)) {
+                let access = self.path_access(path);
+                let allowed = if write {
+                    access == PathAccess::Write
+                } else {
+                    access != PathAccess::None
+                };
+                if !allowed {
                     let resolved = path_text(&self.resolve(path));
                     if !blocked.contains(&resolved) {
                         blocked.push(resolved);

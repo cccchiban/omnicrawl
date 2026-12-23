@@ -252,6 +252,9 @@ fn list_navigation_wraps_and_switches_panes() {
     assert_eq!(state.selected_key(), "suggestion");
     assert_eq!(state.pane(), Pane::Suggestion);
     state.handle_key(KeyCode::Up);
+    assert_eq!(state.selected_key(), "clis");
+    assert_eq!(state.pane(), Pane::Clis);
+    state.handle_key(KeyCode::Up);
     assert_eq!(state.selected_key(), "embedding_models");
     assert_eq!(state.pane(), Pane::EmbeddingModels);
     state.handle_key(KeyCode::Up);
@@ -3684,6 +3687,7 @@ fn sandbox_form_values_round_trip_through_the_field_table() {
             max_memory_mb: 8192,
             cpu_rate_percent: 25,
         },
+        ..SandboxConfig::default()
     };
     // 与 `app::support::sandbox_form_values` 同口径按字段表展开：字段顺序或下标一错位，
     // 下面的逐项回读就会失败。
@@ -4122,4 +4126,85 @@ fn background_row_click_selects_then_activates() {
         event,
         SettingsEvent::Apply(SettingsChange::Background { .. })
     ));
+}
+
+// ---------- CLI 设置页 ----------
+
+fn clis_page_state() -> SettingsState {
+    SettingsState::new(SettingsValues::new(128_000, 80, tool_rows()).with_clis(vec![
+        CliRow {
+            name: "ffmpeg".to_string(),
+            description: "音视频转码".to_string(),
+        },
+        CliRow {
+            name: "gh".to_string(),
+            description: "GitHub CLI：操作仓库".to_string(),
+        },
+    ]))
+}
+
+#[test]
+fn cli_page_sits_above_skills() {
+    let clis = super::super::ROW_ORDER.iter().position(|key| *key == "clis").unwrap();
+    let skills = super::super::ROW_ORDER
+        .iter()
+        .position(|key| *key == "suggestion")
+        .unwrap();
+    assert_eq!(clis + 1, skills, "CLI 设置紧挨在 skills 管理上方");
+    assert_eq!(super::super::row_label("clis"), "CLI 设置");
+}
+
+#[test]
+fn cli_page_lists_registrations_and_opens_detail() {
+    let mut state = clis_page_state();
+    state.select_key("clis");
+    assert_eq!(state.pane(), Pane::Clis);
+    assert_eq!(state.cli_rows().len(), 2);
+    assert_eq!(state.cli_selected(), 0);
+    assert_eq!(state.selected_cli_name(), Some("ffmpeg"));
+
+    // select_key 已把焦点放进右栏：↓ 选第二项，Enter 看完整介绍，Esc 回列表。
+    state.handle_key(KeyCode::Down);
+    assert_eq!(state.selected_cli_name(), Some("gh"));
+    state.handle_key(KeyCode::Enter);
+    assert_eq!(state.cli_detail_row().map(|row| row.name.as_str()), Some("gh"));
+    assert_eq!(state.pane_hint(), CLIS_DETAIL_HINT);
+    state.handle_key(KeyCode::Esc);
+    assert!(state.cli_detail_row().is_none());
+    assert_eq!(state.pane(), Pane::Clis);
+}
+
+#[test]
+fn cli_page_deletes_only_after_second_confirm() {
+    let mut state = clis_page_state();
+    state.select_key("clis");
+    state.handle_key(KeyCode::Down);
+    assert_eq!(state.selected_cli_name(), Some("gh"));
+
+    assert_eq!(state.handle_key(KeyCode::Char('d')), None);
+    assert_eq!(state.cli_pending_delete(), Some("gh"));
+    assert!(state.status().contains("再按一次"));
+
+    let event = state.handle_key(KeyCode::Char('d'));
+    let Some(SettingsEvent::Apply(change)) = event else {
+        panic!("第二次 D 应产出删除变更");
+    };
+    assert_eq!(change, SettingsChange::CliDelete { name: "gh".to_string() });
+
+    state.apply_succeeded(&change, "已删除 CLI 登记：gh".to_string());
+    assert_eq!(state.cli_rows().len(), 1);
+    assert_eq!(state.selected_cli_name(), Some("ffmpeg"));
+    assert_eq!(state.cli_pending_delete(), None);
+    assert!(state.status().contains("已删除"));
+}
+
+#[test]
+fn cli_page_escape_cancels_pending_delete() {
+    let mut state = clis_page_state();
+    state.select_key("clis");
+    state.handle_key(KeyCode::Char('d'));
+    assert_eq!(state.cli_pending_delete(), Some("ffmpeg"));
+    state.handle_key(KeyCode::Esc);
+    assert_eq!(state.cli_pending_delete(), None);
+    assert_eq!(state.pane(), Pane::Clis, "第一次 Esc 只取消待确认，仍停在本页");
 }

@@ -296,6 +296,20 @@ impl App {
     ///
     /// 常驻正文进的是每轮都带的上下文消息，所以改完必须推一次 `session.settings`；
     /// 回合在跑时拒绝——那会把正在进行的上下文从模型脚下抽走。
+    pub(super) fn apply_cli_delete(&mut self, name: &str) -> Result<String, String> {
+        let environment = ConfigEnvironment::from_process();
+        let removed = omnicrawl_config::features::cli_registry::remove_cli_registration(
+            &environment,
+            name,
+            None,
+        )
+        .map_err(|error| format!("设置未完成：{}", error.message()))?;
+        if !removed {
+            return Err(format!("设置未完成：CLI 注册表里没有「{name}」。"));
+        }
+        Ok(format!("已删除 CLI 登记：{name}"))
+    }
+
     pub(super) fn apply_resident_skills(&mut self, names: &[String]) -> Result<String, String> {
         if self.state.turn.is_running() || self.pending_turn_submit.is_some() {
             return Err("请在当前回合结束后修改常驻 Skill。".to_string());

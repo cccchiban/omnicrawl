@@ -4135,9 +4135,10 @@ fn a_new_session_keeps_the_welcome_page() {
         .tick_startup_transition(Instant::now() + Duration::from_secs(2));
 
     let rows = screen_text(&harness);
+    let logo = omnicrawl_tui::ui::fullscreen::rendering::welcome_logo::welcome_logo_lines();
     assert!(
-        rows.iter().any(|line| line.contains("██████")),
-        "新会话必须回到欢迎页（块字 Logo）：{rows:#?}"
+        rows.iter().any(|line| line.contains(logo[2].trim())),
+        "新会话必须回到欢迎页（点阵 Logo）：{rows:#?}"
     );
     assert!(
         !rows.iter().any(|line| line.contains("已新开会话")),

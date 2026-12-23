@@ -70,6 +70,16 @@ impl App {
         let suggestion_config =
             omnicrawl_config::features::suggestion::load_suggestion_config(&environment, None);
         let suggestion_skills = suggestion_skill_rows(&self.prompt.skill_metas());
+        // CLI 设置页的初值：CLI 注册表（读不出来就显示空列表，删除时会再校验一次）。
+        let cli_rows: Vec<CliRow> =
+            omnicrawl_config::features::cli_registry::load_cli_registry(&environment, None)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| CliRow {
+                    name: entry.name,
+                    description: entry.description,
+                })
+                .collect();
         let decision_local = self.decision_local_values(&environment);
         // 向量模型页的初值：两组渠道、各自默认 key、新建模板与两个开关（读不出来就用配置默认值）。
         let embedding_config =
@@ -135,6 +145,7 @@ impl App {
         .with_decision_models(decision_rows, &default_decision_key, decision_template)
         .with_decision_switches(decision_switches)
         .with_suggestion(suggestion_config.enabled(), suggestion_skills)
+        .with_clis(cli_rows)
         .with_suggestion_model(
             &suggestion_config.model_kind,
             &suggestion_config.model_key,

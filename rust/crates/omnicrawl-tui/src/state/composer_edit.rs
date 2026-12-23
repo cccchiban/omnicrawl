@@ -90,6 +90,28 @@ impl Composer {
         }
     }
 
+    /// 用跨会话提示历史给回看队列打底（按时间正序：旧 → 新）。
+    ///
+    /// 启动时输入框历史为空，种子把多个会话里的 user 消息串成一条时间线：最新一条
+    /// 在末尾，第一次按上键先看到最近一次提问。与 [`Self::history_record`] 同一口径
+    /// 跳过空串与相邻重复，并只保留最近 [`COMPOSER_HISTORY_LIMIT`] 条。
+    pub fn seed_history(&mut self, entries: impl IntoIterator<Item = String>) {
+        self.exit_browse_mode();
+        self.history.clear();
+        for text in entries {
+            if text.is_empty() {
+                continue;
+            }
+            if self.history.last().map(String::as_str) != Some(text.as_str()) {
+                self.history.push(text);
+            }
+        }
+        if self.history.len() > COMPOSER_HISTORY_LIMIT {
+            let overflow = self.history.len() - COMPOSER_HISTORY_LIMIT;
+            self.history.drain(..overflow);
+        }
+    }
+
     /// 是否正在浏览已发送消息。
     pub fn is_browsing_history(&self) -> bool {
         self.history_index >= 0

@@ -161,6 +161,8 @@ pub struct Isolation {
     exe: PathBuf,
     /// 宿主回环代理地址（`http://127.0.0.1:<port>`）。`offline` 下为 `None`。
     proxy_url: Option<String>,
+    /// SOCKS5 代理地址（`socks5h://127.0.0.1:<port>`）。`offline` 或关闭 socks5 时为 `None`。
+    socks_url: Option<String>,
     /// 沙盒内的 `HOME`：真实家目录按策略不可读，留着真实路径只会让程序拿到打不开的位置。
     home: PathBuf,
     /// 沙盒内的 `TMPDIR`。
@@ -172,7 +174,8 @@ pub struct Isolation {
 impl Isolation {
     /// 按配置准备一次隔离。
     ///
-    /// `proxy` 是宿主回环代理端口（`offline` 下传 `None`，表示真断网）。
+    /// `proxy` 是宿主回环代理的两个端口（HTTP + 可选 SOCKS5）；`offline` 下传 `None`
+    /// 表示真断网。
     ///
     /// 失败一律返回原因：**没有"准备不出来就退回宿主身份"这条路**。
     pub fn prepare(
@@ -180,7 +183,7 @@ impl Isolation {
         root: &Path,
         sandbox_temp: &Path,
         abi: u32,
-        proxy: Option<u16>,
+        proxy: Option<policy::ProxyPort>,
     ) -> Result<Arc<Self>, String> {
         // 目录必须先落地再折算策略：`Policy::existing()` 会丢弃不存在的路径，
         // 而沙盒临时目录通常还不存在——顺序反了就会把"可写临时目录"整条规则悄悄丢掉，
@@ -201,7 +204,7 @@ impl Isolation {
             root,
             sandbox_temp,
             abi,
-            proxy.map(policy::ProxyPort),
+            proxy,
             &env,
         );
         // 资源限额（§8）：拿不到就不设，并如实记下原因——绝不因此拒绝执行。
@@ -231,7 +234,12 @@ impl Isolation {
             encoded,
             summary,
             exe,
-            proxy_url: proxy.map(|port| format!("http://127.0.0.1:{port}")),
+            proxy_url: proxy.map(|endpoints| format!("http://127.0.0.1:{}", endpoints.http)),
+            socks_url: proxy.and_then(|endpoints| {
+                endpoints
+                    .socks
+                    .map(|socks| format!("socks5h://127.0.0.1:{socks}"))
+            }),
             home,
             temp: sandbox_temp.to_path_buf(),
             cache,
@@ -299,10 +307,15 @@ impl Isolation {
         }
         // 注入必须连大小写一起给：`curl`/`git`/`pip` 只认小写形式。
         if let Some(url) = &self.proxy_url {
-            for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            for name in ["HTTP_PROXY", "HTTPS_PROXY"] {
                 command.env(name, url);
             }
-            for name in ["http_proxy", "https_proxy", "all_proxy"] {
+            // `ALL_PROXY` 给 SOCKS5（没有 SOCKS5 端口时退回 HTTP 代理地址，保持旧行为）。
+            let all = self.socks_url.as_deref().unwrap_or(url);
+            for name in ["ALL_PROXY", "all_proxy"] {
+                command.env(name, all);
+            }
+            for name in ["http_proxy", "https_proxy"] {
                 command.env(name, url);
             }
             // 回环自身不能走代理：否则访问本地 dev server 会绕一圈再被拒。
@@ -607,14 +620,31 @@ mod tests {
                 .map(|(_, value)| value.clone())
         };
 
-        let isolation =
-            Isolation::prepare(&config, &root, &temp, abi, Some(43210)).expect("应可准备");
+        let isolation = Isolation::prepare(
+            &config,
+            &root,
+            &temp,
+            abi,
+            Some(policy::ProxyPort {
+                http: 43210,
+                socks: Some(43211),
+            }),
+        )
+        .expect("应可准备");
         let env = env_of(&isolation);
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             assert_eq!(
                 find(&env, name),
                 Some(Some("http://127.0.0.1:43210".to_string())),
                 "{name} 必须指向宿主代理"
+            );
+        }
+        // `ALL_PROXY` 指向 SOCKS5 端口（socks5h：域名解析也交给代理）。
+        for name in ["ALL_PROXY", "all_proxy"] {
+            assert_eq!(
+                find(&env, name),
+                Some(Some("socks5h://127.0.0.1:43211".to_string())),
+                "{name} 必须指向宿主 SOCKS5 代理"
             );
         }
         // `HOME` 必须在沙盒内，否则真实家目录（不可读）会被指过去。
@@ -674,6 +704,7 @@ mod tests {
             summary: String::new(),
             exe: "/bin/true".into(),
             proxy_url: None,
+            socks_url: None,
             home: "/sandbox/home".into(),
             temp: "/sandbox/tmp".into(),
             cache: "/sandbox/cache".into(),

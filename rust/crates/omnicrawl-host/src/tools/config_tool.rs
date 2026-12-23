@@ -1,18 +1,18 @@
 //! `config_edit`：读取与修改用户配置目录下的 TOML 配置。
 //!
 //! 单个工具承担两件事：`action=read` 读出配置（凭据值打码），`action=set` 按点分路径
-//! 写入一个值。四个配置文件都走 `omnicrawl-config` 的路径解析与原子写盘，与设置面板
-//! 写的是同一批文件、同一套 TOML 形状。
+//! 写入一个值。五份配置文件（含模型可维护的 CLI 注册表）都走 `omnicrawl-config`
+//! 的路径解析与原子写盘，与设置面板写的是同一批文件、同一套 TOML 形状。
 //!
 //! 路径解析与凭据打码都是本模块的纯逻辑，配置环境由调用方注入（测试用隔离环境）。
 
 use std::path::PathBuf;
 
 use omnicrawl_config::core::runtime::{
-    atomic_write_text, dump_toml_text, load_config_data, load_raw_file, resolve_config_path,
-    resolve_decision_models_path, resolve_decision_models_write_path, resolve_models_path,
-    resolve_models_write_path, resolve_subagents_path, resolve_subagents_write_path,
-    save_config_data, ConfigEnvironment,
+    atomic_write_text, dump_toml_text, load_config_data, load_raw_file, resolve_cli_registry_path,
+    resolve_cli_registry_write_path, resolve_config_path, resolve_decision_models_path,
+    resolve_decision_models_write_path, resolve_models_path, resolve_models_write_path,
+    resolve_subagents_path, resolve_subagents_write_path, save_config_data, ConfigEnvironment,
 };
 use omnicrawl_config::toml::{Table, Value};
 use omnicrawl_config::value::python_repr;
@@ -45,15 +45,18 @@ enum Target {
     Subagents,
     /// 决策模型配置 `decision_models.toml`。
     DecisionModels,
+    /// CLI 注册表 `cli_registry.toml`。
+    CliRegistry,
 }
 
 impl Target {
     /// 省略 `file` 时读出全部配置的顺序。
-    const ALL: [Target; 4] = [
+    const ALL: [Target; 5] = [
         Target::Config,
         Target::Models,
         Target::Subagents,
         Target::DecisionModels,
+        Target::CliRegistry,
     ];
 
     /// 解析 `file` 取值。
@@ -63,8 +66,9 @@ impl Target {
             "models" => Ok(Target::Models),
             "subagents" => Ok(Target::Subagents),
             "decision_models" => Ok(Target::DecisionModels),
+            "cli_registry" => Ok(Target::CliRegistry),
             other => Err(ToolError::new(format!(
-                "file 只支持 config / models / subagents / decision_models，收到：{other}"
+                "file 只支持 config / models / subagents / decision_models / cli_registry，收到：{other}"
             ))),
         }
     }
@@ -76,6 +80,7 @@ impl Target {
             Target::Models => "models.toml",
             Target::Subagents => "subagents.toml",
             Target::DecisionModels => "decision_models.toml",
+            Target::CliRegistry => "cli_registry.toml",
         }
     }
 
@@ -86,6 +91,7 @@ impl Target {
             Target::Models => "模型配置",
             Target::Subagents => "子代理设置",
             Target::DecisionModels => "决策模型配置",
+            Target::CliRegistry => "CLI 注册表",
         }
     }
 
@@ -96,6 +102,7 @@ impl Target {
             Target::Models => resolve_models_path(env, None),
             Target::Subagents => resolve_subagents_path(env, None),
             Target::DecisionModels => resolve_decision_models_path(env, None),
+            Target::CliRegistry => resolve_cli_registry_path(env, None),
         }
     }
 
@@ -124,6 +131,7 @@ impl Target {
             Target::Models => resolve_models_write_path(env, None),
             Target::Subagents => resolve_subagents_write_path(env, None),
             Target::DecisionModels => resolve_decision_models_write_path(env, None),
+            Target::CliRegistry => resolve_cli_registry_write_path(env, None),
             Target::Config => unreachable!("config 已在上方分支返回"),
         }?;
         atomic_write_text(&path, &dump_toml_text(data))?;
@@ -344,6 +352,10 @@ mod tests {
                     "decision_models.toml",
                     "[decision_model]\napi_key = \"dv-secret\"\n",
                 ),
+                (
+                    "cli_registry.toml",
+                    "[clis.gh]\ndescription = \"GitHub CLI\"\n",
+                ),
             ],
         );
         let environment = ConfigEnvironment::new(&root, "windows");
@@ -353,6 +365,8 @@ mod tests {
             "模型配置",
             "子代理设置",
             "决策模型配置",
+            "CLI 注册表",
+            "GitHub CLI",
             "context_window_tokens = 128000",
         ] {
             assert!(output.contains(expected), "{expected} 缺失：{output}");
@@ -401,6 +415,7 @@ mod tests {
                 ),
                 ("subagents.toml", "[subagents]\nenabled = false\n"),
                 ("decision_models.toml", "[features]\nreview = false\n"),
+                ("cli_registry.toml", "[clis.gh]\ndescription = \"old\"\n"),
             ],
         );
         let environment = ConfigEnvironment::new(&root, "windows");
@@ -412,6 +427,8 @@ mod tests {
             ),
             ("subagents", "subagents.enabled", json!(true)),
             ("decision_models", "features.review", json!(true)),
+            ("cli_registry", "clis.gh.description", json!("GitHub CLI")),
+            ("cli_registry", "clis.rg.description", json!("ripgrep")),
         ] {
             let output = config_edit(
                 &environment,
@@ -423,7 +440,7 @@ mod tests {
                 "{output}"
             );
         }
-        // 只改目标文件：其余三份保持原样。
+        // 只改目标文件：其余四份保持原样。
         assert_eq!(
             read_file(&root, "config.toml"),
             "[approval]\nmode = \"review\"\n"
@@ -431,6 +448,23 @@ mod tests {
         assert!(read_file(&root, "models.toml").contains("context_window_tokens = 200000"));
         assert!(read_file(&root, "subagents.toml").contains("enabled = true"));
         assert!(read_file(&root, "decision_models.toml").contains("review = true"));
+        let registry = omnicrawl_config::features::cli_registry::load_cli_registry(
+            &environment, None,
+        )
+        .expect("读取 CLI 注册表");
+        assert_eq!(
+            registry,
+            vec![
+                omnicrawl_config::features::cli_registry::CliRegistration {
+                    name: "gh".to_string(),
+                    description: "GitHub CLI".to_string(),
+                },
+                omnicrawl_config::features::cli_registry::CliRegistration {
+                    name: "rg".to_string(),
+                    description: "ripgrep".to_string(),
+                },
+            ]
+        );
     }
 
     #[test]

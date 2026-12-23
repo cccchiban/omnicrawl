@@ -124,6 +124,10 @@ pub enum Command {
     /// MCP 栏：把一次改动写回 `[mcp]` 段，回读校验通过后重建 MCP 连接与工具表。
     SaveMcp(crate::mcpview::Change),
     LoadSkills,
+    /// CLI 设置栏：读 CLI 注册表（名称 + 介绍）。
+    LoadClis,
+    /// CLI 设置栏：删除一条 CLI 登记（写回 `cli_registry.toml`）。
+    DeleteCli(String),
     LoadProjects,
     LoadDiagnostics,
     /// 清理记忆（返回被清理的条目说明）。
@@ -146,6 +150,8 @@ pub enum Command {
     LoadSystemPrompt,
     /// 提示词页「提示词管理」：最近用过的提问（query 为空＝全部，按时间倒序）。
     LoadPromptHistory(String),
+    /// 输入框上键历史：启动时从跨会话提示历史回填一次（与 TUI 同口径，最多 100 条）。
+    LoadInputHistory,
     /// 子代理页：读当前工作区可见的全部 Agent 定义。
     LoadAgents,
     /// 子代理页：新建 / 覆盖一份项目层定义。
@@ -326,6 +332,8 @@ pub enum Update {
     McpFailed(String),
     /// Skills 列表。
     Skills(Vec<(String, String)>),
+    /// CLI 注册表：(名称, 介绍)。
+    Clis(Vec<(String, String)>),
     /// 项目（工作区）列表：(名字, 路径, 是否当前)。
     Projects(Vec<(String, String, bool)>),
     /// 会话诊断文本。
@@ -347,6 +355,8 @@ pub enum Update {
     },
     /// 最近用过的提问：(正文, 「07-12 15:03」)，按时间倒序。
     PromptHistory(Vec<(String, String)>),
+    /// 输入框上键历史：旧 → 新的提示正文（启动时回填一次）。
+    InputHistory(Vec<String>),
     /// 子代理页：当前工作区可见的定义清单（含发现诊断与写入目录）。
     Agents(AgentCatalog),
     /// 子代理页：写成功之后的清单（界面据此关掉表单）。
@@ -942,6 +952,14 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 Err(message) => push!(dirty, Update::McpFailed(message)),
             },
             Ok(Command::LoadSkills) => push!(dirty, Update::Skills(skill_rows(&service))),
+            Ok(Command::LoadClis) => push!(dirty, Update::Clis(cli_rows(&service))),
+            Ok(Command::DeleteCli(name)) => match service.delete_cli_registration(&name) {
+                Ok(()) => {
+                    push!(dirty, Update::Clis(cli_rows(&service)));
+                    push!(dirty, Update::Notice(format!("已删除 CLI 登记：{name}。")));
+                }
+                Err(error) => push!(dirty, Update::Notice(error.message)),
+            },
             Ok(Command::LoadAgents) => push!(
                 dirty,
                 Update::Agents(AgentCatalog::from_json(&service.subagent_definitions()))
@@ -1103,6 +1121,20 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                     })
                     .unwrap_or_default();
                 push!(dirty, Update::PromptHistory(rows));
+            }
+            Ok(Command::LoadInputHistory) => {
+                // 读失败只影响上键回看，不阻断启动：空清单即可。
+                let rows = service
+                    .search_prompt_history("", 100, false)
+                    .map(|entries| {
+                        entries
+                            .into_iter()
+                            .rev()
+                            .map(|entry| entry.display)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                push!(dirty, Update::InputHistory(rows));
             }
             Ok(Command::EnterMode(mode)) => match service.activate_mode(&mode) {
                 Ok(active) => {
@@ -1404,6 +1436,8 @@ fn worker(updates: Sender<Update>, commands: Receiver<Command>, home: SessionHom
                 );
                 // 这一轮里装的 Skill（`skill_install` 之类）下一轮就该能打出来：收尾重读清单。
                 push!(dirty, Update::Skills(skill_rows(&service)));
+                // CLI 注册表也可能被模型用 config_edit 改过：顺手重读一次。
+                push!(dirty, Update::Clis(cli_rows(&service)));
                 active = None;
             }
         }
@@ -2132,6 +2166,15 @@ fn skill_rows(service: &AgentService) -> Vec<(String, String)> {
                 .to_string();
             (name, detail)
         })
+        .collect()
+}
+
+/// 设置页「CLI 设置」栏的清单：注册表里的 CLI 名称 + 介绍。
+fn cli_rows(service: &AgentService) -> Vec<(String, String)> {
+    service
+        .cli_registrations()
+        .into_iter()
+        .map(|entry| (entry.name, entry.description))
         .collect()
 }
 

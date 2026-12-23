@@ -48,6 +48,11 @@ impl KernelSession {
         store
             .ensure()
             .map_err(|error| error.message().to_string())?;
+        // 旧版本只写会话转录、不写 `history.jsonl`：首次打开时从现有会话回填一次，
+        // 让新会话的输入框上键也能翻到升级前各个会话的提问。
+        if let Err(error) = store.backfill_prompt_history_from_sessions() {
+            eprintln!("[kernel] 回填提示历史失败：{}", error.message());
+        }
         let requested = settings.session_id.trim().to_string();
         let session_id = if requested.is_empty() {
             let workspace = std::env::current_dir()
@@ -111,11 +116,6 @@ impl KernelSession {
             "restore_native_history": true,
         }))?;
         self.reload_history()
-    }
-
-    /// 运行期历史是否已被换出（为空并不代表没历史——那要看转录）。
-    pub fn history_released(&self) -> bool {
-        self.history_released
     }
 
     /// 把运行期历史交出去，本会话只剩会话 id 与转录。
@@ -184,6 +184,25 @@ impl KernelSession {
                 (String::new(), Vec::new())
             }
         }
+    }
+
+    /// 记录一条用户提交到 `history.jsonl`（跨会话输入回看与 `/history`）。
+    ///
+    /// 与 `user_message` 转录分开写：转录负责恢复模型上下文，提示历史只供界面复用。
+    pub fn record_prompt_history(&self, display: &str) -> Result<(), String> {
+        let workspace = self
+            .workspace
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default()
+            });
+        self.store
+            .append_prompt_history(display, &workspace, &self.session_id, None, None)
+            .map(|_| ())
+            .map_err(|error| error.message().to_string())
     }
 
     /// 落一条会话事件：回合消息与压缩事件都走这里。
@@ -627,16 +646,16 @@ mod tests {
         session.reload_history().expect("重建历史");
         let before = session.history.clone();
         assert!(!before.is_empty(), "转录里有一条消息");
-        assert!(!session.history_released());
+        assert!(!session.history_released);
 
         assert!(session.release_history(), "第一次换出生效");
         assert!(session.history.is_empty(), "缓冲已交出去");
-        assert!(session.history_released());
+        assert!(session.history_released);
         assert!(!session.release_history(), "重复换出没有副作用");
 
         let restored = session.ensure_history().expect("按需重放").to_vec();
         assert_eq!(restored, before, "重放结果必须与换出前一致");
-        assert!(!session.history_released());
+        assert!(!session.history_released);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

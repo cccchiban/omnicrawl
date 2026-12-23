@@ -60,6 +60,7 @@ impl App {
             SettingsChange::SuggestionModel { kind, key } => {
                 self.apply_suggestion_model(kind, key)?
             }
+            SettingsChange::CliDelete { name } => self.apply_cli_delete(name)?,
             SettingsChange::DecisionLocal(change) => self.apply_decision_local(change)?,
             SettingsChange::ToolApproval { mode } => self.apply_tool_approval(mode)?,
             SettingsChange::ToolSwitch { name, enabled } => {
@@ -200,6 +201,11 @@ impl App {
                 })
             }
             SettingsChange::ResidentSkills { .. } => Some(SessionModelSettings {
+                context_messages: self.prompt.context_messages(!self.registry.declarations().is_empty()).ok(),
+                ..SessionModelSettings::default()
+            }),
+            // CLI 注册表变了：重发上下文消息，让当前会话立即按新注册表工作。
+            SettingsChange::CliDelete { .. } => Some(SessionModelSettings {
                 context_messages: self.prompt.context_messages(!self.registry.declarations().is_empty()).ok(),
                 ..SessionModelSettings::default()
             }),

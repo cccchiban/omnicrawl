@@ -40,7 +40,7 @@ pub enum Elevation {
 /// `sandbox::windows::broker` 实现，这里只做跨平台转发。
 #[cfg(windows)]
 pub use crate::sandbox::windows::{
-    dispatch_broker, request_grant, request_loopback, request_revoke, start_broker,
+    dispatch_broker, request_deny, request_grant, request_loopback, request_revoke, start_broker,
 };
 
 /// 非 Windows 平台没有提权辅助进程：不是辅助进程。

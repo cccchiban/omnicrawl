@@ -157,6 +157,12 @@ mod decision;
 
 mod suggestion;
 
+mod clis_page;
+
+pub use clis_page::CliRow;
+
+use clis_page::ClisState;
+
 mod embedding;
 
 /// 键盘焦点所在的一栏。
@@ -183,6 +189,8 @@ pub enum Pane {
     Vision,
     /// 提问建议：三个建议开关，选中即切换。
     Suggestion,
+    /// CLI 设置页：已登记的 CLI 列表，可查看介绍并删除。
+    Clis,
     /// 结构化决策模型：决策渠道列表 + 单条决策渠道表单。
     DecisionModels,
     /// 向量模型：向量渠道列表 + 单条向量渠道表单。
@@ -224,6 +232,7 @@ impl Pane {
             "subagents" => Self::Subagents,
             "vision" => Self::Vision,
             "suggestion" => Self::Suggestion,
+            "clis" => Self::Clis,
             "memory" => Self::Memory,
             "worklog" => Self::Worklog,
             "background" => Self::Background,
@@ -642,6 +651,8 @@ pub struct SettingsValues {
     pub suggestion_model_key: String,
     /// 提问建议页下方列表里的 Skill（本机已索引的那些）。
     pub suggestion_skills: Vec<SuggestionSkillRow>,
+    /// CLI 设置页：已登记的 CLI（名称与介绍）。
+    pub clis: Vec<CliRow>,
     /// 常驻 Skill 名称（可多选，按注入顺序）。
     pub resident_skills: Vec<String>,
     pub memory_enabled: bool,
@@ -737,6 +748,7 @@ impl SettingsValues {
                 omnicrawl_config::features::suggestion::SUGGESTION_MODEL_KIND_MAIN.to_string(),
             suggestion_model_key: String::new(),
             suggestion_skills: Vec::new(),
+            clis: Vec::new(),
             resident_skills: Vec::new(),
             memory_enabled: false,
             worklog_enabled:
@@ -811,6 +823,12 @@ impl SettingsValues {
     pub fn with_suggestion(mut self, enabled: bool, skills: Vec<SuggestionSkillRow>) -> Self {
         self.suggestion_enabled = enabled;
         self.suggestion_skills = skills;
+        self
+    }
+
+    /// 覆盖 CLI 设置页的初始列表（来自 `cli_registry.toml`）。
+    pub fn with_clis(mut self, clis: Vec<CliRow>) -> Self {
+        self.clis = clis;
         self
     }
 
@@ -1072,6 +1090,8 @@ pub enum SettingsChange {
     SuggestionModel { kind: String, key: String },
     /// 常驻 Skill 列表（写回 `[skills] resident_skills`；空列表＝不常驻）。
     ResidentSkills { names: Vec<String> },
+    /// 删除一条 CLI 登记（写回 `cli_registry.toml`）。
+    CliDelete { name: String },
     /// 决策模型页的自部署分区：写尺寸/设备、准备环境、下载/删除尺寸、切渠道、启停服务。
     DecisionLocal(DecisionLocalChange),
     /// 保存一页表单：字段值按该页字段表的顺序给出。
@@ -1123,6 +1143,9 @@ const SUBAGENTS_HINT: &str = "↑↓ 选择  Enter 修改  ←→ 换档  Esc �
 /// Skills 管理页：常驻可以多选，展开候选后用空格逐条勾选（浮层不收起）。
 const SUGGESTION_HINT: &str = "↑↓ 选择  Enter 展开候选或看详情  空格 勾选常驻  Esc 返回";
 const SUGGESTION_DETAIL_HINT: &str = "↑↓/滚轮 滚动  Esc 返回列表";
+/// CLI 设置页：查看已登记的 CLI，连按两次 D 删除一项。
+const CLIS_HINT: &str = "↑↓ 选择  Enter 查看介绍  D 删除（连按两次确认）  Esc 返回";
+const CLIS_DETAIL_HINT: &str = "↑↓/滚轮 滚动  Esc 返回列表";
 /// 提问建议页详情区一次显示的描述行数。
 pub const SUGGESTION_DETAIL_ROWS: usize = 4;
 const VISION_HINT: &str =
@@ -1293,6 +1316,8 @@ pub struct SettingsState {
     vision: VisionState,
     /// 提问建议页：一个开关与下方的 Skill 列表。
     suggestion: SuggestionState,
+    /// CLI 设置页：已登记 CLI 的列表、详情与删除确认。
+    clis: ClisState,
     model_management: ModelManagementState,
     decision_models: DecisionModelsState,
     embedding_models: EmbeddingModelsState,
@@ -1314,6 +1339,8 @@ pub struct SettingsState {
     hits: RefCell<Vec<HitRegion>>,
     /// 提问建议页详情正文上一次折行的总行数（渲染层写，滚轮/按键读）。
     suggestion_detail_total: std::cell::Cell<usize>,
+    /// CLI 设置页详情正文上一次折行的总行数。
+    cli_detail_total: std::cell::Cell<usize>,
     /// 鼠标悬停所在的行（事件层写、渲染层读，用来加亮那一行）。
     hover: Option<HitAction>,
 }
@@ -1366,6 +1393,13 @@ impl SettingsState {
                 resident_skills: values.resident_skills,
                 selected: 0,
                 detail: None,
+                status: String::new(),
+            },
+            clis: ClisState {
+                rows: values.clis,
+                selected: 0,
+                detail: None,
+                pending_delete: None,
                 status: String::new(),
             },
             vision: VisionState {
@@ -1449,6 +1483,7 @@ impl SettingsState {
             },
             hits: RefCell::new(Vec::new()),
             suggestion_detail_total: std::cell::Cell::new(0),
+            cli_detail_total: std::cell::Cell::new(0),
             hover: None,
         }
     }

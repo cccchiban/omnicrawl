@@ -188,13 +188,6 @@ impl EmbeddingField {
     pub fn is_text(self) -> bool {
         !matches!(self, Self::Enabled)
     }
-
-    pub(crate) fn index(self) -> usize {
-        Self::ORDER
-            .iter()
-            .position(|field| *field == self)
-            .unwrap_or(0)
-    }
 }
 
 /// 当前分组下依次显示的向量渠道字段（表单渲染、`Tab` 与点击命中都用它）。

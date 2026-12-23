@@ -31,6 +31,12 @@ const LANDLOCK_RULE_NET_PORT: u32 = 2;
 /// （`handled_access_fs` 一个 u64），传更长长度会 `E2BIG`。
 const RULESET_ATTR_FS_ONLY: usize = 8;
 const RULESET_ATTR_WITH_NET: usize = 16;
+/// ABI ≥ 6 才有 `scoped` 字段（24 字节）。
+const RULESET_ATTR_WITH_SCOPE: usize = 24;
+
+/// `LANDLOCK_SCOPE_SIGNAL`（ABI ≥ 6，内核 6.12+）：禁止向域外进程发信号。
+/// 直接堵住「同 UID 沙盒进程能打死宿主进程」这个 Landlock 文件规则挡不住的缺口。
+const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
 
 /// `LANDLOCK_ACCESS_NET_BIND_TCP`（ABI ≥ 4）。
 const NET_BIND_TCP: u64 = 1 << 0;
@@ -63,6 +69,8 @@ fn handled_net(abi: u32, control_udp: bool) -> u64 {
 struct RulesetAttr {
     handled_access_fs: u64,
     handled_access_net: u64,
+    /// ABI ≥ 6：`LANDLOCK_SCOPE_*` 位。
+    scoped: u64,
 }
 
 /// `struct landlock_path_beneath_attr`。
@@ -93,15 +101,11 @@ pub fn run(args: &[String], policy_text: &str, abi: u32) -> Result<(), String> {
     // ① 先关掉 3 以上的所有继承 fd：Landlock 不追溯"沙盒化之前就已打开的 fd"，
     //    而策略此时已从 stdin 读完，不再需要任何继承来的句柄。
     //
-    //    这一步必须在 open_rule_fds 之前：反过来会把刚打开的规则 fd 一并关掉，
+    //    这一步必须在逐条打开规则 fd 之前：反过来会把刚打开的规则 fd 一并关掉，
     //    那些 fd 正是下一步 add_rule 要用的。
     close_inherited_fds();
 
-    // ② 打开所有要授予的路径：`O_PATH` fd 必须在施加限制之前拿到。
-    //    这一步也顺带验证路径存在，失败能说清是哪一个。
-    let opened = open_rule_fds(&policy)?;
-
-    // ②' 关掉 core dump。崩溃时内核会把进程内存整块写到磁盘（`/proc/sys/kernel/core_pattern`
+    // ② 关掉 core dump。崩溃时内核会把进程内存整块写到磁盘（`/proc/sys/kernel/core_pattern`
     //     可能指向工作区或可写目录），沙盒读过的内容会随之外泄。`RLIMIT_CORE` 无特权可用，
     //     且它只是把"崩溃取证"降级为"没有 core"，不影响任何正常命令。
     disable_core_dumps()?;
@@ -124,9 +128,32 @@ pub fn run(args: &[String], policy_text: &str, abi: u32) -> Result<(), String> {
     // ④ 建规则集：handled 位按 ABI 裁剪，结构体长度同样按 ABI 裁剪。
     let ruleset_fd = create_ruleset(&policy, abi)?;
 
-    // ⑤ 文件规则。
-    for (rule, fd) in policy.fs_rules.iter().zip(opened.iter()) {
-        add_path_rule(ruleset_fd, *fd, rule.access.bits(abi))?;
+    // ⑤ 文件规则：逐条 open(O_PATH) → add_rule → close。
+    //    不一次性持有全部 fd：deny 拆分可能产生上千条细粒度规则，全开着的 fd 会撞
+    //    RLIMIT_NOFILE（默认 1024）。add_rule 立即引用 inode 规则，不需要 fd 活到 restrict。
+    for rule in &policy.fs_rules {
+        let fd = open_rule_fd(&rule.path)?;
+        let mut allowed = rule.access.bits(abi);
+        if !rule.path.is_dir() {
+            // Landlock 的目录位（`FS_READ_DIR`、`FS_MAKE_*`、`FS_REMOVE_*`、`FS_REFER`）
+            // 只对目录合法：文件/设备规则带上它们 `landlock_add_rule` 直接 `EINVAL`
+            // （如 `/etc/ld.so.cache` 的只读规则、`/dev/null` 的读写规则、`~/.gitconfig`）。
+            // 只保留对非目录有意义的位。
+            let mut file_bits =
+                super::policy::FS_EXECUTE | super::policy::FS_READ_FILE | super::policy::FS_WRITE_FILE;
+            if abi >= 3 {
+                file_bits |= super::policy::FS_TRUNCATE;
+            }
+            allowed &= file_bits;
+            if allowed == 0 {
+                // 例如通配 deny 掉某个文件之后剩下的 ListOnly 规则：无权限可授，跳过。
+                close_fd(fd);
+                continue;
+            }
+        }
+        let added = add_path_rule(ruleset_fd, fd, allowed);
+        close_fd(fd);
+        added?;
     }
 
     // ⑥ 网络规则（ABI ≥ 4 才存在）。
@@ -150,8 +177,11 @@ pub fn run(args: &[String], policy_text: &str, abi: u32) -> Result<(), String> {
         }
     }
 
-    for fd in &opened {
-        close_fd(*fd);
+    // ⑥' 可选加固：seccomp 过滤掉跨进程内存/调试类系统调用（ptrace、
+    //     process_vm_readv/writev、pidfd_getfd）。同 UID 下这些调用能读宿主的进程内存，
+    //     Landlock 文件规则管不到它们；no_new_privs 已在 ③ 就位，这里直接安装即可。
+    if policy.harden {
+        install_seccomp_filter()?;
     }
 
     // ⑦ 施加。此后不可撤销。
@@ -196,6 +226,8 @@ fn decode_policy_lines(text: &str) -> Result<Policy, String> {
         control_udp: false,
         install_roots: 0,
         cgroup: None,
+        harden: false,
+        deny_error: None,
     };
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -210,6 +242,7 @@ fn decode_policy_lines(text: &str) -> Result<Policy, String> {
                     Some("rw") => Access::ReadWrite,
                     Some("rx") => Access::ReadExecute,
                     Some("ro") => Access::ReadOnly,
+                    Some("ls") => Access::ListOnly,
                     other => {
                         return Err(format!(
                             "SANDBOX_EXEC_FAILED 策略第 {} 行的权限档无效：{other:?}",
@@ -253,6 +286,11 @@ fn decode_policy_lines(text: &str) -> Result<Policy, String> {
                 policy.control_udp = parts.next() == Some("1");
                 Ok(())
             }
+            // 可选加固（seccomp 过滤 + Landlock 信号域 + 收窄 /proc）。
+            "harden" => {
+                policy.harden = parts.next() == Some("1");
+                Ok(())
+            }
             // 沙盒进程要迁入的 cgroup（宿主已建好并写好限额）。缺省表示不设限额。
             "cgroup" => {
                 let path = parts.next().unwrap_or_default();
@@ -279,6 +317,7 @@ pub fn encode_policy(policy: &Policy) -> String {
             Access::ReadWrite => "rw",
             Access::ReadExecute => "rx",
             Access::ReadOnly => "ro",
+            Access::ListOnly => "ls",
         };
         out.push_str(&format!("fs {access} {}\n", rule.path.display()));
     }
@@ -296,6 +335,7 @@ pub fn encode_policy(policy: &Policy) -> String {
     }
     out.push_str(&format!("network {}\n", u8::from(policy.control_network)));
     out.push_str(&format!("udp {}\n", u8::from(policy.control_udp)));
+    out.push_str(&format!("harden {}\n", u8::from(policy.harden)));
     if let Some(path) = &policy.cgroup {
         out.push_str(&format!("cgroup {}\n", path.display()));
     }
@@ -317,29 +357,21 @@ pub fn read_policy(reader: &mut impl Read) -> Result<(String, u32), String> {
     Ok((lines.next().unwrap_or_default().to_string(), abi))
 }
 
-fn open_rule_fds(policy: &Policy) -> Result<Vec<i32>, String> {
-    let mut fds = Vec::with_capacity(policy.fs_rules.len());
-    for rule in &policy.fs_rules {
-        let c_path =
-            std::ffi::CString::new(rule.path.to_string_lossy().as_bytes()).map_err(|_| {
-                format!(
-                    "SANDBOX_UNAVAILABLE 路径含 NUL 字节：{}",
-                    rule.path.display()
-                )
-            })?;
-        // SAFETY: O_PATH 只取"指向该 inode 的句柄"，不读内容、不要求读权限；
-        // 返回的 fd 由本函数负责关闭（调用方在施加规则后统一 close）。
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-        if fd < 0 {
-            let error = std::io::Error::last_os_error();
-            return Err(format!(
-                "SANDBOX_UNAVAILABLE 无法打开沙盒规则路径 {}：{error}",
-                rule.path.display()
-            ));
-        }
-        fds.push(fd);
+/// 打开一条规则路径的 `O_PATH` fd（调用方负责 close）。
+fn open_rule_fd(path: &std::path::Path) -> Result<i32, String> {
+    let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| format!("SANDBOX_UNAVAILABLE 路径含 NUL 字节：{}", path.display()))?;
+    // SAFETY: O_PATH 只取"指向该 inode 的句柄"，不读内容、不要求读权限；
+    // 返回的 fd 由调用方负责关闭。
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(format!(
+            "SANDBOX_UNAVAILABLE 无法打开沙盒规则路径 {}：{error}",
+            path.display()
+        ));
     }
-    Ok(fds)
+    Ok(fd)
 }
 
 /// 关掉所有继承来的 fd（0/1/2 除外）。
@@ -405,11 +437,32 @@ fn disable_core_dumps() -> Result<(), String> {
 
 fn create_ruleset(policy: &Policy, abi: u32) -> Result<i32, String> {
     let handled_fs = super::policy::handled_fs(abi);
-    let (attr, size) = if abi >= 4 && policy.control_network {
+    let handled_access_net = if abi >= 4 && policy.control_network {
+        handled_net(abi, policy.control_udp)
+    } else {
+        0
+    };
+    // ABI < 6 的内核不认识 `scoped` 字段，长度必须按它认识的裁剪，否则 E2BIG。
+    let scoped = if policy.harden && abi >= 6 {
+        LANDLOCK_SCOPE_SIGNAL
+    } else {
+        0
+    };
+    let (attr, size) = if scoped != 0 {
         (
             RulesetAttr {
                 handled_access_fs: handled_fs,
-                handled_access_net: handled_net(abi, policy.control_udp),
+                handled_access_net,
+                scoped,
+            },
+            RULESET_ATTR_WITH_SCOPE,
+        )
+    } else if abi >= 4 && policy.control_network {
+        (
+            RulesetAttr {
+                handled_access_fs: handled_fs,
+                handled_access_net,
+                scoped: 0,
             },
             RULESET_ATTR_WITH_NET,
         )
@@ -419,6 +472,7 @@ fn create_ruleset(policy: &Policy, abi: u32) -> Result<i32, String> {
             RulesetAttr {
                 handled_access_fs: handled_fs,
                 handled_access_net: 0,
+                scoped: 0,
             },
             RULESET_ATTR_FS_ONLY,
         )
@@ -493,6 +547,89 @@ fn add_net_rule(ruleset_fd: i32, port: u16, allowed: u64) -> Result<(), String> 
     Ok(())
 }
 
+/// seccomp 过滤：禁止 `ptrace` / `process_vm_readv` / `process_vm_writev` / `pidfd_getfd`。
+///
+/// 这四者是同 UID 下越过进程边界的“读别人内存/拿别人 fd”入口（读宿主 `/proc/<pid>/mem`、
+/// 注入宿主进程）。返回 `EPERM` 而不是直接杀进程：命令自己会收到明确错误，行为可预期。
+///
+/// 需要 `no_new_privs`（已在调用前设置）或 `CAP_SYS_ADMIN`；失败一律拒绝执行。
+fn install_seccomp_filter() -> Result<(), String> {
+    // seccomp_data 的字段偏移（`struct seccomp_data`：nr(4) arch(4) ip(8) args(6*8)）。
+    const SECCOMP_DATA_NR: u32 = 0;
+    // classic BPF 指令位。
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+
+    let load_nr = libc::sock_filter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_DATA_NR,
+    };
+    // 依次比较四个被禁系统调用：命中跳到末尾的 `RET ERRNO(EPERM)`，否则落到 `RET ALLOW`。
+    let denied: [u32; 4] = [
+        libc::SYS_ptrace as u32,
+        libc::SYS_process_vm_readv as u32,
+        libc::SYS_process_vm_writev as u32,
+        libc::SYS_pidfd_getfd as u32,
+    ];
+    let allow = libc::sock_filter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    };
+    let deny = libc::sock_filter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+    };
+    let mut filter: Vec<libc::sock_filter> = Vec::with_capacity(1 + denied.len() + 2);
+    filter.push(load_nr);
+    // 指令布局：[0]=LD, [1..=4]=JEQ, [5]=ALLOW, [6]=DENY。
+    // 第 i 个 JEQ（下标 1+i）命中时跳到下标 6：jt = 6 - (1+i) - 1 = 4 - i。
+    for (index, number) in denied.iter().enumerate() {
+        filter.push(libc::sock_filter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: (denied.len() - index) as u8,
+            jf: 0,
+            k: *number,
+        });
+    }
+    filter.push(allow);
+    filter.push(deny);
+
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: filter 在调用期间存活；PR_SET_SECCOMP + SECCOMP_MODE_FILTER 由内核复制过滤器。
+    let result = unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+            &program as *const libc::sock_fprog as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(format!(
+            "SANDBOX_UNAVAILABLE 无法安装 seccomp 过滤（`[sandbox] harden = true`）：{error}"
+        ));
+    }
+    Ok(())
+}
+
 fn restrict_self(ruleset_fd: i32) -> Result<(), String> {
     // SAFETY: ruleset_fd 是上面创建的有效 fd；flags 为 0。此调用不可逆，
     // 但对本进程（马上 execvp）正是我们要的。
@@ -546,6 +683,8 @@ mod tests {
             control_udp: true,
             install_roots: 0,
             cgroup: None,
+            harden: false,
+            deny_error: None,
         }
     }
 
@@ -650,6 +789,8 @@ mod tests {
             control_udp: false,
             install_roots: 0,
             cgroup: None,
+            harden: false,
+            deny_error: None,
         };
         // `run` 收到的是**已剥离头部**的策略正文（头由 `read_policy` 在 `main` 里拆走），
         // 这里必须照此构造，否则测的是"run 能否识别 `abi` 行"——它本就不该识别。
@@ -711,6 +852,8 @@ mod tests {
             control_udp: false,
             install_roots: 0,
             cgroup: None,
+            harden: false,
+            deny_error: None,
         };
         let text = format!("abi {abi}\n{}", encode_policy(&policy));
         let mut child = std::process::Command::new(std::env::current_exe().expect("测试二进制"))
@@ -725,6 +868,208 @@ mod tests {
             .expect("拉起子进程");
         let status = child.wait().expect("等待子进程");
         assert!(status.success(), "launcher 子进程应成功：{status:?}");
+    }
+
+    /// 可选加固（`harden = true`）：真实施加后 seccomp 过滤器确实生效，
+    /// 沙盒内的 `ptrace` 返回 `EPERM`（同 UID 下读宿主进程内存的入口被封死）。
+    #[test]
+    fn harden_blocks_ptrace_in_a_real_sandbox() {
+        use crate::sandbox::linux::capability;
+        let capability = capability();
+        let Some(abi) = capability.abi() else {
+            eprintln!("内核不支持 Landlock，跳过");
+            return;
+        };
+        let exe = std::env::current_exe().expect("测试二进制");
+        let policy = Policy {
+            fs_rules: vec![
+                PathRule {
+                    path: std::path::PathBuf::from("/usr"),
+                    access: Access::ReadExecute,
+                },
+                PathRule {
+                    path: exe.clone(),
+                    access: Access::ReadExecute,
+                },
+            ],
+            connect_ports: Vec::new(),
+            bind_ports: Vec::new(),
+            connect_udp_ports: Vec::new(),
+            bind_udp_ports: Vec::new(),
+            control_network: false,
+            control_udp: false,
+            install_roots: 0,
+            cgroup: None,
+            harden: true,
+            deny_error: None,
+        };
+        let text = format!("abi {abi}\n{}", encode_policy(&policy));
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "sandbox::linux::launcher::tests::launcher_harden_child_probe",
+                "--nocapture",
+                "--ignored",
+            ])
+            .env(CHILD_POLICY_ENV, text)
+            .spawn()
+            .expect("拉起子进程");
+        let status = child.wait().expect("等待子进程");
+        assert!(status.success(), "加固沙盒子进程应成功（ptrace 被拒）：{status:?}");
+    }
+
+    #[test]
+    #[ignore = "由 harden_blocks_ptrace_in_a_real_sandbox 作为子进程拉起"]
+    fn launcher_harden_child_probe() {
+        let Some(text) = std::env::var_os(CHILD_POLICY_ENV) else {
+            return;
+        };
+        let exe = std::env::current_exe().expect("测试二进制");
+        let text = text.to_string_lossy().to_string();
+        let mut lines = text.splitn(2, '\n');
+        let abi: u32 = lines
+            .next()
+            .and_then(|header| header.strip_prefix("abi "))
+            .and_then(|value| value.parse().ok())
+            .expect("策略头");
+        let body = lines.next().unwrap_or_default().to_string();
+        let args = vec![
+            exe.to_string_lossy().to_string(),
+            "--exact".to_string(),
+            "sandbox::linux::launcher::tests::harden_probe_body".to_string(),
+            "--nocapture".to_string(),
+            "--ignored".to_string(),
+        ];
+        let error = run(&args, &body, abi).expect_err("exec 不该返回");
+        panic!("launcher 失败：{error}");
+    }
+
+    #[test]
+    #[ignore = "由 harden_blocks_ptrace_in_a_real_sandbox 拉起（施加 seccomp 之后）"]
+    fn harden_probe_body() {
+        if std::env::var_os(CHILD_POLICY_ENV).is_none() {
+            return;
+        }
+        // PR_GET_SECCOMP 返回 2 表示 SECCOMP_MODE_FILTER 已生效。
+        // SAFETY: 纯查询，无指针参数。
+        let mode = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
+        assert_eq!(mode, 2, "seccomp 过滤器必须已在 exec 后生效");
+        // SAFETY: PTRACE_TRACEME 无指针参数；期望被 seccomp 以 EPERM 拒绝。
+        let rc = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) };
+        let error = std::io::Error::last_os_error();
+        assert_eq!(rc, -1, "ptrace 必须被 seccomp 拒绝");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EPERM),
+            "ptrace 应返回 EPERM：{error}"
+        );
+    }
+
+    /// deny / 只读档在内核层真的生效：混合目录里被拒子项读不到（EACCES）、未命中子项可读；
+/// 只读档下工作区里新建文件失败。
+    #[test]
+    fn deny_and_read_only_are_enforced_by_the_kernel() {
+        use crate::sandbox::linux::capability;
+        let capability = capability();
+        let Some(abi) = capability.abi() else {
+            eprintln!("内核不支持 Landlock，跳过");
+            return;
+        };
+        let base = std::env::temp_dir().join(format!(
+            "omnicrawl-kernel-deny-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let temp = work.join(".omnicrawl").join(".agent_tmp").join("sandbox");
+        std::fs::create_dir_all(work.join("keep")).unwrap();
+        std::fs::create_dir_all(work.join("secret")).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(work.join("keep").join("ok.txt"), "OK_MARK\n").unwrap();
+        std::fs::write(work.join("secret").join("key.txt"), "SECRET_MARK\n").unwrap();
+
+        let mut deny_config = omnicrawl_config::features::sandbox::SandboxConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        deny_config.deny = vec!["secret".to_string()];
+        let policy = super::super::policy::Policy::build(
+            &deny_config, &work, &temp, abi, None, &|_| None,
+        )
+        .existing();
+        assert!(policy.deny_error.is_none(), "{:?}", policy.deny_error);
+        eprintln!("POLICY-DEBUG\n{}", encode_policy(&policy));
+        let run_probe = |policy: &Policy, command: &str| {
+            let text = format!("abi {abi}\n{}", encode_policy(policy));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::linux::launcher::tests::policy_kernel_child_probe",
+                    "--nocapture",
+                    "--ignored",
+                ])
+                .current_dir(&work)
+                .env(CHILD_POLICY_ENV, text)
+                .env(CHILD_COMMAND_ENV, command)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .expect("拉起子进程");
+            let stdout = String::from_utf8_lossy(&child.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&child.stderr).to_string();
+            (child.status.code(), stdout, stderr)
+        };
+
+        // ① deny：未命中的 keep/ok.txt 可读，被拒的 secret/key.txt 读不到。
+        let (code, stdout, stderr) = run_probe(&policy, "cat keep/ok.txt; cat secret/key.txt");
+        assert!(stdout.contains("OK_MARK"), "未命中的条目应可读：{stdout} / {stderr}");
+        assert!(!stdout.contains("SECRET_MARK"), "被拒条目绝不能读出：{stdout}");
+        assert_eq!(code, Some(1), "读被拒文件应失败：{stderr}");
+
+        // ② 只读档：工作区已有文件可读、新建文件失败。
+        let mut ro_config = omnicrawl_config::features::sandbox::SandboxConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        ro_config.read_only = true;
+        let ro_policy = super::super::policy::Policy::build(
+            &ro_config, &work, &temp, abi, None, &|_| None,
+        )
+        .existing();
+        let (code, stdout, stderr) = run_probe(&ro_policy, "cat keep/ok.txt; echo NEW > created.txt");
+        assert!(stdout.contains("OK_MARK"), "只读档下读应正常：{stdout} / {stderr}");
+        assert_ne!(code, Some(0), "只读档下新建文件必须失败：{stdout} / {stderr}");
+        assert!(!work.join("created.txt").exists(), "只读档下不该真的建出文件");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    const CHILD_COMMAND_ENV: &str = "OMNICRAWL_SANDBOX_PROBE_COMMAND";
+
+    #[test]
+    #[ignore = "由 deny_and_read_only_are_enforced_by_the_kernel 作为子进程拉起"]
+    fn policy_kernel_child_probe() {
+        let (Some(text), Some(command)) = (
+            std::env::var_os(CHILD_POLICY_ENV),
+            std::env::var_os(CHILD_COMMAND_ENV),
+        ) else {
+            return;
+        };
+        let text = text.to_string_lossy().to_string();
+        let mut lines = text.splitn(2, '\n');
+        let abi: u32 = lines
+            .next()
+            .and_then(|header| header.strip_prefix("abi "))
+            .and_then(|value| value.parse().ok())
+            .expect("策略头");
+        let body = lines.next().unwrap_or_default().to_string();
+        let args = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            command.to_string_lossy().to_string(),
+        ];
+        let error = run(&args, &body, abi).expect_err("exec 不该返回");
+        panic!("launcher 失败：{error}");
     }
 
     /// 上面的用例拉起的子进程：在这里施加规则并 exec `/bin/true`。

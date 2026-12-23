@@ -581,6 +581,26 @@ impl AgentService {
             if !config.net_deny.is_empty() {
                 lines.push(format!("网络黑名单：{}", config.net_deny.join("、")));
             }
+            if config.read_only {
+                lines.push("只读档：工作区只读（仅 `.agent_tmp` 与沙盒临时目录可写）".to_string());
+            }
+            if !config.deny.is_empty() {
+                lines.push(format!(
+                    "拒绝访问（优先级最高）：{}",
+                    config.deny.join("、")
+                ));
+            }
+            if config.net_policy != omnicrawl_config::features::sandbox::NetPolicy::Offline {
+                lines.push(format!(
+                    "网络限制：SOCKS5 {}，私网/链路本地目标{}",
+                    if config.net_socks5 { "已开启" } else { "已关闭" },
+                    if config.net_allow_private {
+                        "允许（allow_private = true）"
+                    } else {
+                        "默认拒绝"
+                    }
+                ));
+            }
             lines.push(
                 "改开 / 关 / 模式 / 网络策略：翻下面的 `enabled`、`mode`、`net.policy` 三项即时落盘。"
                     .to_string(),

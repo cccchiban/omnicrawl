@@ -18,15 +18,18 @@ pub struct PathRule {
     pub access: Access,
 }
 
-/// 权限档位。抽象成三档而不是裸位掩码，是为了让「这条路径是什么用途」在测试与诊断里可读。
+/// 权限档位。抽象成几档而不是裸位掩码，是为了让「这条路径是什么用途」在测试与诊断里可读。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// 只读 + 可执行（解释器、动态库、证书）。
+    /// 只读 + 可执行（解释器、动态库、证书）。只读档下的工作区也是这一档。
     ReadExecute,
     /// 只读（配置、证书目录）。
     ReadOnly,
     /// 读写（工作区、临时目录）。
     ReadWrite,
+    /// 只能列目录（`READ_DIR`）。`deny` 拆分把「含被拒绝后代」的目录降成这一档：
+    /// 能 `ls`、能穿过，但读写内容要靠每个子项各自的规则。
+    ListOnly,
 }
 
 impl Access {
@@ -40,6 +43,7 @@ impl Access {
         match self {
             Access::ReadExecute => {}
             Access::ReadOnly => bits &= !FS_EXECUTE,
+            Access::ListOnly => bits = FS_READ_DIR,
             Access::ReadWrite => {
                 bits |= FS_WRITE_FILE
                     | FS_REMOVE_DIR
@@ -182,11 +186,31 @@ pub struct Policy {
     pub install_roots: usize,
     /// 要迁入的 cgroup（宿主已建好并写好限额）。`None` 表示不设限额。
     pub cgroup: Option<std::path::PathBuf>,
+    /// 是否启用可选加固（seccomp 过滤 `ptrace`/`process_vm_*`/`pidfd_getfd`、
+    /// Landlock 信号域）。由 `[sandbox] harden = true` 打开。
+    pub harden: bool,
+    /// `deny` 拆分失败的原因（规则数超限 / 目录不可读）。非空时 [`Policy::validate`] 报错，
+    /// 命令不执行（失败即关闭）。不参与编解码（launcher 只需要拆好的结果）。
+    pub deny_error: Option<String>,
 }
 
-/// 宿主的回环代理端口：沙盒出网的唯一通路，必须放行。
+/// 宿主的回环代理端口：沙盒出网的唯一通路，必须放行（HTTP 与 SOCKS5 两个端口）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProxyPort(pub u16);
+pub struct ProxyPort {
+    pub http: u16,
+    pub socks: Option<u16>,
+}
+
+impl ProxyPort {
+    /// 需要放行的全部代理端口。
+    fn ports(self) -> Vec<u16> {
+        let mut ports = vec![self.http];
+        if let Some(socks) = self.socks {
+            ports.push(socks);
+        }
+        ports
+    }
+}
 
 impl Policy {
     /// 按配置与运行环境折算策略。
@@ -202,19 +226,44 @@ impl Policy {
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         let mut fs_rules = Vec::new();
+        let home = env("HOME").map(PathBuf::from);
 
-        // 工作区与临时目录：读写。`REFER` 让 git/包管理器能在工作区内 rename。
+        // 工作区与临时目录：只读档下工作区降为只读 + 可执行（脚本仍能跑），临时目录恒可写。
+        // `REFER` 让 git/包管理器能在工作区内 rename。
         fs_rules.push(PathRule {
             path: root.to_path_buf(),
-            access: Access::ReadWrite,
+            access: if config.read_only {
+                Access::ReadExecute
+            } else {
+                Access::ReadWrite
+            },
         });
+        if config.read_only {
+            // 只读档不冻住工具链的临时目录（与 Windows/策略层语义一致）。
+            fs_rules.push(PathRule {
+                path: root.join(".omnicrawl").join(".agent_tmp"),
+                access: Access::ReadWrite,
+            });
+        }
         fs_rules.push(PathRule {
             path: temp.to_path_buf(),
             access: Access::ReadWrite,
         });
 
         // 系统路径与运行时视图：只读 + 执行。
+        let proc_path = PathBuf::from("/proc");
         for path in system_read_paths().into_iter().chain(runtime_read_paths()) {
+            // 可选加固：不再把整个 `/proc` 交给沙盒（那样能看见宿主所有进程的
+            // pid/命令行/environ），只授自身进程与少量全局信息文件。
+            if config.harden && path == proc_path {
+                for narrowed in hardened_proc_paths() {
+                    fs_rules.push(PathRule {
+                        path: narrowed,
+                        access: Access::ReadExecute,
+                    });
+                }
+                continue;
+            }
             fs_rules.push(PathRule {
                 path,
                 access: Access::ReadExecute,
@@ -256,18 +305,43 @@ impl Policy {
             });
         }
 
-        // `readable` / `writable` 是用户显式扩大范围的唯一手段，相对路径按工作区根解析。
-        for entry in &config.writable {
+        // `readable` / `writable` / `deny` 是用户显式调整边界的唯一手段：相对路径按工作区根
+        // 解析，`~` 按宿主 HOME，支持 glob（`*` 不跨目录、`**` 跨任意层）；非通配条目维持
+        // 原来的前缀语义。
+        for path in crate::sandbox::glob::expand(&config.writable, root, home.as_deref()) {
             fs_rules.push(PathRule {
-                path: resolve(root, entry),
+                path,
                 access: Access::ReadWrite,
             });
         }
-        for entry in &config.readable {
+        for path in crate::sandbox::glob::expand(&config.readable, root, home.as_deref()) {
             fs_rules.push(PathRule {
-                path: resolve(root, entry),
+                path,
                 access: Access::ReadExecute,
             });
+        }
+
+        // `deny`：Landlock 只能做「允许」的并集、不能在已授权目录里挖洞。这里在策略层把
+        // 覆盖了被拒路径的授权拆开——目录降为「仅可列出」，未命中的子项各自授权，命中的
+        // 子项直接不给规则。拆分失败（规则爆炸/目录不可读）时记入 `deny_error`，
+        // 由 `validate` 拒绝执行。
+        let mut deny_error = None;
+        if !config.deny.is_empty() {
+            let denies: Vec<PathBuf> =
+                crate::sandbox::glob::expand(&config.deny, root, home.as_deref())
+                    .into_iter()
+                    .map(|path| crate::sandbox::path_rules::normalize(&path))
+                    .collect();
+            if !denies.is_empty() {
+                match split_denied_grants(fs_rules, &denies) {
+                    Ok(rules) => fs_rules = rules,
+                    Err(reason) => {
+                        deny_error = Some(reason);
+                        // 保留原规则仅供 describe 计数；validate 会拦下执行。
+                        fs_rules = Vec::new();
+                    }
+                }
+            }
         }
 
         // 回环永远放行（代理本身与本地 dev server 都在回环上），因此端口 0 之外的
@@ -285,8 +359,9 @@ impl Policy {
         let control_network = config.net_policy != NetPolicy::Online;
 
         if control_network {
-            if let Some(port) = proxy {
-                connect_ports.push(port.0);
+            if let Some(proxy) = proxy {
+                // 端口层只放行宿主代理：HTTP 端口与（启用时的）SOCKS5 端口。
+                connect_ports.extend(proxy.ports());
             }
         }
         // `offline` 是唯一承诺"内核级断网"的档：ABI ≥ 10 时连 UDP 一起交给内核管，
@@ -294,7 +369,7 @@ impl Policy {
         // 其余三档**不管 UDP**：Landlock 的端口规则不含地址，管住会把 127.0.0.53 这类
         // 本地 DNS 桩一并打断，于是所有本地解析失败。这一点必须如实写进诊断。
         let control_udp = control_network && config.net_policy == NetPolicy::Offline && abi >= 10;
-        let mut connect_udp_ports: Vec<u16> = Vec::new();
+        let connect_udp_ports: Vec<u16> = Vec::new();
         let mut bind_udp_ports: Vec<u16> = Vec::new();
         if control_udp {
             bind_udp_ports.push(0);
@@ -316,6 +391,8 @@ impl Policy {
             install_roots,
             // cgroup 由 launcher 在施加 Landlock 之前迁入；策略只负责带路。
             cgroup: None,
+            harden: config.harden,
+            deny_error,
         }
     }
 
@@ -334,17 +411,46 @@ impl Policy {
     ///
     /// 返回第一条缺失的路径：一次说完没有意义，改完再看下一条更快。
     pub fn validate(&self, config: &SandboxConfig, root: &Path) -> Result<(), String> {
+        if let Some(reason) = &self.deny_error {
+            return Err(format!("{reason} 命令未执行。"));
+        }
+        let home = crate::sandbox::glob::home_dir();
         for (key, entries) in [
             ("sandbox.fs.writable", &config.writable),
             ("sandbox.fs.readable", &config.readable),
         ] {
             for entry in entries {
+                if crate::sandbox::glob::has_wildcard(entry) {
+                    let matched = crate::sandbox::glob::expand(
+                        std::slice::from_ref(entry),
+                        root,
+                        home.as_deref(),
+                    );
+                    if matched.is_empty() {
+                        return Err(format!(
+                            "{key} 里的通配模式 `{entry}` 没有匹配到任何路径：沙盒规则无法施加，命令未执行。"
+                        ));
+                    }
+                    continue;
+                }
                 let path = resolve(root, entry);
-                if !path.exists() {
+                if !path.exists() && !entry.starts_with('~') {
                     return Err(format!(
                         "{key} 里的 `{entry}`（解析为 {}）不存在：沙盒规则无法施加，命令未执行。",
                         path.display()
                     ));
+                }
+                if entry.starts_with('~') {
+                    let expanded = crate::sandbox::glob::expand(
+                        std::slice::from_ref(entry),
+                        root,
+                        home.as_deref(),
+                    );
+                    if expanded.first().is_none_or(|path| !path.exists()) {
+                        return Err(format!(
+                            "{key} 里的 `{entry}` 不存在：沙盒规则无法施加，命令未执行。"
+                        ));
+                    }
                 }
             }
         }
@@ -375,8 +481,23 @@ impl Policy {
                 self.udp_note(abi)
             )
         };
+        let list_only = self
+            .fs_rules
+            .iter()
+            .filter(|rule| rule.access == Access::ListOnly)
+            .count();
+        let deny_note = if list_only > 0 {
+            format!("；deny 拆分：{list_only} 个含被拒项的目录降为仅可列出（其内不能新建/删除条目）")
+        } else {
+            String::new()
+        };
+        let harden_note = if self.harden {
+            "；可选加固已启用（seccomp 禁 ptrace/process_vm_*/pidfd_getfd，ABI ≥ 6 时启用 Landlock 信号域，/proc 仅暴露自身）"
+        } else {
+            ""
+        };
         format!(
-            "ABI {abi}，{} 条文件规则（含 {} 个用户解释器根），{network}",
+            "ABI {abi}，{} 条文件规则（含 {} 个用户解释器根），{network}{deny_note}{harden_note}",
             self.fs_rules.len(),
             self.install_roots,
         )
@@ -401,6 +522,119 @@ fn resolve(root: &Path, entry: &str) -> PathBuf {
     } else {
         root.join(path)
     }
+}
+
+/// 可选加固（`harden = true`）下替代整棵 `/proc` 的最小内核视图。
+///
+/// 只留自身进程目录与与进程无关的全局信息文件：`/proc/<其它 pid>` 因此不可读，
+/// `ps` 看不到宿主进程，`/proc/<pid>/environ` 也拿不到。代价是需要遍历进程表的工具
+/// （`ps -ef`、`top`）在加固模式下只剩自己。
+fn hardened_proc_paths() -> Vec<PathBuf> {
+    [
+        "/proc/self",
+        "/proc/thread-self",
+        "/proc/cpuinfo",
+        "/proc/meminfo",
+        "/proc/stat",
+        "/proc/loadavg",
+        "/proc/uptime",
+        "/proc/version",
+        "/proc/filesystems",
+        "/proc/mounts",
+        "/proc/sys",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+/// deny 拆分最多生成多少条规则。超过就拒绝执行（fail closed），
+/// 而不是悄悄放弃 deny 语义。
+pub const DENY_SPLIT_LIMIT: usize = 2048;
+
+/// `parent` 是否等于 `child` 或包含 `child`（纯前缀）。
+fn path_covers(parent: &Path, child: &Path) -> bool {
+    child == parent || child.starts_with(parent)
+}
+
+/// 把「覆盖了被拒绝路径」的授权规则拆成不含被拒绝项的规则集。
+///
+/// Landlock 只能做允许的并集：给 `/work` 一条 `rw` 之后，无法再对 `/work/.env` 单独拒绝。
+/// 因此这里把覆盖了 deny 的目录降为 [`Access::ListOnly`]（能 `ls`、能穿过），
+/// 未命中的子项各自保留原权限，命中的子项不给任何规则。代价是：这些混合目录本身
+/// 不能再新建/删除条目（写要落在未混合的子目录里），这是内核语义的硬边界。
+fn split_denied_grants(rules: Vec<PathRule>, denies: &[PathBuf]) -> Result<Vec<PathRule>, String> {
+    let mut out = Vec::new();
+    for rule in rules {
+        // 整条授权都在被拒范围内（deny 是该路径或其祖先）→ 直接丢掉。
+        if denies.iter().any(|deny| path_covers(deny, &rule.path)) {
+            continue;
+        }
+        // 授权范围里没有被拒路径 → 原样保留，不付出遍历代价。
+        if !denies.iter().any(|deny| path_covers(&rule.path, deny)) {
+            out.push(rule);
+            continue;
+        }
+        if !rule.path.is_dir() {
+            // 文件不可能是 deny 的祖先（相等已在上面处理），原样保留。
+            out.push(rule);
+            continue;
+        }
+        let mut budget = DENY_SPLIT_LIMIT;
+        split_directory(&rule.path, rule.access, denies, &mut out, &mut budget)?;
+    }
+    Ok(out)
+}
+
+fn split_directory(
+    dir: &Path,
+    access: Access,
+    denies: &[PathBuf],
+    out: &mut Vec<PathRule>,
+    budget: &mut usize,
+) -> Result<(), String> {
+    let exhausted = || {
+        format!(
+            "`[sandbox.fs] deny` 在 {} 下命中的条目过多（拆分超过 {DENY_SPLIT_LIMIT} 条规则），\
+             Landlock 无法在保留目录写权限的同时精确挖洞；请收窄 deny 范围（更具体的前缀）",
+            dir.display()
+        )
+    };
+    if *budget == 0 {
+        return Err(exhausted());
+    }
+    *budget -= 1;
+    // 混合目录本身只给「列目录」：既让 `ls`/路径解析可用，又不把读写透给被拒项。
+    out.push(PathRule {
+        path: dir.to_path_buf(),
+        access: Access::ListOnly,
+    });
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| format!("无法读取 {} 以拆分 deny 规则：{error}", dir.display()))?;
+    let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    children.sort();
+    for child in children {
+        if denies.iter().any(|deny| path_covers(deny, &child)) {
+            // 整个子项被拒：不给规则。
+            continue;
+        }
+        if denies.iter().any(|deny| path_covers(&child, deny)) {
+            // 子项是某条 deny 的祖先：它也是混合目录，继续拆。
+            if child.is_dir() {
+                split_directory(&child, access, denies, out, budget)?;
+            }
+            continue;
+        }
+        if *budget == 0 {
+            return Err(exhausted());
+        }
+        *budget -= 1;
+        out.push(PathRule {
+            path: child,
+            access,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -441,7 +675,7 @@ mod tests {
             Path::new("/work"),
             Path::new("/work/.omnicrawl/.agent_tmp/sandbox"),
             abi,
-            proxy.map(ProxyPort),
+            proxy.map(|http| ProxyPort { http, socks: None }),
             &no_env(),
         )
         .existing()
@@ -638,7 +872,10 @@ mod tests {
             Path::new("/work"),
             Path::new("/work/tmp"),
             5,
-            Some(ProxyPort(41234)),
+            Some(ProxyPort {
+                http: 41234,
+                socks: None,
+            }),
             &no_env(),
         )
         .describe(5);
@@ -820,5 +1057,99 @@ mod tests {
         let text = build(&policy_config, 5, Some(41234)).describe(5);
         assert!(text.contains("ABI 5"), "{text}");
         assert!(text.contains("UDP 未受控"), "{text}");
+    }
+
+    #[test]
+    fn read_only_downgrades_workspace_but_keeps_temp_writable() {
+        let (work, temp) = scratch();
+        let mut policy_config = config();
+        policy_config.read_only = true;
+        let policy = Policy::build(&policy_config, &work, &temp, 5, None, &no_env()).existing();
+        let access = |path: &Path| {
+            policy
+                .fs_rules
+                .iter()
+                .find(|rule| rule.path == path)
+                .map(|rule| rule.access)
+        };
+        assert_eq!(access(&work), Some(Access::ReadExecute), "只读档下工作区降为读+执行");
+        assert_eq!(
+            access(&work.join(".omnicrawl").join(".agent_tmp")),
+            Some(Access::ReadWrite),
+            "只读档不冻住工具临时目录"
+        );
+        assert_eq!(access(&temp), Some(Access::ReadWrite), "沙盒临时目录恒可写");
+        let _ = std::fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn deny_splits_workspace_grants_around_the_denied_subtree() {
+        let (work, temp) = scratch();
+        std::fs::create_dir_all(work.join("keep")).unwrap();
+        std::fs::create_dir_all(work.join("secret").join("inner")).unwrap();
+        std::fs::write(work.join("secret").join("key.txt"), "x").unwrap();
+        std::fs::write(work.join("keep").join("ok.txt"), "x").unwrap();
+        let mut policy_config = config();
+        policy_config.deny = vec!["secret".to_string()];
+        let policy = Policy::build(&policy_config, &work, &temp, 5, None, &no_env()).existing();
+        assert!(policy.deny_error.is_none(), "{:?}", policy.deny_error);
+        let access = |path: &Path| {
+            policy
+                .fs_rules
+                .iter()
+                .find(|rule| rule.path == path)
+                .map(|rule| rule.access)
+        };
+        assert_eq!(access(&work), Some(Access::ListOnly), "混合目录降为仅可列出");
+        assert_eq!(access(&work.join("keep")), Some(Access::ReadWrite), "未命中的子项保留原权限");
+        assert_eq!(access(&work.join("secret")), None, "被拒子项不给规则");
+        assert_eq!(access(&work.join("secret").join("key.txt")), None);
+        assert_eq!(
+            Access::ListOnly.bits(5) & (FS_MAKE_REG | FS_REMOVE_FILE),
+            0,
+            "ListOnly 不得含新建/删除位"
+        );
+        let _ = std::fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn deny_glob_matches_within_the_workspace() {
+        let (work, temp) = scratch();
+        for name in ["a/.env", "a/main.rs", "b/.env"] {
+            let path = work.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+        }
+        let mut policy_config = config();
+        policy_config.deny = vec!["**/.env".to_string()];
+        let policy = Policy::build(&policy_config, &work, &temp, 5, None, &no_env()).existing();
+        assert!(policy.deny_error.is_none(), "{:?}", policy.deny_error);
+        for hidden in ["a/.env", "b/.env"] {
+            assert!(
+                !policy.fs_rules.iter().any(|rule| rule.path == work.join(hidden)),
+                "{hidden} 应被拒绝"
+            );
+        }
+        assert!(
+            policy.fs_rules.iter().any(|rule| rule.path == work.join("a/main.rs")),
+            "未命中的条目不收影响"
+        );
+        let _ = std::fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn harden_narrows_proc_and_is_described() {
+        let mut policy_config = config();
+        policy_config.harden = true;
+        let policy = build(&policy_config, 5, None);
+        assert!(policy.harden);
+        assert!(
+            !policy.fs_rules.iter().any(|rule| rule.path == Path::new("/proc")),
+            "加固后不得整棵授予 /proc"
+        );
+        assert!(policy.fs_rules.iter().any(|rule| rule.path == Path::new("/proc/self")));
+        assert!(policy.describe(5).contains("可选加固已启用"));
+        let normal = build(&config(), 5, None);
+        assert!(normal.fs_rules.iter().any(|rule| rule.path == Path::new("/proc")));
     }
 }

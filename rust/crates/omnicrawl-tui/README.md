@@ -34,7 +34,7 @@
 
 | 块 | 内容 | 脏源 |
 | --- | --- | --- |
-| 会话 | 消息流（含欢迎 Logo、拖选高亮）与右缘滚动条 | 记录增删改、工具卡展开、思考段显隐、Logo 入场动画 |
+| 会话 | 消息流（含 Braille 点阵欢迎 Logo、拖选高亮）与右缘滚动条 | 记录增删改、工具卡展开、思考段显隐、启动转场与徽标淡入 |
 | 输入框 | 待决面板 + 输入区整组（任务清单 / 排队预览 / 瞬时提示 / 命令菜单 / 输入本体 / 方框上边框的运行状态） | 键盘与鼠标输入、清单与队列变化、状态行 spinner |
 | 底部 | 单行 HUD（遥测 + 工作区） | 遥测刷新（文本真的变了才置脏） |
 
@@ -337,9 +337,9 @@ Python 的 Textual 工作台（`omnicrawl/ui/`，18,867 行）正按目录逐层
 
 | Rust 文件 | 对映 Python | 说明 |
 | --- | --- | --- |
-| `src/ui/splash.rs` | `ui/splash.py` | 启动画面：左侧亮黄 Logo + 右侧圆角日志框（级别标记 `- ` / `! ` / `× ` 按色重绘、内容变化整窗重绘）+ Windows XP 滑块滚动条（滑入/横穿/滑出/空档四阶段）；`StartupLogSink` 线程安全收集、`run_startup_splash` 后台准备 + 主线程渲染、非交互流同步执行、`attach_startup_log_handler` / `report_startup_log` 承接 Python 的 logging 桥 |
-| `src/ui/fullscreen/rendering/welcome_logo.rs` | `rendering/welcome_logo.py` | 8 行块字 Logo（字面量与 Python 渲染结果逐字节一致、行首缩进保留）、`LOGO_STYLE` 纯白、静态 `StyledText` |
-| `src/ui/fullscreen/rendering/logo_anim.rs` | `rendering/logo_anim.py` | 解密扫描入场动画：行/列错位进度、共享乱码字符集（78 字符）、0.16 闪现概率、进度 1.0 终态快路径；`LogoAnimation` 承接 `app/core.py` 的播放游标（只播一次、播满 24 帧落定静态） |
+| `src/ui/splash.rs` | `ui/splash.py` | 启动画面：左侧亮黄 Braille 薯片 + 右侧圆角日志框（级别标记 `- ` / `! ` / `× ` 按色重绘、内容变化整窗重绘）+ Windows XP 滑块滚动条（滑入/横穿/滑出/空档四阶段）；加载完成后除原色薯片外，边框/日志/滚动条以 Bayer 抖动 + 噪声阈值逐格像素消散（前沿显示飞散光点，450ms）；`StartupLogSink` 线程安全收集、`run_startup_splash` 后台准备 + 主线程渲染、非交互流同步执行、`attach_startup_log_handler` / `report_startup_log` 承接 Python 的 logging 桥；`chip_palette()` 提供薯片去重琥珀色阶供字标复用 |
+| `src/ui/fullscreen/rendering/welcome_logo.rs` | `rendering/welcome_logo.py` | 圆体 Braille 点阵字标，按可用正文宽度选择 72×6、48×4 或 36×3，低于 36 列使用文字。三档共享启动页琥珀色阶，保留六行位置。鼠标光效只覆盖可见笔画的前景色 |
+| `src/ui/fullscreen/rendering/logo_anim.rs` | `rendering/logo_anim.py` | 解密扫描入场动画：行/列错位进度、共享乱码字符集（Braille 区 255 字符）、0.16 闪现概率、进度 1.0 终态快路径；`LogoAnimation` 承接 `app/core.py` 的播放游标（只播一次、播满 24 帧落定静态） |
 
 已落地（渲染批 5，LaTeX 转换）：
 
@@ -382,7 +382,11 @@ LaTeX 接线：`AssistantMessage`（全量重绘先剥离 `◇ ` 前缀再转换
 启动画面接线：`main.rs` 把内核进程、工具表与 MCP 能力、内核握手整体放进后台准备线程，进备用屏幕之前在普通屏幕上显示 splash；
 准备失败立即收画面并把错误交给普通终端打印，准备线程 panic 同样先复位终端再原样抛出（对映 Python worker 的 `except BaseException` + `has_error()` 提前收画面）。
 
-欢迎 Logo 接线：空会话（尚无任何记录）时 `ui/conversation.rs` 只渲染 Logo，首条记录进来即让位，清空会话后重新出现（此时动画已落定为静态字形）。
+启动转场接线（`src/ui/startup_transition.rs`）：splash 成功收尾播放消散后只留原色 Braille 薯片，进备用屏幕首帧起由 `AppState::start_startup_transition` 驱动四段动画——薯片从启动页原位平滑移到屏幕中央（620ms）→ Braille 点阵拆成单点向四周散开（420ms）→ 点云错峰聚合成与当前宽度匹配的 Braille 点阵字标并过渡到琥珀渐变（760ms）→ 依次淡入会话徽标、输入框与底部 HUD（540ms）；转场只作用在最终帧缓冲上，任意按键/粘贴/鼠标操作或恢复会话、窗口过小都会立即取消并回到静态最终帧。
+
+会话顶部的 `omnicrawl` 字标随正文滚动。粒子聚合后，一束斜光在原有的 540 ms 淡入阶段扫过笔画。鼠标移过时，附近笔画短暂亮起。按下左键时，一圈光从落点向外扩散，拖选和复制仍按原方式工作。光效结束后字标停止请求刷新。`/new` 直接显示静态字标。
+
+[查看字标扫光、鼠标移过和点击反馈的循环预览](docs/wordmark.gif)（由 Ratatui 缓冲帧绘制，实际点距随终端字体变化）。
 
 已落地（交互批：排队预览、鼠标与输入自愈）：
 
@@ -444,7 +448,7 @@ Python 的「工具子进程结束就立刻核对」相当于把这一秒的窗�
 
 **启动页**：准备完成后的停留从 0.5s 调到 **1s**（`SPLASH_HOLD_AFTER_DONE_SECONDS`），方便看清日志；
 工具声明数进启动页右侧的日志框，**不写进对话流**——否则会作为 notice 记入消息流，
-把首屏的 OmniCrawl 块状 Logo 顶掉。
+把首屏的 OmniCrawl 点阵字标 Logo 顶掉。
 
 **终端不支持 bracketed paste 时的粘贴兜底**（`src/paste.rs`）：conhost 等终端不发 bracketed paste 序列，
 粘贴会退化成一串普通按键，其中的换行被当成 `Enter`——于是「第一行被提交、后面的行逐条排队」。
@@ -645,7 +649,7 @@ assistant 消息。决策模型可用时由它裁决淘汰，不可用时自动�
 触发重绘），`App::poll_budget` 经 `AppState::next_animation_frame` 睡到下一次切换时刻。
 
 **底部单行 HUD**：遥测行尾接工作区名（`… t/s ⁕ <工作区名> ⁕ v0.4.6`），不再轮播、也不再显示模型与开关——
-它们改到欢迎 Logo 下方的会话徽标（`模型 * THINKING 档位 APPROVAL 模式 MCP n`），与块字同一段解密动画入场；
+它们改到欢迎 Logo 下方的会话徽标（`模型 * THINKING 档位 APPROVAL 模式 MCP n`），与点阵字标同一段转场后淡入；
 徽标里的模型名与推理档、审批模式、MCP 数量四段可点——悬停转淡黄，点击分别跳到设置面板的
 模型管理 / 工具设置 / MCP 设置（各段屏幕矩形由渲染时登记，与其余鼠标命中同一套做法）。
 工作区名本身也是可点的一段：常色纯白，悬停转淡黄，点击用系统文件管理器打开仓库根目录
@@ -669,7 +673,7 @@ assistant 消息。决策模型可用时由它裁决淘汰，不可用时自动�
 
 **已实现**：底部单行 HUD（`上下文占用 ⁕ ↑/↓/† CH% ⁕ t/s ⁕ <工作区名>`，**不带 ` QUE n`**，见下文刻意差异；
 不再轮播、也不显示版本号与模型——模型与开关改在空会话首屏的欢迎 Logo 下方：
-`模型 * THINKING 推理强度 APPROVAL 审批模式 MCP n`，与块字同一段解密动画入场）、
+`模型 * THINKING 推理强度 APPROVAL 审批模式 MCP n`，与点阵字标同一段转场后淡入）、
 消息流（用户 `◆` 与正文同行，续行沿左侧细线对齐、思考段暗底灰字斜体并折叠为最新五行、
 助手正文 `◇` 且**走对映层 Markdown + LaTeX 渲染**（标题/加粗/列表/围栏代码高亮/行内代码青字暗底，
 `$E=mc^2$` 一律先归一成 Unicode；刻意差异：`◇ ` 前缀在渲染后捕到首行行首，Python 是把它拼进

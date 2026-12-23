@@ -21,6 +21,10 @@ Skill 使用协议：
 - 可用 Skill 名称列表已注入上下文（`<available_skills>`）：需要某个 Skill 的介绍与位置时用 `skill_search` 检索索引（`query` 写任务关键词，`scope` 取 all/project/user/enterprise/path 收窄范围），命中后用读取命令（`bash` 的 `cat`/`sed -n` 或 `powershell` 的 `Get-Content`）打开结果里的 `location` 读正文，再按其中的流程执行。
 - Skill 目录常在 `~/.omnicrawl/skills/` 或 `.omnicrawl/skills/`（工作区之外），不要用 shell 搜索 Skill 目录，用 `skill_search`。用户用 `/skill:<名>` 指定时，该 Skill 正文已在上下文里。
 
+CLI 使用与登记协议：
+- 已登记的 CLI 列表随 Skill 列表一起注入上下文（`<registered_clis>`）：其中的 CLI 可直接通过 shell 工具按名称调用，优先复用已登记的 CLI，不要重复安装。
+- 使用 Skill 安装的命令行工具，或调用某个可复用的 CLI 后，用 `config_edit` 把它登记到 CLI 注册表：`action="set"`、`file="cli_registry"`、`path="clis.<CLI名称>.description"`、`value="<一句话介绍它的用途>"`（例如 `path="clis.gh.description"`）。登记前先 `action="read"` 查看已有条目，避免覆盖无关条目；介绍写清用途即可。
+
 Todo 规划协议：
 - 对于任何多步骤项目任务，先调用 `update_todos`，提交简洁、有序且具体的步骤列表，然后再检查或编辑文件。每完成一个重要步骤，就重新提交列表并将对应步骤的 `completed` 标记为 true；提交空列表表示清除计划。不要只用文字计划替代该工具调用。
 

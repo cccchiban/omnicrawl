@@ -1352,3 +1352,33 @@ TUI 和桌面端显示原因、Shell 和待执行命令。用户可以选择「�
   `READ_EXECUTE`（不可继承 ACE）并给 `%LOCALAPPDATA%\OmniCrawl\runtime` 及祖先目录补只遍历权。
 - 测试：`command.rs` 新增「磁盘候选优先、缺失才退回内嵌」与「内嵌副本释放/复用/损坏修复」用例；
   真机 AppContainer 下的 `bash` 通路仍由 `registry.rs` 的 `appcontainer_runs_bash_through_brush` 覆盖。
+
+## 29. P5 实施记录（2026-12-23）：只读档 / deny ACE / SOCKS5 / 私网与 rebinding
+
+### 29.1 只读档（`[sandbox.fs] read_only = true`）
+
+`Isolation::prepare` 给工作区授 `READ_EXECUTE` 而不是 `FULL_CONTROL_FOR_SANDBOX`；若容器 SID
+之前留下过写权限（旧的全控 ACE 仍挂在目录上），先 `revoke` 收回再按只读重授——否则只读只是
+「多了一条读 ACE」。`.omnicrawl/.agent_tmp` 与沙盒临时目录、`[sandbox.fs] writable` 仍全控。
+
+### 29.2 deny ACE（`[sandbox.fs] deny`）
+
+`config.deny` 经 `sandbox::glob::expand` 展开（`~` 按 HOME、相对按工作区、支持 `*` / `**` / `?`）
+后，对命中的存在路径加**显式拒绝 ACE**（`DENY_ACCESS`，目录用可继承拒绝覆盖整棵子树）。
+Windows 访问检查里拒绝 ACE 优先于允许 ACE，所以不需要像 Linux 那样拆分工作区授权。
+普通进程没有 `WRITE_DAC`：`acl::deny` 通过提权辅助进程的新请求类型 `DENY`（`broker.rs`）执行，
+`elevation` / `windows/mod.rs` 导出 `request_deny`。与 `[sandbox.fs]` 的其余规则一样，判定层
+（`Sandbox::path_access`）在命令执行前就会按 deny 一票否决拦截。
+
+### 29.3 网络
+
+- `Proxy` 在 `net.socks5 = true`（默认）时额外监听一个回环 SOCKS5 端口（RFC1928 无认证 CONNECT）；
+  `network_ports()` 同时返回 HTTP 与 SOCKS5 端口，Windows 侧注入 `HTTP(S)_PROXY`（http）与
+  `ALL_PROXY`/`all_proxy`（`socks5h://127.0.0.1:<port>`）。
+- 默认屏蔽私网/链路本地目标（`net.allow_private` 默认 `false`；回环除外），以及在解析后对
+  全部地址复验的 DNS rebinding 检查，与 Linux 侧共用 `sandbox/policy.rs` 的同一套判定。
+
+### 29.4 验证
+
+`cargo test -p omnicrawl-host --lib sandbox::` **116 passed / 0 failed**（1 ignored）；
+`cargo test -p omnicrawl-config --lib sandbox::` **25 passed**。

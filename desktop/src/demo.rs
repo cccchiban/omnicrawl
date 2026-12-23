@@ -26,15 +26,15 @@ const DEMO_SYSTEM_PROMPT: &str = "OmniCrawl 是一个能够长期处理本地项
 - 修改项目开始时，先检索工作日志（`worklog(action=\"search\")`）中关于该项目的相关记录；每完成项目的一个具体更改时，完善工作日志中关于该项目的相关记录（`worklog(action=\"write\")`/`worklog(action=\"append\")`）。
 - 复杂工作开始时先进行 Todo 规划（`update_todos`）；执行过程中不偏离规划，不偏离任务目标。
 - 工作过程中在一阶段完成后请及时更新Todo。
-- 工作开始时，调用工具搜索并读取相关记忆：先用 scope=\"project\" 检索项目级记忆，再用 scope=\"user\" 检索用户级记忆；用户级记忆重要等级最高，项目级记忆最低。
-- 工作完成后，调用工具把工作内容写入记忆，并简短汇报结果报告，包括\"修改文件\"、\"验证结果\"、\"结论\"。
+- 工作开始时，调用 `memory` 工具搜索并读取相关记忆：先用 `action=\"search\"` + `scope=\"project\"` 检索项目级记忆，再用 `scope=\"user\"` 检索用户级记忆；用户级记忆重要等级最高，项目级记忆最低。
+- 工作完成后，调用 `memory(action=\"write\")` 把工作内容写入记忆，并简短汇报结果报告，包括\"修改文件\"、\"验证结果\"、\"结论\"。
 
-记忆范围规则（由 `memory_search`/`memory_read`/`memory_write` 的 `scope` 参数指定，省略时按 project 处理）：
+记忆规则（`memory` 工具按 `action` 选择 `search`/`read`/`expand_related`/`write`/`delete`，`scope` 省略时按 project 处理）：
 - `scope=\"project\"`（绑定工作区）：具体技术事实、架构、配置、约束和可复用的故障排查信息。`scope=\"session\"`（仅当前会话）：目标、约束、决策、文件、状态和后续事项；不得读取跨会话事实。
 - 当前用户指令始终高于所有历史记忆。
 
 Skill 使用协议：
-- Skill 目录不注入上下文：需要时先用 `skill_search` 检索索引（`query` 写任务关键词，`scope` 取 all/project/user/enterprise/path 收窄范围），命中后用 `read` 打开结果里的 `location` 读正文，再按其中的流程执行。
+- 可用 Skill 名称列表已注入上下文（`<available_skills>`）：需要某个 Skill 的介绍与位置时用 `skill_search` 检索索引（`query` 写任务关键词，`scope` 取 all/project/user/enterprise/path 收窄范围），命中后用读取命令（`bash` 的 `cat`/`sed -n` 或 `powershell` 的 `Get-Content`）打开结果里的 `location` 读正文，再按其中的流程执行。
 
 <active_mode_prompt name=\"plan\">
 计划模式：先给出可执行的步骤清单（`update_todos`），每一步说明改哪个文件、验证什么；未经确认不写代码。
@@ -81,6 +81,8 @@ pub struct Demo {
     mcp_settings: Option<crate::mcpview::McpSettings>,
     mcp_draft: Option<crate::mcpview::Draft>,
     mcp_pending: Option<String>,
+    clis: Vec<(String, String)>,
+    cli_pending: Option<String>,
     mcp_error: String,
     mcp_notice: String,
     diagnostics: String,
@@ -508,6 +510,17 @@ impl Demo {
             mcp_settings: Some(demo_mcp_settings()),
             mcp_draft: None,
             mcp_pending: None,
+            clis: vec![
+                (
+                    "gh".to_string(),
+                    "GitHub CLI：在终端操作仓库、Issue 与 PR。".to_string(),
+                ),
+                (
+                    "ffmpeg".to_string(),
+                    "音视频转码与剪辑。".to_string(),
+                ),
+            ],
+            cli_pending: None,
             mcp_error: String::new(),
             mcp_notice: String::new(),
             diagnostics: "{\n  \"session_id\": \"20261201-093012-7f3a\",\n  \"events\": 128,\n  \"tool_calls\": 9,\n  \"tokens\": { \"input\": 18240, \"output\": 1362 },\n  \"compactions\": 0\n}".to_string(),
@@ -556,11 +569,11 @@ impl Demo {
             ],
             tool_switches: vec![
                 ("bash".to_string(), true),
-                ("edit_file".to_string(), true),
-                ("memory_search".to_string(), true),
+                ("Edit_file".to_string(), true),
+                ("memory".to_string(), true),
                 ("powershell".to_string(), false),
+                ("subagent".to_string(), true),
                 ("web_search".to_string(), true),
-                ("worklog".to_string(), false),
             ],
             prompt_append: "回答一律用中文，先说结论；代码改动标出改了哪几行。".to_string(),
             prompt_history: vec![
@@ -853,6 +866,8 @@ impl App for Demo {
                                 diagnostics: self.diagnostics.as_str(),
                                 models: &self.models,
                                 skills: &self.skills,
+                                clis: &self.clis,
+                                cli_pending: self.cli_pending.as_deref(),
                                 projects: &self.projects,
                                 tool_switches: &self.tool_switches,
                                 tool_error: "",
@@ -1001,10 +1016,15 @@ fn demo_config() -> Vec<crate::configview::ConfigSection> {
                 row("net.policy", "string", "ask"),
                 row("net.allow", "array", "pypi.org、api.deepseek.com"),
                 row("net.deny", "array", ""),
+                row("net.allow_private", "bool", "关"),
+                row("net.socks5", "bool", "开"),
                 row("net.approval_timeout_seconds", "int", "60"),
                 row("net.log_all", "bool", "关"),
                 row("fs.readable", "array", "C:\\Temp"),
                 row("fs.writable", "array", "1 项"),
+                row("fs.deny", "array", "**/*.env"),
+                row("fs.read_only", "bool", "关"),
+                row("harden", "bool", "关"),
                 row("limits.max_processes", "int", "64"),
                 row("limits.max_memory_mb", "int", "2048"),
                 row("limits.cpu_rate_percent", "int", "80"),
@@ -1038,13 +1058,14 @@ fn demo_config() -> Vec<crate::configview::ConfigSection> {
             rows: vec![
                 row("powershell", "bool", "开"),
                 row("bash", "bool", "关"),
-                row("read", "bool", "开"),
-                row("write_file", "bool", "开"),
-                row("edit_file", "bool", "开"),
-                row("glob", "bool", "开"),
                 row("read_image", "bool", "开"),
+                row("write_file", "bool", "开"),
+                row("Edit_file", "bool", "开"),
                 row("web_search", "bool", "开"),
-                row("web_fetch", "bool", "开"),
+                row("fetcher", "bool", "开"),
+                row("subagent", "bool", "开"),
+                row("memory", "bool", "开"),
+                row("config_edit", "bool", "开"),
             ],
         },
         ConfigSection {
@@ -1327,7 +1348,7 @@ fn demo_agents() -> crate::agentview::AgentCatalog {
                 "审查改动的正确性与回归风险，只读不改。",
                 "project",
                 "",
-                &["read", "bash"],
+                &["bash", "Edit_file"],
                 "你是代码审查子代理。只读不改：先读改动，再按风险排序给出结论，每条都指到文件与行。",
             ),
             agent(
@@ -1335,7 +1356,7 @@ fn demo_agents() -> crate::agentview::AgentCatalog {
                 "把长文档压成一页要点，保留出处链接。",
                 "user",
                 "gpt-5.1-mini",
-                &["read", "web_fetch"],
+                &["read_image", "fetcher"],
                 "你是文档摘要子代理。按主题分块，每块一句结论加一条出处；不确定的地方直接说不确定。",
             ),
             agent(
